@@ -174,12 +174,22 @@ let toolEntryCounter = 0;
 
 // Per-repo run environment variables (PRD #4416 M1). Rows carry no value; plain
 // values live beside them, as the real store keeps them sealed.
+// The user-level set (PRD #4416 M4) shares the store under a key no repo id can take.
+const USER_ENV = "@user";
 const ENV_LIMIT = 50;
 const envStore = new Map<string, RunEnvVar[]>();
 const envValues = new Map<string, string>();
+{
+  const at = "2026-07-01T10:00:00Z";
+  const seed = (name: string, secret: boolean, description: string): RunEnvVar => ({
+    var_id: crypto.randomUUID(), name, secret, description, value: null, value_withheld: false, state: "enabled", rev: 1, disabled_at: null, created_at: at, updated_at: at,
+  });
+  envStore.set(USER_ENV, [seed("NPM_REGISTRY_URL", false, "Private registry mirror"), seed("PRIVATE_REGISTRY_TOKEN", true, "Registry token")]);
+  envValues.set(`${USER_ENV}/NPM_REGISTRY_URL`, "https://registry.example.com");
+}
 
 function requireRepo(repoId: string) {
-  if (!repos.some((r) => r.id === repoId)) throw new ApiError(404, "repo not found");
+  if (repoId !== USER_ENV && !repos.some((r) => r.id === repoId)) throw new ApiError(404, "repo not found");
 }
 function envRuleError(field: string, rule: string) {
   return new ApiError(422, `${field}: ${rule}`, { error: `${field}: ${rule}`, field, rule });
@@ -196,6 +206,7 @@ function envListFor(repoId: string): RunEnvList {
   };
 }
 function syncEnvCount(repoId: string) {
+  if (repoId === USER_ENV) return;
   const n = (envStore.get(repoId) ?? []).length;
   repos = repos.map((r) => (r.id === repoId ? { ...r, env_var_count: n } : r));
 }
@@ -208,6 +219,48 @@ async function setEnvDisabled(repoId: string, name: string, disabled: boolean) {
   const next: RunEnvVar = { ...cur, state: disabled ? "disabled" : "enabled", disabled_at: disabled ? now : null, updated_at: now };
   envStore.set(repoId, rows.map((v) => (v.name === name ? next : v)));
   return delay({ variable: envView(repoId, next) });
+}
+
+async function putEnv(repoId: string, name: string, input: RunEnvWriteInput) {
+  requireRepo(repoId);
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+    throw envRuleError("name", "must start with a letter or underscore and use only letters, digits and underscores");
+  }
+  const rows = envStore.get(repoId) ?? [];
+  const cur = rows.find((v) => v.name === name);
+  const secret = input.secret ?? cur?.secret ?? true;
+  const now = new Date().toISOString();
+  const needsValue = !cur || input.value !== undefined || (cur.secret && !secret);
+  if (needsValue && input.value === undefined) {
+    throw envRuleError("value", cur ? "changing a secret to a plain value needs a new value in the same save" : "a value is required to create a variable");
+  }
+  if (input.value !== undefined && secret && input.value.length < 8) {
+    throw envRuleError("value", "a secret must be at least 8 characters");
+  }
+  if (!cur && rows.length >= ENV_LIMIT) {
+    throw new ApiError(409, "this repo is at its variable limit", { error: "this repo is at its variable limit", code: "env_limit_reached" });
+  }
+  const next: RunEnvVar = cur
+    ? { ...cur, secret, description: input.description ?? cur.description, updated_at: now }
+    : { var_id: crypto.randomUUID(), name, secret, description: input.description ?? "", value: null, value_withheld: false, state: "enabled", rev: 1, disabled_at: null, created_at: now, updated_at: now };
+  if (input.value !== undefined) {
+    envValues.set(`${repoId}/${name}`, input.value);
+    next.rev = cur ? cur.rev + 1 : 1;
+  } else if (cur && secret !== cur.secret) {
+    next.rev = cur.rev + 1;
+  }
+  envStore.set(repoId, cur ? rows.map((v) => (v.name === name ? next : v)) : [...rows, next].sort((a, b) => a.name.localeCompare(b.name)));
+  syncEnvCount(repoId);
+  return delay({ variable: envView(repoId, next) });
+}
+async function deleteEnv(repoId: string, name: string): Promise<RunEnvDeleteResult> {
+  requireRepo(repoId);
+  const rows = envStore.get(repoId) ?? [];
+  if (!rows.some((v) => v.name === name)) throw new ApiError(404, "variable not found");
+  envStore.set(repoId, rows.filter((v) => v.name !== name));
+  envValues.delete(`${repoId}/${name}`);
+  syncEnvCount(repoId);
+  return delay({ state: "deleted" as const });
 }
 
 // issue #1432: the pending member override-request queue, mutated by the member
@@ -675,49 +728,15 @@ export const forgeApi = {
     requireRepo(repoId);
     return delay(envListFor(repoId));
   },
-  putRepoEnv: async (repoId: string, name: string, input: RunEnvWriteInput) => {
-    requireRepo(repoId);
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-      throw envRuleError("name", "must start with a letter or underscore and use only letters, digits and underscores");
-    }
-    const rows = envStore.get(repoId) ?? [];
-    const cur = rows.find((v) => v.name === name);
-    const secret = input.secret ?? cur?.secret ?? true;
-    const now = new Date().toISOString();
-    const needsValue = !cur || input.value !== undefined || (cur.secret && !secret);
-    if (needsValue && input.value === undefined) {
-      throw envRuleError("value", cur ? "changing a secret to a plain value needs a new value in the same save" : "a value is required to create a variable");
-    }
-    if (input.value !== undefined && secret && input.value.length < 8) {
-      throw envRuleError("value", "a secret must be at least 8 characters");
-    }
-    if (!cur && rows.length >= ENV_LIMIT) {
-      throw new ApiError(409, "this repo is at its variable limit", { error: "this repo is at its variable limit", code: "env_limit_reached" });
-    }
-    const next: RunEnvVar = cur
-      ? { ...cur, secret, description: input.description ?? cur.description, updated_at: now }
-      : { var_id: crypto.randomUUID(), name, secret, description: input.description ?? "", value: null, value_withheld: false, state: "enabled", rev: 1, disabled_at: null, created_at: now, updated_at: now };
-    if (input.value !== undefined) {
-      envValues.set(`${repoId}/${name}`, input.value);
-      next.rev = cur ? cur.rev + 1 : 1;
-    } else if (cur && secret !== cur.secret) {
-      next.rev = cur.rev + 1;
-    }
-    envStore.set(repoId, cur ? rows.map((v) => (v.name === name ? next : v)) : [...rows, next].sort((a, b) => a.name.localeCompare(b.name)));
-    syncEnvCount(repoId);
-    return delay({ variable: envView(repoId, next) });
-  },
+  putRepoEnv: async (repoId: string, name: string, input: RunEnvWriteInput) => putEnv(repoId, name, input),
   disableRepoEnv: async (repoId: string, name: string) => setEnvDisabled(repoId, name, true),
   enableRepoEnv: async (repoId: string, name: string) => setEnvDisabled(repoId, name, false),
-  deleteRepoEnv: async (repoId: string, name: string): Promise<RunEnvDeleteResult> => {
-    requireRepo(repoId);
-    const rows = envStore.get(repoId) ?? [];
-    if (!rows.some((v) => v.name === name)) throw new ApiError(404, "variable not found");
-    envStore.set(repoId, rows.filter((v) => v.name !== name));
-    envValues.delete(`${repoId}/${name}`);
-    syncEnvCount(repoId);
-    return delay({ state: "deleted" as const });
-  },
+  deleteRepoEnv: async (repoId: string, name: string) => deleteEnv(repoId, name),
+  listMyEnv: async (): Promise<RunEnvList> => delay(envListFor(USER_ENV)),
+  putMyEnv: async (name: string, input: RunEnvWriteInput) => putEnv(USER_ENV, name, input),
+  disableMyEnv: async (name: string) => setEnvDisabled(USER_ENV, name, true),
+  enableMyEnv: async (name: string) => setEnvDisabled(USER_ENV, name, false),
+  deleteMyEnv: async (name: string) => deleteEnv(USER_ENV, name),
   // Issue #4334: the admin repo-activity read, DERIVED from the shared repos state and the
   // mock runs like the real endpoint: every enabled repo plus every disabled repo with a
   // listed non-terminal run (no chat, judge or cross-check kinds), each with the newest

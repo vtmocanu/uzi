@@ -1,8 +1,8 @@
-// Per-repo run environment variables (PRD #4416 M1): list, add, edit, disable/enable
+// Run environment variables (PRD #4416 M1, M4): per-repo or user-level; list, add, edit, disable/enable
 // and delete. A secret's value is write-only: the API never returns it, the edit form
 // never prefills it, and nothing here renders one back.
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent } from "react";
 import { Link } from "react-router-dom";
 import { api, ApiError, isVaultLocked, type RunEnvList, type RunEnvVar, type RunEnvWriteInput } from "../lib/api";
 import { errorMessage } from "../lib/apiError";
@@ -67,16 +67,45 @@ function stateBadge(v: RunEnvVar) {
   return <Badge tone="ok">Enabled</Badge>;
 }
 
-export function RepoEnvPanel({
-  repoId,
-  repoLabel,
+export type RunEnvScope = { kind: "repo"; repoId: string } | { kind: "user" };
+
+// The five env calls for one scope; the panel is otherwise scope-agnostic.
+function envOps(repoId: string | null) {
+  return repoId === null
+    ? {
+        list: () => api.listMyEnv(),
+        put: (name: string, input: RunEnvWriteInput) => api.putMyEnv(name, input),
+        disable: (name: string) => api.disableMyEnv(name),
+        enable: (name: string) => api.enableMyEnv(name),
+        remove: (name: string) => api.deleteMyEnv(name),
+      }
+    : {
+        list: () => api.listRepoEnv(repoId),
+        put: (name: string, input: RunEnvWriteInput) => api.putRepoEnv(repoId, name, input),
+        disable: (name: string) => api.disableRepoEnv(repoId, name),
+        enable: (name: string) => api.enableRepoEnv(repoId, name),
+        remove: (name: string) => api.deleteRepoEnv(repoId, name),
+      };
+}
+
+export function RepoEnvPanel({ repoId, repoLabel, onLiveCount }: { repoId: string; repoLabel: string; onLiveCount: (n: number) => void }) {
+  return <RunEnvPanel scope={{ kind: "repo", repoId }} label={repoLabel} onLiveCount={onLiveCount} />;
+}
+
+export function RunEnvPanel({
+  scope,
+  label,
   onLiveCount,
 }: {
-  repoId: string;
-  repoLabel: string;
+  scope: RunEnvScope;
+  /** The repo's name; unused for the user scope. */
+  label?: string;
   /** Reports the live variable count (enabled plus disabled) so the repo row stays current. */
-  onLiveCount: (n: number) => void;
+  onLiveCount?: (n: number) => void;
 }) {
+  const repoId = scope.kind === "repo" ? scope.repoId : null;
+  const ops = useMemo(() => envOps(repoId), [repoId]);
+  const heading = repoId === null ? "Environment variables for all your repos" : `Environment variables for ${label ?? ""}`;
   const [list, setList] = useState<RunEnvList | null>(null);
   const [loadError, setLoadError] = useState("");
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -95,14 +124,14 @@ export function RepoEnvPanel({
 
   const load = useCallback(async () => {
     try {
-      const next = await api.listRepoEnv(repoId);
+      const next = await ops.list();
       setList(next);
       setLoadError("");
-      onLiveCountRef.current(next.counts.total - next.counts.pending_deletion);
+      onLiveCountRef.current?.(next.counts.total - next.counts.pending_deletion);
     } catch (err) {
       setLoadError(errorMessage(err, "Failed to load the environment variables"));
     }
-  }, [repoId]);
+  }, [ops]);
 
   useEffect(() => {
     void load();
@@ -172,7 +201,7 @@ export function RepoEnvPanel({
           flagChanged && !draft.secret ? true : draft.secret && orig.secret ? draft.value !== "" : draft.value !== (orig.value ?? "");
         if (sendValue) input.value = draft.value;
       }
-      await api.putRepoEnv(repoId, draft.name, input);
+      await ops.put(draft.name, input);
       setDraft(null);
       setNotice(`Saved ${draft.name}`);
       await load();
@@ -192,8 +221,8 @@ export function RepoEnvPanel({
     setNotice("");
     setHeldByRuns(null);
     try {
-      if (v.state === "disabled") await api.enableRepoEnv(repoId, v.name);
-      else await api.disableRepoEnv(repoId, v.name);
+      if (v.state === "disabled") await ops.enable(v.name);
+      else await ops.disable(v.name);
       await load();
     } catch (err) {
       noteHistoryFull(err);
@@ -209,7 +238,7 @@ export function RepoEnvPanel({
     setNotice("");
     setHeldByRuns(null);
     try {
-      const res = await api.deleteRepoEnv(repoId, name);
+      const res = await ops.remove(name);
       setConfirmDelete(null);
       setNotice(res.state === "pending_deletion" ? `${name}: Pending deletion, kept to mask runs` : `Deleted ${name}`);
       await load();
@@ -256,9 +285,9 @@ export function RepoEnvPanel({
     ) : null;
 
   return (
-    <div role="group" aria-label={`Environment variables for ${repoLabel}`} className="space-y-3 rounded-xl border border-edge bg-raised/20 p-4">
+    <div role="group" aria-label={heading} className="space-y-3 rounded-xl border border-edge bg-raised/20 p-4">
       <p className="text-sm text-fg">
-        <span className="font-medium">Environment variables for {repoLabel}</span>
+        <span className="font-medium">{heading}</span>
         {counts && (
           <span className="ml-2 text-xs text-muted">
             {counts.total} of {counts.limit}, {counts.disabled} disabled, {counts.pending_deletion} pending deletion
@@ -272,6 +301,12 @@ export function RepoEnvPanel({
           command a repo&rsquo;s issue, CI-fix, prompt, self-improvement, rework and task runs execute; review, isolated, chat, judge, job and cross-check runs do not receive them.
           Secret values are redacted from run output and checked before anything is pushed.
         </p>
+        {repoId === null && (
+          <p>
+            These apply to every repo you own. A repo variable with the same name wins, and disabling a repo variable hides this
+            one for that repo.
+          </p>
+        )}
         <p>Disabling or deleting a variable does not revoke the credential; revoke it at the provider.</p>
       </div>
 
@@ -302,7 +337,11 @@ export function RepoEnvPanel({
       )}
 
       {list && list.variables.length === 0 && !draft && (
-        <p className="text-sm text-faint">No variables yet. Add one to set it in this repo&rsquo;s run environment.</p>
+        <p className="text-sm text-faint">
+          {repoId === null
+            ? "No variables yet. Add one to set it in the run environment of every repo you own."
+            : "No variables yet. Add one to set it in this repo\u2019s run environment."}
+        </p>
       )}
 
       {list && list.variables.length > 0 && (

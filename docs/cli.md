@@ -227,6 +227,7 @@ uzi worker cordon <id> [-m <reason>] [--json]
 uzi worker uncordon <id> [--json]
 uzi repo list | remove <id> [--force]
 uzi repo env list <id> [--json]
+uzi env list [--json]
 uzi project-sync status <repo> | resync <repo>
 uzi pr list [--repo <id>] | checks <iid> [--repo <id>] [--watch]
 uzi ci list [--repo <id>] [--limit <n>] | jobs <run-id> [--repo <id>] | fix <ref> [--repo <id>]

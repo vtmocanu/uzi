@@ -7,8 +7,9 @@ audience: user
 # Run environment variables
 
 Give a repo's runs named settings and credentials, such as a database URL or a
-package index token. Each variable belongs to one repo and is either **secret**
-or **plain**. Values are sealed through your per-user vault.
+package index token. Each variable belongs to one repo, or to your account for
+all your repos (see [Variables for all your repos](#variables-for-all-your-repos)),
+and is either **secret** or **plain**. Values are sealed through your per-user vault.
 
 Set them under **Repos → Environment variables**. Writes are web-only. The CLI
 can list a repo's variables read-only: `uzi repo env list <id>`
@@ -28,7 +29,7 @@ job receives CI variables. Tools that read the environment work unchanged.
   claim (a resume re-claims); a run keeps the set it was given until then. A
   description-only edit does not interrupt a claim in progress, so a run can
   carry the previous description.
-- **Precedence**: user variables have the lowest precedence. A name the worker
+- **Precedence**: these variables have the lowest precedence. A name the worker
   sets itself is never replaced or removed by a variable, and the worker drops
   a variable whose name breaks the rules below, with a run event naming it.
 - **Worker support**: delivery needs a worker that reports `run_env_v1`, and a
@@ -43,8 +44,10 @@ job receives CI variables. Tools that read the environment work unchanged.
   none is online. Such a run waits for a two-user
   worker; if a single-user worker is somehow handed one, it refuses the run
   before starting anything. Cross-check children get no variables, but one claimed
-  by a worker without `run_env_v1` ends as checker unavailable, which asks for a
-  human decision; upgrade the worker to avoid it.
+  by a worker that reports neither `run_env_v1` nor `run_env_v2` (v2 implies v1)
+  ends as checker unavailable, which asks for a human decision; upgrade the worker
+  to avoid it. A run that carries a user-level variable needs `run_env_v2`: see
+  [Variables for all your repos](#variables-for-all-your-repos).
 
 ## Secret or plain
 
@@ -487,6 +490,41 @@ Things to know:
   (for example a planted symlink), the command prints
   `Docker config directory unavailable` on stderr and runs without a persistent
   login; log in in the same command that uses the registry.
+
+## Variables for all your repos
+
+A **user-level** variable belongs to your account and applies to every repo you
+own, so services of one product that share a value need it entered once.
+
+- **Where**: **Settings → Environment variables for all your repos**, below the
+  vault card. Writes are web-only. List them read-only with
+  `uzi env list [--json]` ([CLI reference](./cli.md)); like `uzi repo env list`,
+  it never shows a secret's value.
+- **Same rules**: names, values, secret or plain, the vault, edit, disable,
+  delete and the locked-vault behavior above all apply. The user scope has its
+  own limit of 50 variables and 256 KiB of values, and the retired-history budget
+  is shared by your repo and user variables.
+- **Precedence**: a run on a repo gets that repo's enabled variables plus your
+  enabled user-level variables whose name no repo variable of that repo holds. A
+  repo variable of the same name wins. A **disabled** repo variable still hides
+  the user-level one for that repo, so disabling a repo variable never swaps in
+  the user-level value; a repo variable that is only pending deletion does not
+  hide it.
+- **Worker requirement**: a run with any user-level variable in effect is claimed
+  only by a worker that reports `run_env_v2`, which a current worker image does
+  under the two-uid split. A worker that reports only `run_env_v1` still serves
+  repo variables, but never receives a user-level one; such a run waits (run
+  health gives the reason quoted under [Which runs get them](#which-runs-get-them))
+  until a current worker is online.
+- **Size**: a user-level save checks the secret size budget against your largest
+  repo, because the variable reaches every repo's runs.
+- **Masking**: a user-level secret that was delivered to a run and is later
+  shadowed by a repo variable of the same name stays masked in that run's output.
+  Masking values can reach a worker that reports only `run_env_v1`; they are used
+  only to redact, never as delivered variables, and only for the owner's runs.
+
+Each repo's variable count in the repo list still counts that repo's variables
+only.
 
 ## Edit, disable, delete
 

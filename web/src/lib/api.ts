@@ -1108,6 +1108,31 @@ const realApi = {
       `/repos/${repoId}/env/${encodeURIComponent(name)}`,
     ),
 
+  // User-level run environment variables (PRD #4416 M4): same contract as the repo
+  // calls above, applied to every repo the user owns.
+  listMyEnv: () => request<RunEnvList>("GET", "/me/env"),
+  putMyEnv: (name: string, input: RunEnvWriteInput) =>
+    request<{ variable: RunEnvVar }>(
+      "PUT",
+      `/me/env/${encodeURIComponent(name)}`,
+      input,
+    ),
+  disableMyEnv: (name: string) =>
+    request<{ variable: RunEnvVar }>(
+      "POST",
+      `/me/env/${encodeURIComponent(name)}/disable`,
+    ),
+  enableMyEnv: (name: string) =>
+    request<{ variable: RunEnvVar }>(
+      "POST",
+      `/me/env/${encodeURIComponent(name)}/enable`,
+    ),
+  deleteMyEnv: (name: string) =>
+    request<RunEnvDeleteResult>(
+      "DELETE",
+      `/me/env/${encodeURIComponent(name)}`,
+    ),
+
   // Forge integration.
   forgeConfig: () => request<ForgeConfig>("GET", "/forge/config"),
   listConnections: () =>

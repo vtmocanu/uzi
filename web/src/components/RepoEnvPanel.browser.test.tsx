@@ -3,7 +3,7 @@ import "../index.css";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
-import { RepoEnvPanel } from "./RepoEnvPanel";
+import { RepoEnvPanel, RunEnvPanel } from "./RepoEnvPanel";
 import { api, type RunEnvList } from "../lib/api";
 
 // Value-field behaviour that depends on a real engine: native password masking of the
@@ -12,7 +12,7 @@ vi.mock("../lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/api")>();
   return {
     ...actual,
-    api: { listRepoEnv: vi.fn(), putRepoEnv: vi.fn() },
+    api: { listRepoEnv: vi.fn(), putRepoEnv: vi.fn(), listMyEnv: vi.fn(), putMyEnv: vi.fn() },
   };
 });
 
@@ -79,6 +79,25 @@ describe("RepoEnvPanel value field in a real browser", () => {
     await userEvent.click(screen.getByRole("button", { name: "Save variable" }));
     await waitFor(() => expect(mockApi.putRepoEnv).toHaveBeenCalled());
     expect(mockApi.putRepoEnv.mock.calls[0][2].value).toBe("-----BEGIN KEY-----\nABCDEFGH\n-----END KEY-----\n");
+  });
+
+  it("user scope masks a secret natively and saves multiline text through putMyEnv with LF", async () => {
+    mockApi.listMyEnv.mockResolvedValue(EMPTY);
+    mockApi.putMyEnv.mockResolvedValue({ variable: {} as never });
+    render(<RunEnvPanel scope={{ kind: "user" }} />);
+    const add = await screen.findByRole("button", { name: "Add variable" });
+    await waitFor(() => expect((add as HTMLButtonElement).disabled).toBe(false));
+    await userEvent.click(add);
+    expect((screen.getByLabelText("Value") as HTMLInputElement).type).toBe("password");
+    await userEvent.type(screen.getByLabelText("Name"), "USER_PEM");
+    await userEvent.click(screen.getByRole("switch", { name: "Multiline" }));
+    await userEvent.click(screen.getByLabelText("Value"));
+    await userEvent.keyboard("a{Enter}b");
+    await userEvent.click(screen.getByRole("button", { name: "Save variable" }));
+    await waitFor(() => expect(mockApi.putMyEnv).toHaveBeenCalled());
+    expect(mockApi.putMyEnv.mock.calls[0][0]).toBe("USER_PEM");
+    expect(mockApi.putMyEnv.mock.calls[0][1].value).toBe("a\nb");
+    expect(mockApi.putRepoEnv).not.toHaveBeenCalled();
   });
 
   it("masks a multiline secret with CSS text security and leaves a plain multiline value readable", async () => {
