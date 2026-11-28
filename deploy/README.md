@@ -537,7 +537,7 @@ into `argo-apps:apps/uzi/values/dev-cluster.yaml` (re-verify if the cluster chan
 - **PostgreSQL 18 in CNPG.** Pin an operand image such as
   `ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie` or an exact mirror of
   that image in the deployment values. Existing clusters follow the
-  [PostgreSQL major-upgrade runbook](../docs/vps-deployment.md#upgrade-postgresql-to-a-new-major-version).
+  [PostgreSQL major-upgrade runbook](../docs/vps-deployment.md#upgrade-an-existing-database-to-a-new-postgresql-major).
 
 - **Forge egress.** The api dials `gitlab.example.com` from the cluster (issue
   sync, MR creation); `FORGE_ALLOWED_BASE_URLS` is set to it. Confirm dev-cluster
