@@ -417,7 +417,7 @@ docker compose exec -T db pg_dump -U uzi -Fc uzi > "uzi-$(date +%F).dump"
 
 See the [backup recipes](https://nfrastack.com/db-backup/recipes/backup) for the options of the backup container.
 
-## Upgrade PostgreSQL to a new major version
+## Upgrade an existing database to a new PostgreSQL major
 
 Migrate existing data before switching the database to a new PostgreSQL major.
 Review the target major's release notes and the image's storage layout,
@@ -495,20 +495,58 @@ The simple StatefulSet uses an explicit `PGDATA` inside its PVC mount. In the
 17 to 18 upgrade, the chart keeps `PGDATA=/var/lib/postgresql/data/pgdata` and
 the new image refuses to start on the old files there.
 
-1. **Back up the old instance before upgrading Helm.** Pause writers and run
-   `pg_dumpall` as a database superuser, writing the output to a secure host
-   file outside the PVC. Require a successful dump and a nonempty file. Restore
-   it into a disposable PostgreSQL instance with `psql -X -v ON_ERROR_STOP=1`
-   and check the restored uzi database. Keep the old PVC and database Secret.
-2. Restore the verified backup into a separate instance of the target major on a
-   **new** PVC. Preserve the existing role and password, or arrange for the API's
-   database Secret to use the restored credentials. Verify the restored database
-   before switching the API.
-3. To cut over to a separately managed PostgreSQL StatefulSet, use
-   `database.mode: external` and point `api.database.secretName` and
-   `api.database.secretKey` at its DSN in the API namespace. Check API health,
-   existing data and credentials before resuming writers. Retain the old PVC
-   and Secret until cutover is verified and rollback is no longer needed.
+1. **Back up the uzi database before upgrading Helm.** Pause the API and any
+   other writers. Suspend reconciliation that would restart those workloads
+   or revert the storage changes. Set
+   `namespace` and `db_pod` to the current namespace and database pod. Save a
+   custom-format dump to a secure host file outside the PVC.
+
+   ```sh
+   (umask 077; kubectl -n "$namespace" exec "$db_pod" -c postgres -- \
+     sh -c 'exec pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > uzi-before-upgrade.dump) &&
+     test -s uzi-before-upgrade.dump &&
+     pg_restore --list uzi-before-upgrade.dump >/dev/null
+   ```
+
+   Require every command to succeed. Verify the dump by restoring it into an
+   isolated database and checking the contents. Back up any additional
+   databases and custom roles separately. Keep the release's database Secret.
+2. Record the database StatefulSet, PVC name and spec, and the name of the PV
+   bound to it. Set that PV's `spec.persistentVolumeReclaimPolicy` to `Retain`
+   and read it back to confirm. Scale the StatefulSet to zero and wait for its
+   pod to be gone. Delete only the recorded database PVC. Verify the old PV
+   still exists in `Released` state. Keep it as the rollback copy.
+3. Upgrade the **same Helm release** to the target chart with
+   `database.mode: simple`, keeping the same database name, role and password settings and
+   leaving the database Secret in place. Set `api.replicaCount=0` during the
+   upgrade so the API stays stopped. Scale the database StatefulSet to one if
+   it is still at zero. Wait for the pod to be ready and verify the replacement
+   claim is bound to a different PV. The entrypoint creates the empty database
+   and role using the retained Secret.
+4. Restore into the empty database. First recreate any custom roles required
+   by the dump. Use the replacement pod for `db_pod`.
+
+   ```sh
+   kubectl -n "$namespace" exec -i "$db_pod" -c postgres -- sh -c \
+     'exec pg_restore --exit-on-error --no-owner --role="$POSTGRES_USER" -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+     < uzi-before-upgrade.dump
+   ```
+
+   Verify the server major, the Goose migration history, representative row
+   counts and authentication with the retained Secret. Restore the API replica
+   count in the Helm values and verify API health before resuming other writers.
+   Keep the original PV and backup until rollback is no longer needed.
+
+For rollback, stop writers and scale the database StatefulSet to zero again.
+Preserve the replacement PV first if it contains writes that need to be
+reconciled. Delete the replacement claim, then rebind the original PV before
+starting the old chart. Clear the stale claim UID and resource version from the
+original PV's `spec.claimRef`, leaving it reserved for the original claim name
+and namespace. Recreate that PVC from the recorded spec with
+`spec.volumeName` set to the original PV and verify it is bound to that PV.
+Apply the previous chart and values with the API still paused. Verify the
+old server and data before resuming writes. See
+[Kubernetes persistent-volume prebinding](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#reserving-a-persistentvolume).
 
 Old and new checksum settings can differ for logical dump and restore.
 Physical `pg_upgrade` requires matching settings. PostgreSQL 18 enables
