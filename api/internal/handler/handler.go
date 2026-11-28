@@ -23,6 +23,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/agentsource"
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/config"
+	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/forgememo"
 	"github.com/vtmocanu/uzi/api/internal/forgesvc"
@@ -171,6 +172,7 @@ type Handler struct {
 	// memory a clone decodes. A second sync while one runs is refused with a 429.
 	productSkillsSyncing atomic.Bool
 	svc                  *forgesvc.Service
+	evalSvc              *evalsvc.Service
 	wsvc                 *workersvc.Service
 	weeklyLimit          weeklyLimitSource // owner-only weekly-limit block (PRD #4123); nil = no block
 	heldSvc              heldPublisher     // test seam for WorkerRunHeldPublication; nil = wsvc
@@ -713,6 +715,9 @@ func New(pool *pgxpool.Pool, q *store.Queries, cfg config.Config, box *secretbox
 	if pool != nil {
 		hd.analyticsDeps = newAnalyticsDeps(pool)
 	}
+	if pool != nil && svc != nil && wsvc != nil {
+		hd.evalSvc = evalsvc.New(pool, svc, wsvc)
+	}
 	return hd
 }
 
@@ -1046,6 +1051,7 @@ func (h *Handler) Routes(authLimiter, forgeLimiter, slackDMLimiter, chatLimiter,
 		h.mountJudgeRoutes(r, forgeLimiter)
 		h.mountMeRoutes(r, authLimiter)
 		h.mountSchedulesRoutes(r, forgeLimiter)
+		h.mountEvalRoutes(r)
 		h.mountVaultRoutes(r, authLimiter)
 		h.mountSlackRoutes(r, slackDMLimiter)
 		h.mountAgentRoutes(r)

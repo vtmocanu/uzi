@@ -1,0 +1,110 @@
+package handler
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/vtmocanu/uzi/api/internal/auth"
+	"github.com/vtmocanu/uzi/api/internal/evalsvc"
+	"github.com/vtmocanu/uzi/api/internal/forgesvc"
+	mw "github.com/vtmocanu/uzi/api/internal/middleware"
+)
+
+func TestEvalPublicRoutesLiveDB(t *testing.T) {
+	fixture, _, pool := cliLiveDB(t)
+	forges := forgesvc.New(fixture.q, fixture.box, time.Second, nil)
+	h := New(pool, fixture.q, fixture.cfg, fixture.box, forges, fixture.wsvc, nil, fixture.hub, fixture.settings)
+	lim := mw.NewLimiter(100, time.Minute, nil)
+	router := h.Routes(lim, lim, lim, lim, lim, lim, lim, lim, lim, lim, lim)
+
+	owner := cliSeedUser(t, pool, false)
+	foreign := cliSeedUser(t, pool, false)
+	ownerJWT := cliMintJWT(t, pool, owner)
+	ownerToken := cliMintToken(t, pool, owner, "user")
+	foreignToken := cliMintToken(t, pool, foreign, "user")
+	repo := cliSeedOwnedRepo(t, pool, owner)
+
+	evalID, candidateID, trialID := uuid.New(), uuid.New(), uuid.New()
+	baseSHA := strings.Repeat("a", 40)
+	patch := "diff --git a/a b/a\n"
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(patch)))
+	cliMustExec(t, pool, `INSERT INTO evals
+		(id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title,
+		 issue_body, issue_digest, base_sha, max_trials, admission_summary, status, confirmed_at, finished_at)
+		VALUES ($1, $2, $3, 'eval-route-test', 2, 42, 'issue', '', $4, $5, 1, '{}', 'completed', now(), now())`,
+		evalID, owner, repo, digest, baseSHA)
+	cliMustExec(t, pool, `INSERT INTO eval_candidates
+		(id, eval_id, label, harness, model, effort, trials) VALUES ($1, $2, 'a', 'claude', 'sonnet', '', 1)`, candidateID, evalID)
+	cliMustExec(t, pool, `INSERT INTO eval_trials
+		(id, eval_id, candidate_id, ordinal, base_sha, status, finished_at, artifact_receipt_id,
+		 artifact_worker_id, artifact_claim_generation, artifact_digest, patch, patch_sha256, patch_size)
+		VALUES ($1, $2, $3, 1, $4, 'completed', now(), $5, $6, 1, $7, $8, $7, $9)`,
+		trialID, evalID, candidateID, baseSHA, uuid.New(), uuid.New(), digest, []byte(patch), len(patch))
+
+	evalPath := "/api/evals/" + evalID.String()
+	confirmPath := evalPath + "/confirm"
+	patchPath := evalPath + "/trials/" + trialID.String() + "/patch"
+	createBody := fmt.Sprintf(`{"repo_id":%q,"issue_iid":42,"idempotency_key":"create","candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":1}]}`, repo.String())
+	confirmBody := `{"revision":2}`
+	assertStatus := func(t *testing.T, rec *httptest.ResponseRecorder, want int) {
+		t.Helper()
+		if rec.Code != want {
+			t.Fatalf("status = %d, want %d, body = %s", rec.Code, want, rec.Body.String())
+		}
+	}
+
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{http.MethodPost, "/api/evals", createBody},
+		{http.MethodGet, evalPath, ""},
+		{http.MethodPost, confirmPath, confirmBody},
+		{http.MethodGet, patchPath, ""},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
+			assertStatus(t, rec, http.StatusUnauthorized)
+			assertStatus(t, bearerReqBody(router, tc.method, tc.path, foreignToken, tc.body), http.StatusNotFound)
+			if tc.method == http.MethodPost {
+				req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+				req.AddCookie(&http.Cookie{Name: auth.AuthCookieName, Value: ownerJWT}) //nolint:gosec // The test sends a session cookie to httptest.
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				assertStatus(t, rec, http.StatusForbidden)
+			}
+		})
+	}
+
+	for _, rec := range []*httptest.ResponseRecorder{
+		cookieReq(t, router, http.MethodGet, evalPath, ownerJWT, ""),
+		cookieReq(t, router, http.MethodPost, confirmPath, ownerJWT, confirmBody),
+		bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, confirmBody),
+	} {
+		assertStatus(t, rec, http.StatusOK)
+		var view evalsvc.View
+		if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil || view.ID != evalID || view.Revision != 2 ||
+			view.TrialID == nil || *view.TrialID != trialID {
+			t.Fatalf("unexpected eval response %s (decode error %v)", rec.Body.String(), err)
+		}
+	}
+	assertStatus(t, bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, `{"revision":1}`), http.StatusConflict)
+	assertStatus(t, bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, `{"revision":2} {}`), http.StatusBadRequest)
+
+	rec := bearerReq(router, http.MethodGet, patchPath, ownerToken)
+	assertStatus(t, rec, http.StatusOK)
+	if got := rec.Body.String(); got != patch {
+		t.Fatalf("patch = %q, want %q", got, patch)
+	}
+	if got := rec.Header().Get("Content-Disposition"); got != `attachment; filename="trial.patch"` {
+		t.Errorf("Content-Disposition = %q", got)
+	}
+}
