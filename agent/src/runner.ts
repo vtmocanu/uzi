@@ -7768,7 +7768,7 @@ export class RunRunner {
         cancel.signal.throwIfAborted();
         await this.phasePreflightHandoff(claim, flight, undefined, executionRejection);
         cancel.signal.throwIfAborted();
-        await this.finishEvalTrial(flight, evalTrial.base_sha, evalDeadline!);
+        await this.finishEvalTrial(flight, evalTrial.base_sha, evalDeadline!, [...fetchSecrets, ...runScopedSecrets, this.joinToken ?? ""]);
         return;
       }
       const sessionId = publicationOnly ? undefined : await this.phaseResume(claim, flight);
@@ -11061,7 +11061,7 @@ export class RunRunner {
     throw err;
   }
 
-  private async finishEvalTrial(flight: RunFlight, base: string, deadline: number): Promise<void> {
+  private async finishEvalTrial(flight: RunFlight, base: string, deadline: number, credentials: readonly string[]): Promise<void> {
     const { executor, result, worktreePath } = flight;
     if (result?.walled) throw new EvalTrialError("wall_exceeded");
     if (!result || !worktreePath || result.pausedAt || result.iterationParked || result.completionHeld ||
@@ -11074,7 +11074,7 @@ export class RunRunner {
         const boundSignal = permit ? AbortSignal.any([signal, permit.signal]) : signal;
         const artifact = await this.git.withRecoveryOperation(boundSignal, deadline, async () => {
           await this.quiesceOrBlockSink(flight, executor, "eval_artifact", { deadlineAt: deadline, stop: { signal: boundSignal } });
-          const artifact = await this.git.captureEvalArtifact(worktreePath, base);
+          const artifact = await this.git.captureEvalArtifact(worktreePath, base, credentials);
           await this.quiesceOrBlockSink(flight, executor, "eval_artifact", {
             processOnly: true, deadlineAt: deadline, stop: { signal: boundSignal },
           });
@@ -11083,6 +11083,7 @@ export class RunRunner {
         if (!await flight.batcher.flushOwnedMessages(AbortSignal.any([boundSignal, AbortSignal.timeout(remaining())]))) {
           throw new EvalTrialError(remaining() === 0 ? "wall_exceeded" : "eval_usage_unacknowledged");
         }
+        if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
         await this.client.uploadEvalArtifact(flight.runId, flight.claimGeneration, artifact, boundSignal);
       });
     } catch (error) {
@@ -17955,6 +17956,30 @@ export class RunRunner {
       // Issue #4201: read at use time; an applied in-place switch replaces the spent cancel signal.
       get signal(): AbortSignal { return cancel.signal; },
       terminalLifecycleSignal: steering.terminalLifecycleSignal(),
+      waitForEvalLimit: claim.eval_trial ? async error => {
+        const deadline = Date.parse(claim.eval_trial!.wall_deadline_at);
+        const signal = AbortSignal.any([cancel.signal, steering.lifecycleSignal(),
+          steering.terminalLifecycleSignal(), this.shutdownSignal.signal]);
+        signal.throwIfAborted();
+        const now = Date.now();
+        if (now >= deadline) throw new EvalTrialError("wall_exceeded");
+        const reset = error.resetsAtMs;
+        const retryAt = Math.max(now + 1000,
+          reset !== undefined && Number.isSafeInteger(reset) && reset > now ? reset : now + 60_000);
+        const wakeAt = Math.min(retryAt, deadline);
+        batcher.emit({
+          kind: "limit_wait", agent: "worker",
+          payload: { resets_at: new Date(wakeAt).toISOString(), ...(error.rateLimitType === undefined
+            ? {} : { rate_limit_type: flight.redactText(error.rateLimitType) }) },
+        });
+        if (!await batcher.flushOwnedMessages(AbortSignal.any([signal, AbortSignal.timeout(deadline - now)]))) {
+          signal.throwIfAborted();
+          throw new EvalTrialError(Date.now() >= deadline ? "wall_exceeded" : "eval_usage_unacknowledged");
+        }
+        await sleep(Math.max(0, wakeAt - Date.now()), signal);
+        signal.throwIfAborted();
+        if (retryAt >= deadline || Date.now() >= deadline) throw new EvalTrialError("wall_exceeded");
+      } : undefined,
       lifecycleSignal: () => steering.lifecycleSignal(),
       onModelTurnSettled: async (processedEvents) => {
         // PRD #1733: counted before the retained-episode early return below; a failed turn never

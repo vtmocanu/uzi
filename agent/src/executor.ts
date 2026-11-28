@@ -207,6 +207,8 @@ export type PlanRevisionRetryOutcome = "wall" | void;
  * compatible. The runner populates them from the claim.
  */
 export interface RunContext {
+  /** Eval only. Wait within the current claim, then retry the same provider turn. */
+  waitForEvalLimit?: (error: LimitReachedError) => Promise<void>;
   semanticPlanning?: import("./semantic-plan.js").SemanticPlanning;
   /** Called after harness-specific home preparation, before any model invocation. */
   prepareCIEvidence?: () => Promise<import("./ci-evidence.js").PreparedCIEvidence>;

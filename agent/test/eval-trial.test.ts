@@ -6,6 +6,7 @@ import { randomBytes } from "node:crypto";
 import { describe, test } from "node:test";
 import { WorkerClient } from "../src/client.js";
 import { EVAL_ARTIFACT_LIMIT, validateEvalClaim } from "../src/eval-trial.js";
+import { LimitReachedError } from "../src/limit.js";
 import { GitCache, gitEnv } from "../src/git.js";
 import type { ClaimResponse } from "../src/protocol.js";
 import { deriveCloneKey } from "../src/run-kind.js";
@@ -61,7 +62,7 @@ test("eval clone pins the requested commit and captures pending binary work with
   fs.mkdirSync(scratch, { recursive: true });
   fs.writeFileSync(path.join(scratch, "worker-private"), "ignore this");
   fs.writeFileSync(path.join(clone.path, "binary"), Buffer.from([0, 255, 200, 0]));
-  const artifact = await cache.captureEvalArtifact(clone.path, base);
+  const artifact = await cache.captureEvalArtifact(clone.path, base, [pat]);
   assert.ok("patch" in artifact);
   assert.match(artifact.patch.toString(), /GIT binary patch/);
   assert.doesNotMatch(artifact.patch.toString(), /worker-private/);
@@ -72,9 +73,15 @@ test("eval clone pins the requested commit and captures pending binary work with
   assert.equal(git(originPath, ["for-each-ref", "--format=%(refname)"]), "refs/heads/main");
 
   fs.writeFileSync(path.join(clone.path, "binary"), randomBytes(EVAL_ARTIFACT_LIMIT + 65536));
-  const oversized = await cache.captureEvalArtifact(clone.path, base);
+  const oversized = await cache.captureEvalArtifact(clone.path, base, [pat]);
   assert.ok("patchSize" in oversized);
   assert.ok(oversized.patchSize > EVAL_ARTIFACT_LIMIT);
+
+  fs.truncateSync(path.join(clone.path, "binary"), 65 * 1024 * 1024);
+  const objectsBefore = git(clone.path, ["count-objects"]);
+  await assert.rejects(cache.captureEvalArtifact(clone.path, base, [pat]), /staging input budget/);
+  assert.equal(git(clone.path, ["count-objects"]), objectsBefore);
+  assert.ok(!fs.readdirSync(path.join(clone.path, ".git")).some(name => name.startsWith("uzi-eval-index-")));
 });
 
 test("eval artifact upload retries identical bytes and sends size-only oversize", async () => {
@@ -223,7 +230,7 @@ describe("eval worker delivery", () => {
     });
   });
 
-  for (const outcome of ["artifact", "unacknowledged", "question", "pause", "shutdown", "approval_blocked", "expired"] as const) {
+  for (const outcome of ["artifact", "credential", "credential_path", "scan_error", "limit_wait", "limit_wall", "unacknowledged", "question", "pause", "shutdown", "approval_blocked", "expired"] as const) {
     test(`keeps the forge silent on ${outcome}`, async t => {
       requests.length = 0;
       refuseMessages = outcome === "unacknowledged";
@@ -235,15 +242,32 @@ describe("eval worker delivery", () => {
         claim_generation: 1,
         auto_approve: outcome !== "approval_blocked",
         plan_approved: true,
-        eval_trial: { base_sha: base, wall_deadline_at: new Date(Date.now() + (outcome === "expired" ? -1000 : 45_000)).toISOString() },
+        eval_trial: { base_sha: base, wall_deadline_at: new Date(Date.now() + (outcome === "expired" ? -1000 : outcome === "limit_wall" ? 3000 : 45_000)).toISOString() },
         secrets: { forge_pat: "", forge_fetch_pat: "fetch-only-fixture" },
       });
+      if (outcome === "scan_error") t.mock.method(git, "scanObjectsForRunEnv", async () => ({ trusted: false, reason: "fixture" }));
       const forge = fakeGitlab();
       let executed = false;
+      let waited = false;
       const trialRunner = runner({
         async run(ctx) {
           executed = true;
           fs.writeFileSync(path.join(ctx.worktreePath, "eval.txt"), "trial work\n");
+          assert.ok(!JSON.stringify(ctx).includes(claim.secrets.forge_fetch_pat!));
+          assert.equal(ctx.claimGeneration, 1);
+          if (outcome === "credential" || outcome === "credential_path") {
+            const secret = claim.secrets.forge_fetch_pat!;
+            const name = outcome === "credential_path" ? secret : "candidate.bin";
+            const data = outcome === "credential" ? Buffer.concat([Buffer.from([0, 255]), Buffer.from(secret)]) : "fixture";
+            fs.writeFileSync(path.join(ctx.worktreePath, name), data);
+          }
+          if (outcome === "limit_wait" || outcome === "limit_wall") {
+            assert.ok(ctx.waitForEvalLimit);
+            const reset = Date.now() + (outcome === "limit_wall" ? 60_000 : 250);
+            await ctx.waitForEvalLimit(new LimitReachedError({ resetsAtMs: reset, rateLimitType: "five_hour" }));
+            waited = true;
+            assert.equal(fs.readFileSync(path.join(ctx.worktreePath, "eval.txt"), "utf8"), "trial work\n");
+          }
           await ctx.checkpoint?.({ reap: false });
           if (outcome === "question") await ctx.askUser?.([{ question: "Proceed?", header: "Proceed" }]);
           if (outcome === "pause") await ctx.parkForPause?.({ completedCount: 0 });
@@ -254,13 +278,17 @@ describe("eval worker delivery", () => {
       await trialRunner.execute(claim);
       const preflightStop = outcome === "approval_blocked" || outcome === "expired";
       assert.equal(executed, !preflightStop);
+      assert.equal(waited, outcome === "limit_wait");
+      if (outcome === "limit_wait" || outcome === "limit_wall") {
+        assert.equal(api.messages(claim.run_id).filter(message => message.kind === "limit_wait").length, 1);
+      }
       assert.deepEqual(forge.all, []);
       const paths = requests.map(call => new URL(call.url).pathname);
       assert.ok(paths.every(url => !/\/(forge|publish|held-publication|publication-context|terminal-preservation|memory|decisions-memo|pr-description)(\/|$)/.test(url)));
       const uploads = paths.filter(url => url.endsWith("/eval-artifact"));
       const states = api.states.filter(state => state.runId === claim.run_id).map(state => state.body);
       assert.equal(states.some(state => state.status === "running"), !preflightStop);
-      if (outcome === "artifact") {
+      if (outcome === "artifact" || outcome === "limit_wait") {
         assert.equal(uploads.length, 1, JSON.stringify(states.at(-1)));
         assert.ok(states.every(state => state.status === undefined || state.status === "running"));
       } else {
@@ -270,7 +298,8 @@ describe("eval worker delivery", () => {
           outcome === "question" ? "needs_human: question" :
           outcome === "shutdown" ? "infra_failure: worker_lost" :
           outcome === "approval_blocked" ? "needs_human: approval_blocked" :
-          outcome === "expired" ? "wall_exceeded" : "eval_trial_failed";
+          outcome === "expired" || outcome === "limit_wall" ? "wall_exceeded" :
+          outcome === "credential" || outcome === "credential_path" || outcome === "scan_error" ? "artifact_capture" : "eval_trial_failed";
         assert.equal(states.at(-1)?.failure_reason, reason);
       }
     });
