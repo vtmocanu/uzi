@@ -14,8 +14,8 @@ import (
 
 // mountMeRoutes registers the current-user route groups: /me/secrets, /me/cli-tokens,
 // /me/product-tokens, /me/memory, /me/workers, /me/runs, /me/schedules, the consent
-// PUTs, /me/rate-limits and /me/settings. authLimiter is mounted per user on the
-// product-token mint only.
+// PUTs, /me/rate-limits, /me/settings and /me/env. authLimiter is mounted per user on the
+// product-token mint and on the four /me/env writes (PUT, DELETE, disable, enable).
 func (h *Handler) mountMeRoutes(r chi.Router, authLimiter *mw.Limiter) {
 	// Current-user secrets (per-user, encrypted at rest). No admin read
 	// path to other users' secret values by design.

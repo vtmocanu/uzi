@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
+	"github.com/vtmocanu/uzi/api/internal/auth"
 	"github.com/vtmocanu/uzi/api/internal/clitoken"
 	"github.com/vtmocanu/uzi/api/internal/runenv"
 )
@@ -33,6 +35,105 @@ func (f *envFixture) repoSide() *envFixture {
 	g := *f
 	g.userScope = false
 	return &g
+}
+
+// repoListDTOs reads GET /api/repos/ as the fixture's owner.
+func (f *envFixture) repoListDTOs() []apitypes.RepoDTO {
+	f.t.Helper()
+	rec := cookieReq(f.t, f.router, http.MethodGet, "/api/repos/", f.jwt, "")
+	f.must(rec, http.StatusOK)
+	var out struct {
+		Repos []apitypes.RepoDTO `json:"repos"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		f.t.Fatal(err)
+	}
+	return out.Repos
+}
+
+// opensWith reports whether the stored secret row name (live, in this fixture's scope) opens
+// through the vault under the AAD built for scope and repo from the row's own aad_version,
+// var_id and rev.
+func (f *envFixture) opensWith(name, scope string, repo *uuid.UUID) bool {
+	f.t.Helper()
+	var (
+		varID      uuid.UUID
+		rev        int32
+		aadVersion int16
+		sealedWith string
+		ciphertext []byte
+	)
+	q := `SELECT var_id, rev, aad_version, sealed_with, ciphertext FROM run_env_vars WHERE user_id=$1 AND name=$2 AND retired_at IS NULL AND `
+	args := []any{f.owner, name}
+	if f.userScope {
+		q += `repo_id IS NULL`
+	} else {
+		q += `repo_id=$3`
+		args = append(args, f.repo)
+	}
+	if err := f.pool.QueryRow(context.Background(), q, args...).Scan(&varID, &rev, &aadVersion, &sealedWith, &ciphertext); err != nil {
+		f.t.Fatalf("reading the stored row of %s: %v", name, err)
+	}
+	kind, err := runenv.AADFor(aadVersion, f.owner, scope, repo, true, name, varID, rev)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	_, openErr := f.h.vault.Open(f.owner, kind, sealedWith, ciphertext)
+	return openErr == nil
+}
+
+// A secret is sealed under the AAD of the scope it was written in: a user-scope write opens as
+// ScopeUser and not as ScopeRepo, and a repo-scope write the other way round.
+func TestMeEnvSecretSealedUnderItsScopeAADLiveDB(t *testing.T) {
+	f := newMeEnvFixture(t)
+	rf := f.repoSide()
+	f.put("USER_SEALED", jsonBody(map[string]any{"value": secretFixture(1)}), http.StatusCreated)
+	rf.put("REPO_SEALED", jsonBody(map[string]any{"value": secretFixture(2)}), http.StatusCreated)
+
+	if !f.opensWith("USER_SEALED", runenv.ScopeUser, nil) {
+		t.Error("a user-scope secret does not open under the user-scope AAD")
+	}
+	if f.opensWith("USER_SEALED", runenv.ScopeRepo, nil) {
+		t.Error("a user-scope secret opens under the repo-scope AAD with no repo")
+	}
+	if f.opensWith("USER_SEALED", runenv.ScopeRepo, &f.repo) {
+		t.Error("a user-scope secret opens under the repo-scope AAD of the owner's repo")
+	}
+	if !rf.opensWith("REPO_SEALED", runenv.ScopeRepo, &f.repo) {
+		t.Error("a repo-scope secret does not open under the repo-scope AAD")
+	}
+	if rf.opensWith("REPO_SEALED", runenv.ScopeUser, nil) {
+		t.Error("a repo-scope secret opens under the user-scope AAD")
+	}
+}
+
+// A cookie write without the CSRF header is refused on the user-scope routes and changes nothing.
+func TestMeEnvWriteWithoutCSRFRefusedLiveDB(t *testing.T) {
+	f := newMeEnvFixture(t)
+	f.put("CSRF_KEY", jsonBody(map[string]any{"value": secretFixture(1)}), http.StatusCreated)
+	noCSRF := func(method, suffix, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, f.path(suffix), strings.NewReader(body))
+		req.AddCookie(&http.Cookie{Name: auth.AuthCookieName, Value: f.jwt}) //nolint:gosec // G124: test-only client cookie.
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		f.router.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := noCSRF(http.MethodPut, "/NO_CSRF", `{"value":"abcdefgh12345"}`); rec.Code < 400 || f.rowCount("name='NO_CSRF'") != 0 {
+		t.Errorf("cookie PUT without CSRF = %d (rows %d)", rec.Code, f.rowCount("name='NO_CSRF'"))
+	}
+	for _, c := range []struct{ method, suffix string }{
+		{http.MethodPost, "/CSRF_KEY/disable"},
+		{http.MethodPost, "/CSRF_KEY/enable"},
+		{http.MethodDelete, "/CSRF_KEY"},
+	} {
+		if rec := noCSRF(c.method, c.suffix, ""); rec.Code < 400 {
+			t.Errorf("cookie %s %s without CSRF = %d, want >= 400", c.method, c.suffix, rec.Code)
+		}
+	}
+	if got := f.rowCount("name='CSRF_KEY' AND rev=1 AND disabled_at IS NULL AND pending_delete_at IS NULL AND retired_at IS NULL"); got != 1 || f.rowCount("true") != 1 {
+		t.Fatalf("a CSRF-less write changed the variable: live rows %d, total %d", got, f.rowCount("true"))
+	}
 }
 
 func TestMeEnvAuthDifferentialLiveDB(t *testing.T) {
@@ -142,6 +243,26 @@ func TestMeEnvLifecycleLiveDB(t *testing.T) {
 	if rl := f.repoSide().list(); len(rl.Variables) != 0 {
 		t.Fatalf("a user-scope variable shows in the repo list: %s", listShape(rl))
 	}
+	repos := f.repoListDTOs()
+	var seen bool
+	for _, r := range repos {
+		if r.ID == f.repo.String() {
+			seen = true
+			if r.EnvVarCount != 0 {
+				t.Errorf("env_var_count = %d with only user-scope variables, want 0", r.EnvVarCount)
+			}
+		}
+	}
+	if !seen {
+		t.Fatal("the repo is not in the list")
+	}
+	f.repoSide().put("REPO_ONLY", jsonBody(map[string]any{"value": "v", "secret": false}), http.StatusCreated)
+	for _, r := range f.repoListDTOs() {
+		if r.ID == f.repo.String() && r.EnvVarCount != 1 {
+			t.Errorf("env_var_count = %d with one repo and two user variables, want 1", r.EnvVarCount)
+		}
+	}
+	f.repoSide().must(f.repoSide().do(http.MethodDelete, "/REPO_ONLY", ""), http.StatusOK)
 
 	// A description-only edit changes the row in place: same rev, same ciphertext.
 	var ctBefore []byte
@@ -402,11 +523,11 @@ func TestMeEnvAndRepoEnvOfTheSameNameCoexistLiveDB(t *testing.T) {
 
 	uv := f.find(f.list(), "DATABASE_URL")
 	rv := rf.find(rf.list(), "DATABASE_URL")
-	if uv == nil || uv.Value == nil || *uv.Value != "postgres://user-level.example.test/db" || uv.VarID == rv.VarID {
-		t.Fatalf("user side = %s", dtoShape(uv))
-	}
 	if rv == nil || rv.Value == nil || *rv.Value != "postgres://repo-level.example.test/db" {
 		t.Fatalf("repo side = %s", dtoShape(rv))
+	}
+	if uv == nil || uv.Value == nil || *uv.Value != "postgres://user-level.example.test/db" || uv.VarID == rv.VarID {
+		t.Fatalf("user side = %s", dtoShape(uv))
 	}
 	// Writes act on their own scope: a user-scope rotation leaves the repo value alone, and
 	// deleting one side leaves the other.

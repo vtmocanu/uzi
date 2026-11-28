@@ -230,7 +230,8 @@ var limiterNames = [...]string{
 // writes with no forge call), making 421 rows; re-tallied at that change. M2 puts the four writes
 // under authLimiter (the per-user secret-write budget) and adds the noLimiter worker route
 // GET /api/worker/runs/{id}/run-env-redact (422 rows). M4 adds the five user-level routes
-// (GET /api/me/env/, PUT and DELETE /api/me/env/{name}, POST .../disable and .../enable), five more rows (not re-tallied).
+// (GET /api/me/env/, PUT and DELETE /api/me/env/{name}, POST .../disable and .../enable), five more rows; re-tallied at this change, len(wantRouteMounts) is 489 (the 422 figure above predates other
+// routes added since and was not carried forward row by row).
 // THIS SENTENCE IS DOWNSTREAM OF ANY NEW ROUTE — see the note above wantRouteMounts for
 // which lines a mount-adder owns.
 //

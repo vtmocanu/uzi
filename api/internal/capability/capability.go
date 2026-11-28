@@ -446,7 +446,7 @@ const RecoveryTerminalPreservationV1 = "recovery_terminal_preservation_v1"
 // receives secrets.run_env and secrets.run_env_redact on its claim. A worker that does not report
 // it is never sent either field; a claim that has variables to deliver, or a secret receipt to
 // mask, is requeued instead. A cross-check child receives secrets.run_env_redact only (the lead's
-// secret versions, never run_env) and, on a worker without this capability (or RunEnvV2, which implies it), ends as
+// secret versions, never run_env) and, on a worker without this capability or RunEnvV2 (which implies it), ends as
 // checker_unavailable when the lead holds secret receipts. The redact maintenance route
 // (GET /api/worker/runs/{id}/run-env-redact) is served to any authenticated worker for the runs it
 // holds or last held, or whose open recovery custody hold it took, and does not check this

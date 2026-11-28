@@ -208,12 +208,13 @@ func runEnvHeadroomConflict(code string, err error) error {
 }
 
 // runEnvRow is the shape the run_env_vars write queries return, and the one the response view
-// (runEnvDTOAt) takes. The list read, ListRunEnvVarsForRepoRow, carries one more column (VaultEpoch,
-// read in the same statement as the ciphertext); runEnvRowFromList drops it into the epoch the
-// caller passes to runEnvDTOAt.
+// (runEnvScopeDTOAt, which wraps runEnvDTOAt) takes. The list read, ListRunEnvVarsForRepoRow,
+// carries one more column (VaultEpoch, read in the same statement as the ciphertext);
+// runEnvRowFromList drops it into the epoch the caller passes to runEnvScopeDTOAt.
 type runEnvRow = store.InsertRunEnvVarRow
 
-// runEnvRowFromList is the list row's runEnvRow; its VaultEpoch is the caller's to pass along.
+// runEnvRowFromList is the list row's runEnvRow; its VaultEpoch is the caller's to pass to
+// runEnvScopeDTOAt (and on to runEnvDTOAt).
 func runEnvRowFromList(row store.ListRunEnvVarsForRepoRow) runEnvRow {
 	return runEnvRow{
 		ID: row.ID, VarID: row.VarID, Name: row.Name, Secret: row.Secret, Description: row.Description,
@@ -694,7 +695,9 @@ func (h *Handler) putRunEnv(w http.ResponseWriter, r *http.Request, sc runEnvSco
 			return err
 		}
 		newBytes := int64(len(value))
-		// The form budget: the secret value bytes a run of this repo registers for masking.
+		// The form budget: the secret value bytes a run registers for masking. A repo scope
+		// counts a run of this repo; the user scope counts the worst repo (its own bytes plus
+		// the largest per-repo total), since its variables reach every repo's runs.
 		// Refuse only a write that would end over the cap AND grow the total, so a store
 		// already over the cap can still shrink.
 		secretBytes, err := sc.formBudgetUsage(ctx, q)
