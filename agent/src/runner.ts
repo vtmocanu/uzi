@@ -17748,6 +17748,7 @@ export class RunRunner {
         });
       }
     }
+    let evalLimitWaits = 0;
     const ctx: RunContext = {
       semanticPlanning,
       managedGoWorkDir: flight.managedGoWorkDir,
@@ -17964,8 +17965,9 @@ export class RunRunner {
         const now = Date.now();
         if (now >= deadline) throw new EvalTrialError("wall_exceeded");
         const reset = error.resetsAtMs;
-        const retryAt = Math.max(now + 1000,
-          reset !== undefined && Number.isSafeInteger(reset) && reset > now ? reset : now + 60_000);
+        const hasReset = reset !== undefined && Number.isSafeInteger(reset) && reset > now;
+        const retryDelay = Math.min(120_000, (hasReset ? 1000 : 15_000) * 2 ** Math.min(evalLimitWaits++, 7));
+        const retryAt = Math.max(now + retryDelay, hasReset ? reset : now);
         const wakeAt = Math.min(retryAt, deadline);
         batcher.emit({
           kind: "limit_wait", agent: "worker",

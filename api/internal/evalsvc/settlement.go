@@ -119,7 +119,9 @@ func (s trialSettlement) snapshotAndFinish(ctx context.Context, tx pgx.Tx, finis
 	    active_ms=CASE WHEN r.first_started_at IS NOT NULL
 	        THEN GREATEST(0, (EXTRACT(EPOCH FROM r.finished_at-r.first_started_at)*1000)::bigint
 	            - r.budget_paused_seconds::bigint*1000) END,
-	    limit_wait_count=r.limit_wait_count, usage_finalized_at=r.finished_at,
+	    limit_wait_count=(SELECT count(*)::int FROM run_messages m
+        WHERE m.run_id=r.id AND m.claim_generation=r.claim_generation AND m.kind='limit_wait' AND m.agent='worker'),
+    usage_finalized_at=r.finished_at,
 	    usage_snapshot=to_jsonb(usage), cost_status=usage.cost_status, cost_usd=usage.cost_usd
 	FROM runs r CROSS JOIN usage
 	WHERE t.id=$1 AND t.run_id=r.id AND r.id=$2 AND r.claim_released_at IS NOT NULL

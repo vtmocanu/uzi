@@ -137,6 +137,12 @@ func TestEvalArtifactDuplicateReplayLiveDB(t *testing.T) {
 		VALUES ($1,'sonnet',123,0.012345)`, f.runID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.pool.Exec(ctx, `INSERT INTO run_messages (run_id,seq,kind,agent,claim_generation,payload)
+		VALUES ($1,1,'limit_wait','worker',1,'{}'), ($1,2,'limit_wait','worker',1,'{}'),
+		       ($1,3,'limit_wait','worker',NULL,'{}')
+		ON CONFLICT DO NOTHING`, f.runID); err != nil {
+		t.Fatal(err)
+	}
 	first, err := f.svc.IngestArtifact(ctx, f.worker, f.runID, req)
 	if err != nil || first.ID == uuid.Nil {
 		t.Fatalf("first receipt = %v, %v", first, err)
@@ -155,7 +161,7 @@ func TestEvalArtifactDuplicateReplayLiveDB(t *testing.T) {
 	}
 	trial, err := f.q.GetEvalTrialByRun(ctx, pgconv.UUID(f.runID))
 	if err != nil || trial.Status != "completed" || trial.UsageFinalizedAt != run.FinishedAt ||
-		trial.CostStatus.String != "metered" || !trial.CostUsd.Valid ||
+		trial.LimitWaitCount.Int32 != 2 || trial.CostStatus.String != "metered" || !trial.CostUsd.Valid ||
 		!bytes.Equal(trial.Patch, req.Patch) || !bytes.Equal(trial.NeutralPack, req.Pack) {
 		t.Fatalf("trial has incorrect terminal snapshot: %+v, %v", trial, err)
 	}
