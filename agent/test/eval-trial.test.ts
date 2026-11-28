@@ -110,12 +110,42 @@ test("eval artifact captures Git clean bytes and leaves a CRLF checkout unchange
   assert.equal(git(["show", `${changed.tree}:converted.txt`]), "first\nsecond\n");
   assert.equal(git(["diff", "--cached", "--name-only"]), "");
 
-  git(["config", "filter.fixture.clean", "false"]);
   fs.appendFileSync(path.join(repo, ".gitattributes"), "*.txt filter=fixture\n");
-  await assert.rejects(cache.captureEvalArtifact(repo, base, []), /unsupported eval clean filter/);
+  git(["config", "filter.fixture.smudge", "false"]);
+  const unconfigured = await cache.captureEvalArtifact(repo, base, []);
+  assert.ok("patch" in unconfigured);
+  assert.equal(git(["show", `${unconfigured.tree}:converted.txt`]), "first\nsecond\n");
+
+  for (const [key, value] of [["clean", "false"], ["process", "false"], ["required", "true"]] as const) {
+    git(["config", `filter.fixture.${key}`, value]);
+    await assert.rejects(cache.captureEvalArtifact(repo, base, []), /unsupported eval clean filter/);
+    git(["config", "--unset", `filter.fixture.${key}`]);
+  }
 });
 
-test("eval artifact verifies an unchanged large tracked blob without charging staging input", async t => {
+test("eval artifact honors info attributes and escapes bidi in the conversion path log", async t => {
+  const fixture = makeFixture();
+  t.after(() => fixture.cleanup());
+  const repo = fixture.originPath;
+  const git = (args: string[]) => execFileSync("git", ["-C", repo, ...args], { env: gitEnv() }).toString().trim();
+  const name = "converted-\u202e.txt";
+  fs.writeFileSync(path.join(repo, ".gitattributes"), "*.txt -text\n");
+  fs.writeFileSync(path.join(repo, ".git/info/attributes"), "*.txt text\n");
+  fs.writeFileSync(path.join(repo, name), "first\r\n");
+  const loggedArgs: string[] = [];
+  const logger = nullLogger();
+  logger.debug = (_message, fields) => {
+    if (Array.isArray(fields?.args)) loggedArgs.push(...fields.args);
+  };
+  const cache = new GitCache(fixture.dataDir, logger);
+  const artifact = await cache.captureEvalArtifact(repo, git(["rev-parse", "HEAD"]), []);
+  assert.ok("patch" in artifact);
+  assert.equal(execFileSync("git", ["-C", repo, "show", `${artifact.tree}:${name}`], { env: gitEnv() }).toString(), "first\n");
+  assert.ok(loggedArgs.includes("--path=converted-\\u202e.txt"));
+  assert.ok(loggedArgs.every(arg => !arg.includes("\u202e")));
+});
+
+test("eval artifact charges large unchanged blobs to a shared verification budget", async t => {
   const fixture = makeFixture();
   t.after(() => fixture.cleanup());
   const repo = fixture.originPath;
@@ -139,6 +169,19 @@ test("eval artifact verifies an unchanged large tracked blob without charging st
   const objects = git(["count-objects"]);
   await assert.rejects(cache.captureEvalArtifact(repo, base, []), /staging input budget/);
   assert.equal(git(["count-objects"]), objects);
+
+  const restored = fs.openSync(large, "r+");
+  try { fs.writeSync(restored, Buffer.alloc(1), 0, 1, 0); }
+  finally { fs.closeSync(restored); }
+  const second = path.join(repo, "second");
+  fs.writeFileSync(second, "");
+  fs.truncateSync(second, 64 * 1024 * 1024);
+  git(["add", "second"]);
+  git(["commit", "-qm", "Track a second large blob"]);
+  const nextBase = git(["rev-parse", "HEAD"]);
+  await assert.rejects(cache.captureEvalArtifact(repo, nextBase, []), /verification budget/);
+  fs.writeFileSync(path.join(repo, ".git/info/attributes"), "second ident\n");
+  await assert.rejects(cache.captureEvalArtifact(repo, nextBase, []), /verification budget/);
 });
 
 test("eval artifact rejects an oversized parent path set before opening a staging index", async t => {

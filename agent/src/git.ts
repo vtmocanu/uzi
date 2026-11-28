@@ -10137,10 +10137,12 @@ export class GitCache {
     clonePath: string, parent: string, base: string, conversionRepo: string,
     env: NodeJS.ProcessEnv, sourceLimit: number, pathLimit: number, metadataLimit: number,
   ): Promise<string> {
-    const read = async (args: string[], selectedEnv = env, input?: Buffer, maxBuffer = metadataLimit): Promise<Buffer> => {
+    const read = async (args: string[], selectedEnv = env, input?: Buffer, maxBuffer = metadataLimit,
+      noConfigMatch = false): Promise<Buffer> => {
       const result = await this.runGitAsRunnerBytes(clonePath, [
         "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args,
       ], { env: selectedEnv, input, maxBuffer });
+      if (noConfigMatch && result.code === 1 && result.stderr.length === 0) return result.stdout;
       if (result.exceeded || result.code !== 0) throw new Error("eval staging Git command failed");
       return result.stdout;
     };
@@ -10208,7 +10210,25 @@ export class GitCache {
         if (error.code !== "ENOENT") throw error;
         return undefined;
       });
-      if (attrFile) await fs.writeFile(path.join(conversionRepo, "info/attributes"), attrFile.bytes, { mode: 0o644 });
+      if (attrFile) {
+        const conversionInfo = path.join(conversionRepo, "info");
+        await fs.mkdir(conversionInfo, { recursive: true });
+        await fs.writeFile(path.join(conversionInfo, "attributes"), attrFile.bytes, { mode: 0o644 });
+      }
+      // Read driver config as data. Never copy it into the conversion repository.
+      const filterConfig = new Map<string, string | undefined>();
+      for (const row of rows(await read(["config", "--null", "--get-regexp",
+        "^filter\\..*\\.(clean|process|required)$"], env, undefined, metadataLimit, true))) {
+        const separator = row.indexOf("\n");
+        if (separator < 0) filterConfig.set(row, undefined);
+        else filterConfig.set(row.slice(0, separator), row.slice(separator + 1));
+      }
+      const hasCleanFilter = (driver: string) => {
+        const prefix = "filter." + driver + ".";
+        const required = prefix + "required";
+        return [prefix + "clean", prefix + "process"].some(key => filterConfig.has(key) && filterConfig.get(key) !== "") ||
+          (filterConfig.has(required) && !/^(?:false|no|off|[+-]?0+[kmg]?)?$/i.test(filterConfig.get(required) ?? "true"));
+      };
       const values = rows(await read([...config, "check-attr", "-z", "--stdin", ...attrs], cleanEnv,
         Buffer.from([...paths].join("\0") + "\0"), metadataLimit * attrs.length));
       let offset = 0;
@@ -10217,14 +10237,25 @@ export class GitCache {
           const [file, key, value] = values.slice(offset, offset + 3);
           offset += 3;
           if (file !== name || key !== attr || value === undefined) throw new Error("invalid eval attribute listing");
-          if (value === "unspecified" || value === "unset") continue;
-          if (attr === "filter") filtered.add(name);
-          else converted.add(name);
+          // check-attr renders literal driver names such as "set" the same as
+          // attribute states. Refuse an ambiguous match to a configured driver.
+          if (attr === "filter") {
+            if (hasCleanFilter(value)) filtered.add(name);
+          } else if (value !== "unspecified" && value !== "unset") {
+            converted.add(name);
+          }
         }
       }
       if (offset !== values.length) throw new Error("invalid eval attribute listing");
     }
     let remaining = sourceLimit;
+    // Allow expanded checkouts and large unchanged blobs, with one allowance
+    // for all worktree payload reads, regardless of the equality verdict.
+    let verificationRemaining = sourceLimit * 2;
+    const chargeVerification = (size: number) => {
+      if (size > verificationRemaining) throw new Error("eval staging verification budget exceeded");
+      verificationRemaining -= size;
+    };
     const removals: string[] = [];
     const updates: string[] = [];
     const statPath = (rel: string) => fs.lstat(path.join(clonePath, rel)).catch(error => {
@@ -10256,6 +10287,7 @@ export class GitCache {
       const convert = stat.isFile() && (converted.has(name) || autoCrlf);
       if (stat.isSymbolicLink()) {
         data = await fs.readlink(file, { encoding: "buffer" });
+        chargeVerification(data.length);
         mode = "120000";
       } else {
         const handle = await fs.open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
@@ -10264,12 +10296,14 @@ export class GitCache {
           if (!opened.isFile()) throw new Error("unsupported eval staging file");
           if (filtered.has(name)) throw new Error("unsupported eval clean filter");
           mode = opened.mode & 0o100 ? "100755" : "100644";
+          if (opened.size > remaining && (!prior || prior.mode !== mode ||
+              (!convert && sizes.get(prior.oid) !== opened.size))) {
+            throw new Error("eval staging input budget exceeded");
+          }
+          chargeVerification(opened.size);
           if (!convert && opened.size > remaining) {
             // Verify large unchanged blobs in fixed memory. Size alone or the
             // candidate-controlled index stat cache cannot establish equality.
-            if (prior?.mode !== mode || sizes.get(prior.oid) !== opened.size) {
-              throw new Error("eval staging input budget exceeded");
-            }
             const hash = createHash("sha1").update(`blob ${opened.size}\0`);
             const chunk = Buffer.alloc(64 * 1024);
             let offset = 0;
@@ -10280,15 +10314,11 @@ export class GitCache {
               hash.update(chunk.subarray(0, bytesRead));
               offset += bytesRead;
             }
-            if ((await handle.read(chunk, 0, 1, offset)).bytesRead !== 0) throw new Error("eval staging input changed");
-            if (hash.digest("hex") === prior.oid) continue;
+            if ((await handle.stat()).size !== opened.size) throw new Error("eval staging input changed");
+            if (hash.digest("hex") === prior?.oid) continue;
             throw new Error("eval staging input budget exceeded");
           }
-          // Checking equality after conversion is separate from staging. Bound
-          // that probe too, allowing room for an expanded CRLF checkout.
-          const verificationLimit = convert && prior?.mode === mode ? sourceLimit * 2 : remaining;
-          if (opened.size > verificationLimit) throw new Error("eval staging input budget exceeded");
-          data = Buffer.alloc(opened.size + 1);
+          data = Buffer.alloc(opened.size);
           let offset = 0;
           while (offset < data.length) {
             this.checkCheckpointCooperation();
@@ -10296,8 +10326,9 @@ export class GitCache {
             if (!bytesRead) break;
             offset += bytesRead;
           }
-          if (offset !== opened.size) throw new Error("eval staging input changed");
-          data = data.subarray(0, offset);
+          if (offset !== opened.size || (await handle.stat()).size !== opened.size) {
+            throw new Error("eval staging input changed");
+          }
         } finally { await handle.close(); }
       }
       const hashArgs = convert ? [...config, "hash-object", `--path=${name}`] : ["hash-object"];
@@ -30494,7 +30525,10 @@ try {
     opts: { input?: Buffer; timeoutMs?: number; env?: NodeJS.ProcessEnv; maxBuffer?: number } = {},
   ): Promise<{ code: number; stdout: Buffer; stderr: Buffer; exceeded?: true }> {
     const { env, wrapped } = this.runnerGitInvocation(cwd, args, opts.env);
-    this.log.debug("git (runner uid, bytes)", { cwd, args });
+    const escapeBidi = (value: string) => value.replace(/\p{Bidi_Control}/gu,
+      char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
+    const loggedArgs = args.map(escapeBidi);
+    this.log.debug("git (runner uid, bytes)", { cwd: escapeBidi(cwd), args: loggedArgs });
     try {
       const result = await this.execScoped(wrapped.command, wrapped.args, {
         env,
@@ -30512,7 +30546,7 @@ try {
         return { code: -1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exceeded: true };
       if (typeof e.code === "number" && e.code !== 0)
         return { code: e.code, stdout: Buffer.alloc(0), stderr: Buffer.isBuffer(e.stderr) ? e.stderr : Buffer.from(typeof e.stderr === "string" ? e.stderr : "") };
-      throw this.runnerGitFailure(err, args);
+      throw this.runnerGitFailure(err, loggedArgs);
     }
   }
 
