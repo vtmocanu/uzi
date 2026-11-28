@@ -75,7 +75,9 @@ export interface GateOpts {
    *  when `witnessed`). */
   duringPrepare?: (x: GateX, call: number) => Promise<void>;
   /** Memory runtime budgets (defaults are the m1 fixture's). */
-  memory?: { responseBudgetMs?: number; sampleMs?: number };
+  memory?: { responseBudgetMs?: number; sampleMs?: number;
+    /** The runner's memoryHoldDeadlineMs: the budget of the preservation capture (the harness default is codexBoundaryDeadlineMs, 1 s). */
+    holdDeadlineMs?: number };
   /** Set up spies before the run starts; the returned functions restore them after it. */
   install?: (x: GateX) => Array<() => void>;
   /** Replaces the default flow (wait for the gate, switch/revise, wait for the end). `finish` runs after it. */
@@ -405,6 +407,8 @@ export async function gateDrive(o: GateOpts) {
   // The stop decision of a deferred receipt signal, and whether a guarded command could be admitted afterwards.
   const stops: Array<{ error: string; failClosed: boolean; early: unknown }> = [];
   const admitted: boolean[] = [];
+  const laneAdmissions: boolean[] = [];
+  let stopCap: ReturnType<NonNullable<RunContext["capturedMemory"]>> | undefined;
   let sampler: NodeJS.Timeout | undefined;
   spy(RunRunner.prototype, "classifyDeferredReceiptSignal", (orig, _self, args) => {
     const stop = orig(...args) as { error: unknown; failClosed: boolean };
@@ -412,7 +416,22 @@ export async function gateDrive(o: GateOpts) {
     stops.push({ error: stop.error instanceof Error ? stop.error.constructor.name : String(stop.error), failClosed: stop.failClosed, early: args[1] });
     const cap = (() => { try { return rctx?.capturedMemory?.(); } catch { return undefined; } })();
     if (cap) {
-      const sample = (): void => { admitted.push(cap.commands.isCurrent(cap.context, cap.flight, cap.lifecycleRevision) && cap.commands.admissionReason(cap.context) === undefined); };
+      stopCap = cap;
+      // The real admission path (the command lane asks admissionReason once the context is current): every answer it
+      // gets after the stop decision is recorded apart from the sampler's own probes.
+      let sampling = false;
+      const realReason = cap.commands.admissionReason.bind(cap.commands);
+      (cap.commands as { admissionReason: typeof cap.commands.admissionReason }).admissionReason = (...a) => {
+        const reason = realReason(...a);
+        if (!sampling) laneAdmissions.push(reason === undefined);
+        return reason;
+      };
+      restores.push(() => { delete (cap.commands as { admissionReason?: unknown }).admissionReason; });
+      const sample = (): void => {
+        sampling = true;
+        try { admitted.push(cap.commands.isCurrent(cap.context, cap.flight, cap.lifecycleRevision) && cap.commands.admissionReason(cap.context) === undefined); }
+        finally { sampling = false; }
+      };
       sample();
       sampler = setInterval(sample, 1);
     }
@@ -423,6 +442,7 @@ export async function gateDrive(o: GateOpts) {
     memoryRuntime: memory, recoveryRetryMs: 1, planApprovalTimeoutMs: 20_000, switchSupersedeWaitMs: 2_000,
     questionTimeoutMs: 20_000, codexBoundaryDeadlineMs: 1_000, planCrossCheckTiming: { preparationMs: 3000, backoffMs: [1, 2], requestMs: 100, pollMs: 5 },
     credentialSwitchLedger: ledger,
+    ...(o.memory?.holdDeadlineMs ? { memoryHoldDeadlineMs: o.memory.holdDeadlineMs } : {}),
     ...(o.retryPolicy ? { planRevisionRetryPolicy: { redrives: o.retryPolicy.redrives } } : {}),
     quiesceRun: async () => CLEAN,
   });
@@ -458,7 +478,7 @@ export async function gateDrive(o: GateOpts) {
     await monitoring.catch(() => undefined);
   }
   const states = api.states.filter(s => s.runId === runId).map(s => s.body);
-  return { claim, runId, turns, captureErrors, stops, admitted, waitTrace, acks, states, revise, beforeRevise, reservations, defer,
+  return { claim, runId, turns, captureErrors, stops, admitted, laneAdmissions, stopCap, waitTrace, acks, states, revise, beforeRevise, reservations, defer,
     runner, events, logs, entries, ledger, flights, witnessCalls: () => witnessCalls, x };
 }
 export type GateRun = Awaited<ReturnType<typeof gateDrive>>;
@@ -505,4 +525,17 @@ export function assertContinuedAtTheSameGate(r: GateRun, opts: { completes?: boo
   check(r.revise && api.isApplied(r.runId, r.revise.id), "the revise's receipt is settled");
   if (opts.completes !== false) check(r.states.some(s => s.status === "completed"), `the run completed: ${r.states.map(s => s.status).join(",")}`);
   assert.deepEqual(bad, [], "violated predicates");
+}
+
+/** Owner constraint of the retained stops: no guarded command is admitted between the stop decision and the completed
+ *  teardown (sampled, and observed on the real admission path), and the memory context the stop decided on is retired
+ *  once the run has ended. */
+export function assertNoAdmissionAndRetired(r: GateRun): void {
+  assert.ok(r.admitted.length > 0, "the context was sampled from the stop decision to the end of the run");
+  assert.equal(r.admitted.some(Boolean), false, "no guarded command was admitted between the stop decision and the end of teardown");
+  assert.equal(r.laneAdmissions.some(Boolean), false, "the admission path never admitted a command after the stop decision");
+  const cap = r.stopCap;
+  assert.ok(cap, "the stop decision had a captured memory context");
+  assert.equal((r.flights[0]!.workerMemory as { context?: unknown } | undefined)?.context, undefined, "the flight's memory context is retired");
+  assert.equal(cap.commands.isCurrent(cap.context, cap.flight, cap.lifecycleRevision), false, "the captured context is no longer current");
 }

@@ -9,7 +9,7 @@ import { WorkerMemoryRuntime } from "../src/worker-memory-runtime.js";
 import { nullLogger } from "./helpers.js";
 import { SecretSet } from "../src/redact.js";
 import { api, client, fakeGitlab, git, gitlabClaim, homeDir, installHarness, runnerWith } from "./runner-harness.js";
-import { NEW_TOKEN, OLD_TOKEN, assertContinuedAtTheSameGate, gateDrive } from "./gate-switch-harness.js";
+import { NEW_TOKEN, OLD_TOKEN, assertContinuedAtTheSameGate, assertNoAdmissionAndRetired, gateDrive } from "./gate-switch-harness.js";
 
 
 installHarness();
@@ -323,8 +323,7 @@ describe("issue #4806: a receipt refusal inside the deferred revision window fai
     for (const status of ["credential_switch", "clarification_settled"])
       assert.equal(r.states.some(s => s.status === status), false, `no ${status} report`);
     assert.equal(r.states.some(s => s.status === "failed" && s.failure_reason !== "run cancelled"), false, "never a failure");
-    assert.ok(r.admitted.length > 0, "the context was sampled from the stop decision to the end of the run");
-    assert.equal(r.admitted.some(Boolean), false, "no guarded command was admitted between the stop decision and the end of teardown");
+    assertNoAdmissionAndRetired(r);
   });
 });
 
@@ -349,7 +348,22 @@ describe("issue #4806: renewal keeps the memory allowance, the pressure path and
   it("a pressure intervention on the renewed context reaches the real feedback and preservation callbacks", async () => {
     // The budgets are wide so a loaded host cannot expire the response window; the waits below are barriers on the
     // real reservation and park reports, and a barrier that never opens fails the test where it stalls.
-    const r = await gateDrive({ lane: "checked", approve: false, count: 1, memory: { responseBudgetMs: 60_000, sampleMs: 5 }, duringRevisionTurn: async x => {
+    // The preservation capture (three attempts of real git work) runs under memoryHoldDeadlineMs, which the harness
+    // otherwise takes from codexBoundaryDeadlineMs (1 s): on a loaded host that expires mid-capture, the capture is
+    // unverified and the park never comes. The hold budget is wide here; each barrier below has a deadline that records
+    // the stall (and lets the turn end) instead of hanging.
+    const stalls: string[] = [];
+    const barrier = async (promise: Promise<void>, label: string): Promise<void> => {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([promise, new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`barrier "${label}" did not open within 15 s`)), 15_000);
+        })]);
+      } catch (error) { stalls.push(error instanceof Error ? error.message : String(error)); }
+      finally { clearTimeout(timer); }
+    };
+    const r = await gateDrive({ lane: "checked", approve: false, count: 1,
+      memory: { responseBudgetMs: 60_000, sampleMs: 5, holdDeadlineMs: 60_000 }, duringRevisionTurn: async x => {
       // A live guarded command on the RENEWED context: the intervention needs a victim to act on.
       const cap = x.captured()!;
       cap.commands.register(cap.context, {
@@ -365,10 +379,11 @@ describe("issue #4806: renewal keeps the memory allowance, the pressure path and
       });
       const parked = x.stateSeen(b => b.status === "recovery_wait" && b.recovery_cause === "worker_memory_pressure");
       x.pressure(950);
-      await x.reserved;
+      await barrier(x.reserved, "the intervention reservation");
       // The allowance is spent, so the intervention preserves and parks the run (the real preservation callback).
-      await parked;
+      await barrier(parked, "the preservation park report");
     } });
+    assert.deepEqual(stalls, [], "every barrier opened");
     assert.equal(r.reservations.length >= 1, true, "the renewed context asked the server to admit an intervention");
     assert.equal(r.turns[1]?.token, NEW_TOKEN, "the pressured turn ran on the new token");
     const feed = api.messages(r.runId).filter(m => m.kind === "status" && (m.payload as { event?: string }).event === "worker_memory_pressure");

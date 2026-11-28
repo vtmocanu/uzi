@@ -12,7 +12,7 @@ import { PlanRevisionRecovery } from "../src/plan-revision-retry.js";
 import { SteeringChannel } from "../src/steering.js";
 import { feed, row, send } from "./gate-revision-harness.js";
 import {
-  NEW_TOKEN, OLD_TOKEN, PLAN_V2, SESSION, askFrames, gateDrive, planFrames, type GateRun, type GateX,
+  NEW_TOKEN, OLD_TOKEN, PLAN_V2, SESSION, askFrames, assertNoAdmissionAndRetired, gateDrive, planFrames, type GateRun, type GateX,
 } from "./gate-switch-harness.js";
 
 installHarness();
@@ -102,8 +102,7 @@ describe("issue #4806 m2 (1b): a switch requested while the revision's clarifica
     assert.equal(await r.ledger.stateOf(r.runId, "op-1"), undefined, "no ledger entry");
     assert.deepEqual({ captures, publications }, { captures: 0, publications: 0 }, "no capture");
     assert.deepEqual({ begins: r.defer.begins, ends: r.defer.ends }, { begins: 1, ends: 1 }, "the window was released exactly once");
-    assert.ok(r.admitted.length > 0, "memory admission was sampled from the stop decision");
-    assert.equal(r.admitted.some(Boolean), false, "no guarded command admitted between the stop decision and the end of teardown");
+    assertNoAdmissionAndRetired(r);
     tokenScan(r);
   });
 });
@@ -217,13 +216,14 @@ describe("issue #4806 m2 (1e): a stamp polled during checkpoint preparation and 
 // (an unwrapped report). Each control is committed through the real input or entry point between the raise and the
 // classification (the seam in the harness runs with the real tagged signal in hand).
 // ---------------------------------------------------------------------------------------------
-type Control = "cancel" | "pause" | "disk" | "fence" | "shutdown" | "receipt";
+type Control = "cancel" | "pause" | "wall" | "disk" | "fence" | "shutdown" | "receipt";
 
 async function setControl(x: GateX, control: Control): Promise<void> {
   const st = x.steering();
   switch (control) {
     case "cancel": x.cancel(); await x.waitFor(() => st.isCancelled()); break;
     case "pause": send(x.runId, row("pause", "now")); await x.waitFor(() => st.getPauseMode() === "now"); break;
+    case "wall": send(x.runId, row("pause", "wall")); await x.waitFor(() => st.getPauseMode() === "wall"); break;
     case "disk": st.requestDiskStop(); break;
     case "fence":
       api.setInputClaimGeneration(x.runId, 99);
@@ -276,6 +276,7 @@ interface Disposition {
 const dispositions: Record<Control, Disposition> = {
   cancel: { stop: "Error", state: "failed", failed: /^run cancelled$/ },
   pause: { stop: "PauseNowSignal", state: "pause_failed", log: "pause could not park this run outside the loop; leaving it for requeue", noFailure: true },
+  wall: { stop: "PauseNowSignal" },
   disk: { stop: "DiskParkSignal", state: "recovery_wait", log: "run parked mid-run for its data volume; it resumes automatically", noFailure: true },
   fence: { stop: "StaleClaimError", log: "input receipt fenced this claim; stopping this flight", noFailure: true },
   shutdown: { stop: "Error", log: "run interrupted by worker shutdown; leaving it for requeue", noFailure: true },
@@ -313,10 +314,10 @@ describe("issue #4806 m2 (2): tagged routing, hook route (H)", { timeout: 90_000
     assert.equal(logCount(r, RETAINED_LINE), 1);
     for (const flag of ["preserveRecoveryClone", "preserveSession", "keepGuardedInventoryOpen", "retainedLocalCustody"])
       assert.equal(r.flights[0]![flag], true, `${flag} is kept`);
-    assert.equal(r.admitted.some(Boolean), false, "no guarded command admitted after the stop decision");
+    assertNoAdmissionAndRetired(r);
     tokenScan(r);
   });
-  for (const control of ["cancel", "pause", "disk", "fence", "shutdown", "receipt"] as const) {
+  for (const control of ["cancel", "pause", "wall", "disk", "fence", "shutdown", "receipt"] as const) {
     it(`${control}: the committed control wins over the tagged switch signal`, async () => {
       assertDisposition(await gateDrive(hookRoute(control)), control, "H");
     });
@@ -375,18 +376,21 @@ describe("issue #4806 m2 (4): renewal precedence at the applied switch", { timeo
     // A pause or a stale claim leaves the flight at its gate: the end is the test's own cancel.
     drive: async (x: GateX) => {
       await x.waitFor(() => x.events.includes("apply:answered"));
-      if (control === "pause" || control === "receipt") { x.cancel(); }
+      if (control === "pause" || control === "wall" || control === "receipt") { x.cancel(); }
       await x.waitFor(() => false, 15_000);
     },
   });
   const ends: Record<string, (r: GateRun) => void> = {
     cancel: r => assert.equal(r.states.some(s => s.status === "failed" && s.failure_reason === "run cancelled"), true),
     pause: r => assert.equal(r.events.includes("inplace"), true),
+    wall: r => assert.equal(r.events.includes("inplace"), true),
+    // The receipt failure ended the flight's lifecycle; the gate is left as it was and the end is the test's own cancel.
+    receipt: r => assert.equal(r.states.some(s => s.status === "recovery_wait" || s.status.startsWith("credential_switch")), false, r.states.map(s => s.status).join(",")),
     disk: r => assert.equal(r.states.some(s => s.status === "recovery_wait"), true),
     fence: r => assert.equal(logCount(r, "input receipt fenced this claim; stopping this flight"), 1),
     shutdown: r => assert.equal(logCount(r, "run interrupted by worker shutdown; leaving it for requeue"), 1),
   };
-  for (const control of ["cancel", "pause", "disk", "fence", "shutdown"] as const) {
+  for (const control of ["cancel", "pause", "wall", "disk", "fence", "shutdown", "receipt"] as const) {
     it(`${control}: the applied arm keeps today's disposition, with no renewal and no retained recovery stop`, async () => {
       const r = await gateDrive({ ...duringApplyFirst(control), approve: false });
       assert.equal(r.events.includes("apply:answered"), true, "the switch applied");
@@ -656,7 +660,8 @@ describe("issue #4806 m2 (R1): the revised gate's receipt wait runs once", { tim
     const r = await gateDrive({ lane: "ordinary", control: true, approve: false,
       install: x => {
         x.spy(SteeringChannel.prototype, "awaitReceiptSettlement", (orig, _s, args) => {
-          if ((new Error().stack ?? "").includes("presentAndWait")) fromGate++;
+          // The gate's own wait is the argument-less call; the state reporter's waits (before a running report) pass a signal.
+          if (args.length === 0 && (new Error().stack ?? "").includes("presentAndWait")) fromGate++;
           return orig(...args);
         });
         return [];
@@ -666,12 +671,49 @@ describe("issue #4806 m2 (R1): the revised gate's receipt wait runs once", { tim
         x.sendRevise();
         assert.ok(await x.waitFor(() => x.acks.some(a => isV2Gate(a.body)) && x.waitTrace.filter(e => e === "enter").length >= 2), "revised gate waits");
         const before = fromGate;
+        assert.equal(before, 1, "the confirming pass ran exactly one receipt wait (the count is not vacuous)");
         x.requestSwitch("op-1", NEW_TOKEN);
         assert.ok(await x.waitFor(() => x.waitTrace.filter(e => e === "enter").length >= 3), "the gate wait was re-joined after the apply");
-        assert.equal(fromGate, before, "the re-join ran no receipt wait");
+        assert.equal(fromGate, 1, "the re-join added no receipt wait");
         send(x.runId, row("approve_plan"));
         await x.waitFor(() => x.finished());
       } });
+    assert.equal(r.states.some(s => s.status === "failed"), false, r.states.map(s => `${s.status}:${s.failure_reason ?? ""}`).join(","));
+  });
+});
+
+// N2: the legacy lane (no revision recovery) settles the revise through a plain APPLIED receipt, and the deferral window
+// must stay open until that receipt settles. The receipt is held at the fake api; a switch stamp polled meanwhile must not
+// trip, and trips only once the receipt is released.
+describe("issue #4806 m2 (N2): the legacy lane's window stays open until the revise's APPLIED receipt settles", { timeout: 90_000 }, () => {
+  it("a switch polled while the APPLIED is held does not trip before it settles", async () => {
+    let release: (() => void) | undefined;
+    let polled = false;
+    const r = await gateDrive({ lane: "ordinary", control: true,
+      duringRevisionTurn: async x => { x.requestSwitch("op-1", NEW_TOKEN, { onNextGateAck: true }); await x.afterInputGets(2); },
+      drive: async x => {
+        assert.ok(await x.waitFor(() => x.acks.some(a => a.body.status === "awaiting_approval") && x.waitTrace.length >= 1), "first gate waits");
+        release = api.holdNextInputReceipt("applied");
+        x.sendRevise();
+        assert.ok(await x.waitFor(() => x.acks.some(a => isV2Gate(a.body)) && api.inputReceiptCalls.some(c => c.runId === x.runId && c.kind === "applied")),
+          "the revised gate was acknowledged and its APPLIED is in flight (held)");
+        // Inputs polls (the stamp is pending) go by while the receipt is held: a barrier with a real deadline.
+        let timer: NodeJS.Timeout | undefined;
+        polled = await Promise.race([x.afterInputGets(3).then(() => true),
+          new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 10_000); })]);
+        clearTimeout(timer);
+        x.events.push("receipt:released");
+        release();
+        assert.ok(await x.waitFor(() => api.applyRequests.length >= 1), "the switch applied once the receipt settled");
+        send(x.runId, row("approve_plan"));
+        await x.waitFor(() => x.finished());
+      } });
+    release?.();
+    assert.equal(polled, true, "inputs were polled while the receipt was held");
+    const released = indexOf(r, "receipt:released");
+    assert.ok(released >= 0 && indexOf(r, "trip") > released, `no trip before the APPLIED settled: ${r.events.join(",")}`);
+    assert.ok(indexOf(r, "apply") > released, "no apply before the APPLIED settled");
+    assert.equal(r.defer.begins, r.defer.ends, "the window was released");
     assert.equal(r.states.some(s => s.status === "failed"), false, r.states.map(s => `${s.status}:${s.failure_reason ?? ""}`).join(","));
   });
 });
