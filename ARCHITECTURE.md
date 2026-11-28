@@ -606,9 +606,11 @@ whose engine is Codex runs on the owner's selected, usable Codex source (the Pro
 provider-boundness, the checker engine and the owner's lane sources, under the shared secret-mutation lock
 (the `CheckerLane` origin in `harness_overflow.go`); a Provider decision never resolves to vendor, and a
 selected but unusable source refuses (`provider_source_unusable`). Rows still refused (plan: human gate;
-code: `checker_unavailable`): a Claude checker under a provider-bound lead or a selected Claude source; a
-Codex checker with no Codex source when the lead is provider-bound or a Claude source is selected (CV/XV and
-CP/XV, lifted by a follow-up slice, #4762); and Codex-lead checks for owners with both sources until #4322 M2.
+code: `checker_unavailable`): a Claude checker under a provider-bound lead or a selected Claude source; and
+Codex-lead checks for owners with both sources until #4322 M2. A Codex checker with no Codex source is Vendor
+whatever the lead or a Claude source, so CV/XV and CP/XV run on the vendor Codex credential (#4762; the
+guard sees one provider side for CP/XV, host compared only when both sides are provider-bound; hosted
+acceptance pending). (AI-synced 2026-11-28, #4762)
 A claim needs `codex_provider_checker_v1` (migration 00554), a custody of exactly one Codex
 credential source, and every provider-bound checker claim takes the lead lock first, so a provider refusal on
 a checker child settles the check `checker_unavailable` and never parks the child. At code-stage creation the
