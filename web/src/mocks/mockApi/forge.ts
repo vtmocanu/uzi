@@ -34,6 +34,7 @@ import {
   mockRepos,
   mockToolAllowlist,
 } from "../data";
+import { isListedRunKind } from "../../lib/runKind";
 import { isTerminalRun } from "../../lib/runStatus";
 import { state } from "../store";
 import { delay, mockScenario, requireAdmin, requireSession } from "./shared";
@@ -720,14 +721,14 @@ export const forgeApi = {
   },
   // Issue #4334: the admin repo-activity read, DERIVED from the shared repos state and the
   // mock runs like the real endpoint: every enabled repo plus every disabled repo with a
-  // listed non-terminal run (no chat, judge or cross-check kinds), each with the newest
+  // listed non-terminal run, each with the newest
   // created_at of ANY run kind, null when it never ran. Always an array, never null.
   adminRepoActivity: async (): Promise<AdminRepoActivity> => {
     requireAdmin();
     const all = [...state.runs.values()];
     const listedActive = new Set(
       all
-        .filter((r) => !["chat", "judge", "cross_check"].includes(r.kind) && !isTerminalRun(r.status))
+        .filter((r) => isListedRunKind(r.kind) && !isTerminalRun(r.status))
         .map((r) => r.repo_id),
     );
     const lastRun = new Map<string, string>();

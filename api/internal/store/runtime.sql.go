@@ -1602,6 +1602,9 @@ WITH checker_template_pins AS MATERIALIZED (
           )
           OR CASE r.harness WHEN 'claude' THEN 'claude_phase_models_v1' WHEN 'codex' THEN 'codex_phase_models_v1' END = ANY($29::text[])
       )
+      -- Eval trials require a worker that implements forge-silent delivery.
+      -- This protocol fence is independent of the ordinary capability override.
+      AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY($29::text[]))
       -- PRD #1908 (D-A): the NON-BYPASSABLE job-runner claim clause, a standalone sibling of the
       -- Codex clauses above. A repo-less 'job' run may be claimed ONLY by a NON-docker worker whose
       -- SELF-REPORTED protocol_capabilities contain 'job_runner_v1'. Every other kind is unaffected.
@@ -1847,6 +1850,7 @@ WITH checker_template_pins AS MATERIALIZED (
            OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(p.protocol_capabilities) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(p.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(p.protocol_capabilities))))
       AND (NOT (r.plan_cross_check_required OR (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(p.protocol_capabilities))
+      AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(p.protocol_capabilities))
       AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
            OR 'cross_check_codex_lead_v1' = ANY(p.protocol_capabilities))
       AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -3037,7 +3041,7 @@ func (q *Queries) CountCredentialSwitchMessages(ctx context.Context, arg CountCr
 const countInProgressRunsForUser = `-- name: CountInProgressRunsForUser :one
 SELECT count(*) FROM runs
 WHERE user_id = $1
-  AND kind NOT IN ('chat', 'judge', 'cross_check')
+  AND kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial')
   AND status NOT IN ('completed', 'failed', 'cancelled')
 `
 
@@ -3262,6 +3266,7 @@ WHERE run.id = $1
            OR (run.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities) AND (run.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (run.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
       AND (NOT (run.plan_cross_check_required OR (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(w.protocol_capabilities))
+      AND (run.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
       AND (NOT (run.kind = 'cross_check' AND run.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
            OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
       AND (NOT (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = run.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
@@ -4332,7 +4337,7 @@ WITH extended AS (
                     updated_at = now()
     WHERE id = $1
       AND status NOT IN ('completed', 'failed', 'cancelled')
-      AND kind NOT IN ('chat', 'judge', 'job', 'cross_check')
+      AND kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial')
       AND interactive = false
       AND $3::int <= $4::int
       AND GREATEST(COALESCE(budget_wall_seconds, 0), $5::int)::bigint
@@ -12649,7 +12654,7 @@ LEFT JOIN workers w ON w.id = r.worker_id
 JOIN users u ON u.id = r.user_id
 WHERE r.status NOT IN ('completed', 'failed', 'cancelled')
   -- Omit chat and judge meta-runs and cross-check children, as in ListRunsForUser.
-  AND r.kind NOT IN ('chat', 'judge', 'cross_check')
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial')
 ORDER BY r.created_at DESC
 LIMIT 500
 `
@@ -15085,7 +15090,7 @@ LEFT JOIN forge_connections c ON c.id = rp.connection_id   -- forge_type for the
 LEFT JOIN issues i ON i.repo_id = r.repo_id AND i.forge_issue_iid = r.issue_iid   -- PRD #411: 1:1 (issues UNIQUE (repo_id, forge_issue_iid)); yields the issue web URL for the run's #<iid> link
 LEFT JOIN workers w ON w.id = r.worker_id
 JOIN users u ON u.id = r.user_id
-WHERE r.kind NOT IN ('chat', 'judge', 'cross_check')
+WHERE r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial')
   AND ($2::uuid IS NULL OR r.user_id = $2::uuid)
   AND ($3::timestamptz IS NULL OR r.created_at >= $3::timestamptz)
   AND ($4::text[] IS NULL OR r.status = ANY($4::text[]))
@@ -15505,7 +15510,7 @@ LEFT JOIN run_reviews rv
 WHERE r.user_id = $2
   -- Chat and judge are repo-less meta-runs; cross-check children surface through their lead.
   -- Self-improve and job remain listed (runkind.Listed mirrors this filter).
-  AND r.kind NOT IN ('chat', 'judge', 'cross_check')
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial')
   AND ($3::uuid IS NULL OR r.repo_id = $3)
   AND ($4::bigint IS NULL OR r.issue_iid = $4)
 ORDER BY r.created_at DESC
@@ -16444,6 +16449,7 @@ WHERE r.status = 'queued'
                  )
         AND (NOT (r.plan_cross_check_required OR (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan')))
              OR 'cross_check_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -16565,6 +16571,7 @@ WHERE r.status = 'queued'
                  )
         AND (NOT (r.plan_cross_check_required OR (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan')))
              OR 'cross_check_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -21031,7 +21038,7 @@ WITH locked AS (
         WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
           AND r.worker_id = w.id
           AND r.status = 'running'
-          AND r.kind NOT IN ('chat', 'judge', 'job', 'cross_check')
+          AND r.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial')
           AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = r.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > now())
           AND r.interactive = false
           AND r.started_at < ($1::timestamptz
@@ -21067,7 +21074,7 @@ parked AS (
     WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = l.id
       AND runs.status = 'running'
-      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check')
+      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial')
       AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = runs.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > now())
       AND runs.interactive = false
       AND runs.started_at < ($1::timestamptz
@@ -23426,7 +23433,7 @@ WITH requested AS (
                                       (LEAST($1::timestamptz, cc.deadline_at) - cc.created_at)))::int))::int
                                       FROM cross_checks cc WHERE cc.lead_run_id = runs.id
                                         AND ((cc.stage = 'plan' AND cc.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = cc.lead_run_id AND latest.stage = cc.stage) AND (cc.round = 1 OR (cc.automatic_rounds_enabled AND cc.round <= cc.automatic_revision_limit + 1)) AND cc.verdict = 'pending') OR (cc.stage = 'code' AND cc.outcome = 'pending' AND cc.interrupted_at IS NULL)) AND NOT cc.wait_credited), 0)))
-      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check')
+      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial')
       AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = runs.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > $1::timestamptz)
       AND runs.interactive = false
       -- idempotent across ticks: a row already carrying a 'wall' request is not re-requested.
@@ -31546,7 +31553,7 @@ WHERE status = 'running'
                                   (LEAST($1::timestamptz, cc.deadline_at) - cc.created_at)))::int))::int
                                   FROM cross_checks cc WHERE cc.lead_run_id = runs.id
                                     AND ((cc.stage = 'plan' AND cc.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = cc.lead_run_id AND latest.stage = cc.stage) AND (cc.round = 1 OR (cc.automatic_rounds_enabled AND cc.round <= cc.automatic_revision_limit + 1)) AND cc.verdict = 'pending') OR (cc.stage = 'code' AND cc.outcome = 'pending' AND cc.interrupted_at IS NULL)) AND NOT cc.wait_credited), 0)))
-  AND kind NOT IN ('chat', 'judge', 'job', 'cross_check')
+  AND kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial')
   AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = runs.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > now())
   AND interactive = false
   AND completion_attempts > 0

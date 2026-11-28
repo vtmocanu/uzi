@@ -608,6 +608,7 @@ CROSS JOIN LATERAL (
            -- ClaimRun's docker allowlist and effective-capability conjunct.
            AND fn_worker_can_claim(COALESCE(w.docker_enabled, false), $6::uuid[], r.repo_id, r.kind, w.capabilities, r.required_capabilities, true)
            AND fn_forge_origin_eligible(w, r, now())
+           AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
            -- ClaimRun's job-runner clause.
            AND (r.kind <> 'job'
                 OR (NOT COALESCE(w.docker_enabled, false) AND 'job_runner_v1' = ANY(w.protocol_capabilities)
