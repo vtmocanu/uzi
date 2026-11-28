@@ -154,6 +154,9 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision+1); !errors.Is(err, ErrRevisionConflict) {
 		t.Fatalf("wrong revision: %v", err)
 	}
+	if _, err := svc.Confirm(ctx, other, draft.ID, draft.Revision); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign confirm: %v", err)
+	}
 	if _, err := svc.Get(ctx, other, draft.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("foreign get: %v", err)
 	}
@@ -168,6 +171,11 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 	withEnv, err := svc.Create(ctx, owner, envReq)
 	if err != nil || !withEnv.AdmissionSummary.HasRepoEnv {
 		t.Fatalf("draft env disclosure = %+v, %v", withEnv, err)
+	}
+	third := req
+	third.IdempotencyKey = "third"
+	if _, err := svc.Create(ctx, owner, third); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("create over owner cap: %v", err)
 	}
 	exec(`UPDATE run_env_vars SET disabled_at=now() WHERE var_id=$1`, varID)
 	src.issue.Title, src.issue.Description, src.base = "after", "changed", strings.Repeat("b", 40)

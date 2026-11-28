@@ -47,12 +47,22 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 		return View{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		return View{}, err
+	}
 	q := s.q.WithTx(tx)
 	if err := q.LockEvalOwner(ctx, ownerID); err != nil {
 		return View{}, err
 	}
 	if view, err := replayCreate(ctx, tx, q, key, requestDigest); !errors.Is(err, pgx.ErrNoRows) {
 		return view, err
+	}
+	nonterminal, err := q.CountNonTerminalEvalsForOwner(ctx, ownerID)
+	if err != nil {
+		return View{}, err
+	}
+	if nonterminal >= 2 {
+		return View{}, fmt.Errorf("%w: owner already has two non-terminal evals", ErrInvalidRequest)
 	}
 	if err := store.LockSecretMutationShared(ctx, tx, ownerID); err != nil {
 		return View{}, err
