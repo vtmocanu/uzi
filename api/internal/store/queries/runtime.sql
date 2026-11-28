@@ -12816,7 +12816,8 @@ WHERE w.user_id = @user_id
 --   * r.status = 'queued' AND r.kind <> 'chat' — the pre-claim trigger (Path 1): a run
 --     nothing has claimed yet, excluding the chat lane (which never carries capability
 --     requirements and is served by ClaimChatRun).
---   * Non-job runs need a capability requirement or an effective Docker preference.
+--   * Non-job runs need a placement requirement or an effective Docker preference.
+--     An eval trial always needs the eval_trial_v1 protocol, even with no explicit capabilities.
 --     A kind='job' run always has required_capabilities = '{}' yet CAN be
 --     unplaceable: it needs an online, non-docker worker advertising 'job_runner_v1'. That
 --     kind is decided by the job arm of the OR below (PRD #1908 D-A), not by this conjunct.
@@ -12937,7 +12938,7 @@ WHERE r.status = 'queued'
   -- PRD #4320 / #4505: a provider-bound run (model_provider_key_mode set) is demand too. Provider
   -- execution is activated, so a fresh ephemeral worker can claim it; fn_placement_admitting_workers'
   -- provider clause (migration 00486) lets an online capable idle worker suppress it below.
-  AND (r.checkpoint_coordinates IS NOT NULL OR cardinality(r.required_capabilities) > 0 OR r.model_provider_key_mode IS NOT NULL OR r.plan_cross_check_required OR r.kind = 'cross_check' OR r.ci_config_guard OR r.repo_agent_source_required OR EXISTS (SELECT 1 FROM repos lr WHERE lr.id = r.repo_id AND lr.issue_tracker_connection_id IS NOT NULL) OR (fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) AND (EXISTS (SELECT 1 FROM run_env_vars re WHERE re.user_id = r.user_id AND re.repo_id = r.repo_id AND re.retired_at IS NULL AND re.pending_delete_at IS NULL AND re.disabled_at IS NULL) OR EXISTS (SELECT 1 FROM run_env_receipts rr WHERE rr.run_id = r.id AND rr.secret))) OR fn_ephemeral_docker_preference_applies(u.ephemeral_docker_enabled, @worker_docker_enabled::boolean, r.repo_id, r.kind, r.egress_profile_id, @docker_repo_allowlist::uuid[])
+  AND (r.checkpoint_coordinates IS NOT NULL OR cardinality(r.required_capabilities) > 0 OR r.model_provider_key_mode IS NOT NULL OR r.plan_cross_check_required OR r.kind IN ('cross_check', 'eval_trial') OR r.ci_config_guard OR r.repo_agent_source_required OR EXISTS (SELECT 1 FROM repos lr WHERE lr.id = r.repo_id AND lr.issue_tracker_connection_id IS NOT NULL) OR (fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) AND (EXISTS (SELECT 1 FROM run_env_vars re WHERE re.user_id = r.user_id AND re.repo_id = r.repo_id AND re.retired_at IS NULL AND re.pending_delete_at IS NULL AND re.disabled_at IS NULL) OR EXISTS (SELECT 1 FROM run_env_receipts rr WHERE rr.run_id = r.id AND rr.secret))) OR fn_ephemeral_docker_preference_applies(u.ephemeral_docker_enabled, @worker_docker_enabled::boolean, r.repo_id, r.kind, r.egress_profile_id, @docker_repo_allowlist::uuid[])
       -- PRD #3252: a lead-lane run whose owner has a planning value set is demand too: with no
       -- worker reporting its harness phase capability online, only a freshly provisioned worker can claim it
       -- (required_capabilities stays '{}' for it). The same predicate text as every claim site.
@@ -12966,6 +12967,7 @@ WHERE r.status = 'queued'
       WHERE w.status = 'online'
         AND NOT w.maintenance_fenced
         AND w.hibernation_state = 'none'
+        AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
         AND ((fn_worker_accepts_new_intake(w))
              OR (r.kind = 'cross_check' AND r.worker_id = w.id))
   )

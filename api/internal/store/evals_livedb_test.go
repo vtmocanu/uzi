@@ -51,6 +51,115 @@ func TestClaimRunEvalTrialCapabilityLiveDB(t *testing.T) {
 	}
 }
 
+func TestEvalTrialEphemeralPlacementLiveDB(t *testing.T) {
+	fx := newFleetFixture(t)
+	optInEphemeral(fx)
+	run := queuedEvalPlacementRun(fx)
+	one := int32(1)
+	old := hostedWorker(fx, wakeWorkerOpts{maxRuns: &one})
+	fx.holdActive(old, 1)
+
+	check := func(gap, saturated bool, claimable int64) {
+		t.Helper()
+		if got := gapRunIDsAt(fx)[run]; got != gap {
+			t.Errorf("capability gap = %t, want %t", got, gap)
+		}
+		if got := saturationRunIDs(fx)[run]; got != saturated {
+			t.Errorf("saturation demand = %t, want %t", got, saturated)
+		}
+		if got := claimableCount(fx, run, pgtype.Interval{Valid: true}); got != claimable {
+			t.Errorf("claimable workers = %d, want %d", got, claimable)
+		}
+	}
+	check(true, false, 0)
+
+	capable := hostedWorker(fx, wakeWorkerOpts{protocol: []string{"eval_trial_v1"}, maxRuns: &one})
+	check(false, false, 1)
+	fx.holdActive(capable, 1)
+	check(false, true, 0)
+	// An available legacy worker cannot remove saturation for a trial.
+	mustExec(fx.ctx, t, fx.pool, `UPDATE workers SET max_concurrent_runs = NULL WHERE id = $1`, old)
+	check(false, true, 0)
+}
+
+func TestEvalTrialWakeCapabilityLiveDB(t *testing.T) {
+	fx := newFleetFixture(t)
+	run := queuedEvalPlacementRun(fx)
+	old := hostedWorker(fx, wakeWorkerOpts{protocol: []string{"eval_trial_v1"}})
+	setHibernated(fx, old, "waking")
+	replacement := hostedWorker(fx, wakeWorkerOpts{protocol: []string{"eval_trial_v1"}})
+	setHibernated(fx, replacement, "hibernated")
+	legacy := hostedWorker(fx, wakeWorkerOpts{})
+	setHibernated(fx, legacy, "hibernated")
+	if got := wakeDemandFor(fx, nil)[run]; got != old {
+		t.Fatalf("initial wake target = %s, want %s", got, old)
+	}
+	_, err := fx.q.InsertHibernationWake(fx.ctx, store.InsertHibernationWakeParams{
+		RunID: run, WorkerID: old, FirstWokenAt: planCrossCheckTime(time.Now()),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	checkWake := func(want bool) {
+		t.Helper()
+		admitted, err := fx.q.HibernationWakeProvenanceAdmits(fx.ctx, store.HibernationWakeProvenanceAdmitsParams{RunID: run, WorkerID: old})
+		if err != nil || admitted != want {
+			t.Errorf("wake provenance admits = %t, err = %v, want %t", admitted, err, want)
+		}
+		suppressed, err := fx.q.HibernationWakeSuppresses(fx.ctx, store.HibernationWakeSuppressesParams{
+			RunID: run, WakeTimeout: pgtype.Interval{Microseconds: int64(time.Minute / time.Microsecond), Valid: true},
+		})
+		if err != nil || suppressed != want {
+			t.Errorf("wake suppresses provisioning = %t, err = %v, want %t", suppressed, err, want)
+		}
+		pending, err := fx.q.WorkerHasPendingWakeDemand(fx.ctx, old)
+		if err != nil || pending != want {
+			t.Errorf("worker has pending wake = %t, err = %v, want %t", pending, err, want)
+		}
+		waking, err := fx.q.RunHasWakingHibernationWake(fx.ctx, run)
+		if err != nil || waking != want {
+			t.Errorf("run has waking worker = %t, err = %v, want %t", waking, err, want)
+		}
+		stale, err := fx.q.ListStaleHibernationWakes(fx.ctx, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, row := range stale {
+			if row.RunID == run && row.WorkerID == old {
+				found = true
+			}
+		}
+		if found == want {
+			t.Errorf("wake selected as stale = %t, want %t", found, !want)
+		}
+	}
+	checkWake(true)
+	if got := wakeDemandFor(fx, nil)[run]; got != uuid.Nil {
+		t.Errorf("valid recorded wake allowed another demand for %s", got)
+	}
+
+	mustExec(fx.ctx, t, fx.pool, `UPDATE workers SET protocol_capabilities = '{}' WHERE id = $1`, old)
+	checkWake(false)
+	if got := wakeDemandFor(fx, nil)[run]; got != replacement {
+		t.Errorf("wake target after capability loss = %s, want %s", got, replacement)
+	}
+	mustExec(fx.ctx, t, fx.pool, `UPDATE workers SET protocol_capabilities = '{}' WHERE id = $1`, replacement)
+	if got := wakeDemandFor(fx, nil)[run]; got != uuid.Nil {
+		t.Errorf("wake demand selected legacy worker %s", got)
+	}
+}
+
+func queuedEvalPlacementRun(fx *fleetFixture) uuid.UUID {
+	fx.t.Helper()
+	run := fx.queuedRun()
+	mustExec(fx.ctx, fx.t, fx.pool,
+		`UPDATE runs SET kind = 'eval_trial', issue_iid = NULL, report_only = true, harness = 'claude',
+		        required_capabilities = '{}', status_since = now() - interval '1 hour' WHERE id = $1`, run)
+	return run
+}
+
 func createAdmittedEvalTrial(t *testing.T, fx *rollAffinityFixture) store.EvalTrial {
 	t.Helper()
 	ctx := fx.ctx
