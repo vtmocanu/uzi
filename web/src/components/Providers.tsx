@@ -12,6 +12,13 @@
 // answers 404 to the owner routes), and both attaching a key and selecting it as the Claude or
 // Codex source (the definition's own engine) first show SharedProviderDisclosure: who
 // controls what, and where the key goes.
+//
+// Organization-funded definitions (PRD #4540 R7, credential_mode "operator_key", Claude only) appear
+// for a user their admin granted them to. The organization provides the key, so such a row has no
+// key action and no Test (the server answers 409 provider_key_managed_by_organization there); its
+// has_key / key_enabled describe the organization key, so a visible row can still be unusable, and
+// its blocked copy says to ask an admin. A selection the list no longer contains (deleted, or no
+// longer shared) gets a top-level Stop using with the same opaque copy either way.
 
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type Ref } from "react";
 import {
@@ -41,12 +48,16 @@ import {
 import { Alert, Badge, Button, Card, Field, Input, SectionTitle, Select, Skeleton } from "./ui";
 
 const isShared = (p: ProviderDTO) => p.credential_mode === "per_user_key";
+const isOperator = (p: ProviderDTO) => p.credential_mode === "operator_key";
+
+const OPERATOR_NOTE = "Managed by your admin; your organization provides the key.";
+const MISSING_SOURCE = "Your selected provider is no longer available.";
 
 // A personal and a shared definition may carry the same name, so the source line says which.
 // A retired source stays selected (nothing falls back on its own), so the line says it is unusable.
-function sourceName(p: ProviderDTO | undefined): string {
-  if (!p) return "a provider that no longer exists";
-  const name = isShared(p) ? `${sanitizeLabel(p.name)} (managed by your admin)` : sanitizeLabel(p.name);
+function sourceName(p: ProviderDTO): string {
+  const label = sanitizeLabel(p.name);
+  const name = isShared(p) ? `${label} (managed by your admin)` : isOperator(p) ? `${label} (organization key)` : label;
   return p.retired ? `${name}, retired: new runs cannot use it until you stop using it or choose another source` : name;
 }
 
@@ -66,12 +77,20 @@ const REASON_MESSAGES: Record<string, string> = {
   provider_name_taken: "You already have a provider with that name.",
   provider_probe_rate_limited: "Tests are rate limited. Wait a moment, then test again.",
   provider_source_unusable: "This provider cannot be your model source right now. Check that it is not retired and has an enabled key.",
+  provider_key_managed_by_organization: "Your organization manages this provider's key. Ask an admin to change it.",
 };
 
 // Why a provider cannot be selected as its engine source, or null when it can. Mirrors the
 // server's usability rules (the server stays authoritative and answers 409
 // provider_source_unusable); the feature-off case never reaches a row.
+// An organization-funded definition's key is the organization's, so its copy sends the user to an admin.
 function sourceBlockedReason(p: ProviderDTO): string | null {
+  if (isOperator(p)) {
+    if (p.retired) return "Your admin retired this provider, so it cannot be your model source. Ask an admin which provider to use instead.";
+    if (!p.has_key) return "Your organization has no key for this provider yet. Ask an admin to add one.";
+    if (!p.key_enabled) return "Your organization's key for this provider is disabled. Ask an admin to enable it.";
+    return null;
+  }
   if (p.retired) return "A retired provider cannot be your model source.";
   if (!p.has_key) return "Set a key before using this provider.";
   if (!p.key_enabled) return "Enable the key before using this provider.";
@@ -315,6 +334,7 @@ function ProviderRow({
   const rowBusy = busy || testing;
   const blocked = sourceBlockedReason(p);
   const shared = isShared(p);
+  const operator = isOperator(p);
   const selectAsSource = () =>
     run(
       async () => onSource(await setSource(p.engine, p.id)),
@@ -328,9 +348,17 @@ function ProviderRow({
         <h3 className="text-sm font-semibold text-fg">{sanitizeLabel(p.name)}</h3>
         <Badge tone="neutral">{engineLabel(p.engine)}</Badge>
         {shared && <Badge tone="plan">Managed by your admin</Badge>}
+        {operator && <Badge tone="plan">Organization key</Badge>}
         {isSource && <Badge tone="info">{engineLabel(p.engine)} source</Badge>}
         {p.retired && <Badge tone="neutral">Retired</Badge>}
-        {!p.has_key ? (
+        {operator ? (
+          // The organization key's state: an enabled one needs no badge beside "Organization key".
+          !p.has_key ? (
+            <Badge tone="warning">No organization key</Badge>
+          ) : !p.key_enabled ? (
+            <Badge tone="neutral">Organization key disabled</Badge>
+          ) : null
+        ) : !p.has_key ? (
           <Badge tone="warning">No key</Badge>
         ) : p.key_enabled ? (
           <Badge tone="ok">Key enabled</Badge>
@@ -345,7 +373,7 @@ function ProviderRow({
         <dt className="text-muted">Base URL</dt>
         <dd className="break-all">
           <code>{sanitizeLabel(p.base_url)}</code>
-          {shared && <span className="text-xs text-faint"> (fixed by your admin)</span>}
+          {(shared || operator) && <span className="text-xs text-faint"> (fixed by your admin)</span>}
         </dd>
         <dt className="text-muted">Auth style</dt>
         <dd>{AUTH_LABELS[p.auth_style]}</dd>
@@ -353,10 +381,15 @@ function ProviderRow({
         <dd>
           <MappedModels engine={p.engine} map={p.model_map} blankLabel={blankLabel} />
         </dd>
-        <dt className="text-muted">{shared ? "Latest test of your key" : "Latest test"}</dt>
-        <dd>
-          <ProbeResults probe={p.probe} />
-        </dd>
+        {/* An organization-funded row carries no probe: its admin tests the organization key. */}
+        {!operator && (
+          <>
+            <dt className="text-muted">{shared ? "Latest test of your key" : "Latest test"}</dt>
+            <dd>
+              <ProbeResults probe={p.probe} />
+            </dd>
+          </>
+        )}
       </dl>
 
       <div className="flex flex-wrap gap-2">
@@ -387,7 +420,7 @@ function ProviderRow({
             Use as {engineLabel(p.engine)} source
           </Button>
         )}
-        {!p.retired && !shared && (
+        {!p.retired && !shared && !operator && (
           <>
             <Button size="sm" variant="secondary" disabled={rowBusy} onClick={() => open("edit")} aria-expanded={panel === "edit"}>
               Edit name and models
@@ -399,7 +432,7 @@ function ProviderRow({
         )}
         {/* A retired shared definition still lets its user disable or delete their own key: they
             cannot delete the definition, so this is the only way to take the key back. */}
-        {(!p.retired || shared) && (
+        {!operator && (!p.retired || shared) && (
           <>
             {!p.retired && (
               <Button size="sm" variant="secondary" disabled={rowBusy} onClick={() => open("key")} aria-expanded={panel === "key"}>
@@ -434,10 +467,12 @@ function ProviderRow({
             )}
           </>
         )}
-        <Button size="sm" disabled={rowBusy || !canTest} onClick={() => void test()}>
-          {testing ? "Testing…" : "Test"}
-        </Button>
-        {!p.retired && !shared && (
+        {!operator && (
+          <Button size="sm" disabled={rowBusy || !canTest} onClick={() => void test()}>
+            {testing ? "Testing…" : "Test"}
+          </Button>
+        )}
+        {!p.retired && !shared && !operator && (
           <Button
             size="sm"
             variant="secondary"
@@ -447,7 +482,7 @@ function ProviderRow({
             Retire
           </Button>
         )}
-        {!shared && (
+        {!shared && !operator && (
           <Button
             size="sm"
             variant="danger"
@@ -468,13 +503,17 @@ function ProviderRow({
             : "Your admin manages this definition's name, endpoint and models. You manage only your own key."}
         </p>
       )}
-      {isSource && !shared && (
+      {operator && (
+        <p className="text-xs text-faint" data-testid={`operator-note-${p.id}`}>{OPERATOR_NOTE}</p>
+      )}
+      {isSource && !shared && !operator && (
         <p className="text-xs text-faint" data-testid={`delete-blocked-${p.id}`}>{DELETE_SOURCE_REASON}</p>
       )}
-      {!isSource && blocked && (
+      {/* The user cannot fix an organization key, so its reason shows even on the current source. */}
+      {(!isSource || operator) && blocked && (
         <p className="text-xs text-faint" data-testid={`source-blocked-${p.id}`}>{blocked}</p>
       )}
-      {!canTest && !p.retired && (
+      {!operator && !canTest && !p.retired && (
         <p className="text-xs text-faint">Testing needs a key that is set and enabled.</p>
       )}
 
@@ -704,6 +743,13 @@ export function Providers() {
     }
   };
 
+  const stopUsing = (engine: ProviderDTO["engine"]) =>
+    void run(
+      async () => updateSource(engine, await setSource(engine, null)),
+      `${engineLabel(engine)} runs use the native source again.`,
+      "Failed to stop using the provider",
+    );
+
   const onProbe = (id: string, probe: ProviderProbe) =>
     setData((d) => (d ? { ...d, providers: d.providers.map((p) => (p.id === id ? { ...p, probe } : p)) } : d));
 
@@ -712,7 +758,7 @@ export function Providers() {
       <div>
         <SectionTitle>Custom providers</SectionTitle>
         <p className="mt-2 text-sm text-muted">
-          Point Claude or Codex runs at a compatible gateway. Pick an allowed base URL, map models, then save a key and test it. Definitions marked as managed by your admin are shared: attach your own key to use them.
+          Point Claude or Codex runs at a compatible gateway. Pick an allowed base URL, map models, then save a key and test it. Definitions marked as managed by your admin are shared: attach your own key to use them. Some providers are funded by your organization, which provides the key, so you can use them without one.
         </p>
       </div>
 
@@ -731,18 +777,36 @@ export function Providers() {
           {(["claude", "codex"] as const).map(engine => sources[engine] != null && (
             <div key={engine}>
               <p>A custom provider is still selected as your {engineLabel(engine)} source.</p>
-              <Button disabled={busy} aria-label={`Stop using ${engineLabel(engine)} source`} onClick={() => void run(async () => updateSource(engine, await setSource(engine, null)), `${engineLabel(engine)} runs use the native source again.`, "Failed to stop using the provider")}>Stop using</Button>
+              <Button disabled={busy} aria-label={`Stop using ${engineLabel(engine)} source`} onClick={() => stopUsing(engine)}>Stop using</Button>
             </div>
           ))}
         </>
       ) : data ? (
         <>
-          {(["claude", "codex"] as const).map(engine => (
+          {(["claude", "codex"] as const).map(engine => {
+            const selected = sources[engine];
+            const native = engine === "claude" ? "Anthropic" : "OpenAI";
+            const current = typeof selected === "string" ? data.providers.find(p => p.id === selected) : undefined;
+            // A selection missing from the list: deleted, or no longer shared with this user. The
+            // copy is the same for both and names nothing, and the row's own Stop using is gone.
+            const missing = typeof selected === "string" && !current;
+            return (
             <div key={engine} data-testid={`${engine}-source`}>
-              Current {engineLabel(engine)} source: {sources[engine] === undefined ? "unknown" : sources[engine] === null ? (engine === "claude" ? "Anthropic" : "OpenAI") : sourceName(data.providers.find(p => p.id === sources[engine]))}
+              Current {engineLabel(engine)} source: {selected === undefined ? "unknown" : selected === null ? native : current ? sourceName(current) : "unavailable"}
+              {missing && (
+                <div className="mt-2 flex flex-wrap items-center gap-3 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-sm" data-testid={`${engine}-source-missing`}>
+                  <p className="min-w-0 flex-1">
+                    {MISSING_SOURCE} Stop using it to go back to {native}, or choose another provider below.
+                  </p>
+                  <Button size="sm" disabled={busy} aria-label={`Stop using ${engineLabel(engine)} source`} onClick={() => stopUsing(engine)}>
+                    Stop using
+                  </Button>
+                </div>
+              )}
               <p className="text-xs text-faint">{engine === "claude" ? "Use only a gateway you trust not to redirect: a redirect can resend your prompts and code to another host, and your key to another path on the same host (or, with x-api-key auth, to another host). Bearer auth limits this. See the Model providers docs." : "Use only a gateway you trust: Codex runtime redirects may forward request bodies and authentication headers. Allowlist admission is not confinement to that host. See the Model providers docs."}</p>
             </div>
-          ))}
+            );
+          })}
           {data.providers.length === 0 ? (
             <p className="text-sm text-muted">No providers yet.</p>
           ) : (
