@@ -143,6 +143,19 @@ test("eval artifact honors info attributes and escapes bidi in the conversion pa
   assert.equal(execFileSync("git", ["-C", repo, "show", `${artifact.tree}:${name}`], { env: gitEnv() }).toString(), "first\n");
   assert.ok(loggedArgs.includes("--path=converted-\\u202e.txt"));
   assert.ok(loggedArgs.every(arg => !arg.includes("\u202e")));
+
+  const process = cache as unknown as {
+    execScoped(command: string, args: string[], ...rest: unknown[]): Promise<unknown>;
+  };
+  const execute = process.execScoped.bind(process);
+  t.mock.method(process, "execScoped", (command: string, args: string[], ...rest: unknown[]) => {
+    if (args.includes(`--path=${name}`)) {
+      return Promise.reject(Object.assign(new Error(`Git timed out reading ${name}`), { code: null }));
+    }
+    return execute(command, args, ...rest);
+  });
+  await assert.rejects(cache.captureEvalArtifact(repo, git(["rev-parse", "HEAD"]), []), error =>
+    error instanceof Error && error.message.includes("\\u202e") && !error.message.includes("\u202e"));
 });
 
 test("eval artifact charges large unchanged blobs to a shared verification budget", async t => {

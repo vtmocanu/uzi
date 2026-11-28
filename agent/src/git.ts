@@ -30546,7 +30546,9 @@ try {
         return { code: -1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exceeded: true };
       if (typeof e.code === "number" && e.code !== 0)
         return { code: e.code, stdout: Buffer.alloc(0), stderr: Buffer.isBuffer(e.stderr) ? e.stderr : Buffer.from(typeof e.stderr === "string" ? e.stderr : "") };
-      throw this.runnerGitFailure(err, loggedArgs);
+      const failure = this.runnerGitFailure(err, loggedArgs);
+      failure.message = escapeBidi(failure.message);
+      throw failure;
     }
   }
 
