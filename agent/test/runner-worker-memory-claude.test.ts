@@ -10,7 +10,8 @@ import { nullLogger } from "./helpers.js";
 import { SecretSet } from "../src/redact.js";
 import { api, client, fakeGitlab, git, gitlabClaim, homeDir, installHarness, runnerWith } from "./runner-harness.js";
 import { row, send } from "./gate-revision-harness.js";
-import { NEW_TOKEN, OLD_TOKEN, assertContinuedAtTheSameGate, assertNoAdmissionAndRetired, doneFrames, gateDrive } from "./gate-switch-harness.js";
+import { NEW_TOKEN, OLD_TOKEN, PLAN_V1, PLAN_V2, assertContinuedAtTheSameGate, assertNoAdmissionAndRetired, doneFrames, gateDrive, planFrames } from "./gate-switch-harness.js";
+import { CI_CONFIG_MARKER } from "../src/prompt.js";
 
 
 installHarness();
@@ -398,6 +399,15 @@ describe("issue #4806: renewal keeps the memory allowance, the pressure path and
     // continuation is the checked one: it must still find the saved ordinary wait instead of republishing.
     const r = await gateDrive({ lane: "ordinary", kind: "self_improve", claimExtra: { plan_cross_check_gated: true } });
     assertContinuedAtTheSameGate(r);
+  });
+
+  it("an auto-approved ci_fix forced to a human gate (CI-config plan) re-joins its wait after the apply", async () => {
+    // claim.auto_approve is true, but a CI-config plan forces the human gate: the ordinary continuation must exist
+    // for this claim too, or the applied switch re-runs gatePlan and republishes.
+    const r = await gateDrive({ lane: "ordinary", kind: "ci_fix", claimExtra: { auto_approve: true },
+      scriptOverride: { 0: planFrames(`${CI_CONFIG_MARKER}\n${PLAN_V1}`), 1: planFrames(`${CI_CONFIG_MARKER}\n${PLAN_V2}`) } });
+    assertContinuedAtTheSameGate(r);
+    assert.equal(r.turns.at(-1)!.ciFixHumanApproved, true, "the forced human gate's approve is a human approval");
   });
 
   for (const lane of ["checked", "ordinary"] as const) {
