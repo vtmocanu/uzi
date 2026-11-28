@@ -104,7 +104,7 @@ func TestDeleteWorkerWaitsForEvalTrialClaimLiveDB(t *testing.T) {
 	if err := claim.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&blocker); err != nil {
 		t.Fatal(err)
 	}
-	m3LockWait(t, ctx, observer.Conn(), blocker, "workers WHERE id")
+	m3LockWait(t, ctx, observer.Conn(), blocker, "-- name: GetWorkerForOwnerForUpdate ")
 	if err := claim.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}

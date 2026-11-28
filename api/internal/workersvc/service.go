@@ -8162,15 +8162,18 @@ func (s *Service) deleteWorkerGuarded(ctx context.Context, userID, workerID uuid
 		defer func() { _ = tx.Rollback(ctx) }()
 		// Claim locks the worker before assigning a run. Check for active runs
 		// in a separate statement after acquiring that same lock.
-		var id uuid.UUID
-		err = tx.QueryRow(ctx, "SELECT id FROM workers WHERE id = $1 AND user_id = $2 FOR UPDATE", workerID, userID).Scan(&id)
+		queries := store.New(tx)
+		q = queries
+		_, err = queries.GetWorkerForOwnerForUpdate(ctx, store.GetWorkerForOwnerForUpdateParams{
+			WorkerID: workerID,
+			OwnerID:  userID,
+		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return 0, ErrWorkerNotFound
 		}
 		if err != nil {
 			return 0, err
 		}
-		q = store.New(tx)
 	}
 	active, err := q.CountWorkerNonTerminalRuns(ctx, store.CountWorkerNonTerminalRunsParams{
 		WorkerID: pgconv.UUID(workerID), UserID: userID,

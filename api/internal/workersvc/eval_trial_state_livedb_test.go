@@ -3,11 +3,13 @@ package workersvc
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -65,35 +67,74 @@ func TestEvalTrialWorkerStateLiveDB(t *testing.T) {
 func TestEvalTrialWallAndStaleSweepLiveDB(t *testing.T) {
 	for _, tc := range []struct {
 		name, status, reason string
+		skew                 time.Duration
+		stale                bool
 	}{
-		{name: "wall", status: "failed", reason: "wall_exceeded"},
-		{name: "stale heartbeat", status: "infra_failure", reason: "worker_lost"},
+		{name: "wall with slow API clock", status: "failed", reason: "wall_exceeded", skew: -48 * time.Hour},
+		{name: "stale heartbeat with slow API clock", status: "infra_failure", reason: "worker_lost", skew: -48 * time.Hour, stale: true},
+		{name: "healthy trial with fast API clock", skew: 48 * time.Hour},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pf, id := claimedEvalTrial(t, tc.name == "wall")
-			if tc.name == "stale heartbeat" {
-				pf.env.exec("UPDATE workers SET last_heartbeat_at = now() - interval '1 day' WHERE id = $1", pf.workerID)
+			pf, id := claimedEvalTrial(t, tc.reason == "wall_exceeded")
+			heartbeatAge := "0 seconds"
+			if tc.stale {
+				heartbeatAge = "1 day"
 			}
+			pf.env.exec("UPDATE workers SET last_heartbeat_at = clock_timestamp() - $2::text::interval WHERE id = $1", pf.workerID, heartbeatAge)
+			var dbNow time.Time
+			if err := pf.env.pool.QueryRow(pf.env.ctx, "SELECT clock_timestamp()").Scan(&dbNow); err != nil {
+				t.Fatal(err)
+			}
+			pf.svc.now = func() time.Time { return dbNow.Add(tc.skew) }
+			calls := 0
 			pf.svc.SetEvalTrialSettler(func(ctx context.Context, tx pgx.Tx, _ store.Worker, _ store.Eval, _ store.EvalTrial, run store.Run, status, reason string) error {
 				if run.ID != id {
 					return nil
 				}
+				calls++
 				if status != tc.status || reason != tc.reason {
 					t.Fatalf("settlement got %s / %s for %s", status, reason, run.ID)
 				}
 				_, err := tx.Exec(ctx, "UPDATE runs SET status = 'failed', finished_at = now() WHERE id = $1", id)
 				return err
 			})
-			if _, err := pf.svc.Sweep(pf.env.ctx); err != nil {
-				t.Fatal(err)
+			wantRunStatus, wantCalls := "claimed", 0
+			if tc.status != "" {
+				wantRunStatus, wantCalls = "failed", 1
 			}
-			if run := mustRun(t, pf.env, id); run.Status != "failed" || run.RequeueCount != 0 {
-				t.Fatalf("swept trial status=%s requeues=%d", run.Status, run.RequeueCount)
-			}
-			if _, err := pf.svc.Sweep(pf.env.ctx); err != nil {
-				t.Fatal(err)
+			for range 2 {
+				if _, err := pf.svc.Sweep(pf.env.ctx); err != nil {
+					t.Fatal(err)
+				}
+				if run := mustRun(t, pf.env, id); run.Status != wantRunStatus || run.RequeueCount != 0 || calls != wantCalls {
+					t.Fatalf("swept trial status=%s requeues=%d settlement calls=%d, want %s, 0, %d", run.Status, run.RequeueCount, calls, wantRunStatus, wantCalls)
+				}
 			}
 		})
+	}
+}
+
+func TestEvalTrialSweepRechecksHeartbeatLiveDB(t *testing.T) {
+	pf, id := claimedEvalTrial(t, false)
+	ctx := pf.env.ctx
+	pf.env.exec("UPDATE workers SET last_heartbeat_at = clock_timestamp() - interval '1 day' WHERE id = $1", pf.workerID)
+	staleAfter := pgtype.Interval{Microseconds: time.Minute.Microseconds(), Valid: true}
+	candidates, err := pf.svc.evalSweepCandidates(ctx, staleAfter)
+	candidate := evalSweepCandidate{runID: id, workerID: pf.workerID}
+	if err != nil || !slices.Contains(candidates, candidate) {
+		t.Fatalf("stale trial missing from sweep selection: %v", err)
+	}
+
+	var heartbeat time.Time
+	if err := pf.env.pool.QueryRow(ctx, "UPDATE workers SET last_heartbeat_at = clock_timestamp() WHERE id = $1 RETURNING last_heartbeat_at", pf.workerID).Scan(&heartbeat); err != nil {
+		t.Fatal(err)
+	}
+	pf.svc.now = func() time.Time { return heartbeat.Add(48 * time.Hour) }
+	pf.svc.SetEvalTrialSettler(func(context.Context, pgx.Tx, store.Worker, store.Eval, store.EvalTrial, store.Run, string, string) error {
+		return errors.New("fresh trial reached settlement")
+	})
+	if run, applied, err := pf.svc.sweepEvalTrial(ctx, candidate, staleAfter); err != nil || applied || run.Status != "claimed" {
+		t.Fatalf("after heartbeat: status=%s applied=%t err=%v", run.Status, applied, err)
 	}
 }
 
@@ -122,14 +163,21 @@ func claimedEvalTrial(t *testing.T, expired bool) (*pcFix, uuid.UUID) {
 	t.Helper()
 	pf := newPCFix(t)
 	trial := admitEvalTrialForClaim(t, pf)
+	if expired {
+		pf.env.exec("UPDATE evals SET trial_wall_seconds = 1 WHERE id = $1", trial.EvalID)
+	}
 	enableEvalClaim(pf)
 	payload, err := pf.svc.Claim(pf.env.ctx, pf.worker(t), nil)
 	if err != nil || payload == nil {
 		t.Fatalf("claim eval payload=%t err=%v", payload != nil, err)
 	}
 	if expired {
-		afterWall := payload.EvalTrial.WallDeadlineAt.Add(time.Second)
-		pf.svc.now = func() time.Time { return afterWall }
+		// Wait for the immutable, claim-stamped deadline on the database clock.
+		ctx, cancel := context.WithTimeout(pf.env.ctx, 5*time.Second)
+		defer cancel()
+		if _, err := pf.env.pool.Exec(ctx, "SELECT pg_sleep_until($1)", payload.EvalTrial.WallDeadlineAt); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return pf, uuid.UUID(trial.RunID.Bytes)
 }

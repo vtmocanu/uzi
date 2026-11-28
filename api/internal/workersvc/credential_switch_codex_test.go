@@ -373,8 +373,8 @@ func TestCodexSwitchSelfImproveLaneAdmission(t *testing.T) {
 
 func TestCodexSwitchOwnerLaneRefusals(t *testing.T) {
 	var svc Service
-	for _, kind := range []string{"chat", "judge", "job", "cross_check", "task"} {
-		run := store.Run{Status: "running", Kind: kind}
+	for _, kind := range []string{"chat", "judge", "job", "cross_check", "task", "eval_trial"} {
+		run := store.Run{Harness: harnessCodex, Status: "running", Kind: kind}
 		if kind == "task" {
 			run.ReviewTargetRunID = pgtype.UUID{Bytes: uuid.New(), Valid: true}
 		}

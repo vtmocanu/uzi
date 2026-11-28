@@ -300,11 +300,8 @@ func (s *Service) sweepEvalTrials(ctx context.Context, graceActive bool) (int64,
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	var cutoff pgtype.Timestamptz
-	if !graceActive {
-		cutoff = pgconv.Time(s.now().Add(-s.p.WorkerHeartbeatStale))
-	}
-	candidates, err := s.evalSweepCandidates(ctx, cutoff)
+	staleAfter := pgtype.Interval{Microseconds: s.p.WorkerHeartbeatStale.Microseconds(), Valid: !graceActive}
+	candidates, err := s.evalSweepCandidates(ctx, staleAfter)
 	if err != nil {
 		return 0, err
 	}
@@ -315,7 +312,7 @@ func (s *Service) sweepEvalTrials(ctx context.Context, graceActive bool) (int64,
 			return count, errors.Join(sweepErr, err)
 		}
 		itemCtx, cancelItem := context.WithTimeout(ctx, time.Second)
-		run, applied, err := s.sweepEvalTrial(itemCtx, candidate, cutoff)
+		run, applied, err := s.sweepEvalTrial(itemCtx, candidate, staleAfter)
 		cancelItem()
 		if err != nil {
 			sweepErr = errors.Join(sweepErr, fmt.Errorf("eval trial %s: %w", candidate.runID, err))
@@ -328,7 +325,7 @@ func (s *Service) sweepEvalTrials(ctx context.Context, graceActive bool) (int64,
 	return count, sweepErr
 }
 
-func (s *Service) evalSweepCandidates(ctx context.Context, cutoff pgtype.Timestamptz) ([]evalSweepCandidate, error) {
+func (s *Service) evalSweepCandidates(ctx context.Context, staleAfter pgtype.Interval) ([]evalSweepCandidate, error) {
 	tx, err := s.beginReadCommitted(ctx)
 	if err != nil {
 		return nil, err
@@ -343,9 +340,9 @@ func (s *Service) evalSweepCandidates(ctx context.Context, cutoff pgtype.Timesta
 		WHERE t.status = 'running' AND r.kind = 'eval_trial' AND r.claim_generation = 1
 		  AND r.claim_released_at IS NULL AND r.stop_kind IS NULL
 		  AND r.status IN ('claimed', 'running', 'limit_wait')
-		  AND (t.deadline_at <= $2::timestamptz
-		       OR ($1::timestamptz IS NOT NULL AND (w.last_heartbeat_at IS NULL OR w.last_heartbeat_at < $1)))
-		ORDER BY t.deadline_at NULLS LAST, r.id LIMIT 64`, cutoff, pgconv.Time(s.now()))
+		  AND (t.deadline_at <= statement_timestamp()
+		       OR ($1::interval IS NOT NULL AND (w.last_heartbeat_at IS NULL OR w.last_heartbeat_at < statement_timestamp() - $1::interval)))
+		ORDER BY t.deadline_at NULLS LAST, r.id LIMIT 64`, staleAfter)
 	if err != nil {
 		return nil, err
 	}
@@ -356,7 +353,7 @@ func (s *Service) evalSweepCandidates(ctx context.Context, cutoff pgtype.Timesta
 	})
 }
 
-func (s *Service) sweepEvalTrial(ctx context.Context, c evalSweepCandidate, cutoff pgtype.Timestamptz) (store.Run, bool, error) {
+func (s *Service) sweepEvalTrial(ctx context.Context, c evalSweepCandidate, staleAfter pgtype.Interval) (store.Run, bool, error) {
 	tx, err := s.beginReadCommitted(ctx)
 	if err != nil {
 		return store.Run{}, false, err
@@ -377,10 +374,15 @@ func (s *Service) sweepEvalTrial(ctx context.Context, c evalSweepCandidate, cuto
 	if err != nil || !l.active() {
 		return l.run, false, err
 	}
-	expired := l.trial.DeadlineAt.Valid && !s.now().Before(l.trial.DeadlineAt.Time)
+	var dbNow time.Time
+	if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&dbNow); err != nil {
+		return l.run, false, err
+	}
+	expired := l.trial.DeadlineAt.Valid && !dbNow.Before(l.trial.DeadlineAt.Time)
 	status, reason := "failed", evalWallExceeded
 	if !expired {
-		if !cutoff.Valid || (worker.LastHeartbeatAt.Valid && !worker.LastHeartbeatAt.Time.Before(cutoff.Time)) {
+		cutoff := dbNow.Add(-time.Duration(staleAfter.Microseconds) * time.Microsecond)
+		if !staleAfter.Valid || (worker.LastHeartbeatAt.Valid && !worker.LastHeartbeatAt.Time.Before(cutoff)) {
 			return l.run, false, nil
 		}
 		status, reason = "infra_failure", evalWorkerLost

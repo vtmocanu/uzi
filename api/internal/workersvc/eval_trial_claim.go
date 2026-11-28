@@ -14,6 +14,12 @@ import (
 
 const reasonNoEvalTrialCapableWorker = "no worker that supports eval trials is online"
 
+// EvalProviderBaseURLAllowed applies the same operator allowlist used at claim.
+func (s *Service) EvalProviderBaseURLAllowed(baseURL string) bool {
+	_, allowed := s.providerAllow(baseURL)
+	return allowed
+}
+
 func (s *Service) evalTrialClaim(ctx context.Context, runID uuid.UUID) (*ClaimEvalTrial, error) {
 	q, ok := s.q.(interface {
 		GetEvalTrialByRun(context.Context, pgtype.UUID) (store.EvalTrial, error)
