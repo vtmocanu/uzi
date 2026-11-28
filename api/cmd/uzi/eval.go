@@ -1,0 +1,261 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"strings"
+	"unicode"
+
+	"github.com/google/uuid"
+	"github.com/spf13/cobra"
+
+	"github.com/vtmocanu/uzi/api/internal/uzicli"
+)
+
+const evalPath = "/api/evals"
+
+type evalCandidateRequest struct {
+	Label      string `json:"label"`
+	Harness    string `json:"harness"`
+	Model      string `json:"model"`
+	Effort     string `json:"effort,omitempty"`
+	ProviderID string `json:"provider_id,omitempty"`
+	Trials     int    `json:"trials"`
+}
+
+type evalCreateRequest struct {
+	RepoID            string                 `json:"repo_id"`
+	IssueIID          int64                  `json:"issue_iid"`
+	BaseSHA           string                 `json:"base_sha,omitempty"`
+	IdempotencyKey    string                 `json:"idempotency_key"`
+	SpendThresholdUSD *float64               `json:"spend_threshold_usd,omitempty"`
+	Candidates        []evalCandidateRequest `json:"candidates"`
+}
+
+type evalConfirmRequest struct {
+	Revision int32 `json:"revision"`
+}
+
+func newEvalCmd(env Env, gf *globalFlags) *cobra.Command {
+	eval := &cobra.Command{Use: "eval", Short: "Evaluate a run configuration on an open issue"}
+	eval.AddCommand(newEvalCreateCmd(env, gf), newEvalConfirmCmd(env, gf), newEvalGetCmd(env, gf), newEvalPatchCmd(env, gf))
+	return eval
+}
+
+func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
+	var req evalCreateRequest
+	var specs []string
+	var candidate evalCandidateRequest
+	var threshold float64
+	cmd := &cobra.Command{
+		Use:   "create",
+		Short: "Create an eval draft for review before confirming",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			req := req
+			if err := req.prepare(specs, candidate, cmd.Flags().Changed("spend-threshold"), threshold); err != nil {
+				return err
+			}
+			return requestEval(cmd, env, gf, http.MethodPost, evalPath, req)
+		},
+	}
+	f := cmd.Flags()
+	f.StringVar(&req.RepoID, "repo", "", "repository UUID")
+	f.Int64Var(&req.IssueIID, "issue", 0, "open issue number")
+	f.StringVar(&req.BaseSHA, "base", "", "base commit SHA (defaults to the default branch head)")
+	f.StringArrayVar(&specs, "candidate", nil, "candidate as label=harness:model")
+	f.IntVar(&candidate.Trials, "trials", 1, "trials per candidate (currently one)")
+	f.StringVar(&candidate.Effort, "effort", "", "candidate reasoning effort")
+	f.StringVar(&candidate.ProviderID, "provider-id", "", "candidate custom provider UUID")
+	f.StringVar(&req.IdempotencyKey, "idempotency-key", "", "reuse this key to retry draft creation (defaults to a generated UUID)")
+	f.Float64Var(&threshold, "spend-threshold", 0, "optional spend threshold in USD")
+	return cmd
+}
+
+func (req *evalCreateRequest) prepare(specs []string, candidate evalCandidateRequest, hasThreshold bool, threshold float64) error {
+	repo, err := evalUUID(req.RepoID, "--repo")
+	if err != nil {
+		return err
+	}
+	req.RepoID = repo
+	if req.IssueIID <= 0 {
+		return uzicli.Exitf(uzicli.ExitUsage, "--issue must be a positive issue number")
+	}
+	if len(specs) != 1 || candidate.Trials != 1 {
+		return uzicli.Exitf(uzicli.ExitUsage, "eval create requires one --candidate and --trials 1")
+	}
+	label, config, hasLabel := strings.Cut(specs[0], "=")
+	harness, model, hasModel := strings.Cut(config, ":")
+	candidate.Label = strings.TrimSpace(label)
+	candidate.Harness = strings.TrimSpace(harness)
+	candidate.Model = strings.TrimSpace(model)
+	if !hasLabel || !hasModel || candidate.Label == "" || candidate.Harness == "" || candidate.Model == "" {
+		return uzicli.Exitf(uzicli.ExitUsage, "--candidate must be label=harness:model")
+	}
+	if candidate.ProviderID != "" {
+		candidate.ProviderID, err = evalUUID(candidate.ProviderID, "--provider-id")
+		if err != nil {
+			return err
+		}
+	}
+	if hasThreshold {
+		if threshold < 0 || math.IsNaN(threshold) || math.IsInf(threshold, 0) {
+			return uzicli.Exitf(uzicli.ExitUsage, "--spend-threshold must be a finite non-negative USD amount")
+		}
+		req.SpendThresholdUSD = &threshold
+	}
+	req.Candidates = []evalCandidateRequest{candidate}
+	if req.IdempotencyKey == "" {
+		key, err := uuid.NewRandom()
+		if err != nil {
+			return fmt.Errorf("generate eval idempotency key: %w", err)
+		}
+		req.IdempotencyKey = key.String()
+	}
+	return nil
+}
+
+func newEvalConfirmCmd(env Env, gf *globalFlags) *cobra.Command {
+	var req evalConfirmRequest
+	cmd := &cobra.Command{
+		Use:   "confirm <eval>",
+		Short: "Confirm the reviewed eval draft revision",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id, err := evalUUID(args[0], "eval")
+			if err != nil {
+				return err
+			}
+			if req.Revision <= 0 {
+				return uzicli.Exitf(uzicli.ExitUsage, "--revision must be a positive revision")
+			}
+			return requestEval(cmd, env, gf, http.MethodPost, evalPath+"/"+id+"/confirm", req)
+		},
+	}
+	cmd.Flags().Int32Var(&req.Revision, "revision", 0, "reviewed draft revision (required)")
+	return cmd
+}
+
+func newEvalGetCmd(env Env, gf *globalFlags) *cobra.Command {
+	return &cobra.Command{
+		Use:   "get <eval>",
+		Short: "Show an eval and its trial details",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id, err := evalUUID(args[0], "eval")
+			if err != nil {
+				return err
+			}
+			return requestEval(cmd, env, gf, http.MethodGet, evalPath+"/"+id, nil)
+		},
+	}
+}
+
+func newEvalPatchCmd(env Env, gf *globalFlags) *cobra.Command {
+	return &cobra.Command{
+		Use:   "patch <eval> <trial>",
+		Short: "Download a trial's frozen patch to stdout",
+		Long:  "Redirect stdout to save the raw patch. Use --json for a JSON object with patch_base64.",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id, err := evalUUID(args[0], "eval")
+			if err != nil {
+				return err
+			}
+			trial, err := evalUUID(args[1], "trial")
+			if err != nil {
+				return err
+			}
+			if env.StdoutTTY && !gf.json {
+				return uzicli.Exitf(uzicli.ExitUsage, "redirect stdout to save the raw patch or use --json")
+			}
+			body, err := evalRequest(cmd.Context(), env, gf, http.MethodGet, evalPath+"/"+id+"/trials/"+trial+"/patch", nil, true)
+			if err != nil {
+				return err
+			}
+			if gf.json {
+				return env.printer(gf).JSON(struct {
+					Patch []byte `json:"patch_base64"`
+				}{Patch: body})
+			}
+			_, err = env.Stdout.Write(body)
+			return err
+		},
+	}
+}
+
+func evalUUID(raw, name string) (string, error) {
+	id, err := uuid.Parse(raw)
+	if err != nil || id == uuid.Nil {
+		return "", uzicli.Exitf(uzicli.ExitUsage, "%s must be a UUID", name)
+	}
+	return id.String(), nil
+}
+
+func requestEval(cmd *cobra.Command, env Env, gf *globalFlags, method, path string, request any) error {
+	body, err := evalRequest(cmd.Context(), env, gf, method, path, request, false)
+	if err != nil {
+		return err
+	}
+	if !json.Valid(body) {
+		return uzicli.Exitf(uzicli.ExitGeneric, "malformed eval JSON response")
+	}
+	p := env.printer(gf)
+	if gf.json {
+		return p.JSON(json.RawMessage(body))
+	}
+	return renderEval(p, body)
+}
+
+func renderEval(p *uzicli.Printer, body []byte) error {
+	var eval struct {
+		ID        string          `json:"id"`
+		Status    string          `json:"status"`
+		Revision  int64           `json:"revision"`
+		Admission json.RawMessage `json:"admission_summary"`
+		TrialID   string          `json:"trial_id"`
+		Trials    json.RawMessage `json:"trials"`
+	}
+	if json.Unmarshal(body, &eval) != nil || eval.ID == "" || eval.Status == "" || eval.Revision <= 0 {
+		return printEvalJSON(p, body)
+	}
+
+	rows := [][]string{{"Eval", eval.ID}, {"Status", eval.Status}, {"Revision", fmt.Sprint(eval.Revision)}}
+	if eval.TrialID != "" {
+		rows = append(rows, []string{"Trial", eval.TrialID})
+	}
+	if err := p.Table(nil, rows); err != nil {
+		return err
+	}
+	// Preserve all admission fields so newly added consent details are visible.
+	if len(eval.Admission) > 0 && string(eval.Admission) != "null" {
+		p.Println("Admission summary")
+		var admission map[string]json.RawMessage
+		if json.Unmarshal(eval.Admission, &admission) == nil && string(admission["estimated_spend_usd"]) == "null" {
+			p.Println("Estimated spend: no estimate")
+		}
+		if err := printEvalJSON(p, eval.Admission); err != nil {
+			return err
+		}
+	}
+	if len(eval.Trials) > 0 && string(eval.Trials) != "null" {
+		p.Println("Trials")
+		return printEvalJSON(p, eval.Trials)
+	}
+	return nil
+}
+
+func printEvalJSON(p *uzicli.Printer, body []byte) error {
+	// JSON can contain raw Unicode format controls.
+	// Replace non-printing runes before forwarding the JSON to the human channel.
+	safe := strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) || r == '\n' || r == '\r' || r == '\t' {
+			return r
+		}
+		return unicode.ReplacementChar
+	}, string(body))
+	// Re-encode as RawMessage to indent while retaining exact numbers and unknown keys.
+	return p.JSON(json.RawMessage(safe))
+}
