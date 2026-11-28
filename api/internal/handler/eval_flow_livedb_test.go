@@ -1,0 +1,250 @@
+package handler
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/vtmocanu/uzi/api/internal/evalsvc"
+	"github.com/vtmocanu/uzi/api/internal/forge"
+	"github.com/vtmocanu/uzi/api/internal/forge/forgetest"
+	"github.com/vtmocanu/uzi/api/internal/forgesvc"
+	"github.com/vtmocanu/uzi/api/internal/jointoken"
+	mw "github.com/vtmocanu/uzi/api/internal/middleware"
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/workersvc"
+)
+
+const evalFlowBase = "80a7aca5fdbbd02a30e98bf929a0094b462028bc"
+
+type evalFlowForge struct{ forgetest.BaseFake }
+
+func (*evalFlowForge) GetIssue(_ context.Context, _, iid int64) (forge.Issue, error) {
+	return forge.Issue{IID: iid, State: "opened", Title: "Eval issue", Description: "Frozen instructions"}, nil
+}
+
+func (*evalFlowForge) LookupCommit(context.Context, int64, string) (string, error) {
+	return evalFlowBase, nil
+}
+
+func TestEvalWorkerFlowLiveDB(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, reason string
+	}{
+		{name: "neutral_artifact", status: "completed"},
+		{name: "question", status: "failed", reason: "needs_human: question"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testEvalWorkerFlow(t, tc.status, tc.reason)
+		})
+	}
+}
+
+func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
+	t.Helper()
+	fixture, _, pool := cliLiveDB(t)
+	ctx := t.Context()
+	forgeCalls := forgetest.NewRecorder(&evalFlowForge{})
+	t.Cleanup(func() {
+		want := []string{"GetIssue(1, 42)", fmt.Sprintf("LookupCommit(1, %q)", evalFlowBase)}
+		if got := forgeCalls.Calls(); !slices.Equal(got, want) {
+			t.Errorf("forge calls = %v, want only %v", got, want)
+		}
+		if got := forgeCalls.Moves(); len(got) != 0 {
+			t.Errorf("unexpected forge column moves: %v", got)
+		}
+	})
+	forges := forgesvc.NewWithForgeBuilder(fixture.q, fixture.box, time.Second, nil,
+		func(forge.Type, string, string, time.Duration) (forge.Forge, error) { return forgeCalls, nil })
+	fixture.wsvc.SetTxBeginner(pool)
+	h := New(pool, fixture.q, fixture.cfg, fixture.box, forges, fixture.wsvc, nil, fixture.hub, fixture.settings)
+	lim := mw.NewLimiter(100, time.Minute, nil)
+	router := h.Routes(lim, lim, lim, lim, lim, lim, lim, lim, lim, lim, lim)
+
+	owner := cliSeedUser(t, pool, false)
+	ownerToken := cliMintToken(t, pool, owner, "user")
+	repo := cliSeedOwnedRepo(t, pool, owner)
+	pat, err := forges.EncryptToken("eval-forge-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliMustExec(t, pool, "UPDATE forge_connections SET token_ciphertext=$2 WHERE user_id=$1", owner, pat)
+	credential, err := fixture.box.Seal([]byte("eval-model-fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliMustExec(t, pool, `INSERT INTO user_secrets (user_id, kind, label, ciphertext, sealed_with, is_default)
+		VALUES ($1,'anthropic_token','eval credential',$2,'master',true)`, owner, credential)
+
+	token, hash, err := jointoken.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerID := uuid.New()
+	cliMustExec(t, pool, `INSERT INTO workers (id,user_id,name,token_hash,status)
+		VALUES ($1,$2,'eval worker',$3,'online')`, workerID, owner, hash)
+
+	assertStatus := func(rec *httptest.ResponseRecorder, want int) {
+		t.Helper()
+		if rec.Code != want {
+			t.Fatalf("status = %d, want %d, body = %s", rec.Code, want, rec.Body.String())
+		}
+	}
+	workerPost := func(path, body string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := bearerReqBody(router, http.MethodPost, "/api/worker"+path, token, body)
+		if rec.Code != want {
+			t.Fatalf("POST %s = %d, want %d, body = %s", path, rec.Code, want, rec.Body.String())
+		}
+		return rec
+	}
+	readEval := func(rec *httptest.ResponseRecorder, want int) evalsvc.View {
+		t.Helper()
+		assertStatus(rec, want)
+		var view evalsvc.View
+		if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+			t.Fatal(err)
+		}
+		return view
+	}
+	createBody := fmt.Sprintf(`{"repo_id":%q,"issue_iid":42,"base_sha":%q,"idempotency_key":"eval-flow",
+		"candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":1}]}`, repo, evalFlowBase)
+	draft := readEval(bearerReqBody(router, http.MethodPost, "/api/evals", ownerToken, createBody), http.StatusCreated)
+	if draft.ID == uuid.Nil || draft.Status != "draft" || draft.Revision != 1 || draft.TrialID != nil ||
+		draft.AdmissionSummary.BaseSHA != evalFlowBase {
+		t.Fatalf("unexpected draft: %+v", draft)
+	}
+	evalPath := "/api/evals/" + draft.ID.String()
+	confirmed := readEval(bearerReqBody(router, http.MethodPost, evalPath+"/confirm", ownerToken,
+		fmt.Sprintf(`{"revision":%d}`, draft.Revision)), http.StatusOK)
+	if confirmed.ID != draft.ID || confirmed.Status != "running" || confirmed.TrialID == nil {
+		t.Fatalf("unexpected confirmed eval: %+v", confirmed)
+	}
+
+	register := func(capabilities string) {
+		t.Helper()
+		workerPost("/register", `{"version":"test","template":"base","protocol_capabilities":`+capabilities+`}`, http.StatusOK)
+	}
+	register("[]")
+	workerPost("/runs/claim", "", http.StatusNoContent)
+	register(`["eval_trial_v1"]`)
+	rec := workerPost("/runs/claim", "", http.StatusOK)
+	var claim workersvc.ClaimPayload
+	if err := json.Unmarshal(rec.Body.Bytes(), &claim); err != nil {
+		t.Fatal(err)
+	}
+	runID, err := uuid.Parse(claim.RunID)
+	if err != nil || claim.Kind != "eval_trial" || claim.ClaimGeneration != 1 ||
+		claim.EvalTrial == nil || claim.EvalTrial.BaseSHA != evalFlowBase || claim.EvalTrial.WallDeadlineAt.IsZero() ||
+		claim.Secrets.ForgePAT != "" || claim.Secrets.ForgeFetchPAT == "" ||
+		claim.IssueIID != nil || claim.IssueTitle != "Eval issue" || claim.IssueDescription != "Frozen instructions" {
+		t.Fatalf("unexpected trial claim for run %q: %v", claim.RunID, err)
+	}
+	trial, err := fixture.q.GetEvalTrialByRun(ctx, pgconv.UUID(runID))
+	if err != nil || trial.ID != *confirmed.TrialID || !trial.DeadlineAt.Time.Equal(claim.EvalTrial.WallDeadlineAt) {
+		t.Fatalf("claimed run did not match the confirmed trial and deadline: %v", err)
+	}
+
+	runPath := "/runs/" + runID.String()
+	state := func(state string, want int) {
+		t.Helper()
+		workerPost(runPath+"/state", fmt.Sprintf(`{"status":%q,"claim_generation":%d}`, state, claim.ClaimGeneration), want)
+	}
+	state("running", http.StatusOK)
+	refused := workerPost(runPath+"/publish", "{}", http.StatusForbidden)
+	var refusal struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(refused.Body.Bytes(), &refusal); err != nil || refusal.Reason != "eval_forge_write_refused" {
+		t.Fatalf("publication refusal = %s, decode error = %v", refused.Body.String(), err)
+	}
+	state("completed", http.StatusBadRequest)
+	run, err := fixture.q.GetRunByID(ctx, runID)
+	if err != nil || run.Status != "running" || run.ClaimReleasedAt.Valid {
+		t.Fatalf("ordinary completion did not preserve the active claim: status=%s released=%v err=%v", run.Status, run.ClaimReleasedAt, err)
+	}
+	workerPost(runPath+"/messages", fmt.Sprintf(`{"claim_generation":%d,"messages":[
+		{"seq":1,"kind":"status","agent":"lead","payload":{"event":"result",
+		"modelUsage":{"sonnet":{"inputTokens":123,"outputTokens":17,"costUSD":0.012345}}}}]}`, claim.ClaimGeneration), http.StatusNoContent)
+
+	patchPath := evalPath + "/trials/" + confirmed.TrialID.String() + "/patch"
+	assertStatus(bearerReq(router, http.MethodGet, patchPath, ownerToken), http.StatusNotFound)
+	if failureReason == "" {
+		patch := uploadEvalFlowArtifact(t, router, runID, token, claim.ClaimGeneration)
+		rec := bearerReq(router, http.MethodGet, patchPath, ownerToken)
+		assertStatus(rec, http.StatusOK)
+		if got := rec.Body.String(); got != patch {
+			t.Fatalf("downloaded patch = %q, want %q", got, patch)
+		}
+	} else {
+		state("awaiting_input", http.StatusOK)
+		assertStatus(bearerReq(router, http.MethodGet, patchPath, ownerToken), http.StatusNotFound)
+	}
+
+	run, err = fixture.q.GetRunByID(ctx, runID)
+	if err != nil || run.Status != terminalStatus || run.FailureReason.String != failureReason ||
+		!run.FinishedAt.Valid || !run.ClaimReleasedAt.Valid || run.ReleasedWorkerID != pgconv.UUID(workerID) {
+		t.Fatalf("terminal run: status=%s failure=%q finished=%v released=%v err=%v",
+			run.Status, run.FailureReason.String, run.FinishedAt.Valid, run.ClaimReleasedAt.Valid, err)
+	}
+	trial, err = fixture.q.GetEvalTrialByRun(ctx, pgconv.UUID(runID))
+	if err != nil || trial.Status != terminalStatus || trial.FailureReason.String != failureReason ||
+		trial.FinishedAt != run.FinishedAt || trial.UsageFinalizedAt != run.FinishedAt ||
+		trial.CostStatus.String != "metered" {
+		t.Fatalf("terminal trial: status=%s failure=%q usage finalized=%v cost status=%q err=%v",
+			trial.Status, trial.FailureReason.String, trial.UsageFinalizedAt, trial.CostStatus.String, err)
+	}
+	var metered bool
+	err = pool.QueryRow(ctx, `SELECT COALESCE(cost_usd=0.012345
+		AND usage_snapshot @> '{"input_tokens":123,"output_tokens":17,"cost_usd":0.012345,"cost_status":"metered"}', false)
+		FROM eval_trials WHERE id=$1`, trial.ID).Scan(&metered)
+	if err != nil || !metered {
+		t.Fatalf("unexpected frozen usage %s: %v", trial.UsageSnapshot, err)
+	}
+	ended := readEval(bearerReq(router, http.MethodGet, evalPath, ownerToken), http.StatusOK)
+	if ended.Status != "completed" {
+		t.Fatalf("eval status = %s, want completed after its only trial settled", ended.Status)
+	}
+}
+
+func uploadEvalFlowArtifact(t *testing.T, router http.Handler, runID uuid.UUID, token string, generation int64) string {
+	t.Helper()
+	// The thin pack used by TestValidateGitThinPack appends "changed record" to sample.
+	const wire = `UEFDSwAAAAIAAAADlgx4nI2KOwoCMRBA+5xiekEms8magIiNR/AAM8kEA+6HkLXY07t4Al/xeMXr
+TRWKRzs4S5Q4Zu+yWnVxyITJOimqPuBIEtGs3HTuEJAvnNiXLJKReECNQUqkyIjRiRsJKUgyvPXX
+0uC5V3h8+A1XPXzf9nqu81E13wDhhAcmLdNUe9f/bvMbuPVaOHXzBf+xPJiiAnicMzQwMDMxUShO
+zC3ISWVYXbhZP1qsgq9eiO+fgz+P6Y8XVzcCALixDJr3AcYWoj9mQ7A0nIIlQSiQ5w1L9L/PeJzb
+FHAwYIORBn9yRmJeemqKQlFqcn5RChcAbvoIoDeJRsZpqJqzRXePrumsUkAGb2fa`
+	const patch = "diff --git a/sample b/sample\n--- a/sample\n+++ b/sample\n@@ -398,3 +398,4 @@\n shared fixture record 397\n shared fixture record 398\n shared fixture record 399\n+changed record\n"
+	pack, err := base64.StdEncoding.DecodeString(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := evalArtifactRequest(runID, bytes.NewReader(append([]byte(patch), pack...)))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Eval-Claim-Generation", strconv.FormatInt(generation, 10))
+	req.Header.Set("X-Eval-Patch-Size", strconv.Itoa(len(patch)))
+	req.Header.Set("X-Eval-Pack-Size", strconv.Itoa(len(pack)))
+	req.Header.Set("X-Eval-Base-Sha", evalFlowBase)
+	req.Header.Set("X-Eval-Head-Sha", "345707a038474215432399b4cb60b53115984b37")
+	req.Header.Set("X-Eval-Tree-Sha", "f50134122ca9d54de1e493d20c14bfee58062b90")
+	req.Header.Set("X-Eval-Neutral-Sha", "420707a038474215432399b4cb60b53115984b37")
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	var receipt evalsvc.ArtifactReceipt
+	if err := json.Unmarshal(rec.Body.Bytes(), &receipt); rec.Code != http.StatusOK || err != nil || receipt.ID == uuid.Nil {
+		t.Fatalf("neutral upload = %d, body = %s, decode error = %v", rec.Code, rec.Body.String(), err)
+	}
+	return patch
+}
