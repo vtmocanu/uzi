@@ -239,7 +239,8 @@ func TestRunEnvUserScopeRotationRacingClaimRequeuesLiveDB(t *testing.T) {
 }
 
 // The owner's first user-scope variable, added after admission for a worker that reports only
-// run_env_v1, never reaches that worker: caught at assembly when it lands before, at finish after.
+// run_env_v1, never reaches that worker: caught at assembly when it lands before, and at finish
+// (classified stale by the key comparison) when it lands after.
 func TestRunEnvUserScopeFirstVariableForV1WorkerRequeuesLiveDB(t *testing.T) {
 	t.Run("before assembly", func(t *testing.T) {
 		fx := newREFix(t, true)
@@ -262,17 +263,28 @@ func TestRunEnvUserScopeFirstVariableForV1WorkerRequeuesLiveDB(t *testing.T) {
 			t.Fatalf("receipts = %+v", rs)
 		}
 	})
-	t.Run("after assembly", func(t *testing.T) {
+	// The set changed after assembly, so the finish recompute classifies it errRunEnvStale (the key
+	// comparison runs before the user-scope/v2 rule); the hook re-runs that recompute to assert it.
+	t.Run("after assembly is classified stale", func(t *testing.T) {
 		fx := newREFix(t, true)
 		runID := fx.queuedRun(t, "issue")
-		fx.svc.claimHooks = &claimTestHooks{afterAssembly: func(_ context.Context, _ store.Run, p *ClaimPayload, err error) {
-			if err != nil || p == nil {
+		var decision error
+		fx.svc.claimHooks = &claimTestHooks{afterAssembly: func(ctx context.Context, run store.Run, p *ClaimPayload, err error) {
+			if err != nil || p == nil || p.runEnv == nil {
 				t.Fatalf("assembly = (%v, %v)", p != nil, err)
 			}
 			fx.putUser(t, "FIRST_USER_VAR", false, "x")
+			var cerr error
+			decision, cerr = checkRunEnv(ctx, fx.env.q, run, p.runEnv, p.runEnv.epoch)
+			if cerr != nil {
+				t.Fatal(cerr)
+			}
 		}}
 		if p := fx.claim(t); p != nil {
 			t.Fatalf("delivered %s", envShape(p.Secrets.RunEnv))
+		}
+		if !errors.Is(decision, errRunEnvStale) {
+			t.Fatalf("finish decision = %v, want errRunEnvStale", decision)
 		}
 		if r := mustRun(t, fx.env, runID); r.Status != "queued" {
 			t.Fatalf("status=%s, want queued", r.Status)
@@ -346,6 +358,16 @@ func TestRunEnvUserScopeNoVariablesNoGateLiveDB(t *testing.T) {
 	}
 	if p := fx.claim(t); p == nil || len(p.Secrets.RunEnv) != 0 {
 		t.Fatalf("claim = %s, want a claim with no run_env", payloadShape(p))
+	}
+
+	// Deleting the repo variable un-shadows the user one: now something is effective, and a worker
+	// with no run_env capability is health-missing and unplaceable.
+	fx.env.exec(`DELETE FROM run_env_vars WHERE user_id=$1 AND repo_id=$2 AND name='SHADOWED'`, fx.userID, fx.repoID)
+	if fx.placementAdmits(t, runID) {
+		t.Error("placement admits a worker with no run_env capability for an effective user variable")
+	}
+	if !fx.healthMissing(t, runID) {
+		t.Error("health does not report a missing run_env worker for an effective user variable")
 	}
 }
 

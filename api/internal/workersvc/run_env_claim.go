@@ -108,7 +108,7 @@ func (s *Service) attachRunEnv(ctx context.Context, wkr store.Worker, run store.
 	caps := runEnvCapsOf(wkr)
 	if !leadLane {
 		// A cross-check child only masks (the lead's secret versions), which run_env_v1 covers.
-		return s.attachCrossCheckRedact(ctx, run, governing, caps.v1, payload)
+		return s.attachCrossCheckRedact(ctx, run, governing, caps.any(), payload)
 	}
 	// A ciphertext read here is opened at the vault epoch read in the same statement. A stale
 	// seal (the owner enabled protection or rewrapped between the read and the open, which bumps
@@ -573,6 +573,9 @@ func checkRunEnv(ctx context.Context, q runEnvFinishQueries, locked store.Run, s
 	if (len(eff) > 0 || len(red) > 0) && !snap.caps.any() {
 		return errRunEnvCapabilityMissing, nil
 	}
+	// The user-scope/v2 and duplicate-name checks below run after the key comparison above, so a
+	// set that changed since assembly is already classified stale. They are defense-in-depth only:
+	// assembly (openLeadRunEnv) rejects the same conditions first.
 	names := make(map[string]bool, len(eff))
 	for _, e := range eff {
 		if e.UserScope && !snap.caps.v2 {

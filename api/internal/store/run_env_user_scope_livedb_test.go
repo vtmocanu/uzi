@@ -230,4 +230,7 @@ func TestRunEnvEffectiveKeysPlanInlinesFunctionLiveDB(t *testing.T) {
 	if strings.Contains(plan.String(), "Function Scan on fn_run_env_effective_versions") {
 		t.Errorf("fn_run_env_effective_versions was not inlined:\n%s", plan.String())
 	}
+	if strings.Contains(plan.String(), "SubPlan") {
+		t.Errorf("plan holds a SubPlan (a correlated call of the function):\n%s", plan.String())
+	}
 }

@@ -17,10 +17,10 @@ const listRunEnvEffectiveForRun = `-- name: ListRunEnvEffectiveForRun :many
 SELECT e.id, e.var_id, e.rev, e.name, e.secret, e.description, e.ciphertext, e.sealed_with,
        e.aad_version, e.repo_id, e.user_id, u.vault_epoch
 FROM runs r
+CROSS JOIN LATERAL fn_run_env_effective_versions(r.user_id, r.repo_id) f
+JOIN run_env_vars e ON e.var_id = f.var_id AND e.rev = f.rev AND e.user_id = r.user_id
 JOIN users u ON u.id = r.user_id
-JOIN run_env_vars e ON e.user_id = r.user_id
 WHERE r.id = $1
-  AND (e.var_id, e.rev) IN (SELECT f.var_id, f.rev FROM fn_run_env_effective_versions(r.user_id, r.repo_id) f)
 ORDER BY e.name
 `
 
@@ -84,9 +84,9 @@ func (q *Queries) ListRunEnvEffectiveForRun(ctx context.Context, runID uuid.UUID
 const listRunEnvEffectiveKeysForRun = `-- name: ListRunEnvEffectiveKeysForRun :many
 SELECT e.var_id, e.rev, e.name, e.secret, (e.repo_id IS NULL)::boolean AS user_scope
 FROM runs r
-JOIN run_env_vars e ON e.user_id = r.user_id
+CROSS JOIN LATERAL fn_run_env_effective_versions(r.user_id, r.repo_id) f
+JOIN run_env_vars e ON e.var_id = f.var_id AND e.rev = f.rev AND e.user_id = r.user_id
 WHERE r.id = $1
-  AND (e.var_id, e.rev) IN (SELECT f.var_id, f.rev FROM fn_run_env_effective_versions(r.user_id, r.repo_id) f)
 ORDER BY e.name
 `
 

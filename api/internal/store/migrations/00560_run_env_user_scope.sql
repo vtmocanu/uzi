@@ -13,6 +13,7 @@ SET LOCAL lock_timeout = '5s';
 --
 -- fn_placement_admitting_workers is composed on 00554_placement_codex_provider_checker_capability.sql's body;
 -- the only change is the run_env clause. Down restores the exact 00554 Up body.
+-- Rollback: roll the app back BEFORE running Down; the new queries call the functions Down drops.
 -- +goose StatementBegin
 CREATE FUNCTION fn_run_env_effective_versions(p_user_id uuid, p_repo_id uuid)
 RETURNS TABLE (var_id uuid, rev integer, scope text) LANGUAGE sql STABLE AS $$

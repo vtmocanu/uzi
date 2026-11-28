@@ -18,7 +18,7 @@ import (
 //	MaxClaimValueBytes (524288) value bytes in all (MaxScopeValueBytes per scope), each value at
 //	most MaxValueBytes (65536): 3,145,728 wire bytes of value. Each entry also has a
 //	MaxDescriptionBytes (1024) description (6144 wire bytes) and a MaxNameBytes name, plus a
-//	var_id, scope, rev and the field names (about 200 bytes): about 0.8 MB of description and
+//	var_id, scope, rev and the field names (about 200 bytes): about 0.65 MB of description and
 //	structure for the 100 entries.
 //	run_env_redact: MaxRetiredVersions+2*MaxVarsPerScope (300) entries holding
 //	MaxRetiredValueBytes+2*MaxScopeValueBytes (2,621,440) value bytes in all: 15,728,640 wire

@@ -240,7 +240,7 @@ const (
 	// owner has no online worker satisfying ClaimRun's standalone run_env clause ('run_env_v2', or
 	// 'run_env_v1' when no user-scope variable is effective): it can never be satisfied until a
 	// worker that injects the variables comes online.
-	reasonNoRunEnvCapableWorker             = "no online worker supports run environment variables (run_env_v1, or run_env_v2 for user-level variables); variables need a current two-uid worker (UZI_UID_SPLIT, or UZI_WORKER_UID_SPLIT on hosted workers)"
+	reasonNoRunEnvCapableWorker             = "no online worker supports run environment variables: repo variables need a worker reporting run_env_v1, and user-level variables need one reporting run_env_v2 (a current worker image); both need the two-uid worker split (UZI_UID_SPLIT, or UZI_WORKER_UID_SPLIT on hosted workers)"
 	reasonNoIssueKeyCapableWorker           = "no online worker renders linked issue references (issue_key_v1); upgrade a worker"
 	reasonNoCIConfigGuardCapableWorker      = "no online worker enforces the CI-config push guard (ci_config_guard_v1); provision a capable worker"
 	reasonNoRepoAgentSourceCapableWorker    = "no regular online worker accepting new intake reads repo agents at a recorded default-branch revision (repo_agent_source_v1); upgrade a worker"
