@@ -4,7 +4,7 @@ SET LOCAL lock_timeout = '5s';
 -- PRD #4540 M2: recipient grants for an organization-funded definition. operator_all_users makes every
 -- user a recipient of the definition (the default is no recipients); model_provider_grants names
 -- individual recipients. The all-users CHECK is NOT VALID (no full scan under the lock) and validated in
--- 00561. A plain equality would let a personal row with a NULL credential_mode pass, hence IS NOT DISTINCT FROM.
+-- 00562. A plain equality would let a personal row with a NULL credential_mode pass, hence IS NOT DISTINCT FROM.
 ALTER TABLE model_providers ADD COLUMN operator_all_users boolean NOT NULL DEFAULT false;
 ALTER TABLE model_providers ADD CONSTRAINT model_providers_operator_all_users_check
     CHECK (NOT operator_all_users OR credential_mode IS NOT DISTINCT FROM 'operator_key') NOT VALID;
@@ -35,10 +35,10 @@ LOCK TABLE model_provider_grants IN ACCESS EXCLUSIVE MODE;
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM model_provider_grants) THEN
-        RAISE EXCEPTION 'refusing to roll back 00560: recipient grant(s) exist';
+        RAISE EXCEPTION 'refusing to roll back 00561: recipient grant(s) exist';
     END IF;
     IF EXISTS (SELECT 1 FROM model_providers WHERE operator_all_users) THEN
-        RAISE EXCEPTION 'refusing to roll back 00560: all-users organization definition(s) exist';
+        RAISE EXCEPTION 'refusing to roll back 00561: all-users organization definition(s) exist';
     END IF;
 END
 $$;
