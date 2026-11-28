@@ -444,9 +444,9 @@ func TestCheckerLaneCodeStageVendorSinkLiveDB(t *testing.T) {
 
 // TestCheckerLaneVendorCodexLiftedLiveDB: the lifted rows end to end (#4762). Each row submits through
 // the real SubmitPlanCrossCheck / SubmitCodeCrossCheck (the lane decision sees the owner's source state
-// at submit), then the lead's worker claims the child. The lead's config row requests opus, whose frozen
-// map target (CP) or observed id (CV) differs from the vendor checker's model, so the same-model guard
-// is Independent and the claim delivers the checker with the vendor Codex credential only: the submitted
+// at submit), then the lead's worker claims the child. The lead's config row requests opus: for CP its
+// frozen map target differs from the vendor checker's model, so the same-model guard is Independent; for
+// CV neither side is provider-bound, so the guard returns before any read. Either way the claim delivers the checker with the vendor Codex credential only: the submitted
 // candidate, the owner's vendor Codex secret, no provider binding and no Anthropic token. The fixture is
 // the cross-check contention fixture (the clFix worker cannot claim a plan child), so the lead is a
 // Claude lead stamped provider-bound by SQL for the CP rows.

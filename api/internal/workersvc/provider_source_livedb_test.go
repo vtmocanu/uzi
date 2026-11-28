@@ -804,8 +804,8 @@ func TestProviderCrossCheckFailsClosedToTheHumanGateLiveDB(t *testing.T) {
 		fx.wantBound(lead, 1, fx.keyRev())
 		fx.env.exec(`UPDATE user_secrets SET disabled_at = now() WHERE user_id = $1 AND kind IN ('codex_auth','openai_api_key')`, fx.userID)
 		before := fx.runCount()
-		if _, _, err := fx.svc.createRunAtomic(fx.env.ctx, fx.userID, h(HarnessCodex), fx.insertAt(nil), harnessCreationOrigin{CheckerLane: true, LeadProviderBound: true}); err == nil {
-			t.Fatal("checker creation succeeded with no vendor Codex credential")
+		if _, _, err := fx.svc.createRunAtomic(fx.env.ctx, fx.userID, h(HarnessCodex), fx.insertAt(nil), harnessCreationOrigin{CheckerLane: true, LeadProviderBound: true}); !errors.Is(err, errNoCredentialForHarness) || errors.Is(err, ErrProviderLaneUnsupported) {
+			t.Fatalf("checker creation with no vendor Codex credential: err = %v, want errNoCredentialForHarness (the vendor resolution fails, not a lane refusal)", err)
 		}
 		if fx.runCount() != before {
 			t.Fatal("a failed checker creation left a run")

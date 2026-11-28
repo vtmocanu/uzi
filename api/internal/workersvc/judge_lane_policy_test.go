@@ -264,8 +264,9 @@ func TestJudgeLaneFakeCreationAdmission(t *testing.T) {
 // A guarded origin that is NOT the judge or the job (the plan and code checkers) keeps refusing a
 // Claude CHECKER under a Claude source: neither the judge lane (PRD #4322 M1a) nor the job lane (M1b)
 // may have relaxed CheckerLane's Claude-checker rule. (A Codex checker is no longer refused by a Claude
-// source, #4762.) (Entry-point proofs for the plan and code checker creations are in
-// TestCheckerLaneRefusedAndUnusableLiveDB and TestProviderCheckerFrozenLeadBeforeVendorLiveDB; the job lane's own are in
+// source, #4762.) (Entry-point proofs for the plan and code Claude-checker creations are the Codex-lead
+// rows of TestProviderCheckerFrozenLeadBeforeVendorLiveDB and the refused row of
+// TestCheckerLaneLockOrderLiveDB; the job lane's own are in
 // TestProviderOwnerGetsNoJobLiveDB.) The JobLane row shows the contrast: the same fake store and
 // selected source fail closed on the transaction, not on the lane.
 func TestCheckerLaneOriginStillRefusesAClaudeSource(t *testing.T) {

@@ -494,7 +494,7 @@ func (s *Service) BothHarnessesUsable(ctx context.Context, userID uuid.UUID) (bo
 	var codexVendor bool
 	switch checkerLaneDecision(false, HarnessCodex, sources) {
 	case checkerLaneRefused:
-		// Defensive: unreachable for a Codex checker since #4762 (only an unknown engine refuses).
+		// Defensive: unreachable since #4762 (a Codex checker is never Refused; this site always asks for Codex).
 		return false, nil
 	case checkerLaneProvider:
 		usable, err := s.providerSourceUsable(ctx, q, userID, HarnessCodex)
