@@ -1,0 +1,523 @@
+//go:build analyticsevidence
+
+package handler
+
+import (
+	"context"
+	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"net/http"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/vtmocanu/uzi/api/internal/store"
+)
+
+// Focused tests of the evidence harness's own helpers (issue #4805). The DB-free ones carry no env
+// gate; the LiveDB ones need only UZI_TEST_DATABASE_URL, not the opt-in flag or the retained seed.
+
+const (
+	pcEvidenceFile = "analytics_precomputed_evidence_livedb_test.go"
+	pcUnitFile     = "analytics_precomputed_evidence_unit_livedb_test.go"
+	pcMainTest     = "TestAnalyticsPrecomputeEvidenceLiveDB"
+)
+
+func pcWantTime(t *testing.T) time.Time {
+	t.Helper()
+	want, err := time.Parse(time.RFC3339, pcNowRFC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return want
+}
+
+func TestPcSnapshotReads(t *testing.T) {
+	want := pcWantTime(t)
+	valid := `{"series":[],"snapshot":{"generated_at":"` + pcNowRFC + `","stale":false}}`
+	invalid := map[string]string{
+		"missing snapshot":       `{"series":[]}`,
+		"null snapshot":          `{"snapshot":null}`,
+		"snapshot without stale": `{"snapshot":{"generated_at":"` + pcNowRFC + `"}}`,
+		"stale null":             `{"snapshot":{"generated_at":"` + pcNowRFC + `","stale":null}}`,
+		"stale true":             `{"snapshot":{"generated_at":"` + pcNowRFC + `","stale":true}}`,
+		"missing generated_at":   `{"snapshot":{"stale":false}}`,
+		"generated_at null":      `{"snapshot":{"generated_at":null,"stale":false}}`,
+		"generated_at unparsed":  `{"snapshot":{"generated_at":"yesterday","stale":false}}`,
+		"wrong generated_at":     `{"snapshot":{"generated_at":"2026-11-20T11:00:00Z","stale":false}}`,
+		"not json":               `<html>`,
+	}
+	for name, body := range invalid {
+		t.Run(name, func(t *testing.T) {
+			res := pcSnapshotReads(func() pcReq {
+				return pcReq{status: http.StatusOK, body: body, dur: time.Millisecond}
+			}, 1, want)
+			if len(res.durs) != 0 {
+				t.Errorf("durations = %v, want none: an invalid body must not be timed", res.durs)
+			}
+			if len(res.errs) != 1 {
+				t.Errorf("errs = %v, want exactly one", res.errs)
+			}
+			if res.counts["200"] != 1 {
+				t.Errorf("counts = %v, want the 200 counted", res.counts)
+			}
+		})
+	}
+	t.Run("valid", func(t *testing.T) {
+		res := pcSnapshotReads(func() pcReq {
+			return pcReq{status: http.StatusOK, body: valid, dur: 3 * time.Millisecond}
+		}, 1, want)
+		if len(res.errs) != 0 {
+			t.Fatalf("errs = %v, want none", res.errs)
+		}
+		if len(res.durs) != 1 || res.durs[0] != 3*time.Millisecond || res.size != len(valid) {
+			t.Errorf("durs = %v size = %d, want one 3ms read of %d bytes", res.durs, res.size, len(valid))
+		}
+	})
+	t.Run("non-200 is counted, not validated", func(t *testing.T) {
+		res := pcSnapshotReads(func() pcReq {
+			return pcReq{status: http.StatusServiceUnavailable, body: "busy"}
+		}, 2, want)
+		if res.counts["503-busy"] != 2 || len(res.durs) != 0 || len(res.errs) != 0 {
+			t.Errorf("got counts=%v durs=%v errs=%v", res.counts, res.durs, res.errs)
+		}
+	})
+}
+
+func pcParse(t *testing.T, name string) *ast.File {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", name, err)
+	}
+	return f
+}
+
+func pcFindFunc(t *testing.T, f *ast.File, name string) *ast.FuncDecl {
+	t.Helper()
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == name {
+			return fd
+		}
+	}
+	t.Fatalf("func %s not found", name)
+	return nil
+}
+
+func pcIsCallTo(n ast.Node, name string) bool {
+	c, ok := n.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	id, ok := c.Fun.(*ast.Ident)
+	return ok && id.Name == name
+}
+
+func TestPcSnapshotReadsWiring(t *testing.T) {
+	fd := pcFindFunc(t, pcParse(t, pcEvidenceFile), pcMainTest)
+	var loop *ast.RangeStmt
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		if rs, ok := n.(*ast.RangeStmt); ok && loop == nil {
+			if id, ok := rs.X.(*ast.Ident); ok && id.Name == "snapPaths" {
+				loop = rs
+			}
+		}
+		return true
+	})
+	if loop == nil {
+		t.Fatal("no range over snapPaths in " + pcMainTest)
+	}
+	reads, appends, errsLoopReports := 0, 0, false
+	ast.Inspect(loop.Body, func(n ast.Node) bool {
+		switch {
+		case pcIsCallTo(n, "pcSnapshotReads"):
+			reads++
+		case pcIsCallTo(n, "append"):
+			appends++
+		}
+		if rs, ok := n.(*ast.RangeStmt); ok {
+			if sel, ok := rs.X.(*ast.SelectorExpr); ok && sel.Sel.Name == "errs" {
+				ast.Inspect(rs.Body, func(m ast.Node) bool {
+					if c, ok := m.(*ast.CallExpr); ok {
+						if s, ok := c.Fun.(*ast.SelectorExpr); ok && s.Sel.Name == "Errorf" {
+							if id, ok := s.X.(*ast.Ident); ok && id.Name == "t" {
+								errsLoopReports = true
+							}
+						}
+					}
+					return true
+				})
+			}
+		}
+		return true
+	})
+	if reads != 1 {
+		t.Errorf("the snapshot-read loop calls pcSnapshotReads %d times, want 1", reads)
+	}
+	if appends != 0 {
+		t.Errorf("the snapshot-read loop calls append %d times: durations must come only from pcSnapshotReads, which validates the body first", appends)
+	}
+	if !errsLoopReports {
+		t.Error("the snapshot-read loop does not range over the result's errs calling t.Errorf: invalid bodies would pass silently")
+	}
+}
+
+// pcFakeRow and pcFakeQuerier script the preflight's three queries without a database.
+type pcFakeRow struct{ scan func(dest ...any) error }
+
+func (r pcFakeRow) Scan(dest ...any) error { return r.scan(dest...) }
+
+type pcFakeQuerier struct {
+	t      *testing.T
+	sqls   []string
+	script []func(dest ...any) error
+}
+
+func (q *pcFakeQuerier) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+	q.sqls = append(q.sqls, sql)
+	i := len(q.sqls) - 1
+	if i >= len(q.script) {
+		q.t.Fatalf("unscripted query %d: %s", i+1, sql)
+	}
+	return pcFakeRow{scan: q.script[i]}
+}
+
+func pcScanInt(v int64) func(dest ...any) error {
+	return func(dest ...any) error {
+		switch p := dest[0].(type) {
+		case *int:
+			*p = int(v)
+		case *int64:
+			*p = v
+		default:
+			return errors.New("unexpected scan target")
+		}
+		return nil
+	}
+}
+
+func pcAssertOrder(t *testing.T, sqls []string, wants ...string) {
+	t.Helper()
+	if len(sqls) != len(wants) {
+		t.Fatalf("ran %d queries, want %d: %q", len(sqls), len(wants), sqls)
+	}
+	for i, w := range wants {
+		if !strings.Contains(sqls[i], w) {
+			t.Errorf("query %d = %q, want it to contain %q", i+1, sqls[i], w)
+		}
+	}
+}
+
+func TestPcPreflightCheck(t *testing.T) {
+	ctx := context.Background()
+	t.Run("owner absent", func(t *testing.T) {
+		q := &pcFakeQuerier{t: t, script: []func(dest ...any) error{
+			pcScanInt(1), pcScanInt(120000), func(...any) error { return pgx.ErrNoRows },
+		}}
+		_, _, err := pcPreflightCheck(ctx, q)
+		if err == nil || !strings.Contains(err.Error(), "evid-0001@e2e") || !strings.Contains(err.Error(), "UZI_EVIDENCE_KEEP=1") {
+			t.Fatalf("err = %v, want one naming the missing owner and the keep flag", err)
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			t.Errorf("err = %v does not wrap pgx.ErrNoRows", err)
+		}
+		pcAssertOrder(t, q.sqls, "database_marker", "FROM runs", "FROM users")
+	})
+	t.Run("ok", func(t *testing.T) {
+		owner := uuid.New()
+		q := &pcFakeQuerier{t: t, script: []func(dest ...any) error{
+			pcScanInt(1), pcScanInt(120000), func(dest ...any) error { *(dest[0].(*uuid.UUID)) = owner; return nil },
+		}}
+		runs, got, err := pcPreflightCheck(ctx, q)
+		if err != nil || runs != 120000 || got != owner {
+			t.Fatalf("got (%d, %v, %v), want (120000, %v, nil)", runs, got, err, owner)
+		}
+		pcAssertOrder(t, q.sqls, "database_marker", "FROM runs", "FROM users")
+	})
+	t.Run("marker absent stops before the seed", func(t *testing.T) {
+		q := &pcFakeQuerier{t: t, script: []func(dest ...any) error{pcScanInt(0)}}
+		if _, _, err := pcPreflightCheck(ctx, q); err == nil || !strings.Contains(err.Error(), "recovery-reset-v1") {
+			t.Fatalf("err = %v, want the marker refusal", err)
+		}
+		pcAssertOrder(t, q.sqls, "database_marker")
+	})
+	t.Run("seed too small stops before the owner", func(t *testing.T) {
+		q := &pcFakeQuerier{t: t, script: []func(dest ...any) error{pcScanInt(1), pcScanInt(5)}}
+		if _, _, err := pcPreflightCheck(ctx, q); err == nil || !strings.Contains(err.Error(), "seed is absent") {
+			t.Fatalf("err = %v, want the seed refusal", err)
+		}
+		pcAssertOrder(t, q.sqls, "database_marker", "FROM runs")
+	})
+}
+
+func TestPcPreflightRunsBeforeMigrations(t *testing.T) {
+	fd := pcFindFunc(t, pcParse(t, pcEvidenceFile), pcMainTest)
+	var pre, mig token.Pos
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		if pcIsCallTo(n, "pcPreflight") && pre == token.NoPos {
+			pre = n.Pos()
+		}
+		if pcIsCallTo(n, "cliLiveDB") && mig == token.NoPos {
+			mig = n.Pos()
+		}
+		return true
+	})
+	if pre == token.NoPos || mig == token.NoPos {
+		t.Fatalf("pcPreflight call found=%v, cliLiveDB call found=%v; both must be in %s", pre != token.NoPos, mig != token.NoPos, pcMainTest)
+	}
+	if pre >= mig {
+		t.Error("pcPreflight must run before cliLiveDB, which applies migrations to the database")
+	}
+}
+
+// pcNonTestStringLits reports each string literal outside the bodies of Test* functions.
+func pcNonTestStringLits(f *ast.File, contains string) []string {
+	var hits []string
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && strings.HasPrefix(fd.Name.Name, "Test") {
+			continue
+		}
+		ast.Inspect(d, func(n ast.Node) bool {
+			if bl, ok := n.(*ast.BasicLit); ok && bl.Kind == token.STRING && strings.Contains(bl.Value, contains) {
+				hits = append(hits, bl.Value)
+			}
+			return true
+		})
+	}
+	return hits
+}
+
+func TestPcBuildOnceReadsSessionPIDFirst(t *testing.T) {
+	f := pcParse(t, pcEvidenceFile)
+	fd := pcFindFunc(t, f, "pcBuildOnce")
+	var cb *ast.FuncLit
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		if c, ok := n.(*ast.CallExpr); ok {
+			if sel, ok := c.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "RunBuild" && len(c.Args) > 0 {
+				if fl, ok := c.Args[len(c.Args)-1].(*ast.FuncLit); ok {
+					cb = fl
+				}
+			}
+		}
+		return true
+	})
+	if cb == nil || len(cb.Body.List) == 0 {
+		t.Fatal("no RunBuild callback in pcBuildOnce")
+	}
+	first, ok := cb.Body.List[0].(*ast.AssignStmt)
+	if !ok || len(first.Rhs) != 1 || !pcIsCallTo(first.Rhs[0], "sessionPID") {
+		t.Error("the RunBuild callback's first statement must assign the result of the sessionPID call, before anything else touches the snapshot")
+	}
+	resolved := false
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "sessionPID" {
+			if id, ok := sel.X.(*ast.Ident); ok && id.Name == "d" {
+				resolved = true
+			}
+		}
+		return true
+	})
+	if !resolved {
+		t.Error("pcBuildOnce must resolve the pid lookup from d.sessionPID")
+	}
+	for _, name := range []string{pcEvidenceFile, pcUnitFile} {
+		if hits := pcNonTestStringLits(pcParse(t, name), "pg_locks"); len(hits) != 0 {
+			t.Errorf("%s: a non-test helper reads pg_locks (%d literals): the build pid must come from the snapshot's own backend", name, len(hits))
+		}
+	}
+}
+
+// Live tests. Each resets the stored set and the failure state, as the scheduler LiveDB tests do.
+
+var errPIDLookup = errors.New("injected pid lookup failure")
+
+func pcLiveFixture(t *testing.T) *anFixture {
+	t.Helper()
+	f := newAnFixture(t, apYear)
+	apSchedResetState(t, f.pool)
+	t.Cleanup(func() { apSchedResetState(t, f.pool) })
+	return f
+}
+
+func pcStoredDocs(t *testing.T, f *anFixture) []store.ListAnalyticsPrecomputedDocsRow {
+	t.Helper()
+	rows, err := store.New(f.pool).ListAnalyticsPrecomputedDocs(context.Background(), AllTimeSpendSection)
+	if err != nil {
+		t.Fatalf("list stored docs: %v", err)
+	}
+	return rows
+}
+
+type pcPublishCount struct{ n int }
+
+func (c *pcPublishCount) publish(ctx context.Context, s *store.AnalyticsPrecomputeSession, section string, counter int64, at time.Time, docs []store.AnalyticsPrecomputedDoc) error {
+	c.n++
+	return s.Publish(ctx, section, counter, at, docs)
+}
+
+func TestPcBuildOncePIDFailureLiveDB(t *testing.T) {
+	f := pcLiveFixture(t)
+	ctx := context.Background()
+	now := f.now
+
+	// run builds with d, then checks the build failed, published nothing and left the stored set as it was.
+	run := func(t *testing.T, d pcBuildDeps) pcBuildResult {
+		t.Helper()
+		before := pcStoredDocs(t, f)
+		var pubs pcPublishCount
+		d.publish = pubs.publish
+		onPID := 0
+		d.onPID = func(int64) { onPID++ }
+		res := pcBuildOnce(ctx, f.pool, now, d)
+		if res.err == nil {
+			t.Fatal("build succeeded, want the pid lookup failure to fail it")
+		}
+		if res.pid != 0 || onPID != 0 {
+			t.Errorf("pid = %d, onPID calls = %d, want neither set after a failed lookup", res.pid, onPID)
+		}
+		if pubs.n != 0 {
+			t.Errorf("publish ran %d times after a failed pid lookup, want 0", pubs.n)
+		}
+		if after := pcStoredDocs(t, f); !reflect.DeepEqual(before, after) {
+			t.Errorf("stored set changed: %d rows before, %d after", len(before), len(after))
+		}
+		return res
+	}
+
+	t.Run("injected lookup error", func(t *testing.T) {
+		res := run(t, pcBuildDeps{sessionPID: func(context.Context, *store.AnalyticsSnapshot) (int64, error) {
+			return 0, errPIDLookup
+		}})
+		if !errors.Is(res.err, errPIDLookup) {
+			t.Errorf("err = %v, want it to wrap errPIDLookup", res.err)
+		}
+	})
+
+	t.Run("cancelled context", func(t *testing.T) {
+		res := run(t, pcBuildDeps{sessionPID: func(c context.Context, snap *store.AnalyticsSnapshot) (int64, error) {
+			cc, cancel := context.WithCancel(c)
+			cancel()
+			return pcSessionPID(cc, snap)
+		}})
+		if !errors.Is(res.err, context.Canceled) {
+			t.Errorf("err = %v, want context.Canceled", res.err)
+		}
+	})
+
+	// A statement that fails with an ordinary error inside the savepoint comes back as gaugeErr
+	// with a nil err. A decoy pg_backend_pid in a schema ahead of pg_catalog makes the lookup fail
+	// that way. Mutation caught: a pcSessionPID that drops gaugeErr (the build would then fail only
+	// on the generic pid 0 refusal, with no PgError in the chain).
+	t.Run("statement failure inside the savepoint", func(t *testing.T) {
+		schema := "pcdecoy_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+		cliMustExec(t, f.pool, `CREATE SCHEMA `+schema)
+		t.Cleanup(func() { cliMustExec(t, f.pool, `DROP SCHEMA `+schema+` CASCADE`) })
+		cliMustExec(t, f.pool, `CREATE FUNCTION `+schema+`.pg_backend_pid() RETURNS integer LANGUAGE plpgsql
+		    AS $$ BEGIN RAISE EXCEPTION 'pcdecoy' USING ERRCODE = '22012'; END $$`)
+		res := run(t, pcBuildDeps{sessionPID: func(c context.Context, snap *store.AnalyticsSnapshot) (int64, error) {
+			gaugeErr, err := snap.Savepoint(c, func(c context.Context, _ *store.Queries, db store.DBTX) error {
+				_, e := db.Exec(c, "SET LOCAL search_path = "+schema+", pg_catalog")
+				return e
+			})
+			if err = errors.Join(gaugeErr, err); err != nil {
+				return 0, err
+			}
+			return pcSessionPID(c, snap)
+		}})
+		var pgErr *pgconn.PgError
+		if !errors.As(res.err, &pgErr) || pgErr.Code != "22012" {
+			t.Errorf("err = %v, want the statement's PgError 22012 carried through pcSessionPID", res.err)
+		}
+	})
+}
+
+func TestPcBuildOncePublishesWithSessionPIDLiveDB(t *testing.T) {
+	f := pcLiveFixture(t)
+	var holder int64
+	var holderErr error
+	var pubs pcPublishCount
+	var gotPID []int64
+	res := pcBuildOnce(context.Background(), f.pool, f.now, pcBuildDeps{
+		publish: pubs.publish,
+		onPID:   func(p int64) { gotPID = append(gotPID, p) },
+		before: func(i int, _ string) {
+			if i != 1 {
+				return
+			}
+			// The two-int session lock (class, 0) is advisory objsubid 2.
+			holderErr = f.pool.QueryRow(context.Background(),
+				`SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted AND classid::bigint = $1 AND objid = 0 AND objsubid = 2 LIMIT 1`,
+				int64(store.AnalyticsPrecomputeLockClass)).Scan(&holder)
+		},
+	})
+	if res.err != nil {
+		t.Fatalf("build: %v", res.err)
+	}
+	if holderErr != nil {
+		t.Fatalf("lock holder lookup: %v", holderErr)
+	}
+	if res.pid == 0 || res.pid != holder {
+		t.Errorf("pid = %d, lock holder = %d, want the same nonzero backend", res.pid, holder)
+	}
+	if len(gotPID) != 1 || gotPID[0] != res.pid {
+		t.Errorf("onPID calls = %v, want exactly one with %d", gotPID, res.pid)
+	}
+	if pubs.n != 1 || len(pcStoredDocs(t, f)) != len(AllTimeSpendKeys()) {
+		t.Errorf("publish calls = %d, stored docs = %d, want 1 and %d", pubs.n, len(pcStoredDocs(t, f)), len(AllTimeSpendKeys()))
+	}
+}
+
+// pcSessionPID must name the backend the snapshot runs on. A decoy session holds the same advisory
+// lock class, so a cluster-wide pg_locks lookup would return the decoy, and a pid read on another
+// pooled connection would return a third backend; only the snapshot's own backend matches.
+func TestPcSessionPIDIsTheSnapshotBackendLiveDB(t *testing.T) {
+	f := pcLiveFixture(t)
+	ctx := context.Background()
+
+	dl, err := f.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire decoy: %v", err)
+	}
+	decoy := dl.Hijack()
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = decoy.Close(cctx)
+	})
+	lctx, lcancel := context.WithTimeout(ctx, 5*time.Second)
+	defer lcancel()
+	var locked bool
+	if err := decoy.QueryRow(lctx, `SELECT pg_advisory_lock($1, 0) IS NOT NULL`, store.AnalyticsPrecomputeLockClass).Scan(&locked); err != nil {
+		t.Fatalf("decoy lock: %v", err)
+	}
+	decoyPID := int64(decoy.PgConn().PID())
+
+	lease, err := f.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	want := int64(lease.Conn().PgConn().PID())
+	var got int64
+	rerr := store.RunAnalyticsSnapshot(ctx, lease, func(c context.Context, snap *store.AnalyticsSnapshot) error {
+		var perr error
+		got, perr = pcSessionPID(c, snap)
+		return perr
+	})
+	lease.Release()
+	if rerr != nil {
+		t.Fatalf("snapshot: %v", rerr)
+	}
+	if want == decoyPID {
+		t.Fatalf("decoy and snapshot share backend %d", want)
+	}
+	if got != want {
+		t.Errorf("pcSessionPID = %d, want the snapshot backend %d (decoy lock holder is %d)", got, want, decoyPID)
+	}
+}
