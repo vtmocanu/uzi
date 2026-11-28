@@ -1604,7 +1604,7 @@ WITH checker_template_pins AS MATERIALIZED (
       )
       -- Eval trials require a worker that implements forge-silent delivery.
       -- This protocol fence is independent of the ordinary capability override.
-      AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY($29::text[]))
+      AND (r.kind <> 'eval_trial' OR (r.claim_generation = 0 AND 'eval_trial_v1' = ANY($29::text[])))
       -- PRD #1908 (D-A): the NON-BYPASSABLE job-runner claim clause, a standalone sibling of the
       -- Codex clauses above. A repo-less 'job' run may be claimed ONLY by a NON-docker worker whose
       -- SELF-REPORTED protocol_capabilities contain 'job_runner_v1'. Every other kind is unaffected.
@@ -17976,7 +17976,8 @@ func (q *Queries) LockCodexAccountWaitRunForUpdate(ctx context.Context, id uuid.
 const lockFailAttestedFinalizeRunsOverCap = `-- name: LockFailAttestedFinalizeRunsOverCap :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
   AND runs.worker_id = $1
   AND runs.claim_released_at IS NULL
   AND runs.status = 'running'
@@ -18065,7 +18066,8 @@ func (q *Queries) LockFailAttestedFinalizeRunsOverCap(ctx context.Context, arg L
 
 const lockFailRunsMissingFromSnapshot = `-- name: LockFailRunsMissingFromSnapshot :many
 WITH candidates AS MATERIALIZED (
-    SELECT runs.id, runs.kind FROM runs    WHERE runs.worker_id = $1
+    SELECT runs.id, runs.kind FROM runs    WHERE runs.kind <> 'eval_trial'
+      AND runs.worker_id = $1
   AND runs.kind <> 'chat'
   AND runs.status IN ('running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND runs.claim_released_at IS NULL
@@ -18186,7 +18188,8 @@ WITH locked AS (
     FOR UPDATE
 ), candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
   AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND (runs.requeue_count - runs.requeue_episode_baseline) >= $1
   AND runs.worker_id IN (SELECT id FROM locked)
@@ -18264,7 +18267,8 @@ const lockFailWorkerRunsOverCap = `-- name: LockFailWorkerRunsOverCap :many
 
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
   AND runs.worker_id = $1
   AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND (runs.requeue_count - runs.requeue_episode_baseline) >= $2
@@ -21313,7 +21317,8 @@ func (q *Queries) PromoteCodexAccountWaitRun(ctx context.Context, id uuid.UUID) 
 const promoteLimitWaitRunNow = `-- name: PromoteLimitWaitRunNow :execrows
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.id = $1 AND runs.user_id = $2 AND runs.status = 'limit_wait'
+    WHERE runs.kind <> 'eval_trial'
+      AND runs.id = $1 AND runs.user_id = $2 AND runs.status = 'limit_wait'
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
 ), parent_mapping AS MATERIALIZED (
@@ -21416,7 +21421,8 @@ func (q *Queries) PromoteLimitWaitRunNow(ctx context.Context, arg PromoteLimitWa
 const promoteLimitWaitRuns = `-- name: PromoteLimitWaitRuns :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.status = 'limit_wait' AND runs.retry_not_before <= $1
 ), parent_mapping AS MATERIALIZED (
     SELECT candidates.id AS run_id, parent.id AS parent_id
@@ -21999,7 +22005,8 @@ func (q *Queries) PublishRunGatePresentation(ctx context.Context, arg PublishRun
 const readoptRunsFromSnapshot = `-- name: ReadoptRunsFromSnapshot :many
 WITH candidates AS MATERIALIZED (
     SELECT r.id, r.kind FROM runs r, worker_active_runs a
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
+    WHERE r.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
       AND a.worker_id = $1 AND a.run_id = r.id AND a.terminal_pending = false
   AND r.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   -- PRD #3252 m4: the phase-switch hold keeps its claim through ResumePausedRun's queued interval; a heartbeat
@@ -23550,7 +23557,8 @@ const requeueAttestedFinalizeRuns = `-- name: RequeueAttestedFinalizeRuns :many
 
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $2
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
@@ -23852,7 +23860,8 @@ func (q *Queries) RequeueClaimAssemblyExact(ctx context.Context, arg RequeueClai
 const requeueClaimedRunToQueued = `-- name: RequeueClaimedRunToQueued :execrows
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.id = $1 AND runs.status = 'claimed'
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
@@ -23939,7 +23948,8 @@ func (q *Queries) RequeueClaimedRunToQueued(ctx context.Context, id uuid.UUID) (
 const requeueRunsMissingFromSnapshot = `-- name: RequeueRunsMissingFromSnapshot :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
   AND runs.worker_id = $1
@@ -24152,7 +24162,8 @@ WITH locked AS (
     FOR UPDATE
 ), candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
       AND (runs.requeue_count - runs.requeue_episode_baseline) < $1
       AND runs.worker_id IN (SELECT id FROM locked)
@@ -24308,7 +24319,8 @@ func (q *Queries) RequeueRunsOfStaleWorkers(ctx context.Context, arg RequeueRuns
 const requeueWorkerRuns = `-- name: RequeueWorkerRuns :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $1
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
@@ -32062,7 +32074,8 @@ const sweepClaimedNeverStarted = `-- name: SweepClaimedNeverStarted :many
 
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.status = 'claimed' AND runs.claimed_at < $1
   AND (runs.kind = 'chat'
        OR (NOT EXISTS (SELECT 1 FROM worker_active_runs a
@@ -32644,7 +32657,8 @@ func (q *Queries) UpsertWorkerActiveRun(ctx context.Context, arg UpsertWorkerAct
 const failAttestedFinalizeRunsOverCapLocked = `-- name: failAttestedFinalizeRunsOverCapLocked :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $3
   AND runs.claim_released_at IS NULL
   AND runs.status = 'running'
@@ -32829,7 +32843,8 @@ func (q *Queries) failAttestedFinalizeRunsOverCapLocked(ctx context.Context, arg
 const failRunsMissingFromSnapshotLocked = `-- name: failRunsMissingFromSnapshotLocked :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $3
   AND runs.kind <> 'chat'
   AND runs.status IN ('running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
@@ -33081,7 +33096,8 @@ WITH locked AS (
     FOR UPDATE
 ), candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
       AND (runs.requeue_count - runs.requeue_episode_baseline) >= $3
       AND runs.worker_id IN (SELECT id FROM locked)
@@ -33272,7 +33288,8 @@ func (q *Queries) failRunsOfStaleWorkersOverCapLocked(ctx context.Context, arg f
 const failWorkerRunsOverCapLocked = `-- name: failWorkerRunsOverCapLocked :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $3
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
       AND (runs.requeue_count - runs.requeue_episode_baseline) >= $4

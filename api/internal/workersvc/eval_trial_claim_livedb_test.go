@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/capability"
@@ -115,6 +116,20 @@ func TestEvalTrialProviderRefusalFailsLiveDB(t *testing.T) {
 			pf := newPCFix(t)
 			trial := admitEvalTrialForClaim(t, pf)
 			enableEvalClaim(pf)
+			pf.svc.SetEvalTrialSettler(func(ctx context.Context, tx pgx.Tx, _ store.Worker, _ store.Eval, trial store.EvalTrial, run store.Run, status, reason string) error {
+				if status != "failed" || !strings.Contains(reason, "provider_binding_stale") {
+					t.Fatalf("claim refusal settlement = %s / %s", status, reason)
+				}
+				_, err := tx.Exec(ctx, `UPDATE runs SET status = 'failed', failure_reason = $2,
+				    finished_at = now(), claim_released_at = now() WHERE id = $1`, run.ID, reason)
+				if err != nil {
+					return err
+				}
+				_, err = tx.Exec(ctx, `UPDATE eval_trials SET status = $2, finished_at = now(),
+				    usage_finalized_at = now(), usage_snapshot = '{}', cost_status = 'unreported'
+				    WHERE id = $1`, trial.ID, status)
+				return err
+			})
 			if when == "before assembly" {
 				pf.rotate()
 			} else {
@@ -130,6 +145,10 @@ func TestEvalTrialProviderRefusalFailsLiveDB(t *testing.T) {
 				t.Fatalf("refused trial claim: payload=%t err=%v", payload != nil, err)
 			}
 			run := mustRun(t, pf.env, uuid.UUID(trial.RunID.Bytes))
+			settled, err := pf.env.q.GetEvalTrialByRun(pf.env.ctx, trial.RunID)
+			if err != nil || settled.Status != "failed" || !settled.UsageFinalizedAt.Valid || !run.ClaimReleasedAt.Valid {
+				t.Fatalf("refusal left trial or claim open: trial=%s err=%v", settled.Status, err)
+			}
 			if run.Status != "failed" || run.HoldReason.Valid || run.FailOrigin.String != "credential_unavailable" ||
 				!strings.Contains(run.FailureReason.String, "provider_binding_stale") {
 				t.Fatalf("refused trial was not failed terminally: status=%s hold=%v origin=%v reason=%v",

@@ -83,6 +83,10 @@ func (s *Service) claimCheckpointRun(ctx context.Context, tx pgx.Tx, params stor
 			run, err = expireCodexSwitchOnFreshClaim(ctx, q, run)
 		}
 		if err == nil && run.Kind == runkind.EvalTrial {
+			if run.ClaimGeneration != 1 {
+				_ = sp.Rollback(ctx)
+				return store.Run{}, pgx.ErrNoRows
+			}
 			// Admission and the first wall stamp commit together, before the worker
 			// can start checkout. The store preserves an existing deadline.
 			_, err = q.StampEvalTrialDeadline(ctx, pgconv.UUID(run.ID))

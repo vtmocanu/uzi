@@ -74,17 +74,23 @@ func TestEvalTrialWallAndStaleSweepLiveDB(t *testing.T) {
 				pf.env.exec("UPDATE workers SET last_heartbeat_at = now() - interval '1 day' WHERE id = $1", pf.workerID)
 			}
 			pf.svc.SetEvalTrialSettler(func(ctx context.Context, tx pgx.Tx, _ store.Worker, _ store.Eval, _ store.EvalTrial, run store.Run, status, reason string) error {
-				if run.ID != id || status != tc.status || reason != tc.reason {
+				if run.ID != id {
+					return nil
+				}
+				if status != tc.status || reason != tc.reason {
 					t.Fatalf("settlement got %s / %s for %s", status, reason, run.ID)
 				}
 				_, err := tx.Exec(ctx, "UPDATE runs SET status = 'failed', finished_at = now() WHERE id = $1", id)
 				return err
 			})
-			if count, err := pf.svc.SweepEvalTrials(pf.env.ctx); err != nil || count != 1 {
-				t.Fatalf("sweep count=%d err=%v", count, err)
+			if _, err := pf.svc.Sweep(pf.env.ctx); err != nil {
+				t.Fatal(err)
 			}
-			if count, err := pf.svc.SweepEvalTrials(pf.env.ctx); err != nil || count != 0 {
-				t.Fatalf("replayed sweep count=%d err=%v", count, err)
+			if run := mustRun(t, pf.env, id); run.Status != "failed" || run.RequeueCount != 0 {
+				t.Fatalf("swept trial status=%s requeues=%d", run.Status, run.RequeueCount)
+			}
+			if _, err := pf.svc.Sweep(pf.env.ctx); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

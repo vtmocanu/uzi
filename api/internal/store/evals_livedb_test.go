@@ -54,8 +54,8 @@ func TestClaimRunEvalTrialCapabilityLiveDB(t *testing.T) {
 func TestEvalTrialDoesNotConsumeWorkerRunListLimitLiveDB(t *testing.T) {
 	fx := newRollAffinityFixture(t)
 	visible := uuid.New()
-	mustExec(fx.ctx, t, fx.pool, `INSERT INTO runs (id, user_id, repo_id, kind, created_at)
-		VALUES ($1, $2, $3, 'prompt', now() - interval '1 hour')`, visible, fx.userID, fx.repoID)
+	mustExec(fx.ctx, t, fx.pool, `INSERT INTO runs (id, user_id, repo_id, kind, issue_title, created_at)
+		VALUES ($1, $2, $3, 'prompt', 'Visible run', now() - interval '1 hour')`, visible, fx.userID, fx.repoID)
 	createAdmittedEvalTrial(t, fx)
 	rows, err := fx.q.ListRunsForWorkerUser(fx.ctx, store.ListRunsForWorkerUserParams{
 		UserID: fx.userID, Lim: 1,

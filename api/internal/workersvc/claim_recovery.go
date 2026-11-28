@@ -227,7 +227,7 @@ func (s *Service) finishRunClaim(ctx context.Context, run store.Run, payload *Cl
 	// classification, like errCredentialDisabled: it parks the run for the owner
 	// (except a provider judge, which finishRunClaimTx fails terminally, PRD #4322 D-G).
 	_, providerRefused := isProviderClaimRefusal(assemblyErr)
-	if assemblyErr != nil && !transient && !claimAssemblyTerminal(assemblyErr) &&
+	if run.Kind != runkind.EvalTrial && assemblyErr != nil && !transient && !claimAssemblyTerminal(assemblyErr) &&
 		!errors.Is(assemblyErr, errCredentialDisabled) && !errors.Is(assemblyErr, errRunOverrideUnavailable) && !providerRefused &&
 		!errors.Is(assemblyErr, errRunEnvHistoryUnavailable) {
 		return nil, assemblyErr
@@ -338,6 +338,27 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		return nil, "", err
 	}
 	defer func() { _ = q.Rollback(ctx) }()
+	var evalClaim lockedEvalTrial
+	if run.Kind == runkind.EvalTrial {
+		live, ok := q.(pgxClaimFinishTx)
+		if !ok {
+			return nil, "", errClaimRecoveryNoTx
+		}
+		worker, err := live.GetWorkerForUpdate(ctx, identity.workerID)
+		if err != nil {
+			return nil, "", err
+		}
+		evalClaim, err = lockEvalTrial(ctx, live.Queries, worker, run.ID)
+		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, ErrRunNotOwned) {
+			return nil, "", nil
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		if !evalClaim.active() || evalClaim.run.Status != "claimed" {
+			return nil, "", nil
+		}
+	}
 	if len(run.CheckpointCoordinates) > 0 {
 		live, ok := q.(pgxClaimFinishTx)
 		if !ok {
@@ -446,6 +467,17 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	if locked.CodexClaimEpoch != epoch || !bytes.Equal(locked.CodexCapHash, hash) {
 		return nil, "", nil // superseded mint; never settle a newer claim's custody
 	}
+	if run.Kind == runkind.EvalTrial {
+		live := q.(pgxClaimFinishTx)
+		expired, err := evalTrialExpired(ctx, live.tx, evalClaim.trial)
+		if err != nil {
+			return nil, "", err
+		}
+		if expired {
+			return s.finishEvalClaimRefusal(ctx, live, evalClaim, evalWallExceeded, "agent_failure")
+		}
+	}
+
 	// Issue #4689: a transient forge guardrail block of an already-released claim has nothing to
 	// settle (the sweeper or a report already ended this claim). Idle before any write, where the
 	// terminal arm would have failed to match and rolled back.
@@ -740,6 +772,10 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		}
 	}
 
+	if run.Kind == runkind.EvalTrial {
+		return s.finishEvalClaimRefusal(ctx, q.(pgxClaimFinishTx), evalClaim, decision.Error(), origin)
+	}
+
 	expected := 0
 	if runClaimOpenedCustody(run, identity.recoveryCapable) {
 		expected = 1
@@ -816,12 +852,6 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	var overrideMsg []byte
 	var overrideSeq int32
 	switch {
-	case run.Kind == runkind.EvalTrial:
-		// A refused first claim cannot be parked or retried as a second flight.
-		n, err = q.FailClaimAssemblyExact(ctx, store.FailClaimAssemblyExactParams{
-			ID: run.ID, WorkerID: pgconv.UUID(identity.workerID), ClaimGeneration: run.ClaimGeneration,
-			FailureReason: pgconv.TextOrNull(decision.Error()), FailOrigin: pgconv.TextOrNull(origin),
-		})
 	case overrideUnavailable:
 		// The same exact-claim fence as the credential park below; the feed line is written under the
 		// run lock held here, so a rolled-back park leaves no message and a stale claim writes neither.
@@ -919,8 +949,6 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		s.SettleRetainedCheckpoint(run.ID)
 	}
 	switch {
-	case run.Kind == runkind.EvalTrial:
-		return nil, "failed", nil
 	case overrideUnavailable, credDisabled, runEnvPark:
 		return nil, "paused", nil
 	case !holdClass && !transient:

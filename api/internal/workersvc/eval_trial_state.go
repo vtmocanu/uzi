@@ -91,6 +91,21 @@ func (s *Service) finishEvalTrial(ctx context.Context, tx pgx.Tx, l lockedEvalTr
 	return store.New(tx).GetRunByID(ctx, l.run.ID)
 }
 
+func (s *Service) finishEvalClaimRefusal(ctx context.Context, tx pgxClaimFinishTx, l lockedEvalTrial, reason, origin string) (*ClaimPayload, string, error) {
+	if _, err := s.finishEvalTrial(ctx, tx.tx, l, "failed", reason); err != nil {
+		return nil, "", err
+	}
+	if origin != "" && origin != "agent_failure" {
+		if _, err := tx.tx.Exec(ctx, "UPDATE runs SET fail_origin = $2 WHERE id = $1", l.run.ID, origin); err != nil {
+			return nil, "", err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, "", err
+	}
+	return nil, "failed", nil
+}
+
 func (s *Service) setEvalTrialState(ctx context.Context, wkr store.Worker, observed store.Run, req StateRequest) (store.Run, bool, error) {
 	switch req.State {
 	case "running", "failed", "awaiting_input", "awaiting_approval":
@@ -276,16 +291,19 @@ type evalSweepCandidate struct {
 	workerID uuid.UUID
 }
 
-// SweepEvalTrials settles expired walls and stale workers. Each pass reads at
+// sweepEvalTrials settles expired walls and stale workers. Each pass reads at
 // most 64 candidates, has a ten-second budget, and gives each candidate at
 // most one second under lock. A failed candidate leaves its siblings eligible.
-func (s *Service) SweepEvalTrials(ctx context.Context) (int64, error) {
+func (s *Service) sweepEvalTrials(ctx context.Context, graceActive bool) (int64, error) {
 	if s.txBeginner == nil || s.settleEvalTrial == nil {
 		return 0, errors.New("eval trial sweep is unavailable")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cutoff := pgconv.Time(s.now().Add(-s.p.WorkerHeartbeatStale))
+	var cutoff pgtype.Timestamptz
+	if !graceActive {
+		cutoff = pgconv.Time(s.now().Add(-s.p.WorkerHeartbeatStale))
+	}
 	candidates, err := s.evalSweepCandidates(ctx, cutoff)
 	if err != nil {
 		return 0, err
@@ -326,7 +344,7 @@ func (s *Service) evalSweepCandidates(ctx context.Context, cutoff pgtype.Timesta
 		  AND r.claim_released_at IS NULL AND r.stop_kind IS NULL
 		  AND r.status IN ('claimed', 'running', 'limit_wait')
 		  AND (t.deadline_at <= statement_timestamp()
-		       OR w.last_heartbeat_at IS NULL OR w.last_heartbeat_at < $1)
+		       OR ($1::timestamptz IS NOT NULL AND (w.last_heartbeat_at IS NULL OR w.last_heartbeat_at < $1)))
 		ORDER BY t.deadline_at NULLS LAST, r.id LIMIT 64`, cutoff)
 	if err != nil {
 		return nil, err
@@ -365,7 +383,7 @@ func (s *Service) sweepEvalTrial(ctx context.Context, c evalSweepCandidate, cuto
 	}
 	status, reason := "failed", evalWallExceeded
 	if !expired {
-		if worker.LastHeartbeatAt.Valid && !worker.LastHeartbeatAt.Time.Before(cutoff.Time) {
+		if !cutoff.Valid || (worker.LastHeartbeatAt.Valid && !worker.LastHeartbeatAt.Time.Before(cutoff.Time)) {
 			return l.run, false, nil
 		}
 		status, reason = "infra_failure", evalWorkerLost
