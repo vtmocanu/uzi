@@ -69,6 +69,7 @@ Acceptance: examples 2 and 3; cancel stops admission and cancels the active tria
 
 ### Landing obligations
 - `full agent suite: exact-head PR CI`.
+- Verify the strict packaged Codex conformance proof on the exact PR head. In the worker build environment, `task test:codex-m4` stopped while building the private-CA worker image. The root-directory group was `10001`, while the existing build assertion requires `0`. The failure reproduced with the unchanged base Dockerfile at `9b01869db`. Record the tested SHA and evidence that the packaged tests ran and passed. If PR path filters skip this leg, use the existing workflow dispatch or a compatible maintainer environment.
 - Full `test:api`, `test:web`, `gate:repo` pending exact-head PR CI.
 
 ## Decision Log
