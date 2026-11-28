@@ -102,6 +102,12 @@ export interface GateOpts {
   atOuter?: (x: GateX) => Promise<void>;
   /** Also negotiate plan_revision_retry_v1 (the revision recovery lane); the default fixture does not. */
   retry?: boolean;
+  /** With `retry`: the plan-revision recovery's automatic re-drives (0 = a failed revision turn goes straight to the
+   *  exhausted owner wait), and the executor's in-process empty-turn retries (kept short so a scripted failure
+   *  does not wait on the production backoff). */
+  retryPolicy?: { redrives: number; emptyTurnMaxRetries?: number };
+  /** Observes the outcome of every ctx.gatePlan call (a verdict, or the rejection) before it reaches the executor. */
+  afterGatePlan?: (x: GateX, outcome: { verdict: unknown } | { error: unknown }) => void | Promise<void>;
 }
 export interface GateX {
   runId: string;
@@ -150,6 +156,7 @@ export async function gateDrive(o: GateOpts) {
     ...(o.retry ? ["plan_revision_retry_v1"] : [])];
   (client as unknown as { hasInPlaceCredentialSwitchCapability: boolean }).hasInPlaceCredentialSwitchCapability = true;
   api.checkedTransport = true;
+  if (o.retryPolicy) api.planRevisionRetries = true;
   api.usageHandler = () => ({ status: 200, body: {} });
   const claim = freshClaim(GEN, { kind: o.kind ?? "issue", auto_approve: false,
     ...(o.lane === "checked" ? { plan_cross_check_gated: true } : {}),
@@ -225,6 +232,7 @@ export async function gateDrive(o: GateOpts) {
     if (args[0] === runId) {
       acks.push({ body: args[1], ack }); noteState(args[1]);
       events.push(`ack:${args[1].status}${ack.applied === true ? ":applied" : ""}`);
+      if (args[1].status === "awaiting_approval" && args[1].plan_md === PLAN_V2 && ack.applied === true) events.push("gate:v2-acked");
     }
     return ack;
   };
@@ -236,6 +244,7 @@ export async function gateDrive(o: GateOpts) {
     if (args[0] === runId) {
       acks.push({ body: args[1], ack }); noteState(args[1]);
       events.push(`ack:${args[1].status}${ack.applied === true ? ":applied" : ""}`);
+      if (args[1].status === "awaiting_approval" && args[1].plan_md === PLAN_V2 && ack.applied === true) events.push("gate:v2-acked");
     }
     return ack;
   };
@@ -343,7 +352,8 @@ export async function gateDrive(o: GateOpts) {
     })();
   };
   const entries: Array<{ worktree: string; branch: string }> = [];
-  const sdk = new SdkExecutor(logger, homeDir, { queryFn, client, summaryRunner: NO_SUMMARIES });
+  const sdk = new SdkExecutor(logger, homeDir, { queryFn, client, summaryRunner: NO_SUMMARIES,
+    ...(o.retryPolicy ? { emptyTurnBackoffBaseMs: 1, emptyTurnMaxRetries: o.retryPolicy.emptyTurnMaxRetries ?? 1 } : {}) });
   const run = sdk.run.bind(sdk);
   sdk.run = async (ctx) => {
     rctx = ctx;
@@ -352,6 +362,13 @@ export async function gateDrive(o: GateOpts) {
     // Name what the guard refused with: a refused capture is how a turn is stopped before the provider.
     if (capture) ctx.capturedMemory = () => {
       try { return capture(); } catch (error) { captureErrors.push(error instanceof Error ? error.constructor.name : String(error)); throw error; }
+    };
+    const gatePlan = ctx.gatePlan;
+    if (gatePlan && o.afterGatePlan) ctx.gatePlan = async (...args: Parameters<NonNullable<RunContext["gatePlan"]>>) => {
+      let verdict: Awaited<ReturnType<typeof gatePlan>>;
+      try { verdict = await gatePlan(...args); } catch (error) { await o.afterGatePlan!(x, { error }); throw error; }
+      await o.afterGatePlan!(x, { verdict });
+      return verdict;
     };
     const hook = ctx.attemptCredentialSwitch;
     if (hook) ctx.attemptCredentialSwitch = async (opts) => {
@@ -406,6 +423,7 @@ export async function gateDrive(o: GateOpts) {
     memoryRuntime: memory, recoveryRetryMs: 1, planApprovalTimeoutMs: 20_000, switchSupersedeWaitMs: 2_000,
     questionTimeoutMs: 20_000, codexBoundaryDeadlineMs: 1_000, planCrossCheckTiming: { preparationMs: 3000, backoffMs: [1, 2], requestMs: 100, pollMs: 5 },
     credentialSwitchLedger: ledger,
+    ...(o.retryPolicy ? { planRevisionRetryPolicy: { redrives: o.retryPolicy.redrives } } : {}),
     quiesceRun: async () => CLEAN,
   });
   x.runner = runner;
