@@ -165,6 +165,14 @@ func actionMethods() []struct {
 	}
 }
 
+func TestBaseFakeLookupCommitNotStubbed(t *testing.T) {
+	var lookup forge.CommitLookup = &BaseFake{}
+	got, err := lookup.LookupCommit(context.Background(), 1, "1111111111111111111111111111111111111111")
+	if got != "" || !errors.Is(err, ErrNotStubbed) || !strings.Contains(err.Error(), "LookupCommit") {
+		t.Fatalf("LookupCommit = (%q, %v), want empty SHA and named ErrNotStubbed", got, err)
+	}
+}
+
 func TestBaseFakeActionMethodsNotStubbed(t *testing.T) {
 	methods := actionMethods()
 	if len(methods) != 38 {

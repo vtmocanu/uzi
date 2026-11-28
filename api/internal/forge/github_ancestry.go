@@ -51,7 +51,9 @@ func (g *github) githubGetBounded(ctx context.Context, op, path string, limit in
 	if err != nil {
 		return 0, nil, g.wrapErr(op, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	// CheckResponse can replace resp.Body when classifying an HTTP error.
+	originalBody := resp.Body
+	defer func() { _ = originalBody.Close() }()
 	if resp.StatusCode/100 == 3 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 		return resp.StatusCode, nil, g.wrapErr(op, fmt.Errorf("refusing to follow a redirect (status %d)", resp.StatusCode))
