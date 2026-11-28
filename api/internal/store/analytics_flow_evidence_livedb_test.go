@@ -59,12 +59,23 @@ var flSeed = []string{
 	`UPDATE runs SET status = 'completed', finished_at = created_at + interval '45 minutes',
 	                 status_since = created_at + interval '45 minutes'
 	 WHERE status = 'queued' AND created_at < TIMESTAMPTZ '` + evNowRFC + `' - interval '2 days'`,
-	// ~25% of the runs of the last 2 days sit in one of the 8 waiting states.
+	// ~25% of the runs of the last 2 days sit in one of the 8 waiting states. A self_improve run
+	// joins them only as the first such candidate of its repo with no other non-terminal
+	// self_improve run: uq_runs_one_active_self_improve (migration 00158) admits one per repo, and
+	// the shared seed (with its Quality extension) can put two candidates in one repo.
 	`UPDATE runs SET status = (ARRAY['queued','awaiting_approval','awaiting_input','awaiting_followup','paused','limit_wait','pool_wait','recovery_wait'])[1 + (hashtext(id::text)::bigint & 2147483647) % 8],
 	                 finished_at = NULL, status_since = created_at + interval '1 minute'
 	 WHERE kind IN ('issue','task','self_improve','ci_fix','prompt')
 	   AND created_at >= TIMESTAMPTZ '` + evNowRFC + `' - interval '2 days'
-	   AND (hashtext(id::text)::bigint & 2147483647) % 100 < 25`,
+	   AND (hashtext(id::text)::bigint & 2147483647) % 100 < 25
+	   AND (kind <> 'self_improve' OR id IN (
+	        SELECT DISTINCT ON (c.repo_id) c.id FROM runs c
+	        WHERE c.kind = 'self_improve'
+	          AND c.created_at >= TIMESTAMPTZ '` + evNowRFC + `' - interval '2 days'
+	          AND (hashtext(c.id::text)::bigint & 2147483647) % 100 < 25
+	          AND NOT EXISTS (SELECT 1 FROM runs o WHERE o.kind = 'self_improve' AND o.repo_id = c.repo_id
+	                            AND o.status NOT IN ('completed', 'failed', 'cancelled'))
+	        ORDER BY c.repo_id, c.id))`,
 	// Per-run plan gate shape. Issue/self_improve: 70% human gate (1 revision 60%, 2 28%, 3 12%),
 	// 10% auto-approve, 10% seeded plan, 10% none; plan_rejected failures carry one rejected gate.
 	`CREATE TEMP TABLE ev_cls AS
