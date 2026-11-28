@@ -2,8 +2,10 @@
 -- A receipt names a (var_id, rev) a run's claim delivered; it holds no value and no hash.
 
 -- name: ListRunEnvEffectiveForRun :many
--- The versions a claim of this run delivers: the enabled, live repo-scope rows of the
--- run's owner and repo. The ciphertext and the columns its AAD is rebuilt from come back
+-- The versions a claim of this run delivers: the (var_id, rev) list of
+-- fn_run_env_effective_versions (migration 00560): the enabled, live repo-scope rows of the run's
+-- repo, plus the enabled, live user-scope rows of its owner whose name no live repo row holds. The
+-- user-scope arm is empty for a run with no repo. The ciphertext and the columns its AAD is rebuilt from come back
 -- with each row; the caller opens them (a locked vault withholds the claim, never a value).
 -- vault_epoch is read in the same statement as the ciphertext so the caller opens the pair
 -- with secretopen.OpenSealedAtEpoch (a rewrap between read and open is a stale seal).
@@ -11,23 +13,24 @@ SELECT e.id, e.var_id, e.rev, e.name, e.secret, e.description, e.ciphertext, e.s
        e.aad_version, e.repo_id, e.user_id, u.vault_epoch
 FROM runs r
 JOIN users u ON u.id = r.user_id
-JOIN run_env_vars e ON e.user_id = r.user_id AND e.repo_id = r.repo_id
+JOIN run_env_vars e ON e.user_id = r.user_id
 WHERE r.id = @run_id
-  AND e.disabled_at IS NULL AND e.retired_at IS NULL AND e.pending_delete_at IS NULL
+  AND (e.var_id, e.rev) IN (SELECT f.var_id, f.rev FROM fn_run_env_effective_versions(r.user_id, r.repo_id) f)
 ORDER BY e.name;
 
 -- name: ListRunEnvEffectiveKeysForRun :many
 -- ListRunEnvEffectiveForRun without the ciphertext: the finish transaction's recompute.
-SELECT e.var_id, e.rev, e.name, e.secret
+-- user_scope marks a user-level variable, which a worker without run_env_v2 cannot receive.
+SELECT e.var_id, e.rev, e.name, e.secret, (e.repo_id IS NULL)::boolean AS user_scope
 FROM runs r
-JOIN run_env_vars e ON e.user_id = r.user_id AND e.repo_id = r.repo_id
+JOIN run_env_vars e ON e.user_id = r.user_id
 WHERE r.id = @run_id
-  AND e.disabled_at IS NULL AND e.retired_at IS NULL AND e.pending_delete_at IS NULL
+  AND (e.var_id, e.rev) IN (SELECT f.var_id, f.rev FROM fn_run_env_effective_versions(r.user_id, r.repo_id) f)
 ORDER BY e.name;
 
 -- name: ListRunEnvRedactForRun :many
 -- The secret versions this run was delivered that the claim does NOT deliver now (changed,
--- disabled, deleted or retired since): the worker still masks them. The row columns come
+-- disabled, deleted, retired or shadowed by a repo variable of the same name since): the worker still masks them. The row columns come
 -- back NULL when no run_env_vars row of the run's owner holds the version any more, which
 -- the caller reads as missing (the run cannot be masked completely). One row per receipt.
 -- vault_epoch rides in the same statement as the ciphertext (see ListRunEnvEffectiveForRun).
@@ -41,10 +44,8 @@ JOIN users u ON u.id = r.user_id
 LEFT JOIN run_env_vars v ON v.var_id = rc.var_id AND v.rev = rc.rev AND v.user_id = r.user_id
 WHERE rc.run_id = @run_id AND rc.secret
   AND NOT EXISTS (
-      SELECT 1 FROM run_env_vars e
-      WHERE e.user_id = r.user_id AND e.repo_id = r.repo_id
-        AND e.var_id = rc.var_id AND e.rev = rc.rev
-        AND e.disabled_at IS NULL AND e.retired_at IS NULL AND e.pending_delete_at IS NULL)
+      SELECT 1 FROM fn_run_env_effective_versions(r.user_id, r.repo_id) f
+      WHERE f.var_id = rc.var_id AND f.rev = rc.rev)
 ORDER BY rc.var_id, rc.rev;
 
 -- name: ListRunEnvSecretReceiptVersionsForRun :many
@@ -110,10 +111,8 @@ JOIN runs r ON r.id = rc.run_id
 LEFT JOIN run_env_vars v ON v.var_id = rc.var_id AND v.rev = rc.rev AND v.user_id = r.user_id
 WHERE rc.run_id = @run_id AND rc.secret
   AND NOT EXISTS (
-      SELECT 1 FROM run_env_vars e
-      WHERE e.user_id = r.user_id AND e.repo_id = r.repo_id
-        AND e.var_id = rc.var_id AND e.rev = rc.rev
-        AND e.disabled_at IS NULL AND e.retired_at IS NULL AND e.pending_delete_at IS NULL)
+      SELECT 1 FROM fn_run_env_effective_versions(r.user_id, r.repo_id) f
+      WHERE f.var_id = rc.var_id AND f.rev = rc.rev)
 ORDER BY rc.var_id, rc.rev;
 
 -- name: UpsertRunEnvReceipt :exec

@@ -46,18 +46,42 @@ type runEnvKey struct {
 }
 
 // runEnvSnapshot is the (var_id, rev) snapshot of both claim lists. effective is everything
-// delivered in run_env; redact is the secret versions delivered in run_env_redact. capable is
-// whether the claiming worker advertised run_env_v1 when the claim was assembled.
+// delivered in run_env; redact is the secret versions delivered in run_env_redact. caps is
+// what the claiming worker advertised when the claim was assembled.
 type runEnvSnapshot struct {
 	effective []runEnvEntry
 	redact    []runEnvEntry
-	capable   bool
+	caps      runEnvCaps
 	// epoch is the owner's vault epoch every value of the successful open pass was opened at
 	// (valid only when hasEpoch). finishRunClaimTx compares it with the epoch it reads under the
 	// users-row lock, so a protection change between the open and the commit delivers nothing.
 	epoch    int64
 	hasEpoch bool
 }
+
+// runEnvCaps is the run_env protocol capabilities of the claiming worker. run_env_v2 delivers
+// everything run_env_v1 does and adds user-scope variables; ClaimRun's SQL clause admits a
+// worker reporting v2 whatever else it reports, so any() mirrors it.
+type runEnvCaps struct {
+	v1, v2 bool
+}
+
+func runEnvCapsOf(wkr store.Worker) runEnvCaps {
+	return runEnvCaps{
+		v1: slices.Contains(wkr.ProtocolCapabilities, capability.RunEnvV1),
+		v2: slices.Contains(wkr.ProtocolCapabilities, capability.RunEnvV2),
+	}
+}
+
+// any is whether the worker can receive repo-scope variables or mask receipted versions.
+func (c runEnvCaps) any() bool { return c.v1 || c.v2 }
+
+// errRunEnvDuplicateName marks an effective set in which two variables share a name. The
+// effective-set rule (fn_run_env_effective_versions) never produces one, so seeing it means the
+// stored rows broke an invariant and the value that would win is unknowable. It wraps
+// errRunEnvHistoryUnavailable: the claim delivers nothing and the run parks for the owner (a
+// requeue would loop on the same rows), the existing fail-closed path of this lane.
+var errRunEnvDuplicateName = fmt.Errorf("%w: two effective variables share a name", errRunEnvHistoryUnavailable)
 
 // noteEpoch records the epoch one opened value was read at. Values read in different
 // statements at different epochs mean the vault changed mid-pass: a stale seal, re-read once.
@@ -72,16 +96,19 @@ func (s *runEnvSnapshot) noteEpoch(epoch int64) error {
 // attachRunEnv fills payload.Secrets.RunEnv and RunEnvRedact for a run that receives run
 // environment variables, and records the snapshot finishRunClaimTx re-checks. It returns
 // errVaultLocked (requeue) for a locked vault, errRunEnvCapabilityMissing (requeue) when the
-// gate predicate holds on a worker without run_env_v1, and errRunEnvHistoryUnavailable (park)
-// when a receipted version is missing, swapped or cannot be opened.
+// gate predicate holds on a worker without the capability it needs (run_env_v1, or run_env_v2
+// when a user-scope variable is effective), and errRunEnvHistoryUnavailable (park) when a
+// receipted version is missing, swapped or cannot be opened, or two effective variables share
+// a name.
 func (s *Service) attachRunEnv(ctx context.Context, wkr store.Worker, run store.Run, payload *ClaimPayload) error {
 	governing, leadLane := runEnvGoverningRun(run)
 	if governing == uuid.Nil {
 		return nil
 	}
-	capable := slices.Contains(wkr.ProtocolCapabilities, capability.RunEnvV1)
+	caps := runEnvCapsOf(wkr)
 	if !leadLane {
-		return s.attachCrossCheckRedact(ctx, run, governing, capable, payload)
+		// A cross-check child only masks (the lead's secret versions), which run_env_v1 covers.
+		return s.attachCrossCheckRedact(ctx, run, governing, caps.v1, payload)
 	}
 	// A ciphertext read here is opened at the vault epoch read in the same statement. A stale
 	// seal (the owner enabled protection or rewrapped between the read and the open, which bumps
@@ -90,7 +117,7 @@ func (s *Service) attachRunEnv(ctx context.Context, wkr store.Worker, run store.
 	var snap *runEnvSnapshot
 	err := retryOnSealStale(func() error {
 		var err error
-		snap, err = s.openLeadRunEnv(ctx, run, capable, payload)
+		snap, err = s.openLeadRunEnv(ctx, run, caps, payload)
 		return err
 	})
 	if err != nil {
@@ -118,7 +145,7 @@ func retryOnSealStale(read func() error) error {
 // openLeadRunEnv is one read-and-open pass of the lead lane. The snapshot is returned (and the
 // payload filled) only when every value opened. A pass that finds nothing to deliver returns
 // the empty snapshot, which finishRunClaimTx still re-checks.
-func (s *Service) openLeadRunEnv(ctx context.Context, run store.Run, capable bool, payload *ClaimPayload) (*runEnvSnapshot, error) {
+func (s *Service) openLeadRunEnv(ctx context.Context, run store.Run, caps runEnvCaps, payload *ClaimPayload) (*runEnvSnapshot, error) {
 	eff, err := s.q.ListRunEnvEffectiveForRun(ctx, run.ID)
 	if err != nil {
 		return nil, fmt.Errorf("run env effective: %w", err)
@@ -127,15 +154,26 @@ func (s *Service) openLeadRunEnv(ctx context.Context, run store.Run, capable boo
 	if err != nil {
 		return nil, fmt.Errorf("run env redact: %w", err)
 	}
-	snap := &runEnvSnapshot{capable: capable}
-	// The gate predicate of ClaimRun: an enabled live repo variable, or a secret receipt.
+	snap := &runEnvSnapshot{caps: caps}
+	// The gate predicate of ClaimRun: an effective repo or user variable, or a secret receipt.
 	// A redact row exists only for a secret receipt, and a secret receipt that is not redact
 	// is in the effective set, so the two lists decide it.
 	if len(eff) == 0 && len(red) == 0 {
 		return snap, nil
 	}
-	if !capable {
+	if !caps.any() {
 		return nil, errRunEnvCapabilityMissing
+	}
+	// A user-scope variable needs run_env_v2, and one name resolves to exactly one variable.
+	names := make(map[string]bool, len(eff))
+	for _, row := range eff {
+		if !row.RepoID.Valid && !caps.v2 {
+			return nil, errRunEnvCapabilityMissing
+		}
+		if names[row.Name] {
+			return nil, errRunEnvDuplicateName
+		}
+		names[row.Name] = true
 	}
 	var runEnv []ClaimRunEnvVar
 	var runEnvRedact []ClaimRunEnvRedact
@@ -532,8 +570,18 @@ func checkRunEnv(ctx context.Context, q runEnvFinishQueries, locked store.Run, s
 	}) {
 		return errRunEnvStale, nil
 	}
-	if (len(eff) > 0 || len(red) > 0) && !snap.capable {
+	if (len(eff) > 0 || len(red) > 0) && !snap.caps.any() {
 		return errRunEnvCapabilityMissing, nil
+	}
+	names := make(map[string]bool, len(eff))
+	for _, e := range eff {
+		if e.UserScope && !snap.caps.v2 {
+			return errRunEnvCapabilityMissing, nil
+		}
+		if names[e.Name] {
+			return errRunEnvDuplicateName, nil
+		}
+		names[e.Name] = true
 	}
 	return nil, nil
 }

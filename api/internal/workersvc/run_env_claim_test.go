@@ -31,7 +31,7 @@ func TestRunEnvDeliveredIsTheLeadLane(t *testing.T) {
 
 // stripForIsolation clears both lists and the snapshot as a backstop.
 func TestStripForIsolationClearsRunEnv(t *testing.T) {
-	p := &ClaimPayload{runEnv: &runEnvSnapshot{capable: true}}
+	p := &ClaimPayload{runEnv: &runEnvSnapshot{caps: runEnvCaps{v1: true}}}
 	p.Secrets.RunEnv = []ClaimRunEnvVar{{Name: "A", Value: "v"}}
 	p.Secrets.RunEnvRedact = []ClaimRunEnvRedact{{Name: "B", Value: "w"}}
 	stripForIsolation(p)
