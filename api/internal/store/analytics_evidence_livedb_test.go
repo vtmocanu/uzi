@@ -70,7 +70,7 @@ import (
 //	                        phase rewrites fail_origin, which the Quality statements read).
 //
 // Quality workloads run with jit = off like production (store.RunAnalyticsSnapshot); the store
-// Quality table recorded in PRD #4730 (prds/done/4730-scoped-run-quality-api.md) was JIT-on and is
+// Quality table recorded in PRD #4730 was JIT-on and is
 // not directly comparable. Every seed() logs one "QUALITY POPULATIONS:" line right after seeding
 // or reuse.
 
