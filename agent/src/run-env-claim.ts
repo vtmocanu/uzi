@@ -10,15 +10,20 @@ import { MIN_SECRET_LEN } from "./redact.js";
 /** The protocol capability a worker advertises to be sent run_env and run_env_redact. */
 export const RUN_ENV_CAPABILITY = "run_env_v1";
 
+/** The capability a worker advertises to be sent user-scope run_env as well as repo scope. The decoder
+ *  accepts both scopes at the doubled bounds below; without it the api sends repo scope only. */
+export const RUN_ENV_V2_CAPABILITY = "run_env_v2";
+
 // Decoder bounds. Each is derived from the store limits in api/internal/runenv/values.go and pinned to
 // them through fixtures/run-env/claim-limits.json (api/internal/runenv/claim_limits_test.go and
 // test/run-env-claim.test.ts), so a legal claim is never rejected.
 //
-// run_env carries one scope in M2 (repo): at most MaxVarsPerScope variables and MaxScopeValueBytes of
-// values. M4 adds the user scope and widens this bound to two scopes.
-export const RUN_ENV_MAX_VARS = 50;
+// run_env carries the repo and the user scope (M4): at most 2 * MaxVarsPerScope variables and
+// 2 * MaxScopeValueBytes of values (api runenv.MaxClaimVars / MaxClaimValueBytes, pinned to
+// fixtures/run-env/claim-limits.json). A v1 worker never receives user-scope entries.
+export const RUN_ENV_MAX_VARS = 100;
 export const RUN_ENV_MAX_VALUE_BYTES = 65536;
-export const RUN_ENV_MAX_TOTAL_VALUE_BYTES = 262144;
+export const RUN_ENV_MAX_TOTAL_VALUE_BYTES = 524288;
 // run_env_redact is every secret version this run may still print: the retired-version budget
 // (MaxRetiredVersions = 200 versions, MaxRetiredValueBytes = 2097152 bytes) plus the disabled and
 // pending-deletion secrets that are not in run_env, which count against the per-scope limits

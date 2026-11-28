@@ -4,7 +4,7 @@ import { TASK_CHECKPOINT_COORDINATES_CAPABILITY } from "./checkpoint-coordinates
 import type { WorkerClient } from "./client.js";
 import { RequestError } from "./client.js";
 import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "./provider-binding.js";
-import { RUN_ENV_CAPABILITY } from "./run-env-claim.js";
+import { RUN_ENV_CAPABILITY, RUN_ENV_V2_CAPABILITY } from "./run-env-claim.js";
 import { TerminalRejectionCoordinator } from "./terminal-rejections.js";
 import { replaySegment } from "./batcher.js";
 import type { Outbox, PendingFinalize } from "./outbox.js";
@@ -1096,7 +1096,10 @@ export class Worker {
           // uid split (uidSplitActive); a single-uid worker does not advertise it, so the api's
           // placement clause keeps runs that carry variables (or secret receipts) off it.
           // sdk-executor's phaseSetup refusal (assertRunEnvDeliverable) is the second check.
-          ...(uidSplitActive() ? [RUN_ENV_CAPABILITY] : []),
+          // run_env_v2 (PRD #4416 M4): the same decoder also accepts user-scope variables at the
+          // doubled bounds. Same uid-split condition as run_env_v1; the api sends user scope only
+          // to a worker advertising it.
+          ...(uidSplitActive() ? [RUN_ENV_CAPABILITY, RUN_ENV_V2_CAPABILITY] : []),
           // PRD #4322 M1a: this image runs a Claude provider-bound JUDGE (judge-runner.ts provider path).
           // Advertised UNCONDITIONALLY: the api places a provider judge only on a worker advertising it
           // (placement 00534), and client.ts requireProviderCapability refuses a provider judge claim on
