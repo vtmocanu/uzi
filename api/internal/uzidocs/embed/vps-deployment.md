@@ -554,10 +554,9 @@ checksums by default when it initializes new storage.
 
 ### CloudNativePG
 
-The chart requires `postgres.cluster.imageName` or
-`postgres.cluster.imageCatalogRef.name`. Before a chart-only upgrade, pin
-the existing cluster's image. For a catalog, pin the current major explicitly
-in `postgres.version.postgresql`, which selects the catalog entry.
+The chart requires an explicit `postgres.cluster.imageName` and rejects image
+catalogs. Before a chart-only upgrade, pin the existing cluster's operand image
+in `postgres.cluster.imageName`.
 
 1. **Take both backups before changing the cluster image.** Pause writers.
    Create an on-demand CNPG `Backup` resource for the source cluster using its
@@ -569,9 +568,8 @@ in `postgres.version.postgresql`, which selects the catalog entry.
    See [CloudNativePG backups](https://cloudnative-pg.io/docs/1.30/backup/).
 2. Use a CNPG operator that supports the target major and major upgrades. Rehearse
    with a target image based on the same Linux distribution as the source.
-   Verify extensions, storage, checksums and backup tooling. For a direct
-   image, update `postgres.cluster.imageName` and `postgres.version.postgresql`
-   together. For a catalog, verify the target entry and set the target major.
+   Verify extensions, storage, checksums and backup tooling. Update
+   `postgres.cluster.imageName` and `postgres.version.postgresql` together.
    If using Barman, configure a distinct `serverName` or archive destination
    for the target major in the same change. Preserve the old archive for recovery.
    The operator shuts down the cluster and runs `pg_upgrade` during the outage.

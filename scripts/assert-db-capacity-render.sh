@@ -141,17 +141,24 @@ CHART="$CHART_MAIN"
 
 # --- (c) cnpg ------------------------------------------------------------------------------
 set -- --set database.mode=cnpg --set postgres.enabled=true
-REQUIRED_CNPG_IMAGE="set postgres.cluster.imageName or postgres.cluster.imageCatalogRef.name"
+REQUIRED_CNPG_IMAGE="requires an explicit image: set postgres.cluster.imageName."
+UNSUPPORTED_CNPG_CATALOG="image catalogs are not supported in uzi's CNPG mode"
+CNPG_IMAGE=postgres.cluster.imageName=ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie
 expect_fail "(c) cnpg without an explicit image" "$REQUIRED_CNPG_IMAGE" "$@"
-expect_fail "(c) cnpg with a blank image and an unnamed catalog" "$REQUIRED_CNPG_IMAGE" "$@" \
-  --set-string 'postgres.cluster.imageName= ' --set postgres.cluster.imageCatalogRef.kind=ClusterImageCatalog
-expect_bytes "(c) cnpg 5Gi with an explicit image" 5368709120 "$@" \
-  --set-string postgres.cluster.storage.size=5Gi \
-  --set-string postgres.cluster.imageName=ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie
-expect_bytes "(c) cnpg 20Gi with an explicit catalog" 21474836480 "$@" \
-  --set-string postgres.cluster.storage.size=20Gi \
+expect_fail "(c) cnpg with a blank image" "$REQUIRED_CNPG_IMAGE" "$@" \
+  --set-string 'postgres.cluster.imageName= '
+expect_fail "(c) cnpg with a named catalog and an explicit image" "$UNSUPPORTED_CNPG_CATALOG" "$@" \
+  --set-string "$CNPG_IMAGE" \
   --set postgres.cluster.imageCatalogRef.kind=ClusterImageCatalog \
   --set-string postgres.cluster.imageCatalogRef.name=postgresql
+expect_fail "(c) cnpg with a generated catalog and an explicit image" "$UNSUPPORTED_CNPG_CATALOG" "$@" \
+  --set-string "$CNPG_IMAGE" --set postgres.imageCatalog.create=true \
+  --set 'postgres.imageCatalog.images[0].major=18' \
+  --set-string 'postgres.imageCatalog.images[0].image=ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie'
+expect_bytes "(c) cnpg 5Gi with an explicit image" 5368709120 "$@" \
+  --set-string postgres.cluster.storage.size=5Gi --set-string "$CNPG_IMAGE"
+expect_bytes "(c) cnpg 20Gi with an explicit image" 21474836480 "$@" \
+  --set-string postgres.cluster.storage.size=20Gi --set-string "$CNPG_IMAGE"
 
 # --- (d) external ----------------------------------------------------------------------------
 render_cm "$WORK/ext.yaml" --set database.mode=external

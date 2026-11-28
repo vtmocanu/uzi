@@ -107,8 +107,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 
 {{- /*
   uzi.validateDatabaseMode: fail fast on an invalid mode or a mode/postgres.enabled
-  mismatch. Require an explicit CNPG image source so the subchart cannot infer
-  the operand image from a new chart's default major.
+  mismatch. Require an explicit CNPG image and reject catalog paths so the
+  subchart cannot select the operand's major from a new chart default.
 */ -}}
 {{- define "uzi.validateDatabaseMode" -}}
 {{- $m := .Values.database.mode -}}
@@ -123,9 +123,13 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- fail "database.mode: cnpg needs the CloudNativePG subchart. Set postgres.enabled: true." -}}
 {{- end -}}
 {{- $cluster := .Values.postgres.cluster -}}
-{{- $catalog := $cluster.imageCatalogRef | default dict -}}
-{{- if not (or (trim (default "" $cluster.imageName)) (trim (default "" $catalog.name))) -}}
-{{- fail "database.mode: cnpg requires an explicit image: set postgres.cluster.imageName or postgres.cluster.imageCatalogRef.name. For an existing cluster, pin its current image or catalog major before upgrading the chart. See https://github.com/vtmocanu/uzi/blob/main/docs/vps-deployment.md#cloudnativepg." -}}
+{{- $catalogRef := $cluster.imageCatalogRef | default dict -}}
+{{- $generatedCatalog := .Values.postgres.imageCatalog | default dict -}}
+{{- if or $catalogRef.name (and $generatedCatalog.create $generatedCatalog.images) -}}
+{{- fail "database.mode: cnpg: image catalogs are not supported in uzi's CNPG mode. Remove the catalog configuration and set postgres.cluster.imageName. See https://github.com/vtmocanu/uzi/blob/main/docs/vps-deployment.md#cloudnativepg." -}}
+{{- end -}}
+{{- if not (trim (default "" $cluster.imageName)) -}}
+{{- fail "database.mode: cnpg requires an explicit image: set postgres.cluster.imageName. For an existing cluster, pin its current image before upgrading the chart. See https://github.com/vtmocanu/uzi/blob/main/docs/vps-deployment.md#cloudnativepg." -}}
 {{- end -}}
 {{- end -}}
 {{- if and (eq $m "external") .Values.postgres.enabled -}}
