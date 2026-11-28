@@ -62,6 +62,13 @@ func (s *Service) ResolveEvalVendorCredential(ctx context.Context, q *store.Quer
 		}
 		binding.SecretID, binding.AuthMode = meta.ID, evalClaudeAuthMode
 	case HarnessCodex:
+		withinBudget, err := q.EvalCodexPoolWithinBudget(ctx, ownerID)
+		if err != nil {
+			return binding, err
+		}
+		if !withinBudget {
+			return binding, ErrNoCredentialForHarness
+		}
 		choice, usable, err := s.resolveUsableCodexCredential(ctx, ownerID, q)
 		if err != nil {
 			return binding, err

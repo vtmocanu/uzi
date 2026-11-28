@@ -133,6 +133,26 @@ func TestEvalTrialClaimLiveDB(t *testing.T) {
 	}
 }
 
+func TestEvalVendorCodexPoolBudgetLiveDB(t *testing.T) {
+	pf := newPCFix(t)
+	ctx := pf.env.ctx
+	pf.env.exec("UPDATE users SET codex_account_mode = 'auto' WHERE id = $1", pf.userID)
+	pf.env.exec(`INSERT INTO user_secrets (user_id, kind, label, ciphertext, sealed_with, auto_eligible)
+		SELECT $1, 'codex_auth', 'pool-fixture-' || i, decode('01','hex'), 'master', true
+		FROM generate_series(1, 1025) i`, pf.userID)
+	withinBudget, err := pf.env.q.EvalCodexPoolWithinBudget(ctx, pf.userID)
+	if err != nil || withinBudget {
+		t.Fatalf("oversize pool budget=%t err=%v", withinBudget, err)
+	}
+	if _, err := pf.svc.ResolveEvalVendorCredential(ctx, pf.env.q, pf.userID, HarnessCodex); !errors.Is(err, ErrNoCredentialForHarness) {
+		t.Fatalf("oversize pool credential resolution: %v", err)
+	}
+	pf.env.exec("UPDATE user_secrets SET auto_eligible = false WHERE user_id = $1 AND label = 'pool-fixture-1025'", pf.userID)
+	if withinBudget, err := pf.env.q.EvalCodexPoolWithinBudget(ctx, pf.userID); err != nil || !withinBudget {
+		t.Fatalf("boundary pool budget=%t err=%v", withinBudget, err)
+	}
+}
+
 func TestEvalTrialProviderRefusalFailsLiveDB(t *testing.T) {
 	for _, when := range []string{"before assembly", "after assembly"} {
 		t.Run(when, func(t *testing.T) {

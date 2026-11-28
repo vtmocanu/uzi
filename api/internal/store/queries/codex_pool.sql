@@ -29,6 +29,16 @@ LEFT JOIN codex_account_admission_throttle t
 WHERE us.user_id = @user_id AND us.kind = 'codex_auth' AND us.auto_eligible
 ORDER BY us.id;
 
+-- name: EvalCodexPoolWithinBudget :one
+-- The eval draft holds the shared secret-mutation lock before this bounded
+-- count and the resolver reads the same pool before releasing that lock.
+SELECT NOT EXISTS (
+    SELECT 1 FROM user_secrets us
+    JOIN users u ON u.id = us.user_id AND u.codex_account_mode = 'auto'
+    WHERE us.user_id = @user_id AND us.kind = 'codex_auth' AND us.auto_eligible
+    OFFSET 1024 LIMIT 1
+)::boolean;
+
 -- name: LockCodexPoolAliasForSelection :one
 -- The consent and link fence of the selection path: a FOR SHARE lock on the chosen alias
 -- row (the LockSecretForPromotion lock mode) that returns what the fence must re-validate

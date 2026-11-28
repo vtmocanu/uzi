@@ -66,6 +66,24 @@ func (q *Queries) CountCodexInFlightByAccount(ctx context.Context, userID uuid.U
 	return items, nil
 }
 
+const evalCodexPoolWithinBudget = `-- name: EvalCodexPoolWithinBudget :one
+SELECT NOT EXISTS (
+    SELECT 1 FROM user_secrets us
+    JOIN users u ON u.id = us.user_id AND u.codex_account_mode = 'auto'
+    WHERE us.user_id = $1 AND us.kind = 'codex_auth' AND us.auto_eligible
+    OFFSET 1024 LIMIT 1
+)::boolean
+`
+
+// The eval draft holds the shared secret-mutation lock before this bounded
+// count and the resolver reads the same pool before releasing that lock.
+func (q *Queries) EvalCodexPoolWithinBudget(ctx context.Context, userID uuid.UUID) (pgtype.Bool, error) {
+	row := q.db.QueryRow(ctx, evalCodexPoolWithinBudget, userID)
+	var column_1 pgtype.Bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const getCodexDefaultSelectionCandidate = `-- name: GetCodexDefaultSelectionCandidate :one
 SELECT
     us.id                               AS alias_id,
