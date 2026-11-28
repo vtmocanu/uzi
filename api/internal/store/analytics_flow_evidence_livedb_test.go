@@ -62,7 +62,7 @@ var flSeed = []string{
 	// ~25% of the runs of the last 2 days sit in one of the 8 waiting states. A self_improve run
 	// joins them only as the first such candidate of its repo with no other non-terminal
 	// self_improve run: uq_runs_one_active_self_improve (migration 00158) admits one per repo, and
-	// the shared seed (with its Quality extension) can put two candidates in one repo.
+	// the hash pick over the base seed's random run ids can put two candidates in one repo.
 	`UPDATE runs SET status = (ARRAY['queued','awaiting_approval','awaiting_input','awaiting_followup','paused','limit_wait','pool_wait','recovery_wait'])[1 + (hashtext(id::text)::bigint & 2147483647) % 8],
 	                 finished_at = NULL, status_since = created_at + interval '1 minute'
 	 WHERE kind IN ('issue','task','self_improve','ci_fix','prompt')
@@ -599,7 +599,7 @@ func flInputScanProblems(n map[string]any) []string {
 				ok = bitmapOK(m)
 			}
 			if !ok {
-				out = append(out, fmt.Sprintf("run_user_inputs node %q (index %q, cond %q) is not an index scan on %s with run_id in its Index Cond",
+				out = append(out, fmt.Sprintf("run_user_inputs node %q (index %q, cond %q) is not an index scan on %s with run_id as the left operand of its Index Cond",
 					nt, evStr(m, "Index Name"), evStr(m, "Index Cond"), flInputIndex))
 			}
 		}

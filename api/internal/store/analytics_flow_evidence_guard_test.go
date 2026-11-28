@@ -53,6 +53,9 @@ func TestFlowInputScanGuardControls(t *testing.T) {
 		{"pos/bitmapor-two-valid-leaves", gUnder(gHeap(gBitmapSet("BitmapOr", valid("Member"), valid("Member")))), true},
 		{"pos/valid-leaf-plus-initplan-child", gUnder(gHeap(valid("Outer"),
 			gNode{"Node Type": "Result", "Parent Relationship": "InitPlan"})), true},
+		// An InitPlan child of a BitmapOr is not a member and must not be validated as bitmap input.
+		{"pos/bitmapor-member-plus-initplan-child", gUnder(gHeap(gBitmapSet("BitmapOr", valid("Member"),
+			gNode{"Node Type": "Result", "Parent Relationship": "InitPlan"}))), true},
 		{"pos/index-scan-plain", gUnder(gIndexScan("(run_id = r.id)")), true},
 		{"pos/index-scan-run_id-and-other", gUnder(gIndexScan("((run_id = r.id) AND (id > 5))")), true},
 
