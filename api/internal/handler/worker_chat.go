@@ -15,6 +15,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
@@ -94,6 +95,9 @@ func (h *Handler) WorkerChatListRuns(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]workerRunListItemDTO, 0, len(rows))
 	for _, row := range rows {
+		if row.Kind == runkind.EvalTrial {
+			continue
+		}
 		out = append(out, workerRunListItemDTO{
 			ID:            row.ID.String(),
 			Kind:          row.Kind,
