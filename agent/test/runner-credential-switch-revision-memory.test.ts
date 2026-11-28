@@ -817,7 +817,7 @@ describe("issue #4806 m2 (10): an unbound revise after an applied switch", { tim
 // ---------------------------------------------------------------------------------------------
 // (11) settleGateVerdict, called directly through the runner instance: which verdicts release the renewed context.
 // ---------------------------------------------------------------------------------------------
-describe("issue #4806 m2 (11): settleGateVerdict releases the phase only for a bound human revise", { timeout: 30_000 }, () => {
+describe("issue #4806 m2 (11): settleGateVerdict releases the phase only for a human revise with an input id", { timeout: 30_000 }, () => {
   type Settle = (flight: unknown, verdict: unknown, recovery: undefined, auto: boolean) => void;
   const make = () => {
     const runner = runnerWith(() => ({ executor: { run: async () => ({ branch: "b" }) } as never }), fakeGitlab().gitlab);
@@ -831,6 +831,8 @@ describe("issue #4806 m2 (11): settleGateVerdict releases the phase only for a b
   };
   const cases: Array<[string, Record<string, unknown>, boolean]> = [
     ["a bound human revise", { kind: "revise", feedback: "f", inputId: 5, sourceGateRevision: 2 }, true],
+    // ADR-4201 #4806 residual 6: an unbound human revise steering accepted releases the hold as it does today.
+    ["an unbound human revise (input id, no source gate revision)", { kind: "revise", feedback: "f", inputId: 5 }, true],
     ["an automatic checker revise (with an input id)", { kind: "revise", feedback: "f", inputId: 5, automatic: true }, false],
     ["a revise with no input id", { kind: "revise", feedback: "f" }, false],
     ["an approve", { kind: "approve" }, false],
