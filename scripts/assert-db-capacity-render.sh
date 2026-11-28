@@ -140,11 +140,18 @@ check_envfrom "(b) simple, empty api.config, no releaseCheck" --set releaseCheck
 CHART="$CHART_MAIN"
 
 # --- (c) cnpg ------------------------------------------------------------------------------
-CNPG="--set database.mode=cnpg --set postgres.enabled=true"
-# shellcheck disable=SC2086 # CNPG is a deliberate word-split list of flags
-expect_bytes "(c) cnpg 5Gi" 5368709120 $CNPG --set-string postgres.cluster.storage.size=5Gi
-# shellcheck disable=SC2086
-expect_bytes "(c) cnpg 20Gi" 21474836480 $CNPG --set-string postgres.cluster.storage.size=20Gi
+set -- --set database.mode=cnpg --set postgres.enabled=true
+REQUIRED_CNPG_IMAGE="set postgres.cluster.imageName or postgres.cluster.imageCatalogRef.name"
+expect_fail "(c) cnpg without an explicit image" "$REQUIRED_CNPG_IMAGE" "$@"
+expect_fail "(c) cnpg with a blank image and an unnamed catalog" "$REQUIRED_CNPG_IMAGE" "$@" \
+  --set-string 'postgres.cluster.imageName= ' --set postgres.cluster.imageCatalogRef.kind=ClusterImageCatalog
+expect_bytes "(c) cnpg 5Gi with an explicit image" 5368709120 "$@" \
+  --set-string postgres.cluster.storage.size=5Gi \
+  --set-string postgres.cluster.imageName=ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie
+expect_bytes "(c) cnpg 20Gi with an explicit catalog" 21474836480 "$@" \
+  --set-string postgres.cluster.storage.size=20Gi \
+  --set postgres.cluster.imageCatalogRef.kind=ClusterImageCatalog \
+  --set-string postgres.cluster.imageCatalogRef.name=postgresql
 
 # --- (d) external ----------------------------------------------------------------------------
 render_cm "$WORK/ext.yaml" --set database.mode=external

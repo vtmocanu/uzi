@@ -107,7 +107,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 
 {{- /*
   uzi.validateDatabaseMode: fail fast on an invalid mode or a mode/postgres.enabled
-  mismatch, so the two knobs can never silently diverge (two DBs, or none).
+  mismatch. Require an explicit CNPG image source so the subchart cannot infer
+  the operand image from a new chart's default major.
 */ -}}
 {{- define "uzi.validateDatabaseMode" -}}
 {{- $m := .Values.database.mode -}}
@@ -117,8 +118,15 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and (eq $m "simple") .Values.postgres.enabled -}}
 {{- fail "database.mode: simple bundles a plain Postgres, but postgres.enabled is true (that is the CNPG operator path). Set postgres.enabled: false, or use database.mode: cnpg." -}}
 {{- end -}}
-{{- if and (eq $m "cnpg") (not .Values.postgres.enabled) -}}
+{{- if eq $m "cnpg" -}}
+{{- if not .Values.postgres.enabled -}}
 {{- fail "database.mode: cnpg needs the CloudNativePG subchart. Set postgres.enabled: true." -}}
+{{- end -}}
+{{- $cluster := .Values.postgres.cluster -}}
+{{- $catalog := $cluster.imageCatalogRef | default dict -}}
+{{- if not (or (trim (default "" $cluster.imageName)) (trim (default "" $catalog.name))) -}}
+{{- fail "database.mode: cnpg requires an explicit image: set postgres.cluster.imageName or postgres.cluster.imageCatalogRef.name. For an existing cluster, pin its current image or catalog major before upgrading the chart. See https://github.com/vtmocanu/uzi/blob/main/docs/vps-deployment.md#cloudnativepg." -}}
+{{- end -}}
 {{- end -}}
 {{- if and (eq $m "external") .Values.postgres.enabled -}}
 {{- fail "database.mode: external expects an out-of-chart DB via api.database.secretName. Set postgres.enabled: false." -}}

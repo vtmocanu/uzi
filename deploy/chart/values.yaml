@@ -2095,8 +2095,9 @@ database:
 
 # --- CloudNativePG Postgres (subchart, aliased `postgres`) ----------------------
 # Used ONLY with database.mode: cnpg. uzi REQUIRES a database (unlike example-app, which wired CNPG for a future feature).
-# Disabled by default. Supply an operand image, storage classes and any backup
-# configuration in the deployment values. The API reads DATABASE_URL from the
+# Disabled by default. CNPG mode requires an explicit operand image or named
+# image catalog. Supply storage classes and backup configuration in the
+# deployment values. The API reads DATABASE_URL from the
 # CNPG-generated postgres-uzi-cluster-app Secret (api.database above).
 # For an existing cluster, follow the PostgreSQL major-upgrade runbook before
 # changing the image. Keep the configured major and the image tag in sync.
@@ -2109,8 +2110,8 @@ postgres:
   # (postgres-uzi-cluster-app, ...) and the S3 serverName follow it.
   fullnameOverride: postgres-uzi-cluster
   version:
-    # Major series; the pinned imageName in the per-cluster values is authoritative
-    # for the exact tag. Keep this major in sync with that tag.
+    # Keep this major in sync with imageName. For an image catalog, explicitly
+    # set this to the major you intend to deploy, including on chart-only upgrades.
     postgresql: "18"
   cluster:
     # Protect the DB from ArgoCD prune: without Prune=false a chart refactor /
@@ -2121,8 +2122,9 @@ postgres:
       argocd.argoproj.io/sync-options: Prune=false
     # Dev sizing: single instance (no HA). Raise per-cluster for stage/prod.
     instances: 1
-    # Cluster-specific (a private registry mirror) -> set in deploy/values/<cluster>.yaml.
+    # Set the operand image in deployment values, or set imageCatalogRef.name.
     imageName: ""
+    imageCatalogRef: {}
     imagePullSecrets: []
     # The PriorityClass the subchart stamps onto every instance pod. Must equal the name
     # dbPriorityClass renders (`<release>-db`; this default assumes release `uzi`), or the
