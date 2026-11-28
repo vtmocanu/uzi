@@ -65,7 +65,9 @@ import (
 //	                        Auto mode now gives the legacy population for a narrow
 //	                        UZI_EVIDENCE_ONLY, for UZI_EVIDENCE_SPEND=0 and for Flow reseeds. The
 //	                        HTTP recipe for TestQualityHTTPEvidenceLiveDB is
-//	                        UZI_EVIDENCE_QUALITY_SEED=1 UZI_EVIDENCE_SPEND=0 UZI_EVIDENCE_KEEP=1.
+//	                        UZI_EVIDENCE_QUALITY_SEED=1 UZI_EVIDENCE_SPEND=0
+//	                        UZI_EVIDENCE_RELIABILITY=0 UZI_EVIDENCE_KEEP=1 (the Reliability
+//	                        phase rewrites fail_origin, which the Quality statements read).
 //
 // Quality workloads run with jit = off like production (store.RunAnalyticsSnapshot); the store
 // Quality table recorded in PRD #4730 (prds/done/4730-scoped-run-quality-api.md) was JIT-on and is
@@ -183,6 +185,7 @@ var evSeed = []string{
 // after evSeed on the same connection, and only when seed(withQuality) asks for it (#4747). It
 // changes the legacy population, so a Spend, Capacity or Reliability measurement taken on an
 // extended seed is not comparable to one taken on the base seed. Exactly what it does:
+//   - SELECT setseed(0.4730) on the seeding connection;
 //   - inserts mr_rework runs (a delivery kind counted in runs, so the Spend, Capacity and
 //     Reliability populations change);
 //   - UPDATEs about 45% of the unmerged PR-carrying non-rework runs to mr_state = 'merged';
@@ -204,7 +207,7 @@ var evSeed = []string{
 //     leads created 30-60 days ago are decided inside the last 30 days; plan_md, planning_diff
 //     and findings are TOASTed text (8 KB, 6 KB on 30% and up to 12 findings of 288 bytes);
 //   - code cross-checks: 35% of the leads carry exactly one code attempt: completed 72%, failed
-//     20%, pending 8% (leads younger than 10 days only); 60% of the completed ones carry findings
+//     20%, pending 8% (leads younger than 10 days only); about half of the completed ones carry findings
 //     (1-15 of ~400 bytes; 1.5% of the completed ones with findings are over 64 KB of text
 //     (octet_length(findings::text)), the stored size is smaller because the repeated text
 //     compresses); guidance, repo-instruction and code_context texts are
@@ -709,6 +712,17 @@ func (h *evHarness) qualityShape() {
 	h.logf("%s", h.shape(`SELECT 'cross_checks decided in 30d window (plan / code), of which lead created before window', count(*) FILTER (WHERE cc.stage = 'plan') || ' / ' || count(*) FILTER (WHERE cc.stage = 'code')
 	    || ', older leads ' || count(*) FILTER (WHERE l.created_at < `+win+`)
 	    FROM cross_checks cc JOIN runs l ON l.id = cc.lead_run_id WHERE cc.decided_at >= `+win+` AND cc.decided_at < `+upper+``))
+	// #4747 F1 guard: the oversized code-findings fixture must exist (it was unreachable before).
+	// About 1.5% of the completed code attempts with findings are oversized, so a seed with at least
+	// 1000 such attempts and none oversized means the selector is dead again.
+	var oversized, withFindings int64
+	h.scalar(`SELECT count(*) FILTER (WHERE octet_length(findings::text) > 65536),
+	                 count(*) FILTER (WHERE CASE WHEN jsonb_typeof(findings) = 'array' THEN jsonb_array_length(findings) > 0 ELSE false END)
+	          FROM cross_checks WHERE stage = 'code'`, &oversized, &withFindings)
+	h.logf("  code cross_checks with findings over 64 KB of text: %d of %d with findings", oversized, withFindings)
+	if oversized == 0 && withFindings >= 1000 {
+		h.t.Errorf("no code cross_check carries findings over 64 KB of text among %d with findings; the oversized fixture is unreachable", withFindings)
+	}
 	h.logf("%s", h.shape(`SELECT 'pending attempts (plan / code)', count(*) FILTER (WHERE stage = 'plan' AND verdict = 'pending') || ' / ' || count(*) FILTER (WHERE stage = 'code' AND outcome = 'pending') FROM cross_checks`))
 	h.logf("%s", h.shape(`SELECT 'judge-eligible targets / reviewed / failed reviews / skips', t.n || ' / ' || t.rev || ' (' || round(100.0 * t.rev / nullif(t.n, 0), 1) || '%) / ' || t.fl || ' / ' || t.sk FROM
 	    (SELECT count(*) AS n, count(rv.id) AS rev, count(rv.id) FILTER (WHERE rv.status = 'failed') AS fl, count(js.target_run_id) AS sk

@@ -17,8 +17,9 @@ import (
 // Issue #4747 (F2) fixture: the plan-stage cross_checks INSERT of evSeedQuality must never place a
 // plan decided_at after evNowRFC, even for a lead created close to evNowRFC. The test seeds one
 // lead run created ten minutes before evNowRFC, runs the plan INSERT on it alone and checks the
-// round-1 created_at and decided_at bounds. It writes nothing: everything, including the
-// temp table, happens inside a transaction that is rolled back. Run, against a throwaway database
+// round-1 created_at and decided_at bounds. Apart from the migrations openAnalyticsViewsDB applies,
+// it leaves nothing behind: everything, including the temp table, happens inside a transaction
+// that is rolled back. Run, against a throwaway database
 // (the marker is checked first, as in the other evidence tests):
 //
 //	cd api && UZI_ANALYTICS_PLAN_EVIDENCE=1 UZI_TEST_DATABASE_URL=... \

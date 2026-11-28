@@ -39,8 +39,10 @@ import (
 //	  -run TestQualityHTTPEvidenceLiveDB ./internal/handler
 //
 // The store harness must be seeded with the Quality extension: run it with
-// UZI_EVIDENCE_QUALITY_SEED=1 UZI_EVIDENCE_SPEND=0 UZI_EVIDENCE_KEEP=1 (or with the Quality
-// workloads selected). Since issue #4747 the store harness adds that extension only when asked.
+// UZI_EVIDENCE_QUALITY_SEED=1 UZI_EVIDENCE_SPEND=0 UZI_EVIDENCE_RELIABILITY=0 UZI_EVIDENCE_KEEP=1
+// (or with the Quality workloads selected). Since issue #4747 the store harness adds that extension
+// only when asked. Keep the Reliability phase off: its landable-origin step rewrites failed runs'
+// fail_origin, which the Quality statements read.
 //
 // Optional environment: UZI_EVIDENCE_LOG (appended report), UZI_EVIDENCE_HTTP_N (measured
 // requests per scope, default 25), UZI_EVIDENCE_HTTP_WARMUP (default 2),
@@ -185,7 +187,7 @@ func evHTTPPreflight(t *testing.T, dsn string) (runs, rework, checks, reviews in
 		t.Fatalf("count seed: %v", err)
 	}
 	if runs < 100000 || rework == 0 || checks == 0 || reviews == 0 {
-		t.Fatalf("the evidence seed is absent (runs=%d mr_rework=%d cross_checks=%d run_reviews=%d); run the store harness first with UZI_EVIDENCE_KEEP=1", runs, rework, checks, reviews)
+		t.Fatalf("the evidence seed is absent (runs=%d mr_rework=%d cross_checks=%d run_reviews=%d); run the store harness first with UZI_EVIDENCE_QUALITY_SEED=1 UZI_EVIDENCE_SPEND=0 UZI_EVIDENCE_RELIABILITY=0 UZI_EVIDENCE_KEEP=1", runs, rework, checks, reviews)
 	}
 	return runs, rework, checks, reviews
 }
@@ -355,6 +357,11 @@ func TestQualityHTTPEvidenceLiveDB(t *testing.T) {
 			}
 		}
 		logf("   internal %-38s %s", sc.name, samples.summary())
+		// Like the HTTP "no 200" check: a scope with no successful internal sample fails the run
+		// (its samples are still reported above), unless the timeouts were injected on purpose.
+		if len(samples.ok) == 0 && !inject {
+			t.Errorf("internal %s: no successful sample in %d runs", sc.name, samples.timeouts+samples.errors)
+		}
 	}
 }
 
