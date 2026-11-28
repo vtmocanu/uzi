@@ -75,6 +75,117 @@ func lockRunEnvRepo(ctx context.Context, q *store.Queries, repoID uuid.UUID) err
 	return nil
 }
 
+// runEnvScope names the set of variables one request works on: a repo's (repoID set) or the
+// user level (PRD #4416 M4, repoID nil), which every repo of the user inherits. The methods
+// pick the repo or the user-scope query twin (same row shapes, literal repo_id IS NULL), so the
+// handlers below are shared by both scopes.
+type runEnvScope struct {
+	userID uuid.UUID
+	repoID *uuid.UUID
+}
+
+func repoRunEnvScope(userID, repoID uuid.UUID) runEnvScope {
+	return runEnvScope{userID: userID, repoID: &repoID}
+}
+
+func userRunEnvScope(userID uuid.UUID) runEnvScope { return runEnvScope{userID: userID} }
+
+func (s runEnvScope) isUser() bool { return s.repoID == nil }
+
+// pgRepo is the repo_id column value of a row of this scope (NULL for the user scope).
+func (s runEnvScope) pgRepo() pgtype.UUID {
+	if s.repoID == nil {
+		return pgtype.UUID{}
+	}
+	return repoPG(*s.repoID)
+}
+
+// noun is how a limit message names the scope.
+func (s runEnvScope) noun() string {
+	if s.isUser() {
+		return "your account"
+	}
+	return "this repo"
+}
+
+// reach is how the form-budget message names the runs the scope's variables reach.
+func (s runEnvScope) reach() string {
+	if s.isUser() {
+		return "your repos"
+	}
+	return "this repo"
+}
+
+// aad is the sealing context of one row of this scope (runenv.AADFor).
+func (s runEnvScope) aad(aadVersion int16, secret bool, name string, varID uuid.UUID, rev int32) (string, error) {
+	if s.isUser() {
+		return runenv.AADFor(aadVersion, s.userID, runenv.ScopeUser, nil, secret, name, varID, rev)
+	}
+	return runenv.AADFor(aadVersion, s.userID, runenv.ScopeRepo, s.repoID, secret, name, varID, rev)
+}
+
+// lock pins the repo row of a repo scope (lockRunEnvRepo). The user scope has no repo row, so
+// it takes nothing beyond the users-row fence the caller already holds.
+func (s runEnvScope) lock(ctx context.Context, q *store.Queries) error {
+	if s.isUser() {
+		return nil
+	}
+	return lockRunEnvRepo(ctx, q, *s.repoID)
+}
+
+func (s runEnvScope) list(ctx context.Context, q *store.Queries) ([]store.ListRunEnvVarsForRepoRow, error) {
+	if s.isUser() {
+		rows, err := q.ListRunEnvVarsForUserScope(ctx, s.userID)
+		out := make([]store.ListRunEnvVarsForRepoRow, len(rows))
+		for i, row := range rows {
+			out[i] = store.ListRunEnvVarsForRepoRow(row)
+		}
+		return out, err
+	}
+	return q.ListRunEnvVarsForRepo(ctx, store.ListRunEnvVarsForRepoParams{UserID: s.userID, RepoID: s.pgRepo()})
+}
+
+func (s runEnvScope) liveByName(ctx context.Context, q *store.Queries, name string) (store.RunEnvVar, error) {
+	if s.isUser() {
+		return q.GetLiveRunEnvVarByNameForUserScope(ctx, store.GetLiveRunEnvVarByNameForUserScopeParams{UserID: s.userID, Name: name})
+	}
+	return q.GetLiveRunEnvVarByName(ctx, store.GetLiveRunEnvVarByNameParams{UserID: s.userID, RepoID: s.pgRepo(), Name: name})
+}
+
+func (s runEnvScope) liveByNameWithEpoch(ctx context.Context, q *store.Queries, name string) (store.GetLiveRunEnvVarByNameWithEpochRow, error) {
+	if s.isUser() {
+		row, err := q.GetLiveRunEnvVarByNameForUserScopeWithEpoch(ctx, store.GetLiveRunEnvVarByNameForUserScopeWithEpochParams{UserID: s.userID, Name: name})
+		return store.GetLiveRunEnvVarByNameWithEpochRow(row), err
+	}
+	return q.GetLiveRunEnvVarByNameWithEpoch(ctx, store.GetLiveRunEnvVarByNameWithEpochParams{UserID: s.userID, RepoID: s.pgRepo(), Name: name})
+}
+
+func (s runEnvScope) liveForUpdate(ctx context.Context, q *store.Queries, name string) (store.RunEnvVar, error) {
+	if s.isUser() {
+		return q.GetLiveRunEnvVarByNameForUserScopeForUpdate(ctx, store.GetLiveRunEnvVarByNameForUserScopeForUpdateParams{UserID: s.userID, Name: name})
+	}
+	return q.GetLiveRunEnvVarByNameForUpdate(ctx, store.GetLiveRunEnvVarByNameForUpdateParams{UserID: s.userID, RepoID: s.pgRepo(), Name: name})
+}
+
+// usage is what the scope holds against the per-scope limits.
+func (s runEnvScope) usage(ctx context.Context, q *store.Queries) (store.GetRunEnvScopeUsageRow, error) {
+	if s.isUser() {
+		u, err := q.GetRunEnvUserScopeUsage(ctx, s.userID)
+		return store.GetRunEnvScopeUsageRow(u), err
+	}
+	return q.GetRunEnvScopeUsage(ctx, store.GetRunEnvScopeUsageParams{UserID: s.userID, RepoID: s.pgRepo()})
+}
+
+// formBudgetUsage is the secret value bytes a run can register for masking after a write in
+// this scope: for a repo, that repo's plus the user scope's; for the user scope, the user
+// scope's plus the worst repo's, since a user-scope variable reaches every repo's runs.
+func (s runEnvScope) formBudgetUsage(ctx context.Context, q *store.Queries) (int64, error) {
+	if s.isUser() {
+		return q.GetRunEnvUserFormBudgetUsage(ctx, s.userID)
+	}
+	return q.GetRunEnvFormBudgetUsage(ctx, store.GetRunEnvFormBudgetUsageParams{UserID: s.userID, RepoID: s.pgRepo()})
+}
+
 // runEnvMasterSealed: an env row sealed under the nil-AAD legacy marker. The table never
 // admits one (its CHECK), so seeing one means the row was tampered with; it is refused
 // rather than opened without its name/repo binding.
@@ -134,6 +245,26 @@ func (h *Handler) runEnvOwner(w http.ResponseWriter, r *http.Request) (userID, r
 		return uuid.Nil, uuid.Nil, false
 	}
 	return user.ID, id, true
+}
+
+// repoEnvScope is runEnvOwner as a scope: the caller's repo scope after the repo preflight.
+func (h *Handler) repoEnvScope(w http.ResponseWriter, r *http.Request) (runEnvScope, bool) {
+	userID, repoID, ok := h.runEnvOwner(w, r)
+	if !ok {
+		return runEnvScope{}, false
+	}
+	return repoRunEnvScope(userID, repoID), true
+}
+
+// meEnvScope is the caller's user scope (PRD #4416 M4). There is no repo to check: the
+// authenticated user is the owner by construction.
+func (h *Handler) meEnvScope(w http.ResponseWriter, r *http.Request) (runEnvScope, bool) {
+	user, ok := mw.UserFromContext(r.Context())
+	if !ok {
+		httpx.Error(w, http.StatusUnauthorized, "authentication required")
+		return runEnvScope{}, false
+	}
+	return userRunEnvScope(user.ID), true
 }
 
 func repoPG(id uuid.UUID) pgtype.UUID { return pgtype.UUID{Bytes: id, Valid: true} }
@@ -228,6 +359,12 @@ func runEnvState(r runEnvRow) string {
 // before the vault was protected and locked may still carry master_aad material the master key
 // opens.
 func (h *Handler) runEnvDTOAt(ctx context.Context, userID, repoID uuid.UUID, row runEnvRow, vaultLocked bool, epoch int64) (dto apitypes.RunEnvVarDTO, locked bool) {
+	return h.runEnvScopeDTOAt(ctx, repoRunEnvScope(userID, repoID), row, vaultLocked, epoch)
+}
+
+// runEnvScopeDTOAt is runEnvDTOAt for either scope.
+func (h *Handler) runEnvScopeDTOAt(ctx context.Context, sc runEnvScope, row runEnvRow, vaultLocked bool, epoch int64) (dto apitypes.RunEnvVarDTO, locked bool) {
+	userID := sc.userID
 	dto = apitypes.RunEnvVarDTO{
 		VarID:       row.VarID,
 		Name:        row.Name,
@@ -258,7 +395,7 @@ func (h *Handler) runEnvDTOAt(ctx context.Context, userID, repoID uuid.UUID, row
 		dto.ValueWithheld = true
 		return dto, false
 	}
-	kind, err := runenv.AADFor(row.AadVersion, userID, runenv.ScopeRepo, &repoID, row.Secret, row.Name, row.VarID, row.Rev)
+	kind, err := sc.aad(row.AadVersion, row.Secret, row.Name, row.VarID, row.Rev)
 	if err != nil {
 		slog.Error("run env aad", "name", row.Name, "error", err)
 		dto.ValueWithheld = true
@@ -284,7 +421,12 @@ func (h *Handler) runEnvDTOAt(ctx context.Context, userID, repoID uuid.UUID, row
 // ciphertext): the plain value is opened at that epoch, so an enable+lock or rewrap that lands
 // after it withholds the value (a stale or locked result, as the list does).
 func (h *Handler) runEnvWriteDTO(ctx context.Context, userID, repoID uuid.UUID, row runEnvRow, epoch int64) apitypes.RunEnvVarDTO {
-	dto, _ := h.runEnvDTOAt(ctx, userID, repoID, row, false, epoch)
+	return h.runEnvScopeWriteDTO(ctx, repoRunEnvScope(userID, repoID), row, epoch)
+}
+
+// runEnvScopeWriteDTO is runEnvWriteDTO for either scope.
+func (h *Handler) runEnvScopeWriteDTO(ctx context.Context, sc runEnvScope, row runEnvRow, epoch int64) apitypes.RunEnvVarDTO {
+	dto, _ := h.runEnvScopeDTOAt(ctx, sc, row, false, epoch)
 	return dto
 }
 
@@ -298,11 +440,27 @@ func wipeBytes(b []byte) {
 // plain values. Accepts the session cookie or a CLI token (RequireUser). A secret's
 // value is in no response; a locked vault withholds plain values and says so.
 func (h *Handler) ListRepoEnvVars(w http.ResponseWriter, r *http.Request) {
-	userID, repoID, ok := h.runEnvOwner(w, r)
+	sc, ok := h.repoEnvScope(w, r)
 	if !ok {
 		return
 	}
-	rows, err := h.q.ListRunEnvVarsForRepo(r.Context(), store.ListRunEnvVarsForRepoParams{UserID: userID, RepoID: repoPG(repoID)})
+	h.listRunEnv(w, r, sc)
+}
+
+// ListMyEnvVars is GET /api/me/env: the user-level variables every repo of the caller
+// inherits (PRD #4416 M4). Same shape, same auth (session cookie or CLI token) and the same
+// withholding as the repo list.
+func (h *Handler) ListMyEnvVars(w http.ResponseWriter, r *http.Request) {
+	sc, ok := h.meEnvScope(w, r)
+	if !ok {
+		return
+	}
+	h.listRunEnv(w, r, sc)
+}
+
+func (h *Handler) listRunEnv(w http.ResponseWriter, r *http.Request, sc runEnvScope) {
+	userID := sc.userID
+	rows, err := sc.list(r.Context(), h.q)
 	if err != nil {
 		slog.Error("list run env vars", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
@@ -321,7 +479,7 @@ func (h *Handler) ListRepoEnvVars(w http.ResponseWriter, r *http.Request) {
 	vaultLocked := out.VaultLocked
 	for _, row := range rows {
 		epoch := row.VaultEpoch
-		dto, locked := h.runEnvDTOAt(r.Context(), userID, repoID, runEnvRowFromList(row), vaultLocked, epoch)
+		dto, locked := h.runEnvScopeDTOAt(r.Context(), sc, runEnvRowFromList(row), vaultLocked, epoch)
 		out.VaultLocked = out.VaultLocked || locked
 		out.Variables = append(out.Variables, dto)
 		out.Counts.Total++
@@ -356,10 +514,25 @@ func (h *Handler) receiptHeld(ctx context.Context, q *store.Queries, varID uuid.
 // description in place (no value), or write a new version (a value, or a change of the
 // secret flag). Cookie and CSRF only.
 func (h *Handler) PutRepoEnvVar(w http.ResponseWriter, r *http.Request) {
-	userID, repoID, ok := h.runEnvOwner(w, r)
+	sc, ok := h.repoEnvScope(w, r)
 	if !ok {
 		return
 	}
+	h.putRunEnv(w, r, sc)
+}
+
+// PutMyEnvVar is PUT /api/me/env/{name}: PutRepoEnvVar for the user scope (PRD #4416 M4).
+// Cookie and CSRF only. A save here is checked against the worst repo's form budget.
+func (h *Handler) PutMyEnvVar(w http.ResponseWriter, r *http.Request) {
+	sc, ok := h.meEnvScope(w, r)
+	if !ok {
+		return
+	}
+	h.putRunEnv(w, r, sc)
+}
+
+func (h *Handler) putRunEnv(w http.ResponseWriter, r *http.Request, sc runEnvScope) {
+	userID := sc.userID
 	name := chi.URLParam(r, "name")
 	if err := runenv.ValidateName(name); err != nil {
 		writeRunEnvRule(w, err)
@@ -396,9 +569,8 @@ func (h *Handler) PutRepoEnvVar(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	ctx := r.Context()
-	repo := repoPG(repoID)
 
-	cur, err := h.q.GetLiveRunEnvVarByName(ctx, store.GetLiveRunEnvVarByNameParams{UserID: userID, RepoID: repo, Name: name})
+	cur, err := sc.liveByName(ctx, h.q, name)
 	exists := err == nil
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		slog.Error("get run env var", "error", err)
@@ -428,7 +600,7 @@ func (h *Handler) PutRepoEnvVar(w http.ResponseWriter, r *http.Request) {
 
 	newVersion := req.Value != nil || (exists && secret != cur.Secret)
 	if exists && !newVersion {
-		h.putRunEnvDescription(ctx, w, userID, repoID, cur, description)
+		h.putRunEnvDescription(ctx, w, sc, cur, description)
 		return
 	}
 
@@ -447,7 +619,7 @@ func (h *Handler) PutRepoEnvVar(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		oldKind, kindErr := runenv.AADFor(cur.AadVersion, userID, runenv.ScopeRepo, &repoID, cur.Secret, name, cur.VarID, cur.Rev)
+		oldKind, kindErr := sc.aad(cur.AadVersion, cur.Secret, name, cur.VarID, cur.Rev)
 		if kindErr != nil {
 			slog.Error("run env aad", "name", name, "error", kindErr)
 			httpx.Error(w, http.StatusInternalServerError, "internal error")
@@ -480,7 +652,7 @@ func (h *Handler) PutRepoEnvVar(w http.ResponseWriter, r *http.Request) {
 	if exists {
 		newVarID, newRev = cur.VarID, cur.Rev+1
 	}
-	sealKind, err := runenv.AADFor(runenv.AADVersion2, userID, runenv.ScopeRepo, &repoID, secret, name, newVarID, newRev)
+	sealKind, err := sc.aad(runenv.AADVersion2, secret, name, newVarID, newRev)
 	if err != nil {
 		slog.Error("run env aad", "name", name, "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
@@ -498,10 +670,10 @@ func (h *Handler) PutRepoEnvVar(w http.ResponseWriter, r *http.Request) {
 
 	var saved runEnvRow
 	err = h.withSecretLock(ctx, userID, &material, func(q *store.Queries) error {
-		if err := lockRunEnvRepo(ctx, q, repoID); err != nil {
+		if err := sc.lock(ctx, q); err != nil {
 			return err
 		}
-		live, getErr := q.GetLiveRunEnvVarByNameForUpdate(ctx, store.GetLiveRunEnvVarByNameForUpdateParams{UserID: userID, RepoID: repo, Name: name})
+		live, getErr := sc.liveForUpdate(ctx, q, name)
 		switch {
 		case exists && getErr != nil, exists && (live.ID != cur.ID || live.Rev != cur.Rev):
 			if getErr != nil && !errors.Is(getErr, pgx.ErrNoRows) {
@@ -513,7 +685,7 @@ func (h *Handler) PutRepoEnvVar(w http.ResponseWriter, r *http.Request) {
 		case !exists && !errors.Is(getErr, pgx.ErrNoRows):
 			return getErr
 		}
-		usage, err := q.GetRunEnvScopeUsage(ctx, store.GetRunEnvScopeUsageParams{UserID: userID, RepoID: repo})
+		usage, err := sc.usage(ctx, q)
 		if err != nil {
 			return err
 		}
@@ -525,7 +697,7 @@ func (h *Handler) PutRepoEnvVar(w http.ResponseWriter, r *http.Request) {
 		// The form budget: the secret value bytes a run of this repo registers for masking.
 		// Refuse only a write that would end over the cap AND grow the total, so a store
 		// already over the cap can still shrink.
-		secretBytes, err := q.GetRunEnvFormBudgetUsage(ctx, store.GetRunEnvFormBudgetUsageParams{UserID: userID, RepoID: repo})
+		secretBytes, err := sc.formBudgetUsage(ctx, q)
 		if err != nil {
 			return err
 		}
@@ -538,7 +710,7 @@ func (h *Handler) PutRepoEnvVar(w http.ResponseWriter, r *http.Request) {
 				oldSecret = int64(live.ValueBytes)
 			}
 			if after := secretBytes - oldSecret + newSecret; after > runenv.MaxClaimSecretBytes && after > secretBytes {
-				return &runEnvConflictError{runEnvCodeFormsBudget, fmt.Sprintf("this save would give runs of this repo more secret value bytes (%d) than a run can register for masking (%d); delete or shorten a secret, or wait for held versions to expire", after, runenv.MaxClaimSecretBytes)}
+				return &runEnvConflictError{runEnvCodeFormsBudget, fmt.Sprintf("this save would give runs of %s more secret value bytes (%d) than a run can register for masking (%d); delete or shorten a secret, or wait for held versions to expire", sc.reach(), after, runenv.MaxClaimSecretBytes)}
 			}
 			return nil
 		}
@@ -550,7 +722,7 @@ func (h *Handler) PutRepoEnvVar(w http.ResponseWriter, r *http.Request) {
 			description = live.Description
 		}
 		params := store.InsertRunEnvVarParams{
-			UserID: userID, RepoID: repo, Name: name, Secret: secret, Description: description,
+			UserID: userID, RepoID: sc.pgRepo(), Name: name, Secret: secret, Description: description,
 			Ciphertext: material.Ciphertext, SealedWith: material.SealedWith, ValueBytes: int32(newBytes), //nolint:gosec // G115: bounded to 65536 by ValidateValue.
 			VarID: newVarID, Rev: newRev, AadVersion: runenv.AADVersion2,
 		}
@@ -559,17 +731,17 @@ func (h *Handler) PutRepoEnvVar(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			if usage.LiveCount+usage.PendingCount >= runenv.MaxVarsPerScope {
-				return &runEnvConflictError{runEnvCodeLimitReached, fmt.Sprintf("this repo already has %d variables (disabled ones and ones pending deletion count); delete one first", runenv.MaxVarsPerScope)}
+				return &runEnvConflictError{runEnvCodeLimitReached, fmt.Sprintf("%s already has %d variables (disabled ones and ones pending deletion count); delete one first", sc.noun(), runenv.MaxVarsPerScope)}
 			}
 			if usage.ValueBytes+newBytes > runenv.MaxScopeValueBytes {
-				return &runEnvConflictError{runEnvCodeLimitReached, fmt.Sprintf("the variables of this repo may hold at most %d bytes of values", runenv.MaxScopeValueBytes)}
+				return &runEnvConflictError{runEnvCodeLimitReached, fmt.Sprintf("the variables of %s may hold at most %d bytes of values", sc.noun(), runenv.MaxScopeValueBytes)}
 			}
 			if err := vault.CheckMaterialHeadroom(totals, 1, int64(len(material.Ciphertext)), int64(len(material.Ciphertext))); err != nil {
 				return runEnvHeadroomConflict(runEnvCodeLimitReached, err)
 			}
 		} else {
 			if usage.ValueBytes-int64(live.ValueBytes)+newBytes > runenv.MaxScopeValueBytes {
-				return &runEnvConflictError{runEnvCodeLimitReached, fmt.Sprintf("the variables of this repo may hold at most %d bytes of values", runenv.MaxScopeValueBytes)}
+				return &runEnvConflictError{runEnvCodeLimitReached, fmt.Sprintf("the variables of %s may hold at most %d bytes of values", sc.noun(), runenv.MaxScopeValueBytes)}
 			}
 			retain := false
 			if live.Secret {
@@ -626,7 +798,7 @@ func (h *Handler) PutRepoEnvVar(w http.ResponseWriter, r *http.Request) {
 	}
 	// FenceVaultWrite checked material's epoch under the owner's lock, so the saved row is sealed at it.
 	savedEpoch := material.Epoch
-	dto := h.runEnvWriteDTO(r.Context(), userID, repoID, saved, savedEpoch)
+	dto := h.runEnvScopeWriteDTO(r.Context(), sc, saved, savedEpoch)
 	status := http.StatusOK
 	if !exists {
 		status = http.StatusCreated
@@ -637,12 +809,13 @@ func (h *Handler) PutRepoEnvVar(w http.ResponseWriter, r *http.Request) {
 
 // putRunEnvDescription is the description-only save: the live row changes in place and
 // no new version is written. It needs no vault capacity, so it works while locked.
-func (h *Handler) putRunEnvDescription(ctx context.Context, w http.ResponseWriter, userID, repoID uuid.UUID, cur store.RunEnvVar, description string) {
+func (h *Handler) putRunEnvDescription(ctx context.Context, w http.ResponseWriter, sc runEnvScope, cur store.RunEnvVar, description string) {
+	userID := sc.userID
 	var row runEnvRow
 	var epoch int64
 	if description != cur.Description {
 		var err error
-		row, epoch, err = h.mutateLiveRunEnv(ctx, userID, repoID, cur.Name, cur, func(q *store.Queries, live store.RunEnvVar) (runEnvRow, error) {
+		row, epoch, err = h.mutateLiveRunEnv(ctx, sc, cur.Name, cur, func(q *store.Queries, live store.RunEnvVar) (runEnvRow, error) {
 			updated, err := q.UpdateRunEnvVarDescription(ctx, store.UpdateRunEnvVarDescriptionParams{ID: live.ID, UserID: userID, Description: description})
 			return runEnvRow(updated), err
 		})
@@ -654,7 +827,7 @@ func (h *Handler) putRunEnvDescription(ctx context.Context, w http.ResponseWrite
 		// Nothing is written: the response is built from a fresh read of the live row whose
 		// ciphertext and vault epoch come from one statement. A row that moved since the
 		// planning read is answered as the fresh row, at its own epoch.
-		fresh, err := h.q.GetLiveRunEnvVarByNameWithEpoch(ctx, store.GetLiveRunEnvVarByNameWithEpochParams{UserID: userID, RepoID: repoPG(repoID), Name: cur.Name})
+		fresh, err := sc.liveByNameWithEpoch(ctx, h.q, cur.Name)
 		if errors.Is(err, pgx.ErrNoRows) {
 			httpx.Error(w, http.StatusNotFound, "variable not found")
 			return
@@ -672,7 +845,7 @@ func (h *Handler) putRunEnvDescription(ctx context.Context, w http.ResponseWrite
 		}
 		epoch = fresh.VaultEpoch
 	}
-	dto := h.runEnvWriteDTO(ctx, userID, repoID, row, epoch)
+	dto := h.runEnvScopeWriteDTO(ctx, sc, row, epoch)
 	w.Header().Set("Cache-Control", "no-store")
 	httpx.JSON(w, http.StatusOK, apitypes.RunEnvWriteDTO{Variable: dto})
 }
@@ -682,19 +855,20 @@ func (h *Handler) putRunEnvDescription(ctx context.Context, w http.ResponseWrite
 // since no ciphertext is written). expect, when set, is the row the caller planned
 // against; a moved row is errRunEnvChanged. A missing row is pgx.ErrNoRows. It also returns the
 // vault epoch read under the users-row lock, the epoch the returned row's ciphertext is sealed at.
-func (h *Handler) mutateLiveRunEnv(ctx context.Context, userID, repoID uuid.UUID, name string, expect store.RunEnvVar, fn func(*store.Queries, store.RunEnvVar) (runEnvRow, error)) (runEnvRow, int64, error) {
+func (h *Handler) mutateLiveRunEnv(ctx context.Context, sc runEnvScope, name string, expect store.RunEnvVar, fn func(*store.Queries, store.RunEnvVar) (runEnvRow, error)) (runEnvRow, int64, error) {
 	var out runEnvRow
 	var epoch int64
+	userID := sc.userID
 	err := h.withSecretLock(ctx, userID, nil, func(q *store.Queries) error {
 		state, err := q.LockUserVaultState(ctx, userID)
 		if err != nil {
 			return err
 		}
 		epoch = state.VaultEpoch
-		if err := lockRunEnvRepo(ctx, q, repoID); err != nil {
+		if err := sc.lock(ctx, q); err != nil {
 			return err
 		}
-		live, err := q.GetLiveRunEnvVarByNameForUpdate(ctx, store.GetLiveRunEnvVarByNameForUpdateParams{UserID: userID, RepoID: repoPG(repoID), Name: name})
+		live, err := sc.liveForUpdate(ctx, q, name)
 		if err != nil {
 			return err
 		}
@@ -712,10 +886,15 @@ func (h *Handler) mutateLiveRunEnv(ctx context.Context, userID, repoID uuid.UUID
 // unlock needed). Idempotent. Disable applies the name shape only, so a stored name the rules
 // now deny can still be switched off; enable applies the full name rule.
 func (h *Handler) setRepoEnvVarDisabled(w http.ResponseWriter, r *http.Request, disabled bool) {
-	userID, repoID, ok := h.runEnvOwner(w, r)
+	sc, ok := h.repoEnvScope(w, r)
 	if !ok {
 		return
 	}
+	h.setRunEnvDisabled(w, r, sc, disabled)
+}
+
+func (h *Handler) setRunEnvDisabled(w http.ResponseWriter, r *http.Request, sc runEnvScope, disabled bool) {
+	userID := sc.userID
 	name := chi.URLParam(r, "name")
 	// PRD 4416: disabling must always cut a compromised or newly denied variable
 	// off, so it checks only the grammar; enabling keeps the full denylist.
@@ -727,7 +906,7 @@ func (h *Handler) setRepoEnvVarDisabled(w http.ResponseWriter, r *http.Request, 
 		writeRunEnvRule(w, err)
 		return
 	}
-	row, epoch, err := h.mutateLiveRunEnv(r.Context(), userID, repoID, name, store.RunEnvVar{}, func(q *store.Queries, live store.RunEnvVar) (runEnvRow, error) {
+	row, epoch, err := h.mutateLiveRunEnv(r.Context(), sc, name, store.RunEnvVar{}, func(q *store.Queries, live store.RunEnvVar) (runEnvRow, error) {
 		updated, err := q.SetRunEnvVarDisabled(r.Context(), store.SetRunEnvVarDisabledParams{ID: live.ID, UserID: userID, Disabled: disabled})
 		return runEnvRow(updated), err
 	})
@@ -739,7 +918,7 @@ func (h *Handler) setRepoEnvVarDisabled(w http.ResponseWriter, r *http.Request, 
 		h.writeRunEnvTxError(w, err, "disable run env var")
 		return
 	}
-	dto := h.runEnvWriteDTO(r.Context(), userID, repoID, row, epoch)
+	dto := h.runEnvScopeWriteDTO(r.Context(), sc, row, epoch)
 	w.Header().Set("Cache-Control", "no-store")
 	httpx.JSON(w, http.StatusOK, apitypes.RunEnvWriteDTO{Variable: dto})
 }
@@ -754,6 +933,24 @@ func (h *Handler) EnableRepoEnvVar(w http.ResponseWriter, r *http.Request) {
 	h.setRepoEnvVarDisabled(w, r, false)
 }
 
+// DisableMyEnvVar is POST /api/me/env/{name}/disable (PRD #4416 M4), the user-scope twin.
+func (h *Handler) DisableMyEnvVar(w http.ResponseWriter, r *http.Request) {
+	sc, ok := h.meEnvScope(w, r)
+	if !ok {
+		return
+	}
+	h.setRunEnvDisabled(w, r, sc, true)
+}
+
+// EnableMyEnvVar is POST /api/me/env/{name}/enable, the user-scope twin.
+func (h *Handler) EnableMyEnvVar(w http.ResponseWriter, r *http.Request) {
+	sc, ok := h.meEnvScope(w, r)
+	if !ok {
+		return
+	}
+	h.setRunEnvDisabled(w, r, sc, false)
+}
+
 // DeleteRepoEnvVar is DELETE /api/repos/{id}/env/{name}. A variable no run holds a
 // receipt for is dropped at once (200). A secret some run holds a receipt for is kept
 // sealed as pending deletion so that run can still mask it (202); its name is free
@@ -762,10 +959,25 @@ func (h *Handler) EnableRepoEnvVar(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) DeleteRepoEnvVar(w http.ResponseWriter, r *http.Request) {
 	// The answer names a state about retained secret history; no cache keeps it.
 	w.Header().Set("Cache-Control", "no-store")
-	userID, repoID, ok := h.runEnvOwner(w, r)
+	sc, ok := h.repoEnvScope(w, r)
 	if !ok {
 		return
 	}
+	h.deleteRunEnv(w, r, sc)
+}
+
+// DeleteMyEnvVar is DELETE /api/me/env/{name} (PRD #4416 M4), the user-scope twin.
+func (h *Handler) DeleteMyEnvVar(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	sc, ok := h.meEnvScope(w, r)
+	if !ok {
+		return
+	}
+	h.deleteRunEnv(w, r, sc)
+}
+
+func (h *Handler) deleteRunEnv(w http.ResponseWriter, r *http.Request, sc runEnvScope) {
+	userID := sc.userID
 	name := chi.URLParam(r, "name")
 	// PRD 4416: delete, like disable, must work for a name denied after it was saved.
 	if err := runenv.ValidateNameShape(name); err != nil {
@@ -773,7 +985,7 @@ func (h *Handler) DeleteRepoEnvVar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state := apitypes.RunEnvStateDisabled // overwritten below
-	_, _, err := h.mutateLiveRunEnv(r.Context(), userID, repoID, name, store.RunEnvVar{}, func(q *store.Queries, live store.RunEnvVar) (runEnvRow, error) {
+	_, _, err := h.mutateLiveRunEnv(r.Context(), sc, name, store.RunEnvVar{}, func(q *store.Queries, live store.RunEnvVar) (runEnvRow, error) {
 		retain := false
 		if live.Secret {
 			var err error

@@ -180,6 +180,23 @@ func (h *Handler) mountMeRoutes(r chi.Router, authLimiter *mw.Limiter) {
 		r.Delete("/{id}", h.DeleteMyMemory)
 	})
 
+	// User-level run environment variables (PRD #4416 M4): the set every repo of the caller
+	// inherits. The list is RequireUser so the CLI's Bearer token reads it (`uzi env list`:
+	// names, kinds, descriptions and PLAIN values only; a secret's value is in no response). The
+	// writes are cookie and CSRF only, like every secret write and the repo env writes, behind
+	// authLimiter (the per-user secret-write budget), which runs AFTER the auth that populates
+	// the user key. Owner scope is the authenticated user; there is no repo to check.
+	r.Route("/me/env", func(r chi.Router) {
+		r.With(h.requireUser()).Get("/", h.ListMyEnvVars)
+		r.Group(func(r chi.Router) {
+			r.Use(h.requireAuth())
+			r.With(authLimiter.PerUserMiddleware).Put("/{name}", h.PutMyEnvVar)
+			r.With(authLimiter.PerUserMiddleware).Post("/{name}/disable", h.DisableMyEnvVar)
+			r.With(authLimiter.PerUserMiddleware).Post("/{name}/enable", h.EnableMyEnvVar)
+			r.With(authLimiter.PerUserMiddleware).Delete("/{name}", h.DeleteMyEnvVar)
+		})
+	})
+
 	// Fleet upgrade summary for the Workers nav badge (PRD #113 M6). Its own
 	// endpoint and its own poll, owned by AppShell: the Workers PAGE's poll is
 	// page-local and visibility-gated, so a badge fed from it would be stale or
