@@ -112,6 +112,18 @@ func GetModuleUserDataDoc(ctx context.Context, q *Queries, userID uuid.UUID, mod
 	return row.Data, &rev, nil
 }
 
+// moduleDataRevision returns the stored revision only; nil when absent.
+func moduleDataRevision(ctx context.Context, q *Queries, userID uuid.UUID, moduleID string) (*int64, error) {
+	rev, err := q.GetModuleUserDataRevision(ctx, GetModuleUserDataRevisionParams{UserID: userID, ModuleID: moduleID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &rev, nil
+}
+
 func beginModuleDataTx(ctx context.Context, db moduleDataTxBeginner) (pgx.Tx, func(), error) {
 	tx, err := db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
@@ -126,7 +138,7 @@ func beginModuleDataTx(ctx context.Context, db moduleDataTxBeginner) (pgx.Tx, fu
 }
 
 func moduleDataConflict(ctx context.Context, q *Queries, userID uuid.UUID, moduleID string) error {
-	_, cur, err := GetModuleUserDataDoc(ctx, q, userID, moduleID)
+	cur, err := moduleDataRevision(ctx, q, userID, moduleID)
 	if err != nil {
 		return err
 	}
@@ -168,7 +180,7 @@ func PutModuleUserData(ctx context.Context, db moduleDataTxBeginner, userID uuid
 			}
 			return 0, err
 		}
-		if _, cur, err := GetModuleUserDataDoc(ctx, q, userID, moduleID); err != nil {
+		if cur, err := moduleDataRevision(ctx, q, userID, moduleID); err != nil {
 			return 0, err
 		} else if cur != nil {
 			return 0, &ModuleDataConflict{Current: cur}
