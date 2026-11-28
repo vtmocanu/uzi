@@ -146,7 +146,7 @@ binary can run older claim and lifecycle queries against the widened schema.
 After activation, recover by rolling forward with an eval-aware API, even if
 admission has stopped and eval records have been deleted.
 
-## Pre-activation decision — cold Git disk use
+## Owner decision on cold Git disk use
 
 Trial count, wall time, upload limits, and retention bound different parts of
 the workload. They supply no byte ceiling for a cold clone or fetch, Git pack
@@ -163,9 +163,17 @@ on Docker host storage. Neither deployment supplies a per-trial in-flight Git
 disk bound or protects sibling work from a trial exhausting shared storage.
 See the [worker disk architecture](../ARCHITECTURE.md#worker-disk-observed-on-the-heartbeat-self-healed-by-the-controller-prd-837).
 
-Before enabling trial admission, the maintainer must decide the activation
-scope explicitly. Either provide and verify an enforced storage budget that
-covers cold Git and its temporary writes on the enabled deployments, or accept
-the residual risk for an explicitly limited deployment and repository scope.
-Unrestricted activation has no verified in-flight bound under current hosted
-and compose controls. The activation scope decision is pending.
+The owner accepted this residual risk for core evals using plain Git fetch.
+A cache hit can reuse the pinned commit. On a miss, the worker requests that
+commit without fetching tags, recursing into submodules, or refreshing the
+usual remote-tracking refs. A single requested commit can still require a large
+pack and checkout. Core evals have no hard per-trial disk quota or aggregate
+eval-specific disk budget. Trials run sequentially within one eval and use
+ordinary worker slots. Concurrent evals across owners, and ordinary runs on
+the same storage, can add up to more than the available capacity.
+
+Keep the pinned-fetch and forge-silence regression coverage. A regression that
+exercises a dedicated disk guard applies if that guard is added. The accepted
+plain-fetch path has no dedicated disk guard to exercise, and its tests provide
+no proof of a disk ceiling. This decision resolves the storage-risk question.
+Implementation and rollout verification remain pending.

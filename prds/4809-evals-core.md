@@ -60,7 +60,7 @@ Acceptance examples:
 ### M1: One trial runs forge-silent and freezes its diff
 **Blocked by**: none
 Migration and tables; `eval_trial` kind with every predicate stated across api, fixtures, agent and web mirrors; `eval_trial_v1` capability; evalsvc create/confirm/get for one candidate and one trial; claim without `forge_pat`; worker profile (run-id branch at base, eval-artifact delivery); api refusals; unattended settlement (no-human endings, own wall, no requeue); artifact route with freeze and idempotent same-digest retry; CLI `create|confirm|get|patch`; the ADR recording I1 to I7 as they apply to the core (named by this issue number); docs page and changelog fragment.
-Acceptance: example 1 with one trial; the route-table and empty-credential tests pass and fail on a build that only skips the worker side.
+Acceptance: example 1 with one trial; both guards pass their positive checks. Removing the worker guard (or including a write credential on an eval-trial claim) fails the agent empty-credential test while the API still returns `eval_forge_write_refused`. Removing the API refusal mount separately fails the route-table test.
 
 ### M2: Two candidates, repeated trials, report, caps and cancel
 **Blocked by**: M1
@@ -84,5 +84,6 @@ Acceptance: examples 2 and 3; cancel stops admission and cancels the active tria
 - **Two candidates.** The owner's question is A versus B; more candidates multiply cost and reviewer work.
 - **In-run cross-check off.** Plan cross-check can force a human gate, and the code-check child does not attach to this kind; turning it on per candidate would change what is compared.
 - **Limit waits reported by count, not subtracted.** Banking limit-wait seconds would be new accounting on every run kind. Rejected: failing a trial on a usage limit (noise unrelated to the configuration).
+- **Owner accepted the residual disk risk of plain Git fetch.** A cold cache requests the pinned commit, which can still bring a large pack and expand into a large checkout. The per-owner and per-eval admission limits and artifact caps leave aggregate worker load across owners and ordinary runs subject to the available worker slots and shared storage. No hard per-trial disk quota or aggregate eval disk budget is part of core. See [ADR-4809](../adr/4809-evals-core.md#owner-decision-on-cold-git-disk-use).
 - **No feature switch; only the web UI waits.** The owner decided docs, CLI and API ship with each PRD and only the Evals tab waits for #4814. Rejected: an instance-wide off-by-default switch.
 - **"Pass" before grading is completion plus a non-empty diff,** stated as provisional; #4810 replaces it.
