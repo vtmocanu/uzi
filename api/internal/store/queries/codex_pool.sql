@@ -30,11 +30,12 @@ WHERE us.user_id = @user_id AND us.kind = 'codex_auth' AND us.auto_eligible
 ORDER BY us.id;
 
 -- name: EvalCodexPoolWithinBudget :one
--- The eval draft holds the shared secret-mutation lock before this bounded
--- count and the resolver reads the same pool before releasing that lock.
+-- The scorer reads linked subscription aliases outside the consent pool as
+-- well. Bound the owner's full subscription inventory under the shared
+-- secret-mutation lock, before either pool read.
 SELECT NOT EXISTS (
     SELECT 1 FROM user_secrets us
-    WHERE us.user_id = @user_id AND us.kind = 'codex_auth' AND us.auto_eligible
+    WHERE us.user_id = @user_id AND us.kind = 'codex_auth'
     OFFSET 1024 LIMIT 1
 )::boolean;
 

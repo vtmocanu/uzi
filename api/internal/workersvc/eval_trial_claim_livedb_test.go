@@ -3,6 +3,7 @@ package workersvc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -148,6 +149,10 @@ func TestEvalVendorCodexPoolBudgetLiveDB(t *testing.T) {
 		t.Fatalf("oversize pool credential resolution: %v", err)
 	}
 	pf.env.exec("UPDATE user_secrets SET auto_eligible = false WHERE user_id = $1 AND label = 'pool-fixture-1025'", pf.userID)
+	if withinBudget, err := pf.env.q.EvalCodexPoolWithinBudget(ctx, pf.userID); err != nil || !withinBudget.Valid || withinBudget.Bool {
+		t.Fatalf("non-pooled alias also counts towards scoring budget: %v, %v", withinBudget, err)
+	}
+	pf.env.exec("DELETE FROM user_secrets WHERE user_id = $1 AND label = 'pool-fixture-1025'", pf.userID)
 	if withinBudget, err := pf.env.q.EvalCodexPoolWithinBudget(ctx, pf.userID); err != nil || !withinBudget.Valid || !withinBudget.Bool {
 		t.Fatalf("boundary pool budget=%v err=%v", withinBudget, err)
 	}

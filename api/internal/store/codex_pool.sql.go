@@ -69,13 +69,14 @@ func (q *Queries) CountCodexInFlightByAccount(ctx context.Context, userID uuid.U
 const evalCodexPoolWithinBudget = `-- name: EvalCodexPoolWithinBudget :one
 SELECT NOT EXISTS (
     SELECT 1 FROM user_secrets us
-    WHERE us.user_id = $1 AND us.kind = 'codex_auth' AND us.auto_eligible
+    WHERE us.user_id = $1 AND us.kind = 'codex_auth'
     OFFSET 1024 LIMIT 1
 )::boolean
 `
 
-// The eval draft holds the shared secret-mutation lock before this bounded
-// count and the resolver reads the same pool before releasing that lock.
+// The scorer reads linked subscription aliases outside the consent pool as
+// well. Bound the owner's full subscription inventory under the shared
+// secret-mutation lock, before either pool read.
 func (q *Queries) EvalCodexPoolWithinBudget(ctx context.Context, userID uuid.UUID) (pgtype.Bool, error) {
 	row := q.db.QueryRow(ctx, evalCodexPoolWithinBudget, userID)
 	var column_1 pgtype.Bool
