@@ -31,6 +31,7 @@ func TestLookupCommit(t *testing.T) {
 				repoResponse    bool
 				want            string
 				wantMissing     bool
+				reassigned      bool
 			}
 			cases := []lookupCase{
 				{name: "exact", sha: ancHead, body: validCommit, status: 200, want: ancHead},
@@ -48,6 +49,7 @@ func TestLookupCommit(t *testing.T) {
 			}
 			if d.repoPath != "" {
 				cases = append(cases,
+					lookupCase{name: "repository reassigned", sha: ancHead, body: validCommit, status: 200, reassigned: true},
 					lookupCase{name: "repository redirect", sha: ancHead, body: repo, status: 302, repoResponse: true},
 					lookupCase{name: "repository missing", sha: ancHead, status: 404, repoResponse: true},
 					lookupCase{name: "wrong repository", sha: ancHead, body: strings.Replace(repo, "7", "8", 1), status: 200, repoResponse: true},
@@ -57,6 +59,7 @@ func TestLookupCommit(t *testing.T) {
 				t.Run(tc.name, func(t *testing.T) {
 					rec := &pathRecorder{}
 					commitPath := d.commitPath + tc.sha
+					slugPath := strings.TrimSuffix(d.commitPath, "/git/commits/")
 					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						rec.add(r)
 						if r.Method != http.MethodGet || r.Header.Get(d.authHeader) != d.authPrefix+ancPAT {
@@ -68,6 +71,13 @@ func TestLookupCommit(t *testing.T) {
 								_, _ = fmt.Fprint(w, repo)
 								return
 							}
+						case slugPath:
+							id := 7
+							if tc.reassigned {
+								id = 8
+							}
+							_, _ = fmt.Fprintf(w, `{"id":%d}`, id)
+							return
 						case commitPath:
 						default:
 							t.Errorf("unexpected request to %q", r.URL.Path)
@@ -96,6 +106,9 @@ func TestLookupCommit(t *testing.T) {
 						}
 						if !tc.repoResponse {
 							wantPaths = append(wantPaths, commitPath)
+								if d.repoPath != "" && (tc.want != "" || tc.reassigned) {
+									wantPaths = append(wantPaths, slugPath)
+								}
 						}
 					}
 					if gotPaths := rec.list(); !slices.Equal(gotPaths, wantPaths) {

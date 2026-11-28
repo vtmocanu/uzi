@@ -46,8 +46,10 @@ func lookupExactCommit(ctx context.Context, projectID int64, sha, driver string,
 	if projectID <= 0 {
 		return "", fmt.Errorf("%s: %s: positive project ID required", driver, commitLookupOp)
 	}
+	var prefix string
 	if repoPrefix != "" {
-		prefix, err := commitRepoPath(ctx, projectID, driver, get, repoPrefix)
+		var err error
+		prefix, err = commitRepoPath(ctx, projectID, driver, get, repoPrefix)
 		if err != nil {
 			return "", err
 		}
@@ -73,6 +75,20 @@ func lookupExactCommit(ctx context.Context, projectID int64, sha, driver string,
 	}
 	if got != sha {
 		return "", fmt.Errorf("%s: %s: response does not identify the requested commit", driver, commitLookupOp)
+	}
+	if prefix != "" {
+		// The slug may have been reassigned while the commit request was in flight.
+		// Verify the original path still identifies the authorized numeric project.
+		status, body, err := get(ctx, commitLookupOp+" repository identity", strings.TrimSuffix(prefix, "/"), ancestryBodyLimit)
+		if err != nil {
+			return "", err
+		}
+		var repo struct {
+			ID int64 `json:"id"`
+		}
+		if status != http.StatusOK || json.Unmarshal(body, &repo) != nil || repo.ID != projectID {
+			return "", fmt.Errorf("%s: %s: repository identity changed", driver, commitLookupOp)
+		}
 	}
 	return got, nil
 }
