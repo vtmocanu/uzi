@@ -51,7 +51,8 @@ type InputReceiptResult struct {
 // switch makes the claim inactive (ReceiptSwitchPending), except for the ACK of an in-place worker
 // (inPlaceSwitchDrains): it keeps its claim and drains /inputs normally, so the ACK of what it drained
 // must land. Under switch_pending APPLIED is refused too, except for a batch made entirely of this
-// claim's own revise_plan rows (applyUnderSwitch, plus the per-row ownReceipt check in the applied case):
+// claim's own revise_plan rows (applyUnderSwitch, plus the per-row ownReceipt check in the applied case)
+// and an idempotent retry of rows this claim already applied:
 // an APPLIED row leaves the replay list, so any other row must wait until the switch has settled in place,
 // or an answer buffered in memory would be lost when the switch ends in a hold, a pause or a crash instead.
 // A DISCARD of the claim's own approve_plan rows is accepted under switch_pending: in the discard branch the

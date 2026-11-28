@@ -1965,7 +1965,8 @@ export class SteeringChannel {
   /** Issue #3974: the predicate under which the api withholds every input row behind a switch
    *  signal, so a queued owner cancel cannot reach this worker through GET inputs. It applies to workers
    *  whose /inputs do not drain under a pending switch. An in-place-negotiated Claude worker with input
-   *  receipts keeps draining (api inPlaceSwitchDrains); only its APPLIED/DISCARD receipts are fenced. */
+   *  receipts keeps draining (api inPlaceSwitchDrains); only its APPLIED receipts are fenced (own revise_plan batches
+   *  and retries of already-applied rows excepted; see api receiptInactiveReason). */
   private withheldSwitchCancelEligible(generation: number | undefined): boolean {
     return generation === this.claimGeneration && this.pendingSwitch === undefined &&
       (this.holdActive() || this.switchDeferDepth > 0) && !this.cancelled && this.fence === undefined &&
