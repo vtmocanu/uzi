@@ -1,0 +1,224 @@
+package evalsvc
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/vtmocanu/uzi/api/internal/forge"
+	"github.com/vtmocanu/uzi/api/internal/store"
+	"github.com/vtmocanu/uzi/api/internal/workersvc"
+)
+
+type sourceFixture struct {
+	forge.IssueTracker
+	forge.CodeHost
+	issue    forge.Issue
+	issueErr error
+	base     string
+}
+
+func (f *sourceFixture) IssueTrackerForRepo(context.Context, uuid.UUID, uuid.UUID) (forge.IssueTracker, error) {
+	return f, nil
+}
+
+func (f *sourceFixture) CodeHostForRepo(context.Context, uuid.UUID, uuid.UUID) (forge.CodeHost, error) {
+	return f, nil
+}
+
+func (f *sourceFixture) GetIssue(context.Context, int64, int64) (forge.Issue, error) {
+	return f.issue, f.issueErr
+}
+
+func (*sourceFixture) GetProject(_ context.Context, projectID int64) (forge.Project, error) {
+	return forge.Project{ForgeProjectID: projectID, DefaultBranch: "current-default"}, nil
+}
+
+func (f *sourceFixture) BranchHead(_ context.Context, _ int64, branch string) (string, error) {
+	if branch != "current-default" {
+		return "", fmt.Errorf("unexpected branch %q", branch)
+	}
+	return f.base, nil
+}
+
+type commitFixture struct {
+	forge.CodeHost
+	sha string
+	err error
+}
+
+func (f commitFixture) LookupCommit(context.Context, int64, string) (string, error) {
+	return f.sha, f.err
+}
+
+func TestSourceAdmission(t *testing.T) {
+	ctx := t.Context()
+	base := strings.Repeat("a", 40)
+	f := &sourceFixture{base: base, issue: forge.Issue{IID: 8, State: "opened", Description: "body"}}
+	svc := New(nil, f, nil)
+	req := CreateRequest{IssueIID: 8}
+	row := store.GetRepoForUserRow{ForgeProjectID: 7}
+	issue, sha, err := svc.freezeSource(ctx, uuid.New(), row, req)
+	if err != nil || sha != base || issue.Description != "body" {
+		t.Fatalf("freeze source = %q, %q, %v", issue.Description, sha, err)
+	}
+	f.issue.Description = strings.Repeat("x", 256*1024+1)
+	if _, _, err := svc.freezeSource(ctx, uuid.New(), row, req); !errors.Is(err, ErrIssueTooLarge) {
+		t.Fatalf("oversized issue: %v", err)
+	}
+	f.issue = forge.Issue{IID: 8, State: "closed"}
+	if _, _, err := svc.freezeSource(ctx, uuid.New(), row, req); !errors.Is(err, ErrIssueNotOpen) {
+		t.Fatalf("closed issue: %v", err)
+	}
+	f.issueErr = &forge.IssueNotFoundError{Err: errors.New("missing issue")}
+	if _, _, err := svc.freezeSource(ctx, uuid.New(), row, req); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing issue: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		code forge.CodeHost
+		want error
+	}{
+		{name: "no capability", code: f, want: ErrBaseLookupUnavailable},
+		{name: "verified", code: commitFixture{sha: base}},
+		{name: "wrong commit", code: commitFixture{sha: strings.Repeat("b", 40)}, want: ErrBaseLookupUnavailable},
+		{name: "missing commit", code: commitFixture{err: forge.ErrCommitNotFound}, want: ErrNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveBase(ctx, tc.code, 7, base)
+			if !errors.Is(err, tc.want) || (err == nil && got != base) {
+				t.Fatalf("resolveBase = %q, %v, want %v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
+	dsn := os.Getenv("UZI_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("UZI_TEST_DATABASE_URL is unset")
+	}
+	ctx := t.Context()
+	if err := store.Migrate(ctx, dsn); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := store.OpenPool(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner, conn, repo, other := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	exec(`INSERT INTO users (id, email, password_hash) VALUES ($1,$2,'x'),($3,$4,'x')`,
+		owner, owner.String()+"@eval.test", other, other.String()+"@eval.test")
+	exec(`INSERT INTO forge_connections
+		(id, user_id, forge_type, base_url, bot_username, bot_forge_user_id, token_ciphertext)
+		VALUES ($1,$2,'gitlab','https://forge.test','bot',1,$3)`, conn, owner, []byte{1})
+	exec(`INSERT INTO repos (id, connection_id, forge_project_id, path_with_namespace, web_url, default_branch, enabled)
+		VALUES ($1,$2,42,'g/eval','https://forge.test/g/eval','main',true)`, repo, conn)
+
+	src := &sourceFixture{base: strings.Repeat("a", 40), issue: forge.Issue{IID: 9, State: "opened", Title: "before", Description: "frozen body"}}
+	svc := New(pool, src, workersvc.New(store.New(pool), nil, workersvc.Params{}))
+	threshold := 1.25
+	req := CreateRequest{RepoID: repo, IssueIID: 9, IdempotencyKey: "retry", SpendThresholdUSD: &threshold,
+		Candidates: []Candidate{{Label: "a", Harness: "claude", Model: "sonnet", Effort: "medium", Trials: 1}}}
+	if _, err := svc.Create(ctx, other, req); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign create: %v", err)
+	}
+	if _, err := svc.Create(ctx, owner, req); !errors.Is(err, ErrCredentialUnavailable) {
+		t.Fatalf("create with no owner credential: %v", err)
+	}
+	exec(`INSERT INTO user_secrets (user_id, kind, label, ciphertext, sealed_with, is_default)
+		VALUES ($1,'anthropic_token','eval credential',$2,'master',true)`, owner, []byte{1})
+	draft, err := svc.Create(ctx, owner, req)
+	if err != nil || draft.Status != "draft" || draft.Revision != 1 || draft.TrialID != nil ||
+		draft.AdmissionSummary.BaseSHA != src.base || draft.AdmissionSummary.HasRepoEnv {
+		t.Fatalf("draft = %+v, %v", draft, err)
+	}
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM runs WHERE user_id=$1`, owner).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("draft runs = %d, %v", count, err)
+	}
+	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision+1); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatalf("wrong revision: %v", err)
+	}
+	if _, err := svc.Get(ctx, other, draft.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign get: %v", err)
+	}
+	varID := uuid.New()
+	exec(`INSERT INTO run_env_vars (var_id,user_id,repo_id,name,secret,ciphertext,sealed_with,value_bytes,rev)
+		VALUES ($1,$2,$3,'EXAMPLE',true,$4,'master_aad',1,1)`, varID, owner, repo, []byte{1})
+	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision); !errors.Is(err, ErrAdmissionChanged) {
+		t.Fatalf("confirm after env became effective: %v", err)
+	}
+	envReq := req
+	envReq.IdempotencyKey = "with-env"
+	withEnv, err := svc.Create(ctx, owner, envReq)
+	if err != nil || !withEnv.AdmissionSummary.HasRepoEnv {
+		t.Fatalf("draft env disclosure = %+v, %v", withEnv, err)
+	}
+	exec(`UPDATE run_env_vars SET disabled_at=now() WHERE var_id=$1`, varID)
+	src.issue.Title, src.issue.Description, src.base = "after", "changed", strings.Repeat("b", 40)
+	src.issueErr = errors.New("forge offline")
+	replayed, err := svc.Create(ctx, owner, req)
+	if err != nil || replayed.ID != draft.ID || replayed.AdmissionSummary.BaseSHA != draft.AdmissionSummary.BaseSHA {
+		t.Fatalf("create replay = %+v, %v", replayed, err)
+	}
+	changed := req
+	changed.IssueIID++
+	if _, err := svc.Create(ctx, owner, changed); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("changed request replay: %v", err)
+	}
+	running, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
+	if err != nil || running.Status != "running" || running.TrialID == nil {
+		t.Fatalf("confirm = %+v, %v", running, err)
+	}
+	again, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
+	if err != nil || again.TrialID == nil || *again.TrialID != *running.TrialID {
+		t.Fatalf("confirm retry = %+v, %v", again, err)
+	}
+	var title, body, base string
+	var issueLess, restricted bool
+	err = pool.QueryRow(ctx, `SELECT r.issue_title, r.issue_description, t.base_sha, r.issue_iid IS NULL,
+		r.report_only AND r.auto_approve AND r.kind = 'eval_trial'
+		FROM runs r JOIN eval_trials t ON t.run_id=r.id WHERE t.id=$1`, *running.TrialID).
+		Scan(&title, &body, &base, &issueLess, &restricted)
+	if err != nil || title != "before" || body != "frozen body" || base != draft.AdmissionSummary.BaseSHA || !issueLess || !restricted {
+		t.Fatalf("trial run = %q, %q, %q, %t, %t, %v", title, body, base, issueLess, restricted, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM runs WHERE user_id=$1`, owner).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("confirmed runs = %d, %v", count, err)
+	}
+
+	trialID := *running.TrialID
+	if _, err := svc.Patch(ctx, owner, draft.ID, trialID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("patch before freeze: %v", err)
+	}
+	patch := []byte("frozen patch\n")
+	digest := fmt.Sprintf("%x", sha256.Sum256(patch))
+	exec(`UPDATE eval_trials SET status='completed', finished_at=now(), artifact_receipt_id=$2,
+		artifact_claim_generation=1, artifact_digest=$3, patch_sha256=$3, patch=$4, patch_size=$5,
+		artifact_worker_id=$6 WHERE id=$1`,
+		trialID, uuid.New(), digest, patch, len(patch), uuid.New())
+	if got, err := svc.Patch(ctx, owner, draft.ID, trialID); err != nil || !bytes.Equal(got, patch) {
+		t.Fatalf("patch = %q, %v", got, err)
+	}
+	if _, err := svc.Patch(ctx, other, draft.ID, trialID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign patch: %v", err)
+	}
+	if _, err := svc.Patch(ctx, owner, uuid.New(), trialID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("patch with unrelated eval ID: %v", err)
+	}
+}
