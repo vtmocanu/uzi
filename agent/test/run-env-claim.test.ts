@@ -171,6 +171,12 @@ describe("run-env claim limits fail closed", () => {
   it("duplicate variable names in run_env", () => {
     assert.throws(() => decode([plain(1), { ...plain(2), name: "NAME_1" }]), /run_env\[1\]\.name: duplicate name/);
     assert.doesNotThrow(() => decode([plain(1), { ...plain(2), name: "OTHER" }]));
+    // M4: a name is unique across scopes too; the api delivers the repo variable and never the
+    // same-named user one, so a repo and a user entry sharing a name is a contract violation.
+    assert.throws(
+      () => decode([plain(1), { ...plain(2), name: "NAME_1", scope: "user" }]),
+      /run_env\[1\]\.name: duplicate name/,
+    );
     // redact entries are versions, not variables: a name may repeat there.
     assert.doesNotThrow(() => decode([], [redact(1, "longenough"), redact(2, "otherlonger")]));
   });
