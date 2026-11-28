@@ -4,13 +4,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import fs from "node:fs";
-import { api, client, git, installHarness } from "./runner-harness.js";
+import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import { api, client, fakeGitlab, git, installHarness, runnerWith } from "./runner-harness.js";
 import { getEventListeners } from "node:events";
 import { RunRunner } from "../src/runner.js";
+import { PlanRevisionRecovery } from "../src/plan-revision-retry.js";
 import { SteeringChannel } from "../src/steering.js";
-import { row, send } from "./gate-revision-harness.js";
+import { feed, row, send } from "./gate-revision-harness.js";
 import {
-  NEW_TOKEN, OLD_TOKEN, PLAN_V2, askFrames, gateDrive, planFrames, type GateRun, type GateX,
+  NEW_TOKEN, OLD_TOKEN, PLAN_V2, SESSION, askFrames, gateDrive, planFrames, type GateRun, type GateX,
 } from "./gate-switch-harness.js";
 
 installHarness();
@@ -671,5 +673,315 @@ describe("issue #4806 m2 (R1): the revised gate's receipt wait runs once", { tim
         await x.waitFor(() => x.finished());
       } });
     assert.equal(r.states.some(s => s.status === "failed"), false, r.states.map(s => `${s.status}:${s.failure_reason ?? ""}`).join(","));
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// (10) Bindings at a re-joined gate. After an applied switch at the revised gate (revision 2) the renewed context holds
+// the gate's phase. A verdict the steering channel does not act on (a stale binding) must leave it held; an acted
+// human revise releases it. The binding fields of a row are gate_binding and gate_revision (steering.ts
+// parseGateBinding), stamped by the fake api unless the row carries them.
+// ---------------------------------------------------------------------------------------------
+const PLAN_V3 = "# PLAN v3\n- do it even better";
+const isV3Gate = (b: { status?: string; plan_md?: string }): boolean => b.status === "awaiting_approval" && b.plan_md === PLAN_V3;
+const slot = (x: GateX): { gate: symbol; wait: unknown } | undefined => (x.flight() as { ordinaryGateWait?: { gate: symbol; wait: unknown } }).ordinaryGateWait;
+
+/** First gate, a human revise, the revised gate (revision 2), then the switch applied there and the wait re-joined. */
+async function toRejoinedRevisedGate(x: GateX): Promise<void> {
+  assert.ok(await x.waitFor(() => x.acks.some(a => a.body.status === "awaiting_approval") && x.waitTrace.length >= 1), "first gate waits");
+  x.sendRevise();
+  assert.ok(await x.waitFor(() => x.acks.some(a => isV2Gate(a.body)) && x.waitTrace.filter(e => e === "enter").length >= 2), "revised gate waits");
+  x.requestSwitch("op-1", NEW_TOKEN);
+  assert.ok(await x.waitFor(() => x.waitTrace.filter(e => e === "enter").length >= 3 && countContexts(x.events) >= 2), "applied, renewed and re-joined");
+}
+const held = (x: GateX): { admits: boolean; reason: unknown } => {
+  const cap = x.captured()!;
+  return { admits: cap.commands.phaseAdmits(cap.context), reason: cap.commands.admissionReason(cap.context) };
+};
+const tail = (x: GateX) => async (): Promise<void> => {
+  // A correctly bound revise now acts, the revised (third) plan is presented, and its approve completes the run.
+  const turns = x.turns.length;
+  x.sendRevise("now the right one");
+  assert.ok(await x.waitFor(() => x.acks.some(a => isV3Gate(a.body))), "a correctly bound revise produced the next gate");
+  assert.equal(x.turns.length, turns + 1, "exactly one revision turn ran, for the bound revise");
+  assert.equal(x.turns.at(-1)!.admits, true, "the revision turn was admitted by the phase");
+  assert.equal(x.turns.at(-1)!.token, NEW_TOKEN);
+  send(x.runId, row("approve_plan"));
+  await x.waitFor(() => x.finished());
+};
+
+describe("issue #4806 m2 (10): a stale binding after an applied switch", { timeout: 90_000 }, () => {
+  for (const lane of ["ordinary", "checked"] as const) {
+    // A superseded presentation is expressed the same way: the row carries the revision of the presentation it saw.
+    for (const [what, binding] of [["an older gate revision (the superseded first presentation)", { gate_binding: "bound", gate_revision: 1 }]] as const) {
+      it(`${lane}: a revise bound to ${what} is disposed of, starts nothing, and the gate stays usable`, async () => {
+        let accepts = 0;
+        let stale: ReturnType<typeof send>[number] | undefined;
+        let before: { turns: number; reports: number; contexts: number } | undefined;
+        const r = await gateDrive({ lane, approve: false, control: true, retry: true, retryPolicy: { redrives: 3 },
+          scriptOverride: { 2: planFrames(PLAN_V3) },
+          install: x => {
+            // The recovery lane exists on this run, so the stale revise would start a revision through accept().
+            x.spy(PlanRevisionRecovery.prototype, "accept", (orig, _s, a) => { accepts++; return orig(...a); });
+            return [];
+          },
+          drive: async x => {
+            await toRejoinedRevisedGate(x);
+            const acceptsBefore = accepts;
+            assert.deepEqual(held(x), { admits: false, reason: "phase-held" }, "the renewed context holds the gate's phase");
+            before = { turns: x.turns.length, reports: x.acks.filter(a => a.body.status === "awaiting_approval").length, contexts: countContexts(x.events) };
+            stale = send(x.runId, row("revise_plan", "stale", binding))[0]!;
+            assert.ok(await x.waitFor(() => api.isApplied(x.runId, stale!.id)), "the stale revise is final (disposed of), not left queued");
+            assert.equal(x.turns.length, before.turns, "no revision turn ran");
+            assert.deepEqual(held(x), { admits: false, reason: "phase-held" }, "the renewed context stays phase-held");
+            assert.equal(accepts, acceptsBefore, "no revisionRecovery.accept side effect");
+            assert.equal(x.acks.filter(a => a.body.status === "awaiting_approval").length, before.reports, "the gate was not republished");
+            assert.equal(countContexts(x.events), before.contexts, "no further context");
+            await tail(x)();
+          } });
+        assert.equal(stale !== undefined && before !== undefined, true);
+        assert.deepEqual(r.captureErrors, []);
+        assert.equal(r.states.some(s => s.status === "completed"), true, r.states.map(s => `${s.status}:${s.failure_reason ?? ""}`).join(","));
+        assert.equal(r.defer.begins, r.defer.ends);
+        tokenScan(r);
+      });
+    }
+  }
+});
+
+describe("issue #4806 m2 (10): an unbound revise after an applied switch", { timeout: 90_000 }, () => {
+  it("ordinary: acted on as a human revise (today's disposition), and only then the phase is released", async () => {
+    let seen: { before: unknown; turns: number } | undefined;
+    const r = await gateDrive({ lane: "ordinary", approve: false, control: true, scriptOverride: { 2: planFrames(PLAN_V3) },
+      drive: async x => {
+        await toRejoinedRevisedGate(x);
+        assert.deepEqual(held(x), { admits: false, reason: "phase-held" }, "held before the revise is acted on");
+        seen = { before: held(x), turns: x.turns.length };
+        const unbound = send(x.runId, row("revise_plan", "no binding", { gate_binding: "unbound" }))[0]!;
+        assert.equal(unbound.gate_binding, "unbound");
+        assert.ok(await x.waitFor(() => x.acks.some(a => isV3Gate(a.body))), "the unbound revise was acted on: the next plan was presented");
+        assert.equal(x.turns.length, seen.turns + 1, "one revision turn ran for it");
+        assert.equal(x.turns.at(-1)!.admits, true, "a human revise that was acted on released the phase");
+        assert.equal(x.turns.at(-1)!.token, NEW_TOKEN);
+        send(x.runId, row("approve_plan"));
+        await x.waitFor(() => x.finished());
+      } });
+    assert.ok(seen);
+    assert.equal(r.states.some(s => s.status === "completed"), true, r.states.map(s => `${s.status}:${s.failure_reason ?? ""}`).join(","));
+    tokenScan(r);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// (11) settleGateVerdict, called directly through the runner instance: which verdicts release the renewed context.
+// ---------------------------------------------------------------------------------------------
+describe("issue #4806 m2 (11): settleGateVerdict releases the phase only for a bound human revise", { timeout: 30_000 }, () => {
+  type Settle = (flight: unknown, verdict: unknown, recovery: undefined, auto: boolean) => void;
+  const make = () => {
+    const runner = runnerWith(() => ({ executor: { run: async () => ({ branch: "b" }) } as never }), fakeGitlab().gitlab);
+    const released: unknown[] = [];
+    (runner as unknown as { memoryRuntime: unknown }).memoryRuntime = { commands: { releasePhase: (token: unknown) => { released.push(token); return true; } } };
+    const settle = ((runner as unknown as { settleGateVerdict: Settle }).settleGateVerdict).bind(runner);
+    const context = { id: "ctx" };
+    const token = Symbol("phase");
+    const flight = { workerMemory: { context, phaseToken: token, revisionContext: undefined as unknown } };
+    return { settle, released, flight, context, token };
+  };
+  const cases: Array<[string, Record<string, unknown>, boolean]> = [
+    ["a bound human revise", { kind: "revise", feedback: "f", inputId: 5, sourceGateRevision: 2 }, true],
+    ["an automatic checker revise (with an input id)", { kind: "revise", feedback: "f", inputId: 5, automatic: true }, false],
+    ["a revise with no input id", { kind: "revise", feedback: "f" }, false],
+    ["an approve", { kind: "approve" }, false],
+  ];
+  for (const [name, verdict, releases] of cases) {
+    it(`${name}: ${releases ? "releases the token and records the revision context" : "keeps the token and records no revision context"}`, () => {
+      const { settle, released, flight, context, token } = make();
+      settle(flight, verdict, undefined, false);
+      if (releases) {
+        assert.deepEqual(released, [token]);
+        assert.equal(flight.workerMemory.phaseToken, undefined);
+        assert.equal(flight.workerMemory.revisionContext, context);
+      } else {
+        assert.deepEqual(released, []);
+        assert.equal(flight.workerMemory.phaseToken, token);
+        assert.equal(flight.workerMemory.revisionContext, undefined);
+      }
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// (12) Ordinary record discards
+// ---------------------------------------------------------------------------------------------
+describe("issue #4806 m2 (12): the ordinary gate's published wait record", { timeout: 90_000 }, () => {
+  it("a newer gate replaces the record: the continuation re-joins the revised gate's wait, republishing nothing", async () => {
+    let first: ReturnType<typeof slot>, second: ReturnType<typeof slot>;
+    let ids: string[] = [], reports = 0;
+    const r = await gateDrive({ lane: "ordinary", control: true, approve: false,
+      drive: async x => {
+        assert.ok(await x.waitFor(() => x.acks.some(a => a.body.status === "awaiting_approval") && x.waitTrace.length >= 1), "first gate waits");
+        first = slot(x);
+        x.sendRevise();
+        assert.ok(await x.waitFor(() => x.acks.some(a => isV2Gate(a.body)) && x.waitTrace.filter(e => e === "enter").length >= 2), "revised gate waits");
+        second = slot(x);
+        const gates = x.acks.filter(a => a.body.status === "awaiting_approval");
+        ids = gates.map(a => String(a.body.presentation_id));
+        reports = gates.length;
+        assert.ok(first && second && first.gate !== second.gate && first.wait !== second.wait, "each gate published its own wait");
+        x.requestSwitch("op-1", NEW_TOKEN);
+        assert.ok(await x.waitFor(() => x.waitTrace.filter(e => e === "enter").length >= 3 && countContexts(x.events) >= 2), "re-joined");
+        assert.equal(slot(x), second, "the record is still the revised gate's, not the first gate's");
+        assert.equal(x.acks.filter(a => a.body.status === "awaiting_approval").length, reports, "nothing was republished");
+        send(x.runId, row("approve_plan"));
+        await x.waitFor(() => x.finished());
+      } });
+    assert.equal(ids.length, 2);
+    assert.notEqual(ids[0], ids[1]);
+    const applied = r.events.indexOf("apply:answered");
+    assert.equal(r.events.slice(applied).includes("report:awaiting_approval"), false, "no gate report after the apply");
+    assert.equal(r.states.filter(s => s.status === "awaiting_approval" && s.presentation_id !== undefined).length, 2, "exactly the two presentations");
+    assert.equal(r.states.some(s => s.status === "completed"), true);
+    // The approve acted on the revised gate (revision 2).
+    assert.equal(r.acks.filter(a => isV2Gate(a.body)).length, 1);
+  });
+
+  it("a terminal failure of the wait discards the record at once, before teardown", async () => {
+    const outcomes: Array<{ failed: boolean; record: unknown }> = [];
+    let parked: unknown;
+    const rejected = await gateDrive({ lane: "ordinary", control: true, approve: false,
+      install: x => {
+        api.answerStateOnce(x.runId, b => b.status === "awaiting_approval", { httpStatus: 409, runStatus: "awaiting_approval", gateRevision: 1, reason: "gate_presentation_conflict" });
+        return [];
+      },
+      afterGatePlan: (x, o) => { outcomes.push({ failed: "error" in o, record: slot(x) }); },
+      drive: async x => { assert.ok(await x.waitFor(() => outcomes.length >= 1), "the gate wait ended"); } });
+    assert.equal(outcomes[0]!.failed, true, "the first gate's wait was rejected (a refused presentation)");
+    assert.equal(outcomes[0]!.record, undefined, "the record is gone right after the rejection");
+    assert.equal(rejected.logs.some(l => /api refused the gate presentation/.test((l as { msg?: string }).msg ?? "")), true);
+    // Control: the same observation point sees the record while the gate waits, and none after a verdict.
+    const seen: Array<{ failed: boolean; record: unknown }> = [];
+    await gateDrive({ lane: "ordinary", control: true, approve: false,
+      afterGatePlan: (x, o) => { seen.push({ failed: "error" in o, record: slot(x) }); },
+      drive: async x => {
+        assert.ok(await x.waitFor(() => x.acks.some(a => a.body.status === "awaiting_approval") && x.waitTrace.length >= 1));
+        parked = slot(x);
+        send(x.runId, row("approve_plan"));
+        await x.waitFor(() => x.finished());
+      } });
+    assert.notEqual(parked, undefined, "the record exists while the gate waits");
+    assert.deepEqual(seen[0], { failed: false, record: undefined }, "and is discarded when a verdict is taken");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// (13) PlanRevisionReplacedError (the plan-revision-retry lane) reopens the defer window.
+// ---------------------------------------------------------------------------------------------
+const failFrames = async function* (): AsyncIterable<SDKMessage> {
+  yield { type: "result", subtype: "success", is_error: true, api_error_status: 429, terminal_reason: "api_error",
+    result: "API Error: 429", session_id: SESSION } as unknown as SDKMessage;
+};
+
+describe("issue #4806 m2 (13): a replacement revise reopens the window", { timeout: 90_000 }, () => {
+  for (const lane of ["ordinary", "checked"] as const) {
+    it(`${lane}: the replacement opens a second balanced window and the switch trips only after the revised gate's applied ACK`, async () => {
+      let xr!: GateX;
+      const r = await gateDrive({ lane, control: true, approve: false, retry: true, retryPolicy: { redrives: 0 },
+        install: x => { xr = x; return []; },
+        scriptOverride: { 1: failFrames, 2: failFrames, 3: () => { xr.requestSwitch("op-1", NEW_TOKEN); return planFrames(PLAN_V2)(); } },
+        drive: async x => {
+          assert.ok(await x.waitFor(() => x.acks.some(a => a.body.status === "awaiting_approval") && x.waitTrace.length >= 1), "first gate waits");
+          const source = api.gateOf(x.runId).revision;
+          x.sendRevise("I");
+          assert.ok(await x.waitFor(() => feed(x.runId).some(t => t.includes("retry allowance exhausted"))), "I's turn failed and the allowance was exhausted");
+          assert.equal(x.defer.begins, 1);
+          assert.equal(x.defer.ends, 0, "I's window is still open while the replacement is awaited");
+          send(x.runId, row("revise_plan", "J", { gate_binding: "bound", gate_revision: source }));
+          assert.ok(await x.waitFor(() => api.applyRequests.length >= 1), "the switch applied");
+          assert.ok(await x.waitFor(() => x.waitTrace.filter(e => e === "enter").length >= 2 && countContexts(x.events) >= 2), "re-joined and renewed");
+          send(x.runId, row("approve_plan"));
+          await x.waitFor(() => x.finished());
+        } });
+      const defers = r.events.filter(e => e.startsWith("defer:"));
+      assert.deepEqual(defers, ["defer:begin", "defer:end", "defer:begin", "defer:end"], r.events.join(","));
+      assert.deepEqual({ begins: r.defer.begins, ends: r.defer.ends }, { begins: 2, ends: 2 });
+      const at = (e: string, from = 0): number => r.events.indexOf(e, from);
+      const firstEnd = at("defer:end"), secondBegin = at("defer:begin", firstEnd);
+      assert.ok(firstEnd < secondBegin && secondBegin < at("turn:3"), "the replacement's window opened before its turn");
+      const acked = at("gate:v2-acked");
+      assert.ok(acked > secondBegin, "the revised gate was acknowledged inside the second window");
+      assert.ok(at("trip") > acked, `no trip before the revised gate's applied ACK: ${r.events.join(",")}`);
+      assert.ok(at("apply") > at("trip"));
+      assert.equal(r.events.filter(e => e === "apply").length, 1);
+      assert.equal(r.turns.length >= 4, true, `turns: ${r.turns.length}`);
+      for (const t of r.turns.slice(0, 4)) assert.equal(t.token, OLD_TOKEN, `turn ${t.index} ran before the apply`);
+      assert.equal(r.states.some(s => s.status === "completed"), true, r.states.map(s => `${s.status}:${s.failure_reason ?? ""}`).join(","));
+      tokenScan(r);
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// (14) memory.ended alone; (15) the renewed context's own lifecycle listener
+// ---------------------------------------------------------------------------------------------
+describe("issue #4806 m2 (14): memory.ended alone", { timeout: 90_000 }, () => {
+  it("an invalidation callback that leaves the incarnation unchanged ends through the retained recovery arm", async () => {
+    let invalidate: (() => void) | undefined;
+    let before: unknown;
+    const r = await gateDrive({ lane: "ordinary", approve: false,
+      install: x => {
+        x.spy(x.memory, "subscribeInvalidation", (orig, _s, a) => { invalidate ??= a[0] as () => void; return orig(...a); });
+        return [];
+      },
+      duringApply: x => {
+        before = (x.runner as unknown as { client: { memoryIncarnation: unknown } }).client.memoryIncarnation;
+        // The runner's own subscription callback, called directly: ended is set, the incarnation is not touched.
+        invalidate!();
+        assert.equal(memoryOf(x).ended, true);
+        assert.equal(memoryOf(x).held, false);
+        assert.equal(memoryOf(x).hold, undefined);
+        assert.equal((x.runner as unknown as { client: { memoryIncarnation: unknown } }).client.memoryIncarnation, before, "incarnation unchanged");
+        return Promise.resolve();
+      },
+      drive: async x => { await x.waitFor(() => false, 15_000); } });
+    assert.equal(r.events.includes("apply:answered"), true, "the switch applied");
+    assert.equal(contexts(r), 1, `no renewal: ${r.events.join(",")}`);
+    assert.equal(logCount(r, RETAINED_RECOVERY), 1, "ended the flight through the retained recovery arm");
+    assert.equal(r.turns.length, 1);
+    assert.equal(r.states.some(s => s.status.startsWith("credential_switch")), false);
+    assert.equal(r.states.some(s => s.status === "completed"), false);
+  });
+});
+
+describe("issue #4806 m2 (15): the renewed context's own lifecycle listener", { timeout: 90_000 }, () => {
+  it("retires the renewed context when only the current lifecycle signal aborts", async () => {
+    const watched: AbortSignal[] = [];
+    let retiredAtOnce = false;
+    const r = await gateDrive({ lane: "ordinary", approve: false,
+      install: x => {
+        x.spy(RunRunner.prototype, "watchMemoryContext", (orig, _s, a) => {
+          watched.push((a[0] as { steering: SteeringChannel }).steering.lifecycleSignal());
+          return orig(...a);
+        });
+        return [];
+      },
+      drive: async x => {
+        assert.ok(await x.waitFor(() => watched.length >= 2), "renewed and watched");
+        const st = x.steering();
+        const flight = x.flight() as { cancel: AbortController };
+        assert.equal(watched.length, 2, "initial watch and the renewal's");
+        assert.notEqual(watched[1], watched[0], "the renewal watches the fresh lifecycle signal of the re-armed channel");
+        assert.equal(watched[1], st.lifecycleSignal(), "and it is the current one");
+        assert.ok(memoryOf(x).context !== undefined, "the renewed context is live");
+        // Only the CURRENT lifecycle signal aborts: the flight-level signals (cancel, terminal lifecycle, shutdown) do not.
+        st.abortLifecycle(new Error("probe: lifecycle only"), false);
+        assert.equal(flight.cancel.signal.aborted, false);
+        assert.equal(st.terminalLifecycleSignal().aborted, false);
+        // The listener runs synchronously inside abort(); the flight's teardown (which retires the context too) is later.
+        retiredAtOnce = memoryOf(x).context === undefined;
+        x.cancel();
+        await x.waitFor(() => false, 15_000);
+      } });
+    assert.equal(retiredAtOnce, true, "the renewed context was retired, synchronously, by its own lifecycle listener");
+    assert.equal(contexts(r), 2);
   });
 });
