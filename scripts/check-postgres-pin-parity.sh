@@ -138,7 +138,7 @@ same_pin "$m3b_lifecycle" "$lifecycle_default"
 tag=${compose_pin%%@*}
 # Floating references: `postgres:<tag>` starting a name, i.e. at line start or after a
 # space, `/`, quote, `=`, `(` or `:`, or after the `:-` of a shell default
-# (`${X:-postgres:18}`). So `mirror.gcr.io/library/postgres:` counts and
+# (`${X:-postgres:18.7}`). So `mirror.gcr.io/library/postgres:` counts and
 # `my-postgres:` does not.
 drift=$(awk -v want="$tag" '
   {

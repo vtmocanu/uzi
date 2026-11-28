@@ -48,7 +48,7 @@ concurrency:
 # step so mirror quota errors get bounded retries and a Docker Hub fallback before the
 # database starts.
 env:
-  UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+  UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
 
 # A PR may skip component gates only after changes proves every changed file
 # is an added/modified input in the audited allowlist. Unknown paths, deletions,

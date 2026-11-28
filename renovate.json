@@ -50,7 +50,7 @@
     },
     {
       "customType": "regex",
-      "description": "Pinned CI Postgres env reference: the step-managed database keeps its tag and digest grouped with docker-compose.yml.",
+      "description": "Pinned CI Postgres env reference: keep the pull mirror in the workflow and look up release timestamps from Docker Hub alongside the Compose pins.",
       "managerFilePatterns": [
         "/^\\.github/workflows/ci\\.yml$/"
       ],
@@ -58,6 +58,7 @@
         "(?:^|\\n)[ \\t]*UZI_CI_PG_IMAGE: (?<depName>mirror\\.gcr\\.io/library/postgres):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[0-9a-f]{64})(?:\\r?\\n|$)"
       ],
       "datasourceTemplate": "docker",
+      "packageNameTemplate": "postgres",
       "versioningTemplate": "docker"
     },
     {

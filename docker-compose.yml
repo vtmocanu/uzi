@@ -9,7 +9,7 @@
 
 services:
   db:
-    image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-uzi}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
@@ -579,7 +579,7 @@ services:
       # worker-adjacent state it holds, in its own mount namespace. Decision 3: `dind` mounts
       # NONE of agentdata/`/data`, agentnix/`/nix`, or the worker_token secret, so a
       # container it launches can bind-mount nothing of the worker's. Sizing (PRD #42, → M4
-      # docs): ~5-20 GiB for uzi-e2e-in-dind (pulls postgres:18, builds api/web/agent);
+      # docs): ~5-20 GiB for uzi-e2e-in-dind (pulls postgres:18.7, builds api/web/agent);
       # budget the sidecar ~1-2 GiB / ~1 CPU on top of the agent. Needs a GC/retention story.
       - dinddata:/home/rootless/.local/share/docker
     # Daemon-readiness healthcheck (M2 follow-up): the daemon answers `docker info` over its

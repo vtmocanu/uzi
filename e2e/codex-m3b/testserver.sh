@@ -56,7 +56,7 @@ codex_m3b_up() {
   CDR_M3B_ROOT="$(cd "$CDR_M3B_DIR/../.." && pwd)"
   CDR_M3B_PG_NAME="cdr-codexm3b-pg-$$"
   CDR_M3B_PG_PORT="$(( 20000 + (RANDOM % 20000) ))"
-  CDR_M3B_PG_IMAGE="${CDR_M3B_PG_IMAGE:-postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328}"
+  CDR_M3B_PG_IMAGE="${CDR_M3B_PG_IMAGE:-postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328}"
   CDR_M3B_PG_WAIT="${CDR_M3B_PG_WAIT_SECS:-120}"
 
   local pgpass

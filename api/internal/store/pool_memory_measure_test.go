@@ -6,7 +6,7 @@ package store_test
 // numbers. It is skipped unless BOTH of these are set:
 //
 //	UZI_POOL_MEMORY_MEASURE=1
-//	UZI_TEST_DATABASE_URL=<throwaway superuser DSN, e.g. the postgres:18 of e2e/run-store-it.sh>
+//	UZI_TEST_DATABASE_URL=<throwaway superuser DSN, e.g. the postgres:18.7 of e2e/run-store-it.sh>
 //
 // and it writes JSON lines to the file named by UZI_POOL_MEMORY_OUT (required). Optional
 // knobs (defaults in parentheses): UZI_POOL_MEMORY_ROUNDS (20) memory rounds per candidate,
