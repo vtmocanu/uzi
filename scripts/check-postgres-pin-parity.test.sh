@@ -19,6 +19,14 @@ fail() {
 
 A=5c855ad7b85e68e48a62f34662853f38b57c1c1d80f3a927ab58034fd6d31c5e
 B=2d2b8998d31037bf721cfdf764d76ba74171b4fab3431b7f72c27c56ddbdf9e3
+printf '%s="${%s:-postgres:18.7}"\n' PGIMAGE UZI_STORE_IT_PG_IMAGE > "$TMP/reset.sh"
+printf '%s="${%s:-postgres:18.7}"\n' IMAGE UZI_STORE_IT_PG_IMAGE > "$TMP/reset-live.sh"
+printf '%s\n' 'POSTGRES_TEST_IMAGE=postgres:18.7' > "$TMP/reset-test.sh"
+printf '%s="${%s:-postgres:18.7}"\n' PGIMAGE UZI_ROLLUP_M0_PG_IMAGE > "$TMP/rollups.sh"
+
+parity() {
+  "$SUT" "$@" "$TMP/reset.sh" "$TMP/reset-live.sh" "$TMP/reset-test.sh" "$TMP/rollups.sh"
+}
 
 # check <case> <expected-rc> <compose image line> <ci image line> [<ci extra> [<store-it default>]]
 check() {
@@ -31,7 +39,7 @@ check() {
   printf '  CDR_M3B_PG_IMAGE="${CDR_M3B_PG_IMAGE:-postgres:18.7@sha256:%s}"\n' "$A" > "$TMP/$1.server.sh"
   printf 'PG_IMAGE="${CDR_M3B_PG_IMAGE:-postgres:18.7@sha256:%s}"\n' "$A" > "$TMP/$1.lifecycle.sh"
   rc=0
-  "$SUT" "$TMP/$1.compose.yml" "$TMP/$1.ci.yml" "$TMP/$1.storeit.sh" \
+  parity "$TMP/$1.compose.yml" "$TMP/$1.ci.yml" "$TMP/$1.storeit.sh" \
     "$TMP/$1.deploy.yml" "$TMP/$1.chart.yml" "$TMP/$1.server.sh" "$TMP/$1.lifecycle.sh" > "$TMP/$1.out" 2>&1 || rc=$?
   [ "$rc" = "$2" ] || fail "$1: exit $rc, want $2 ($(cat "$TMP/$1.out"))"
 }
@@ -72,14 +80,21 @@ for site in deploy.yml chart.yml server.sh lifecycle.sh; do
       malformed) awk -v old="$A" '{ gsub(old,"abc"); print }' "$TMP/original" > "$TMP/extra.$site"; want=2 ;;
     esac
     rc=0
-    "$SUT" "$TMP/extra.compose.yml" "$TMP/extra.ci.yml" "$TMP/extra.storeit.sh" \
+    parity "$TMP/extra.compose.yml" "$TMP/extra.ci.yml" "$TMP/extra.storeit.sh" \
       "$TMP/extra.deploy.yml" "$TMP/extra.chart.yml" "$TMP/extra.server.sh" "$TMP/extra.lifecycle.sh" > "$TMP/extra.out" 2>&1 || rc=$?
     [ "$rc" = "$want" ] || fail "$site $defect: exit $rc, want $want ($(cat "$TMP/extra.out"))"
   done
+done
+
+for site in reset.sh reset-live.sh reset-test.sh rollups.sh; do
+  cp "$TMP/$site" "$TMP/original"
+  awk '{ sub(/postgres:18[.]7/, "postgres:18.8"); print }' "$TMP/original" > "$TMP/$site"
+  check "${site%.sh}-drift" 1 "    image: postgres:18.7@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18.7@sha256:$A"
+  cp "$TMP/original" "$TMP/$site"
 done
 
 rc=0
 (cd "$ROOT" && "$SUT") > "$TMP/repo.out" 2>&1 || rc=$?
 [ "$rc" = 0 ] || fail "repo: docker-compose.yml and ci.yml postgres pins differ ($(cat "$TMP/repo.out"))"
 
-echo "check-postgres-pin-parity.test.sh: PASS (16 original + 20 new drift/extraction cases + real files)"
+echo "check-postgres-pin-parity.test.sh: PASS (16 original + 24 drift/extraction cases + real files)"

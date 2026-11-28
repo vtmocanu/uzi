@@ -97,4 +97,43 @@ for (const item of extracted) {
   assert.ok(group.matchDepNames.includes(item.depName), `${item.file}: postgres group`);
   console.log(`${item.file}: ${item.depName}:${item.currentValue}@${item.currentDigest} (${item.manager}, group=postgres)`);
 }
+
+const floating = config.customManagers.find((m) => m.depTypeTemplate === "postgres-floating");
+assert.ok(floating, "floating PostgreSQL defaults must be managed");
+assert.equal(floating.datasourceTemplate, "docker");
+assert.equal(floating.versioningTemplate, "docker");
+assert.equal(floating.depNameTemplate, "postgres");
+assert.ok(group.matchDepNames.includes(floating.depNameTemplate));
+const floatingRule = config.packageRules.find((r) => r.matchDepTypes?.includes(floating.depTypeTemplate));
+assert.equal(floatingRule?.pinDigests, false, "floating defaults must stay tag-only");
+
+const floatPatterns = floating.matchStrings.map((p) => new RegExp(p, "g"));
+const floatMatches = (source) => floatPatterns.flatMap((p) => [...source.matchAll(p)]);
+const nextTag = dep.currentValue === "18.8" ? "18.9" : "18.8";
+for (const file of [
+  "e2e/run-store-it.sh",
+  "e2e/reset-recovery-tables.sh",
+  "e2e/reset-recovery-tables.live.test.sh",
+  "e2e/reset-recovery-tables.test.sh",
+  "scripts/measure-run-message-rollups.sh",
+]) {
+  assert.ok(floating.managerFilePatterns.some((p) => new RegExp(p.slice(1, -1)).test(file)), file);
+  const source = read(file);
+  const matches = floatMatches(source);
+  assert.equal(matches.length, 1, `${file}: one managed floating tag`);
+  const [match] = matches;
+  assert.deepEqual({ ...match.groups }, { currentValue: dep.currentValue });
+  const updated = source.replace(match[0], match[0].replace(`postgres:${dep.currentValue}`, `postgres:${nextTag}`));
+  assert.deepEqual({ ...floatMatches(updated)[0].groups }, { currentValue: nextTag });
+}
+assert.ok(floating.managerFilePatterns.some((p) => new RegExp(p.slice(1, -1)).test(".github/workflows/ci.yml")));
+assert.equal(floatMatches(workflow).length, 0, "the CI digest pin belongs to its own manager");
+assert.equal(floatMatches(`UZI_STORE_IT_PG_IMAGE: postgres:${oldPin}`).length, 0);
+for (const line of [
+  '          UZI_STORE_IT_PG_IMAGE: "mirror.gcr.io/library/postgres:18.8"',
+  "      - run: ./scripts/docker-pull-fallback.sh postgres:18.8",
+]) {
+  assert.deepEqual(floatMatches(line).map((m) => ({ ...m.groups })), [{ currentValue: "18.8" }]);
+  assert.equal(floatMatches(`# ${line}`).length, 0, "comments are not dependencies");
+}
 console.log("Renovate Postgres contract: PASS");
