@@ -749,6 +749,15 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Settings → Issue trackers, linking a repo to a YouTrack project and mapping its board to States now work in the web, with issue keys in the CLI and TUI ([#4173](https://github.com/vtmocanu/uzi/pull/4173), [#4757](https://github.com/vtmocanu/uzi/pull/4757)).**
   Two read-only CLI verbs, `uzi issue-tracker list` and `uzi repo issue-tracker-states`, show connections and State mapping; connecting and linking stay web-only because they take a token or change the repo's issue source, and docs/issue-trackers.md covers setup.
 
+- **Admin all-users all-time Spend is served from a scheduled snapshot ([#4771](https://github.com/vtmocanu/uzi/pull/4771), [#4799](https://github.com/vtmocanu/uzi/pull/4799)).**
+  `UZI_ANALYTICS_SNAPSHOT_INTERVAL` (default `4h`, `0` off, at least `1h` otherwise) sets how often the API rebuilds the stored 25 `split` x `breakdown` variants; requests read the stored document with a `snapshot` block and answer 503 until the first build, while filtered or non-UTC requests and the other sections keep a 400.
+
+- **Operators can opt in to age-based expiry of recorded history with `UZI_HISTORY_RETENTION` ([#4695](https://github.com/vtmocanu/uzi/pull/4695), [#4787](https://github.com/vtmocanu/uzi/pull/4787)).**
+  Off by default; a sweeper pass deletes ordinary PR history events and usage and capacity samples older than the set age (at least `24h`), never the PR heads or first-merge events, with the new btree indexes built at boot and the upgrade needing one migrating API process and possibly a longer startup probe.
+
+- **Runtime web modules can store per-user JSON documents ([#4784](https://github.com/vtmocanu/uzi/pull/4784), [#4790](https://github.com/vtmocanu/uzi/pull/4790)).**
+  Signed-in users get one small JSON document per module id, readable from any browser, with revision-checked writes.
+
 ### Changed
 
 - **Routine dependency updates ([#4650](https://github.com/vtmocanu/uzi/pull/4650)).**
@@ -990,6 +999,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **Admin all-users Spend reads stored per-run usage totals ([#4700](https://github.com/vtmocanu/uzi/pull/4700), [#4763](https://github.com/vtmocanu/uzi/pull/4763)).**
   Admin all-users `7d`, `30d` and `90d` are about 36 to 43% faster on the evidence seed once the stored totals are backfilled; all-time (`window=all`) stays unavailable because the steady state still misses the 8 s budget.
+
+- **Analytics repo options list only repos with runs in the scope ([#4780](https://github.com/vtmocanu/uzi/pull/4780), [#4803](https://github.com/vtmocanu/uzi/pull/4803)).**
+  `/api/analytics/options` and `/api/admin/analytics/options` now list the repos that have at least one run in the scope (any time, any kind) instead of every repo on the connections, so an admin all-users list is no longer filled with repos nobody ran on. The `repo` filter of every analytics section still accepts any repo the scope can see.
 
 ### Security
 
