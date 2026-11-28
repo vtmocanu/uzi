@@ -511,11 +511,11 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 			}
 		}
 	}
-	// PRD #4322 D-G and M1b: a provider JUDGE or JOB never parks (a job never waits, PRD #1908 D-E).
+	// Provider-bound judges, jobs and eval trials settle refusals without parking.
 	// Its refusal (from assembly, or found by the locked re-check above) settles terminally through
 	// the generic FailClaimAssemblyExact arm below, with fail_origin credential_unavailable and the
 	// refusal reason as the typed failure_reason.
-	if providerRefusal != nil && (run.Kind == runkind.Judge || run.Kind == runkind.Job) {
+	if providerRefusal != nil && (run.Kind == runkind.Judge || run.Kind == runkind.Job || run.Kind == runkind.EvalTrial) {
 		assemblyErr = fmt.Errorf("%w: %w", errCredentialUnavailable, providerRefusal)
 		payload, providerRefusal = nil, nil
 	}
@@ -816,6 +816,12 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	var overrideMsg []byte
 	var overrideSeq int32
 	switch {
+	case run.Kind == runkind.EvalTrial:
+		// A refused first claim cannot be parked or retried as a second flight.
+		n, err = q.FailClaimAssemblyExact(ctx, store.FailClaimAssemblyExactParams{
+			ID: run.ID, WorkerID: pgconv.UUID(identity.workerID), ClaimGeneration: run.ClaimGeneration,
+			FailureReason: pgconv.TextOrNull(decision.Error()), FailOrigin: pgconv.TextOrNull(origin),
+		})
 	case overrideUnavailable:
 		// The same exact-claim fence as the credential park below; the feed line is written under the
 		// run lock held here, so a rolled-back park leaves no message and a stale claim writes neither.
@@ -913,6 +919,8 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		s.SettleRetainedCheckpoint(run.ID)
 	}
 	switch {
+	case run.Kind == runkind.EvalTrial:
+		return nil, "failed", nil
 	case overrideUnavailable, credDisabled, runEnvPark:
 		return nil, "paused", nil
 	case !holdClass && !transient:

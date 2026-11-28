@@ -336,6 +336,9 @@ func (s *Service) parkWorkerMemoryPressure(ctx context.Context, w store.Worker, 
 		return run, false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if run.Kind == "eval_trial" {
+		return run, false, ErrInvalidState
+	}
 	if locked.SnapshotRegisterNonce.String == b.RegisterNonce && run.ClaimGeneration == b.ClaimGeneration &&
 		run.MemoryEpisode == b.MemoryEpisode && run.WorkerID == pgconv.UUID(w.ID) &&
 		run.Status == "recovery_wait" && run.RecoveryWaitCause.String == recoveryCauseWorkerMemoryPressure {

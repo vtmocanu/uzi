@@ -34,6 +34,9 @@ func (s *Service) stopCodexSwitch(ctx context.Context, w store.Worker, id uuid.U
 		return run, false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if run.Kind == "eval_trial" {
+		return run, false, ErrInvalidState
+	}
 	if !codexSwitchLaneEligible(run) || UnresolvedPolicyEpisode(run) {
 		return run, false, nil
 	}

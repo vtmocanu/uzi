@@ -53,6 +53,13 @@ func lockTrialSettlement(ctx context.Context, q *store.Queries, ownerID, runID u
 	return trialSettlement{eval: eval, trial: trial, run: run}, nil
 }
 
+// SettleWorkerTrial settles a terminal worker or sweep outcome in the caller's transaction.
+// The caller has already locked the worker, owner, eval, usage boundary and run.
+func (s *Service) SettleWorkerTrial(ctx context.Context, tx pgx.Tx, worker store.Worker, eval store.Eval, trial store.EvalTrial, run store.Run, status, reason string) error {
+	locked := trialSettlement{eval: eval, trial: trial, run: run}
+	return locked.settle(ctx, tx, s.q.WithTx(tx), worker, status, reason, "")
+}
+
 // settle is the common transactional path for worker-owned terminal outcomes.
 // Use the lifecycle queries for the run transition and close the exact claim
 // before reading the existing usage fold. The caller owns fences and commit.

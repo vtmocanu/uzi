@@ -12,6 +12,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/vtmocanu/uzi/api/internal/capability"
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -79,6 +81,14 @@ func (s *Service) claimCheckpointRun(ctx context.Context, tx pgx.Tx, params stor
 		run, err := q.ClaimRun(ctx, params)
 		if err == nil {
 			run, err = expireCodexSwitchOnFreshClaim(ctx, q, run)
+		}
+		if err == nil && run.Kind == runkind.EvalTrial {
+			// Admission and the first wall stamp commit together, before the worker
+			// can start checkout. The store preserves an existing deadline.
+			_, err = q.StampEvalTrialDeadline(ctx, pgconv.UUID(run.ID))
+			if errors.Is(err, pgx.ErrNoRows) {
+				err = fmt.Errorf("stamp eval trial deadline for run %s: no active trial", run.ID)
+			}
 		}
 		if err == nil && run.Kind == "task" {
 			run.CheckpointCoordinates, err = q.EnrollCheckpointCoordinates(ctx, store.EnrollCheckpointCoordinatesParams{

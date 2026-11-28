@@ -2255,7 +2255,8 @@ type Service struct {
 	// Nil is FAIL-CLOSED — an interlocked completion errors rather than completing
 	// non-atomically, so a deployment that never wired it can never complete an interlocked
 	// run without the permit transaction. A LEGACY completion never touches it.
-	txBeginner TxBeginner
+	txBeginner      TxBeginner
+	settleEvalTrial EvalTrialSettler
 	// terminalStopFault is a test seam (nil in production): the publication-context terminal stop
 	// (issue #4616) calls it at the named phase of each attempt, and a non-nil error is treated
 	// exactly like the corresponding store failure. See terminalStopFaultPhase.
@@ -2873,6 +2874,10 @@ func (s *Service) RegisterWithCrossCheckSlots(ctx context.Context, wkr store.Wor
 		return store.Worker{}, "", err
 	}
 	failParams.ReleasedWorkerNonceOverride = &prior.SnapshotRegisterNonce
+	lostEvalTrials, err := s.settleEvalTrialsOnRegister(ctx, tx, prior)
+	if err != nil {
+		return store.Worker{}, "", err
+	}
 	// (b) Rotate the nonce + reset the epoch (folded into RegisterWorker's update).
 	row, err := qtx.RegisterWorker(ctx, regParams)
 	if err != nil {
@@ -2976,6 +2981,9 @@ func (s *Service) RegisterWithCrossCheckSlots(ctx context.Context, wkr store.Wor
 		slog.Info("worker register orphan recovery committed",
 			"worker_id", wkr.ID.String(), "snapshot_offered", false,
 			"orphan_failed", recoveryDispositionCount(orphanFailed, "failed"), "orphan_parked", recoveryDispositionCount(orphanFailed, "recovery_wait"), "orphan_requeued", len(requeued))
+	}
+	for _, run := range lostEvalTrials {
+		s.publishRunState(run)
 	}
 	s.publishRegisterOutcome(ctx, finalizeFailed, orphanFailed, finalizeRequeued, requeued)
 	return store.Worker(row), nonce, nil
@@ -4939,6 +4947,10 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	owned, err := s.runOwnedByWorker(ctx, runID, wkr)
 	if err != nil {
 		return store.Run{}, false, err
+	}
+
+	if owned.Kind == runkind.EvalTrial {
+		return s.setEvalTrialState(ctx, wkr, owned, req)
 	}
 
 	if (req.RecoveryDetail == nil || *req.RecoveryDetail != RecoveryDetailSourceEndDeclined) && ownerHoldRefusesReport(owned, req) {

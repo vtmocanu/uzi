@@ -195,6 +195,10 @@ var errForgeOriginClaimRefused = errors.New("forge origin snapshot is unknown or
 // CLAIMING worker, not just the run, because since PRD #104 M3 the credential a
 // run spends can depend on which worker picked it up.
 func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store.Run) (*ClaimPayload, error) {
+	evalTrial := run.Kind == runkind.EvalTrial
+	if evalTrial && !slices.Contains(wkr.ProtocolCapabilities, capability.EvalTrialV1) {
+		return nil, errors.New(reasonNoEvalTrialCapableWorker)
+	}
 	pending, pendingErr := CompletionPending(run)
 	if pendingErr != nil {
 		return nil, pendingErr
@@ -322,6 +326,15 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		return nil, fmt.Errorf("claim context: %w", err)
 	}
 
+	var trial *ClaimEvalTrial
+	if evalTrial {
+		var err error
+		trial, err = s.evalTrialClaim(ctx, run.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// #66 D1 layer 3, the claim backstop: this is the single ForgePAT-attach choke
 	// point (the PAT is decrypted just below and shipped at ~1790), reached ONLY by
 	// PAT-bearing runs — the judge lane forked above, and chat is claimed on a
@@ -375,6 +388,12 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 			// box.Open errors carry no plaintext.
 			return nil, fmt.Errorf("%w: bot PAT could not be decrypted", errCredentialUnavailable)
 		}
+	}
+
+	// A trial's only forge credential goes to the worker's checkout seam.
+	var forgeFetchPAT string
+	if evalTrial {
+		forgeFetchPAT, botPAT = string(botPAT), nil
 	}
 
 	// PRD #1429 M2 (D4): claim assembly is HARNESS-AUTHORITATIVE — the Codex/Claude split is
@@ -878,6 +897,7 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		return nil, err
 	}
 	payload := &ClaimPayload{
+		EvalTrial:             trial,
 		CheckpointCoordinates: coordinates,
 		CIRepair:              ciRepair,
 		InventoryGuarded:      inventoryGuarded,
@@ -1043,6 +1063,7 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		Secrets: ClaimSecrets{
 			ForgeUsername:       rc.BotUsername,
 			ForgePAT:            string(botPAT),
+			ForgeFetchPAT:       forgeFetchPAT,
 			AnthropicOAuthToken: string(anthropic),
 			Provider:            providerBinding,
 		},
@@ -1173,7 +1194,7 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// PRD #1798 D9: the existing PR's description record, for a PR-producing run whose PR
 	// already exists. Best-effort (a read error omits it); nil keeps the wire unchanged.
 	// Skipped for a profile-bound run (it has no PR, and stripForIsolation clears it anyway).
-	if !isolated {
+	if !isolated && !evalTrial {
 		payload.PrDescription = s.claimPrDescription(ctx, run)
 	}
 

@@ -1596,6 +1596,17 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 	} else if DrainOnlyEligibleForHealth(eligibility) {
 		return ReasonWorkersUpgrading
 	}
+	if r.Kind == runkind.EvalTrial {
+		workers, err := s.q.ListWorkersByUser(ctx, r.UserID)
+		if err != nil {
+			slog.Error("health: list eval trial workers", "run_id", r.ID, "error", err)
+		} else if !slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
+			return w.Status == "online" && !w.IsolatedLane &&
+				slices.Contains(w.ProtocolCapabilities, capability.EvalTrialV1)
+		}) {
+			return reasonNoEvalTrialCapableWorker
+		}
+	}
 	n, err := s.q.CountOnlineWorkersForUser(ctx, r.UserID)
 	if err != nil {
 		slog.Error("health: count online workers", "error", err)
