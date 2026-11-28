@@ -93,7 +93,7 @@ func TestDeleteWorkerWaitsForEvalTrialClaimLiveDB(t *testing.T) {
 	}()
 	defer func() {
 		cancel()
-		<-deleted
+		_ = <-deleted // Join the goroutine on early failure; the main path checks its result.
 	}()
 	observer, err := pf.env.pool.Acquire(ctx)
 	if err != nil {

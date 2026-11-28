@@ -53,7 +53,10 @@ func (s *Service) freezeCandidate(ctx context.Context, q *store.Queries, ownerID
 		!provider.KeyEnablementRev.Valid || provider.KeyEnablementRev.Int64 < 0 {
 		return frozen, ErrCredentialUnavailable
 	}
-	if err := s.validateProviderProfile(c.Harness, c.Model, provider.Protocol, provider.AuthStyle, provider.BaseUrl, provider.ModelMap); err != nil {
+	if c.Harness == providers.EngineClaude && c.Model == "inherit" {
+		frozen.Model = "sonnet"
+	}
+	if err := s.validateProviderProfile(c.Harness, frozen.Model, provider.Protocol, provider.AuthStyle, provider.BaseUrl, provider.ModelMap); err != nil {
 		return frozen, err
 	}
 	frozen.ProviderID = id

@@ -65,6 +65,9 @@ func TestProviderDraftBindingLiveDB(t *testing.T) {
 			var providerErr error
 			name := "eval-" + owner.String()[:8]
 			c := Candidate{Label: "a", Harness: tc.engine, Model: "sonnet", Trials: 1}
+			if tc.engine == "claude" {
+				c.Model = "inherit"
+			}
 			if tc.shared {
 				provider, providerErr = q.InsertSharedModelProvider(ctx, store.InsertSharedModelProviderParams{Name: name, Engine: tc.engine})
 				c.ProviderID, c.Model = &provider.ID, "gpt-6.2-sol"
@@ -104,7 +107,8 @@ func TestProviderDraftBindingLiveDB(t *testing.T) {
 				t.Fatal(err)
 			}
 			if a := draft.AdmissionSummary; a.ProviderRevision == nil || *a.ProviderRevision != 1 ||
-				a.Candidate.ProviderID == nil || *a.Candidate.ProviderID != provider.ID {
+				a.Candidate.ProviderID == nil || *a.Candidate.ProviderID != provider.ID ||
+				(tc.engine == "claude" && a.Candidate.Model != "sonnet") {
 				t.Fatalf("provider disclosure = %+v", a)
 			}
 

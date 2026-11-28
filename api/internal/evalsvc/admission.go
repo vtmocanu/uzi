@@ -76,6 +76,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if err != nil {
 		return View{}, err
 	}
+	candidate.Model = frozen.Model
 	if frozen.ProviderID.Valid {
 		id := uuid.UUID(frozen.ProviderID.Bytes)
 		candidate.ProviderID = &id
