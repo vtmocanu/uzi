@@ -146,29 +146,42 @@ func pcPreflight(t *testing.T, dsn string) (int64, uuid.UUID) {
 // and false and whose generated_at parses and equals want. A missing member and an explicit null
 // are both refused.
 func pcSnapshotMeta(body string, want time.Time) error {
-	var top struct {
-		Snapshot *struct {
-			Stale       *bool   `json:"stale"`
-			GeneratedAt *string `json:"generated_at"`
-		} `json:"snapshot"`
-	}
+	// encoding/json matches struct field names case-insensitively, so decode to raw maps and look
+	// the exact-case keys up by hand.
+	var top map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(body), &top); err != nil {
 		return fmt.Errorf("decode body: %w", err)
 	}
-	s := top.Snapshot
-	switch {
-	case s == nil:
+	rawSnap, ok := top["snapshot"]
+	if !ok || string(rawSnap) == "null" {
 		return errors.New("200 without a snapshot member")
-	case s.Stale == nil:
+	}
+	var snap map[string]json.RawMessage
+	if err := json.Unmarshal(rawSnap, &snap); err != nil || snap == nil {
+		return fmt.Errorf("snapshot is not an object: %v", err)
+	}
+	rawStale, ok := snap["stale"]
+	if !ok || string(rawStale) == "null" {
 		return errors.New("snapshot.stale missing or null")
-	case *s.Stale:
+	}
+	var stale bool
+	if err := json.Unmarshal(rawStale, &stale); err != nil {
+		return fmt.Errorf("snapshot.stale: %w", err)
+	}
+	if stale {
 		return errors.New("snapshot.stale is true")
-	case s.GeneratedAt == nil:
+	}
+	rawGen, ok := snap["generated_at"]
+	if !ok || string(rawGen) == "null" {
 		return errors.New("snapshot.generated_at missing or null")
 	}
-	got, err := time.Parse(time.RFC3339, *s.GeneratedAt)
+	var genAt string
+	if err := json.Unmarshal(rawGen, &genAt); err != nil {
+		return fmt.Errorf("snapshot.generated_at: %w", err)
+	}
+	got, err := time.Parse(time.RFC3339, genAt)
 	if err != nil {
-		return fmt.Errorf("snapshot.generated_at %q: %w", *s.GeneratedAt, err)
+		return fmt.Errorf("snapshot.generated_at %q: %w", genAt, err)
 	}
 	if !got.Equal(want) {
 		return fmt.Errorf("snapshot.generated_at = %s, want %s", got.Format(time.RFC3339), want.Format(time.RFC3339))

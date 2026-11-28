@@ -225,6 +225,22 @@ func checkSweepPassesFlow(t *testing.T, fset *token.FileSet, file *ast.File, pas
 	if !ok1 || !ok2 || !ok3 {
 		t.Fatalf("wireAnalyticsPrecompute must be called as `sweepPasses, x = wireAnalyticsPrecompute(..., sweepPasses)` and sweeper.New must spread sweepPasses (first result ident=%v, fourth arg ident=%v, spread ident=%v)", ok1, ok2, ok3)
 	}
+	// Both statements must be direct elements of the function's top-level statement list, wire
+	// first: nested in an if/for/switch/func literal either could silently not run.
+	wireIdx, newIdx := -1, -1
+	for i, st := range fn.Body.List {
+		if a, ok := st.(*ast.AssignStmt); ok {
+			if a == wireAssign {
+				wireIdx = i
+			}
+			if len(a.Rhs) == 1 && a.Rhs[0] == ast.Expr(newCall) {
+				newIdx = i
+			}
+		}
+	}
+	if wireIdx < 0 || newIdx < 0 || wireIdx >= newIdx {
+		t.Fatalf("the wireAnalyticsPrecompute assignment and the `sweep := sweeper.New(...)` statement must both be top-level statements of the function, wire first (wire index %d, New index %d)", wireIdx, newIdx)
+	}
 	allowed := map[*ast.Ident]bool{lhs0: true, arg3: true, spread: true}
 	// Every reference after the literal to the end of the function, not just up to sweeper.New:
 	// sweeper.New keeps the caller's slice without copying, so a swap or reslice placed right after

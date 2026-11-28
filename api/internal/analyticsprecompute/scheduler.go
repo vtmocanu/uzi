@@ -68,10 +68,11 @@ type deps struct {
 	// Test-only hooks, nil in production. waitSelected runs in Wait after it picked the build to
 	// wait for, before it blocks. inCompletion runs inside run's completion critical section (done
 	// closed, s.mu held) and must not take s.mu. afterBuildExit runs after the completion section,
-	// outside s.mu.
+	// outside s.mu. stopCalled runs at the very top of Stop, before it takes s.mu.
 	waitSelected   func()
 	inCompletion   func()
 	afterBuildExit func()
+	stopCalled     func()
 }
 
 // Scheduler decides when to build. Construct it with New, call Start with the process context,
@@ -159,6 +160,9 @@ func (s *Scheduler) Wait() {
 // that was active at the call has finished. Because the flag is set under the same mutex Pass
 // holds when it starts a build, no build can start once Stop has returned. It is idempotent.
 func (s *Scheduler) Stop() {
+	if h := s.d.stopCalled; h != nil {
+		h()
+	}
 	s.mu.Lock()
 	s.stopped = true
 	ch := s.done

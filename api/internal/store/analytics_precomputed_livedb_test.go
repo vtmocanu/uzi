@@ -920,7 +920,12 @@ func TestAnalyticsPrecomputeTryLockAndEarlyExitsLiveDB(t *testing.T) {
 		e.closeOK(t, s)
 	})
 	t.Run("context cancelled during the build", func(t *testing.T) {
-		s := e.open(t)
+		// Opened directly, not through e.open: this subtest is the single owner of the session's
+		// cleanup, so no unconditional Cleanup can race a RunBuild that outlives the join.
+		s, ok, err := OpenAnalyticsPrecomputeSession(e.ctx, e.pool)
+		if err != nil || !ok {
+			t.Fatalf("OpenAnalyticsPrecomputeSession = (%v, %v), want acquired", ok, err)
+		}
 		pid := s.conn.PgConn().PID()
 		ctx, cancel := context.WithCancel(e.ctx)
 		finished := make(chan struct{})
@@ -944,7 +949,7 @@ func TestAnalyticsPrecomputeTryLockAndEarlyExitsLiveDB(t *testing.T) {
 		defer func() {
 			cancel()
 			if !join() {
-				t.Error("build goroutine did not finish; skipping Close to avoid concurrent use of the session")
+				t.Error("build goroutine did not finish; leaving the session open (deliberate leak) to avoid concurrent use of it")
 				return
 			}
 			_, _ = s.Close(e.ctx)

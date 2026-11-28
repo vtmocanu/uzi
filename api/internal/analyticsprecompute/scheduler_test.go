@@ -330,11 +330,13 @@ func TestStopWaitsForARunningBuild(t *testing.T) {
 	// Stop sets the flag before it blocks on the build: once it is visible, Stop is waiting.
 	deadline := time.Now().Add(bound)
 	for {
-		s.mu.Lock()
-		set := s.stopped
-		s.mu.Unlock()
-		if set {
-			break
+		// TryLock, so a regression that holds the mutex cannot hang the poll past its deadline.
+		if s.mu.TryLock() {
+			set := s.stopped
+			s.mu.Unlock()
+			if set {
+				break
+			}
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("Stop never set the stopped flag")
@@ -396,9 +398,66 @@ func TestCompletionClosesDoneInsideCriticalSection(t *testing.T) {
 	}
 	passDone := make(chan struct{})
 	h.spawn(func() { _, _ = s.Pass(context.Background()); close(passDone) })
+	// The hook holds s.mu, so the spawned Pass cannot have started build B yet.
+	time.Sleep(50 * time.Millisecond)
+	if closed(b.started[1]) {
+		t.Error("build B started while the completion section still held s.mu")
+	}
 	hold.open()
 	h.await(passDone, "Pass to return after the completion section")
 	h.await(b.started[1], "build B to start")
+}
+
+// Stop called while build A is paused inside its completion section must not return until the
+// section ends: Stop takes s.mu, which the section holds.
+func TestStopWaitsForTheCompletionSection(t *testing.T) {
+	e, s := newEnv(t)
+	h := newHarness(t, s)
+	b := newNumberedBuilds(h, e, 1)
+	entered, hold := make(chan struct{}), h.gate()
+	var calls atomic.Int32
+	var doneA <-chan struct{}
+	s.d.inCompletion = func() {
+		if calls.Add(1) != 1 {
+			return
+		}
+		if !closed(doneA) {
+			t.Error("done was not closed inside the completion section")
+		}
+		if s.mu.TryLock() {
+			s.mu.Unlock()
+			t.Error("s.mu was not held inside the completion section")
+		}
+		close(entered)
+		<-hold.ch
+	}
+	stopCalled := make(chan struct{})
+	var once sync.Once
+	s.d.stopCalled = func() { once.Do(func() { close(stopCalled) }) }
+	if _, err := s.Pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	doneA = s.done
+	s.mu.Unlock()
+	if !h.await(b.started[0], "build A to start") {
+		return
+	}
+	b.release[0].open()
+	if !h.await(entered, "build A to reach its completion section") {
+		return
+	}
+	stopDone := make(chan struct{})
+	h.spawn(func() { s.Stop(); close(stopDone) })
+	if !h.await(stopCalled, "Stop to be called") {
+		return
+	}
+	time.Sleep(50 * time.Millisecond)
+	if closed(stopDone) {
+		t.Fatal("Stop returned while build A was still inside its completion section")
+	}
+	hold.open()
+	h.await(stopDone, "Stop to return after the completion section")
 }
 
 // Wait returns when the build active at its call is finished, even though a new build starts
@@ -565,6 +624,50 @@ func TestNextAttemptWaitsForTheFailureDelayWhenItIsTheLaterOne(t *testing.T) {
 	e.clock.set(t0.Add(15 * time.Minute))
 	if !cycle(t, s, e) {
 		t.Fatal("Pass at the failure delay did not start a build")
+	}
+}
+
+// A busy lock in a later section counts even when an earlier section failed: section 1 fails at t0
+// (deadline t0+5m); section 2 observes the busy lock at t0+10m (deadline t0+11m), the later one.
+func TestBusyLockInALaterSectionCountsAlongsideAnEarlierFailure(t *testing.T) {
+	e, base := newEnv(t)
+	d := base.d
+	d.status = func(_ context.Context, section string, _ []string) (store.AnalyticsPrecomputeState, error) {
+		e.statuses.Add(1)
+		if section == "s2" {
+			e.clock.add(10 * time.Minute)
+		}
+		return e.state, nil
+	}
+	var opens int
+	d.open = func(context.Context) (session, bool, error) {
+		opens++
+		if opens == 1 {
+			return e.sess, true, nil
+		}
+		return nil, false, nil
+	}
+	build := func(context.Context, *store.AnalyticsSnapshot, time.Time) ([]store.AnalyticsPrecomputedDoc, error) {
+		return nil, errors.New("boom")
+	}
+	s := newScheduler(interval, []Section{
+		{Name: "s1", Keys: []string{"a"}, Build: build},
+		{Name: "s2", Keys: []string{"a"}, Build: build},
+	}, d)
+	newHarness(t, s)
+	if !cycle(t, s, e) {
+		t.Fatal("no build started")
+	}
+	if opens != 2 || len(e.recorded) != 1 {
+		t.Fatalf("opens %d recorded %v, want 2 opens and the one failure of section 1", opens, e.recorded)
+	}
+	e.clock.set(t0.Add(11*time.Minute - time.Second))
+	if cycle(t, s, e) {
+		t.Fatal("Pass before the busy deadline (t0+10m+1m) started a build")
+	}
+	e.clock.set(t0.Add(11 * time.Minute))
+	if !cycle(t, s, e) {
+		t.Fatal("Pass at the busy deadline did not start a build")
 	}
 }
 

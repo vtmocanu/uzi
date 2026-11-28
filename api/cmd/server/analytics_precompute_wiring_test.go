@@ -231,8 +231,31 @@ func checkAnalyticsPrecomputeSchedulerAST(t *testing.T) {
 		id, ok := sel.X.(*ast.Ident)
 		return ok && id.Name == x
 	}
+	// Statements that are directly in the body of `if <x> != nil { ... }` (no init, no else; the
+	// condition matched exactly): a reversed or widened guard would run Stop on a nil handle or
+	// skip it on a live one.
+	guarded := map[ast.Stmt]bool{}
+	ast.Inspect(file, func(n ast.Node) bool {
+		ifs, ok := n.(*ast.IfStmt)
+		if !ok || ifs.Init != nil || ifs.Else != nil {
+			return true
+		}
+		cond, ok := ifs.Cond.(*ast.BinaryExpr)
+		if !ok || cond.Op != token.NEQ {
+			return true
+		}
+		l, lok := cond.X.(*ast.Ident)
+		r, rok := cond.Y.(*ast.Ident)
+		if lok && rok && l.Name == x && r.Name == "nil" {
+			for _, st := range ifs.Body.List {
+				guarded[st] = true
+			}
+		}
+		return true
+	})
 	// Stop inside the deferred function literal, next to the process-context cancel.
 	deferredStop, deferredCancel := false, false
+	deferredGuarded := false
 	ast.Inspect(file, func(n ast.Node) bool {
 		d, ok := n.(*ast.DeferStmt)
 		if !ok {
@@ -256,13 +279,18 @@ func checkAnalyticsPrecomputeSchedulerAST(t *testing.T) {
 		})
 		if stop {
 			deferredStop, deferredCancel = true, cancel
+			deferredGuarded = guarded[d]
 		}
 		return true
 	})
 	if !deferredStop || !deferredCancel {
 		t.Errorf("no deferred func literal calls both stop() and %s.Stop() (Stop=%v, stop()=%v)", x, deferredStop, deferredCancel)
 	}
-	// Stop on the normal shutdown path: a call that is not inside any function literal.
+	if deferredStop && !deferredGuarded {
+		t.Errorf("the deferred func literal calling %s.Stop() must be directly inside `if %s != nil { ... }`", x, x)
+	}
+	// Stop on the normal shutdown path: a call that is not inside any function literal. Each such
+	// call statement must be directly inside `if x != nil { ... }`.
 	topLevelStop := false
 	var walk func(n ast.Node, inLit bool)
 	walk = func(n ast.Node, inLit bool) {
@@ -274,8 +302,11 @@ func checkAnalyticsPrecomputeSchedulerAST(t *testing.T) {
 				walk(lit.Body, true)
 				return false
 			}
-			if !inLit && isStop(m) {
+			if es, ok := m.(*ast.ExprStmt); ok && !inLit && isStop(es.X) {
 				topLevelStop = true
+				if !guarded[es] {
+					t.Errorf("%s.Stop() at %s must be directly inside `if %s != nil { ... }`", x, fset.Position(es.Pos()), x)
+				}
 			}
 			return true
 		})

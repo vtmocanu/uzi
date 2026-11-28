@@ -3,6 +3,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"go/ast"
@@ -43,16 +44,19 @@ func TestPcSnapshotReads(t *testing.T) {
 	want := pcWantTime(t)
 	valid := `{"series":[],"snapshot":{"generated_at":"` + pcNowRFC + `","stale":false}}`
 	invalid := map[string]string{
-		"missing snapshot":       `{"series":[]}`,
-		"null snapshot":          `{"snapshot":null}`,
-		"snapshot without stale": `{"snapshot":{"generated_at":"` + pcNowRFC + `"}}`,
-		"stale null":             `{"snapshot":{"generated_at":"` + pcNowRFC + `","stale":null}}`,
-		"stale true":             `{"snapshot":{"generated_at":"` + pcNowRFC + `","stale":true}}`,
-		"missing generated_at":   `{"snapshot":{"stale":false}}`,
-		"generated_at null":      `{"snapshot":{"generated_at":null,"stale":false}}`,
-		"generated_at unparsed":  `{"snapshot":{"generated_at":"yesterday","stale":false}}`,
-		"wrong generated_at":     `{"snapshot":{"generated_at":"2026-11-20T11:00:00Z","stale":false}}`,
-		"not json":               `<html>`,
+		"missing snapshot":            `{"series":[]}`,
+		"null snapshot":               `{"snapshot":null}`,
+		"snapshot without stale":      `{"snapshot":{"generated_at":"` + pcNowRFC + `"}}`,
+		"stale null":                  `{"snapshot":{"generated_at":"` + pcNowRFC + `","stale":null}}`,
+		"stale true":                  `{"snapshot":{"generated_at":"` + pcNowRFC + `","stale":true}}`,
+		"missing generated_at":        `{"snapshot":{"stale":false}}`,
+		"generated_at null":           `{"snapshot":{"generated_at":null,"stale":false}}`,
+		"generated_at unparsed":       `{"snapshot":{"generated_at":"yesterday","stale":false}}`,
+		"wrong generated_at":          `{"snapshot":{"generated_at":"2026-11-20T11:00:00Z","stale":false}}`,
+		"not json":                    `<html>`,
+		"top-level Snapshot only":     `{"Snapshot":{"generated_at":"` + pcNowRFC + `","stale":false}}`,
+		"inner Stale misnamed":        `{"snapshot":{"generated_at":"` + pcNowRFC + `","Stale":false}}`,
+		"inner Generated_At misnamed": `{"snapshot":{"Generated_At":"` + pcNowRFC + `","stale":false}}`,
 	}
 	for name, body := range invalid {
 		t.Run(name, func(t *testing.T) {
@@ -449,11 +453,9 @@ func TestPcBuildOncePublishesWithSessionPIDLiveDB(t *testing.T) {
 	f := pcLiveFixture(t)
 	var holder int64
 	var holderErr error
-	var pubs pcPublishCount
 	var gotPID []int64
 	res := pcBuildOnce(context.Background(), f.pool, f.now, pcBuildDeps{
-		publish: pubs.publish,
-		onPID:   func(p int64) { gotPID = append(gotPID, p) },
+		onPID: func(p int64) { gotPID = append(gotPID, p) },
 		before: func(i int, _ string) {
 			if i != 1 {
 				return
@@ -476,8 +478,27 @@ func TestPcBuildOncePublishesWithSessionPIDLiveDB(t *testing.T) {
 	if len(gotPID) != 1 || gotPID[0] != res.pid {
 		t.Errorf("onPID calls = %v, want exactly one with %d", gotPID, res.pid)
 	}
-	if pubs.n != 1 || len(pcStoredDocs(t, f)) != len(AllTimeSpendKeys()) {
-		t.Errorf("publish calls = %d, stored docs = %d, want 1 and %d", pubs.n, len(pcStoredDocs(t, f)), len(AllTimeSpendKeys()))
+	// publish is left at its default (the session's own Publish): verify what was really stored.
+	stored := pcStoredDocs(t, f)
+	if len(stored) != len(AllTimeSpendKeys()) || len(res.docs) != len(stored) {
+		t.Fatalf("stored docs = %d, built docs = %d, want %d of each", len(stored), len(res.docs), len(AllTimeSpendKeys()))
+	}
+	built := map[string][]byte{}
+	for _, d := range res.docs {
+		built[d.Key] = d.Document
+	}
+	for _, row := range stored {
+		doc, ok := built[row.VariantKey]
+		if !ok {
+			t.Errorf("stored key %q was not built", row.VariantKey)
+			continue
+		}
+		if !bytes.Equal(row.Document, doc) {
+			t.Errorf("stored body for %q differs from the built one:\n got %s\nwant %s", row.VariantKey, row.Document, doc)
+		}
+		if !row.GeneratedAt.Valid || !row.GeneratedAt.Time.Equal(f.now) {
+			t.Errorf("stored generated_at for %q = %v, want %s", row.VariantKey, row.GeneratedAt, f.now)
+		}
 	}
 }
 
