@@ -34126,8 +34126,8 @@ export class RunRunner {
 
     }
     // Issue #4806: the revised gate is confirmed published and its revise settled; the defer window the executor
-    // held across the revision closes here, before the verdict wait. A legacy lane (no revision recovery) settles
-    // the revise through a plain APPLIED receipt, which must land first.
+    // held across the revision closes here, before the verdict wait. A presentation without an atomic revision
+    // receipt settles the revise through a plain APPLIED receipt, which must land first.
     // The receipt wait runs once per gate: a re-join after the window closed (an applied switch, a retried
     // wait) skips it, so it does not wait on receipts again.
     // Without the applied awaiting_approval ACK the revised plan is not proven durable, so the window stays open
@@ -34135,7 +34135,7 @@ export class RunRunner {
     if (pendingSwitchDefer && gatePersisted) {
       const release = pendingSwitchDefer;
       pendingSwitchDefer = undefined;
-      if (revisionRecovery === undefined && settles !== undefined && request.revision_input_id === undefined) {
+      if (settles !== undefined && request.revision_input_id === undefined) {
         try { await steering.awaitReceiptSettlement(); } finally { release(); }
       } else release();
     }
@@ -34213,12 +34213,15 @@ export class RunRunner {
       inflight ??= presentAndWait().finally(() => { inflight = undefined; });
     if (associated) associated.continueWait = publishAndWait;
     if (!associated && gateWaitSlot) {
-      // Kept across a CredentialSwitchSignal rejection (an applied switch re-joins it); dropped on a verdict or any
-      // other rejection.
+      // Keep the wait across a switch if its presentation applied or the ACK is still unknown. An unknown ACK
+      // can replay the same request, but a known declined presentation must go back through gatePlan.
       const gate: symbol = gateWaitSlot.set(() => tracked());
       const tracked = (): Promise<PlanVerdict> => publishAndWait().then(
         (verdict) => { gateWaitSlot.clear(gate); return verdict; },
-        (error: unknown) => { if (!(error instanceof CredentialSwitchSignal)) gateWaitSlot.clear(gate); throw error; });
+        (error: unknown) => {
+          if (!(error instanceof CredentialSwitchSignal) || (confirmed && !gatePersisted)) gateWaitSlot.clear(gate);
+          throw error;
+        });
       return tracked();
     }
     return publishAndWait();

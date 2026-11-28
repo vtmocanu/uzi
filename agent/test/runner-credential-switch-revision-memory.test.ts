@@ -464,7 +464,7 @@ describe("issue #4806 m2 (5): memory guards at the applied switch", { timeout: 9
       assert.equal(r.states.some(s => s.status === "failed" && /plan cross-check/.test(s.failure_reason ?? "")), false, "no PlanCrossCheckFailure");
       assert.equal(r.states.some(s => s.status.startsWith("credential_switch")), false, "no release");
       assert.equal(r.states.some(s => s.status === "completed"), false);
-      
+
       for (const flag of ["preserveRecoveryClone", "preserveSession", "keepGuardedInventoryOpen", "retainedLocalCustody"])
         assert.equal((r.x.flight() as Record<string, unknown>)[flag], true, `${flag} is kept`);
       assert.equal(memoryOf(r.x).context, undefined, "the context is retired");
@@ -718,6 +718,42 @@ describe("issue #4806 m2 (N2): the legacy lane's window stays open until the rev
   });
 });
 
+describe("issue #4806: a plain revision receipt on a recovery-negotiated claim", { timeout: 90_000 }, () => {
+  it("defers the switch until the unbound revise's APPLIED receipt settles", async () => {
+    let windowWhileHeld: { begins: number; ends: number } | undefined;
+    let appliedWhileHeld: boolean | undefined;
+    const r = await gateDrive({ lane: "ordinary", retry: true, control: true,
+      duringRevisionTurn: async x => {
+        x.requestSwitch("op-1", NEW_TOKEN, { onNextGateAck: true });
+        await x.afterInputGets(2);
+      },
+      drive: async x => {
+        assert.ok(await x.waitFor(() => x.acks.some(a => a.body.status === "awaiting_approval") && x.waitTrace.includes("enter")),
+          "the first gate is waiting");
+        const release = api.holdNextInputReceipt("applied");
+        const revise = send(x.runId, row("revise_plan", "no binding", { gate_binding: "unbound" }))[0]!;
+        try {
+          assert.ok(await x.waitFor(() => x.acks.some(a => isV2Gate(a.body)) &&
+            api.inputReceiptCalls.some(c => c.runId === x.runId && c.kind === "applied" && c.ids.includes(revise.id))),
+          "the revised gate was acknowledged and the unbound revise's APPLIED is in flight");
+          const gate = x.acks.find(a => isV2Gate(a.body))!;
+          assert.equal(gate.body.revision_input_id, undefined, "this presentation has no atomic revision receipt");
+          await x.afterInputGets(4);
+          windowWhileHeld = { begins: x.defer.begins, ends: x.defer.ends };
+          appliedWhileHeld = api.applyRequests.length > 0;
+        } finally {
+          release();
+        }
+        assert.ok(await x.waitFor(() => api.applyRequests.length > 0), "the switch applies after receipt settlement");
+        send(x.runId, row("approve_plan"));
+        await x.waitFor(() => x.finished());
+      },
+    });
+    assert.deepEqual(windowWhileHeld, { begins: 1, ends: 0 }, "the revision window stays open while its APPLIED is held");
+    assert.equal(appliedWhileHeld, false, `no switch apply before the unbound revise's APPLIED settles: ${r.events.join(", ")}`);
+  });
+});
+
 // ---------------------------------------------------------------------------------------------
 // (10) Bindings at a re-joined gate. After an applied switch at the revised gate (revision 2) the renewed context holds
 // the gate's phase. A verdict the steering channel does not act on (a stale binding) must leave it held; an acted
@@ -876,6 +912,31 @@ describe("issue #4806 (11a): an unapplied (non-refusal) ACK of the revised gate 
     assert.ok(atWait);
     assert.equal(atWait.begins, atWait.ends + 1, `the window stayed open at the verdict wait: ${JSON.stringify(atWait)}`);
     assert.equal(r.defer.begins, r.defer.ends, "the executor released the window when the gate exited");
+  });
+});
+
+describe("issue #4806: an unapplied ordinary gate after an in-place switch", { timeout: 90_000 }, () => {
+  it("returns to presentation instead of rejoining an unpublished gate", async () => {
+    let publishedAfterApply: boolean | undefined;
+    await gateDrive({ lane: "ordinary", control: true, approve: false,
+      install: x => {
+        api.answerStateOnce(x.runId, body => body.status === "awaiting_approval", { httpStatus: 409, runStatus: "running", gateRevision: 0 });
+        return [];
+      },
+      drive: async x => {
+        assert.ok(await x.waitFor(() => x.waitTrace.includes("enter")), "the first gate wait was entered");
+        const acks = x.acks.filter(a => a.body.status === "awaiting_approval");
+        assert.equal(acks.length, 1);
+        assert.notEqual(acks[0]!.ack.applied, true, "the API did not apply the first presentation");
+        x.requestSwitch("op-1", NEW_TOKEN);
+        assert.ok(await x.waitFor(() => api.applyRequests.length === 1), "the switch applied");
+        assert.ok(await x.waitFor(() => x.waitTrace.filter(e => e === "enter").length >= 2), "the gate wait resumed after apply");
+        publishedAfterApply = x.acks.some(a => a.body.status === "awaiting_approval" && a.ack.applied === true);
+        x.cancel();
+        await x.waitFor(() => x.finished());
+      },
+    });
+    assert.equal(publishedAfterApply, true, "the post-apply wait must be backed by an applied gate ACK");
   });
 });
 
