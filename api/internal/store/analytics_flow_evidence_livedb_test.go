@@ -801,7 +801,10 @@ func TestAnalyticsFlowPlanEvidenceLiveDB(t *testing.T) {
 	h.flowSeed()
 	var serverJit string
 	h.scalar(`SHOW jit`, &serverJit)
-	h.logf("server default jit=%s", serverJit)
+	// SHOW jit reports the pinned session's effective setting before the override (server,
+	// database, role or startup-option default, whichever applies); the per-connection checks in
+	// flRecorder verify the settings the measurements actually ran with.
+	h.logf("server default jit=%s (pinned session's effective setting before SET jit = off)", serverJit)
 	h.jitOff = true
 	h.simple(`SET jit = off`)
 	h.logf("Flow statement measurements run with jit = off, as store.RunAnalyticsSnapshot does")
