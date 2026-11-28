@@ -573,9 +573,7 @@ func TestPrerequisiteRemovalMarkerRaceLiveDB(t *testing.T) {
 			case <-f.ctx.Done():
 				t.Fatal("timed out waiting for DELETE response")
 			}
-			var actual *pgconn.PgError
-			if err = <-deleteResult; !errors.As(err, &actual) || actual.Code != "23503" ||
-				actual.ConstraintName != prerequisiteRestrictConstraint {
+			if err = <-deleteResult; !isPrerequisiteRestrict(err) {
 				t.Fatalf("actual DELETE error = %v", err)
 			}
 			assertPrerequisiteRemovalConflict(t, rec, 1)

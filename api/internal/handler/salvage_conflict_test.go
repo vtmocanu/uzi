@@ -13,7 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// PRD #1867 M2: only a 23503 on run_salvage's live pointer maps to the salvage 409; any
+// PRD #1867 M2: only a RESTRICT violation on run_salvage's live pointer maps to the salvage 409; any
 // other FK violation (e.g. a custody hold's) or error keeps the handlers' 500.
 func TestIsSalvageRestrict(t *testing.T) {
 	cases := []struct {

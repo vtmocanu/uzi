@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/vtmocanu/uzi/api/internal/pgerror"
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
@@ -360,8 +361,8 @@ func TestSharedScopeConstraintNegativesLiveDB(t *testing.T) {
 	}
 	if _, err := pool.Exec(ctx, `DELETE FROM model_providers WHERE id = $1`, shared.ID); err == nil {
 		t.Errorf("deleting a selected shared provider succeeded; users_claude_provider_fkey is ON DELETE RESTRICT")
-	} else {
-		wantViolation(t, "deleting a selected shared provider", err, "23503", "users_claude_provider_fkey")
+	} else if !pgerror.IsRestrictViolation(err, "users_claude_provider_fkey") {
+		t.Errorf("deleting a selected shared provider: want users_claude_provider_fkey RESTRICT violation, got %v", err)
 	}
 }
 
