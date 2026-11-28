@@ -117,11 +117,14 @@ test("eval artifact upload retries identical bytes and sends size-only oversize"
 
 describe("eval worker delivery", () => {
   const requests: Request[] = [];
+  let refuseMessages = false;
   installHarness({
     fetch: async (url, init) => {
       const call = new Request(url, init);
       requests.push(call);
-      if (new URL(call.url).pathname.endsWith("/eval-artifact")) return new Response(null, { status: 204 });
+      const path = new URL(call.url).pathname;
+      if (path.endsWith("/eval-artifact")) return new Response(null, { status: 204 });
+      if (refuseMessages && path.endsWith("/messages")) return new Response(null, { status: 503 });
       return fetch(url, init);
     },
   });
@@ -220,9 +223,11 @@ describe("eval worker delivery", () => {
     });
   });
 
-  for (const outcome of ["artifact", "question", "pause", "shutdown", "approval_blocked", "expired"] as const) {
-    test(`keeps the forge silent on ${outcome}`, async () => {
+  for (const outcome of ["artifact", "unacknowledged", "question", "pause", "shutdown", "approval_blocked", "expired"] as const) {
+    test(`keeps the forge silent on ${outcome}`, async t => {
       requests.length = 0;
+      refuseMessages = outcome === "unacknowledged";
+      t.after(() => { refuseMessages = false; });
       const base = execFileSync("git", ["-C", fx.originPath, "rev-parse", "HEAD"], { env: gitEnv(), encoding: "utf8" }).trim();
       const claim = gitlabClaim(1, {
         kind: "eval_trial",
@@ -261,7 +266,8 @@ describe("eval worker delivery", () => {
       } else {
         assert.deepEqual(uploads, []);
         assert.ok(states.every(state => state.status === undefined || state.status === "running" || state.status === "failed"));
-        const reason = outcome === "question" ? "needs_human: question" :
+        const reason = outcome === "unacknowledged" ? "eval_usage_unacknowledged" :
+          outcome === "question" ? "needs_human: question" :
           outcome === "shutdown" ? "infra_failure: worker_lost" :
           outcome === "approval_blocked" ? "needs_human: approval_blocked" :
           outcome === "expired" ? "wall_exceeded" : "eval_trial_failed";

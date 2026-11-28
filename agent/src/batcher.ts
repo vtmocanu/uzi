@@ -1093,6 +1093,15 @@ export class MessageBatcher {
    * One explicit flush attempt follows the join; failure leaves replay for the existing scheduler.
    */
   async flushOwned(signal: AbortSignal): Promise<boolean> {
+    return this.flushOwnedBoundary(signal, true);
+  }
+
+  /** Join and acknowledge canonical messages independently of estimated usage tail. */
+  async flushOwnedMessages(signal: AbortSignal): Promise<boolean> {
+    return this.flushOwnedBoundary(signal, false);
+  }
+
+  private async flushOwnedBoundary(signal: AbortSignal, drainUsage: boolean): Promise<boolean> {
     const abortOwned = (): void => this.inFlightAbort?.abort(signal.reason);
     signal.addEventListener("abort", abortOwned, { once: true });
     try {
@@ -1100,7 +1109,7 @@ export class MessageBatcher {
       await this.inFlight;
       if (signal.aborted || this.reservation || this.closed || this.tripped || this.spilled ||
           this.outbox?.hasUndrainedMessages(this.runId)) return false;
-      const usageConfirmed = await this.usage.drainConfirmed(undefined, signal);
+      const usageConfirmed = !drainUsage || await this.usage.drainConfirmed(undefined, signal);
       if (!usageConfirmed || signal.aborted || this.reservation || this.closed ||
           this.tripped || this.spilled) return false;
       await this.flushMessages(signal);

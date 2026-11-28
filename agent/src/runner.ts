@@ -11080,7 +11080,9 @@ export class RunRunner {
           });
           return artifact;
         });
-        await flight.batcher.close();
+        if (!await flight.batcher.flushOwnedMessages(AbortSignal.any([boundSignal, AbortSignal.timeout(remaining())]))) {
+          throw new EvalTrialError(remaining() === 0 ? "wall_exceeded" : "eval_usage_unacknowledged");
+        }
         await this.client.uploadEvalArtifact(flight.runId, flight.claimGeneration, artifact, boundSignal);
       });
     } catch (error) {
