@@ -17516,6 +17516,18 @@ export class RunRunner {
       claimGeneration: number; round: number; nextRound: number; planMd: string; milestones: string; verdict: PlanVerdict;
     } | undefined;
     let presentedCandidate: { planMd: string; milestones: string } | undefined;
+    // Issue #4806: re-join the saved ordinary human-gate wait after an APPLIED switch, never republishing. The slot is
+    // set from the actual presentation (no associated checked gate), so both plan-gate continuations consult it.
+    const joinOrdinaryGate = async (switchOutcome: RunFlight["lastSwitchOutcome"]): Promise<PlanVerdict | undefined> => {
+      const held = flight.ordinaryGateWait;
+      if (switchOutcome === "applied" && held) {
+        const verdict = await held.wait();
+        this.settleGateVerdict(flight, verdict, revisionRecovery, false);
+        return verdict;
+      }
+      flight.ordinaryGateWait = undefined;
+      return undefined;
+    };
     // PRD #1230 M4 (D3/D4): the one-way, flight-scoped human-gate latch of a semantic run. Once
     // coverage was not complete, a maintainer criterion exists, or the required checker did not
     // APPROVE, this execution never auto-approves again, including a later (e.g. human-revised)
@@ -19008,7 +19020,7 @@ export class RunRunner {
             return tracked(revise.verdict);
           }
           if (continueCheckedStorage) return tracked(await continueCheckedStorage());
-          if (!checkedHuman) return tracked(await otherwise());
+          if (!checkedHuman) return await joinOrdinaryGate(switchOutcome) ?? tracked(await otherwise());
           if (!checkedHuman.continueWait || checkedHuman.phase === "terminal" || checkedHuman.phase === "revisionplanning")
             return checkedFailure(new Error("plan cross-check: existing human wait unavailable"));
           let verdict: PlanVerdict;
@@ -19022,19 +19034,13 @@ export class RunRunner {
           }
           return tracked(verdict);
         },
-      } : !claim.auto_approve && !seeded ? {
-        // Issue #4806: an ordinary human gate re-joins its very wait after an APPLIED switch, never republishing.
+      } : !seeded ? {
+        // Issue #4806: an ordinary human gate re-joins its very wait after an APPLIED switch, never republishing. An
+        // auto-approved claim forced to a human gate (e.g. ci_fix) takes the same path; with nothing saved it re-runs.
         continueExistingPlanGate: async (otherwise: () => Promise<PlanVerdict>) => {
           const switchOutcome = flight.lastSwitchOutcome;
           flight.lastSwitchOutcome = undefined;
-          const held = flight.ordinaryGateWait;
-          if (switchOutcome === "applied" && held) {
-            const verdict = await held.wait();
-            this.settleGateVerdict(flight, verdict, revisionRecovery, false);
-            return verdict;
-          }
-          flight.ordinaryGateWait = undefined;
-          return otherwise();
+          return await joinOrdinaryGate(switchOutcome) ?? otherwise();
         },
       } : {}),
       // PRD #88 clarification park: surface the question, post awaiting_input, and
@@ -29160,7 +29166,10 @@ export class RunRunner {
     const mode = steering.getPauseMode();
     if (steering.isCancelled() || steering.claimFence() !== undefined ||
         this.shutdownSignal.signal.aborted || flight.active?.shuttingDown || this.shuttingDownGlobal ||
-        mode === "disk" || steering.terminalLifecycleSignal().aborted || mode === "now" || mode === "wall") return;
+        mode === "disk" || steering.terminalLifecycleSignal().aborted || mode === "now" || mode === "wall" ||
+        // An abort already on the replacement controller (e.g. a deferred now-pause abort a pause_cancel left
+        // behind) would never reach a listener attached after it: never renew onto an aborted signal.
+        flight.cancel.signal.aborted || steering.lifecycleSignal().aborted) return;
     if (memory.incarnation !== this.client.memoryIncarnation || memory.held || memory.hold || memory.ended) {
       this.retireWorkerMemory(flight);
       throw new RetainedRecoveryStop();
@@ -34030,6 +34039,9 @@ export class RunRunner {
     let appliedAck: StateAck | undefined;
     let epoch: number;
     let pendingSwitchDefer = releaseSwitchDefer;
+    // Issue #4806: true once THIS gate's report came back applied at awaiting_approval; only then may the
+    // revision's switch defer window close at the verdict wait.
+    let gatePersisted = false;
     const presentAndWait = async (): Promise<PlanVerdict> => {
     if (!confirmed) {
     let ack: StateAck;
@@ -34077,6 +34089,7 @@ export class RunRunner {
     // verdict bound to exactly it may act, including one routed while the ACK was in flight (B1).
     if (ack.applied === true && ack.status === "awaiting_approval" && ack.gateRevision !== undefined)
       steering.setGateRevision(ack.gateRevision);
+    gatePersisted = ack.applied === true && ack.status === "awaiting_approval";
     if (this.gatedRuns.has(runId)) steering.bumpEpoch();
     else this.gatedRuns.add(runId);
     epoch = steering.currentEpoch();
@@ -34117,7 +34130,9 @@ export class RunRunner {
     // the revise through a plain APPLIED receipt, which must land first.
     // The receipt wait runs once per gate: a re-join after the window closed (an applied switch, a retried
     // wait) skips it, so it does not wait on receipts again.
-    if (pendingSwitchDefer) {
+    // Without the applied awaiting_approval ACK the revised plan is not proven durable, so the window stays open
+    // and the executor's finally closes it when the gate exits.
+    if (pendingSwitchDefer && gatePersisted) {
       const release = pendingSwitchDefer;
       pendingSwitchDefer = undefined;
       if (revisionRecovery === undefined && settles !== undefined && request.revision_input_id === undefined) {

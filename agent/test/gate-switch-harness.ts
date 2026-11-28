@@ -46,7 +46,7 @@ export const askFrames = async function* (): AsyncIterable<SDKMessage> {
   yield assistant([{ type: "tool_use", id: "q", name: "mcp__uzi__ask_user", input: { questions: [{ question: "Which db?" }] } }], SESSION);
   yield resultOk(SESSION);
 };
-const doneFrames = async function* (): AsyncIterable<SDKMessage> {
+export const doneFrames = async function* (): AsyncIterable<SDKMessage> {
   yield initFrame();
   yield assistant([{ type: "text", text: "done implementing" }, { type: "tool_use", id: "d", name: "mcp__uzi__signal_done", input: {} }], SESSION);
   yield resultOk(SESSION);
@@ -62,7 +62,9 @@ export interface GateOpts {
   clarify?: boolean;
   /** memory_intervention_count of the claim. */
   count?: number;
-  kind?: "issue" | "ci_fix";
+  kind?: "issue" | "ci_fix" | "self_improve";
+  /** Extra claim fields (e.g. a cross-check flag on a claim whose kind the check does not cover). */
+  claimExtra?: Record<string, unknown>;
   /** Control: no switch is requested; the revise follows the first gate directly. */
   control?: boolean;
   /** Request the switch (and the owner's answer) while the revision's clarification is parked. */
@@ -132,7 +134,8 @@ export interface GateX {
   waitFor(pred: () => boolean, ms?: number): Promise<boolean>;
   finished(): boolean;
   /** Send the bound human revise for the gate currently presented. */
-  sendRevise(text?: string): ReturnType<typeof send>[number];
+  /** Send a revise; with `gateRevision` it is explicitly bound to that gate revision, else the fake stamps the current one. */
+  sendRevise(text?: string, gateRevision?: number): ReturnType<typeof send>[number];
   cancel(): void;
   /** Wrap `owner[name]`, restoring it after the run. */
   spy<T extends object, K extends string>(owner: T, name: K, wrap: (orig: (...a: unknown[]) => unknown, self: unknown, args: unknown[]) => unknown): void;
@@ -162,6 +165,7 @@ export async function gateDrive(o: GateOpts) {
   api.usageHandler = () => ({ status: 200, body: {} });
   const claim = freshClaim(GEN, { kind: o.kind ?? "issue", auto_approve: false,
     ...(o.lane === "checked" ? { plan_cross_check_gated: true } : {}),
+    ...o.claimExtra,
     memory_episode: 3, memory_policy: { version: 1, max_interventions: 2 }, memory_intervention_count: o.count ?? 0 });
   claim.secrets = { ...claim.secrets, anthropic_oauth_token: OLD_TOKEN };
   const runId = claim.run_id;
@@ -321,7 +325,8 @@ export async function gateDrive(o: GateOpts) {
     },
     waitFor: (pred, ms = 20_000) => until(() => finished || pred(), ms).then(() => pred()),
     finished: () => finished,
-    sendRevise: (text = "please revise") => send(runId, row("revise_plan", text))[0]!,
+    sendRevise: (text = "please revise", gateRevision?: number) => send(runId, row("revise_plan", text,
+      gateRevision !== undefined ? { gate_binding: "bound", gate_revision: gateRevision } : {}))[0]!,
     cancel: () => { send(runId, row("cancel")); },
     spy, defer, turns, acks, waitTrace, events, memory, logs,
   };
@@ -460,8 +465,10 @@ export async function gateDrive(o: GateOpts) {
       if (rejoined) {
         const presented = acks.filter(a => a.body.status === "awaiting_approval");
         beforeRevise = { gates: presented.length, presentationIds: presented.map(a => String(a.body.presentation_id)),
-          revision: presented.at(-1)?.ack.gateRevision };
-        revise = x.sendRevise();
+          revision: presented[0]?.ack.gateRevision };
+        // Bound explicitly to the PRE-apply presentation (the first gate report), so an unfixed lane that republished
+        // still receives the revise against the original gate.
+        revise = x.sendRevise(undefined, presented[0]?.ack.gateRevision);
       }
       if (o.approve === false) {
         if (revise && await waitFor(() => acks.filter(a => a.body.status === "awaiting_approval").length >= 2 || api.states.some(s => s.runId === runId && s.body.status === "recovery_wait")))

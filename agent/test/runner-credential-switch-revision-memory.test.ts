@@ -853,6 +853,74 @@ describe("issue #4806 m2 (11): settleGateVerdict releases the phase only for a b
 });
 
 // ---------------------------------------------------------------------------------------------
+// (11a) the revision's defer window closes at the verdict wait only on the applied awaiting_approval ACK
+// ---------------------------------------------------------------------------------------------
+describe("issue #4806 (11a): an unapplied (non-refusal) ACK of the revised gate keeps the switch window open", { timeout: 90_000 }, () => {
+  it("ordinary: the verdict wait runs with the window still open; the executor closes it when the gate exits", async () => {
+    let atWait: { begins: number; ends: number } | undefined;
+    const r = await gateDrive({ lane: "ordinary", control: true, approve: false,
+      drive: async x => {
+        assert.ok(await x.waitFor(() => x.acks.some(a => a.body.status === "awaiting_approval") && x.waitTrace.length >= 1), "first gate waits");
+        // The revised gate's report comes back unapplied (409) with no refusal reason: not proven durable.
+        api.answerStateOnce(x.runId, isV2Gate, { httpStatus: 409, runStatus: "awaiting_approval", gateRevision: 2 });
+        x.sendRevise();
+        assert.ok(await x.waitFor(() => x.acks.some(a => isV2Gate(a.body)) && x.waitTrace.filter(e => e === "enter").length >= 2),
+          "the revised gate's verdict wait was entered");
+        assert.notEqual(x.acks.find(a => isV2Gate(a.body))?.ack.applied, true, "the revised gate's ACK was not applied");
+        atWait = { begins: x.defer.begins, ends: x.defer.ends };
+        x.cancel();
+        await x.waitFor(() => x.finished());
+      } });
+    assert.ok(atWait);
+    assert.equal(atWait.begins, atWait.ends + 1, `the window stayed open at the verdict wait: ${JSON.stringify(atWait)}`);
+    assert.equal(r.defer.begins, r.defer.ends, "the executor released the window when the gate exited");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// (11b) renewParkedWorkerMemory, called directly: never renew onto an already-aborted replacement signal.
+// ---------------------------------------------------------------------------------------------
+describe("issue #4806 (11b): renewal skips an already-aborted replacement cancel or lifecycle signal", { timeout: 30_000 }, () => {
+  const sentinel = new Error("renewal began");
+  const make = (abort: "cancel" | "lifecycle" | "none") => {
+    const runner = runnerWith(() => ({ executor: { run: async () => ({ branch: "b" }) } as never }), fakeGitlab().gitlab);
+    const r = runner as unknown as { memoryRuntime: unknown; client: { memoryIncarnation: unknown };
+      renewParkedWorkerMemory: (flight: unknown, site: string) => void };
+    let begun = 0;
+    r.memoryRuntime = { begin: () => { begun++; throw sentinel; }, commands: { holdPhase: () => Symbol("phase") } };
+    const cancel = new AbortController();
+    const lifecycle = new AbortController();
+    if (abort === "cancel") cancel.abort(new Error("deferred now-pause abort"));
+    if (abort === "lifecycle") lifecycle.abort(new Error("deferred abort"));
+    const steering = {
+      pendingCredentialSwitch: () => undefined, getPauseMode: () => undefined, isCancelled: () => false,
+      claimFence: () => undefined, terminalLifecycleSignal: () => new AbortController().signal,
+      lifecycleSignal: () => lifecycle.signal,
+    };
+    const incarnation = { worker_id: "w", register_nonce: "n" };
+    Object.defineProperty(r, "client", { value: { memoryIncarnation: incarnation }, configurable: true });
+    const memory = { parkedSwitchRetired: true as boolean | undefined, incarnation,
+      held: false, hold: undefined, ended: false, spent: 0, lifecycleRevision: 0,
+      claim: { claim_generation: 1, memory_episode: 1, memory_policy: {} } };
+    const flight = { runId: "r", workerMemory: memory, steering, cancel };
+    return { renew: () => r.renewParkedWorkerMemory(flight, "plan_gate"), memory, begun: () => begun };
+  };
+  for (const abort of ["cancel", "lifecycle"] as const) {
+    it(`an aborted replacement ${abort} signal: no context begins and the marker is consumed`, () => {
+      const m = make(abort);
+      m.renew();
+      assert.equal(m.begun(), 0, "no renewed context");
+      assert.equal(m.memory.parkedSwitchRetired, undefined, "the marker was consumed");
+    });
+  }
+  it("control: with live signals the renewal begins a context", () => {
+    const m = make("none");
+    assert.throws(() => m.renew(), (e: unknown) => e === sentinel);
+    assert.equal(m.begun(), 1);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
 // (12) Ordinary record discards
 // ---------------------------------------------------------------------------------------------
 describe("issue #4806 m2 (12): the ordinary gate's published wait record", { timeout: 90_000 }, () => {

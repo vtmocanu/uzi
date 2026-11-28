@@ -195,7 +195,8 @@ async function scenario(setup: Setup) {
   // awaiting_approval report to answer: the approve follows the final apply. A give-up still republishes.
   const approveAfterApply = (): void => {
     if (setup.apply.at(-1)?.outcome !== "applied") return;
-    void until(() => applied().length >= setup.apply.length, 30_000).then(() => { send(runId, row("approve_plan")); });
+    // Approve only after the expected apply landed: a timed-out wait sends nothing, so the scenario cannot complete.
+    void until(() => applied().length >= setup.apply.length, 30_000).then((ok) => { if (ok) send(runId, row("approve_plan")); });
   };
   let turnScripts: Array<(signal: AbortSignal) => AsyncIterable<SDKMessage>>;
   switch (setup.site) {
