@@ -297,6 +297,19 @@ func newGenericPlanEnvWith(t *testing.T, withReliability bool) *genericPlanEnv {
 	qualityOwnerID, qualityConnID, qualityRepoID := uuid.New(), uuid.New(), uuid.New()
 	mustExec(ctx, t, pool, `INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x')`,
 		qualityOwnerID, fmt.Sprintf("genericplan-quality-%s@e2e", qualityOwnerID))
+	// Issue #4747: remove this invocation's Quality owner when the test ends, so a reused LiveDB
+	// database does not accumulate it. Deleting the user cascades to its forge connection, repo,
+	// runs (mr_rework target links included), cross_checks, run_reviews and judge_skips. Only this
+	// owner is deleted, never a prefix sweep, so a concurrent invocation's fixture is untouched.
+	// Registered after the pool cleanup, so it runs before pool.Close and after the snapshot
+	// ROLLBACK below (cleanups run last-in, first-out). A killed process leaves its rows behind.
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := pool.Exec(cctx, `DELETE FROM users WHERE id = $1`, qualityOwnerID); err != nil {
+			t.Errorf("cleanup Quality owner %s: %v", qualityOwnerID, err)
+		}
+	})
 	mustExec(ctx, t, pool,
 		`INSERT INTO forge_connections (id, user_id, forge_type, base_url, bot_username, bot_forge_user_id, token_ciphertext)
 		 VALUES ($1, $2, 'gitlab', 'https://forge.e2e', 'bot', 1, $3)`, qualityConnID, qualityOwnerID, []byte{0x1})
