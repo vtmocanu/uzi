@@ -194,6 +194,10 @@ before the run reaches its park cap by freeing the worker's `/data`); `0` disabl
 same turn, investigate, then launch the printed `REARM=` line in the background. It acks that
 health episode, so a run that stays stalled in it (a long test suite) stops only on a park,
 a terminal state, a new episode or a stale heartbeat. A missed re-arm is how a question parks unseen.
+`publication_withheld` never clears without action, so its ack expires after
+`WATCH_WITHHELD_ACK_MAX_SECS` (default 1800, `0` disables) per re-arm and stops again with
+`ack_expired=1`. After a `uzi run follow-up` meant to clear it, confirm with `uzi run inputs`
+that the follow-up reached a prompt, then that the withheld state clears.
 For exit 4 with `health_reason` "your vault is locked", hand the owner `! uzi vault unlock`
 (requires their password); only they can unlock it. After unlock, launch the printed `REARM=` in the background.
 

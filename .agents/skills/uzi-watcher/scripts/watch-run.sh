@@ -64,6 +64,9 @@
 # `<health>@<health_since>` episodes whose health signal is ignored (a run that stays stalled in
 # the SAME episode, e.g. a long test suite, then stops only on the stop set, a NEW non-ok episode,
 # or a stale heartbeat, which is never acked).
+# publication_withheld never clears without action, so its ack expires: once WATCH_WITHHELD_ACK_MAX_SECS
+# (default 1800; 0 disables) have passed since this watch started, the acked episode counts again and
+# the stop adds ack_expired=1. Each REARM starts a fresh window for the same episode.
 # Owner-decision park: `recovery_wait` with recovery_wait_cause `worker_requeue_exhausted` never
 # resumes on its own (the owner must Resume or Cancel), so it always stops the watch, whatever the
 # stop set (also when the stop set names recovery_wait): STOP=recovery_wait:worker_requeue_exhausted,
@@ -110,6 +113,10 @@ ATTN_POLLS="${WATCH_ATTENTION_POLLS:-3}"
 HB_STALE="${WATCH_HEARTBEAT_STALE_SECS:-180}"
 ATTN_IGNORE="${WATCH_ATTENTION_IGNORE_HEALTH:-slow}"
 ATTN_ACK="${WATCH_ATTENTION_ACK:-}"
+ACK_MAX="${WATCH_WITHHELD_ACK_MAX_SECS:-1800}"
+case "$ACK_MAX" in ''|*[!0-9]*) echo "watch-run.sh: WATCH_WITHHELD_ACK_MAX_SECS must be a non-negative integer" >&2; exit 2 ;; esac
+ARMED_AT="$(date +%s)"
+ACK_EXPIRED=0
 
 max_plan_seq() {
   uzi run logs "$RID" --json 2>/dev/null \
@@ -140,7 +147,11 @@ attention_check() {
     *) case ",$ATTN_IGNORE," in
          *",$health,"*) ;;
          *) case ",$ATTN_ACK," in
-              *",$health@$since,"*) ;;
+              *",$health@$since,"*)
+                if [ "$health" = publication_withheld ] && [ "$ACK_MAX" -gt 0 ] &&
+                   [ $(( $(date +%s) - ARMED_AT )) -ge "$ACK_MAX" ]; then
+                  dat=1; ATTN_EPISODE="$health@$since"; ACK_EXPIRED=1
+                fi ;;
               *) dat=1; ATTN_EPISODE="$health@$since" ;;
             esac ;;
        esac ;;
@@ -168,7 +179,7 @@ attention_check() {
     fi
   fi
   [ "$dat" -eq 1 ] || return 1
-  ATTN_EVIDENCE="status=$status health=${health:-none} health_reason='${reason}' health_since=${since:-none} worker=${wid:-none} worker_status=${wstatus:-unknown} heartbeat_age_secs=${hb_age:-unknown} (stale after ${HB_STALE}s)$disk"
+  ATTN_EVIDENCE="status=$status health=${health:-none} health_reason='${reason}' health_since=${since:-none} worker=${wid:-none} worker_status=${wstatus:-unknown} heartbeat_age_secs=${hb_age:-unknown} (stale after ${HB_STALE}s)$disk$( [ "$ACK_EXPIRED" -eq 1 ] && printf ' ack_expired=1 (acked %s, not cleared after %ss)' "$ATTN_EPISODE" "$ACK_MAX")"
   return 0
 }
 
@@ -289,9 +300,11 @@ while [ "$i" -lt "$MAX" ]; do
           printf 'EVIDENCE %s consecutive_polls=%s\n' "$ATTN_EVIDENCE" "$attn"
           printf 'NOTE investigate only: stalled health does not prove the run is dead and a stale heartbeat does not prove work was lost; this poller changed nothing\n'
           ack="$ATTN_ACK"
-          if [ -n "$ATTN_EPISODE" ]; then ack="${ack:+$ack,}$ATTN_EPISODE"; fi
-          printf 'REARM=WATCH_ATTENTION_ACK=%q WATCH_ATTENTION_POLLS=%q WATCH_HEARTBEAT_STALE_SECS=%q WATCH_ATTENTION_IGNORE_HEALTH=%q %q %q %q %q %q %q %q\n' \
-            "$ack" "$ATTN_POLLS" "$HB_STALE" "$ATTN_IGNORE" "$0" "$RID" "$STOP" "$INT" "$MAX" "$MIN_PLAN_SEQ" "$MIN_QUESTION_SEQ"
+          for ep in ${ATTN_EPISODE//,/ }; do
+            case ",$ack," in *",$ep,"*) ;; *) ack="${ack:+$ack,}$ep" ;; esac
+          done
+          printf 'REARM=WATCH_ATTENTION_ACK=%q WATCH_ATTENTION_POLLS=%q WATCH_HEARTBEAT_STALE_SECS=%q WATCH_ATTENTION_IGNORE_HEALTH=%q WATCH_WITHHELD_ACK_MAX_SECS=%q %q %q %q %q %q %q %q\n' \
+            "$ack" "$ATTN_POLLS" "$HB_STALE" "$ATTN_IGNORE" "$ACK_MAX" "$0" "$RID" "$STOP" "$INT" "$MAX" "$MIN_PLAN_SEQ" "$MIN_QUESTION_SEQ"
           printf 'NOTE coverage ended: after investigating, run the REARM line in the background (a stale heartbeat is never acked and stops again)\n'
           printf 'RESULT=attention\n'
           exit 4
