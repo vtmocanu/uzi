@@ -60,6 +60,22 @@ func (q *Queries) GetModuleUserData(ctx context.Context, arg GetModuleUserDataPa
 	return i, err
 }
 
+const getModuleUserDataRevision = `-- name: GetModuleUserDataRevision :one
+SELECT revision FROM module_user_data WHERE user_id = $1 AND module_id = $2
+`
+
+type GetModuleUserDataRevisionParams struct {
+	UserID   uuid.UUID `json:"user_id"`
+	ModuleID string    `json:"module_id"`
+}
+
+func (q *Queries) GetModuleUserDataRevision(ctx context.Context, arg GetModuleUserDataRevisionParams) (int64, error) {
+	row := q.db.QueryRow(ctx, getModuleUserDataRevision, arg.UserID, arg.ModuleID)
+	var revision int64
+	err := row.Scan(&revision)
+	return revision, err
+}
+
 const insertModuleUserData = `-- name: InsertModuleUserData :one
 INSERT INTO module_user_data (user_id, module_id, data, revision)
 VALUES ($1, $2, $3::jsonb, nextval('module_user_data_revision_seq'))

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -29,17 +30,99 @@ func openModuleDataLiveDB(t *testing.T) (context.Context, *pgxpool.Pool) {
 	if err := Migrate(ctx, dsn); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
+	pool := mdNewPool(t, dsn, WithMaxConns(8))
+	mdRegisterPoolClose(t, pool)
+	return ctx, pool
+}
+
+// mdNewPool builds a pool without registering any teardown; callers pair it
+// with mdRegisterPoolClose.
+func mdNewPool(t *testing.T, dsn string, opts ...PoolOption) *pgxpool.Pool {
+	t.Helper()
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		t.Fatalf("parse dsn: %v", err)
 	}
-	cfg.MaxConns = 8
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	for _, opt := range opts {
+		opt(cfg)
+	}
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("open pool: %v", err)
 	}
-	t.Cleanup(pool.Close)
-	return ctx, pool
+	return pool
+}
+
+// Bounds for the teardown helpers below: a leaked lock or connection must fail
+// the test, not stall it until the package timeout.
+const (
+	mdCloseTimeout      = 10 * time.Second
+	mdDeleteTimeout     = 10 * time.Second
+	mdDeleteLockTimeout = "5s"
+	mdRollbackTimeout   = 5 * time.Second
+)
+
+// mdCleanupReg is the slice of *testing.T the teardown helpers need.
+type mdCleanupReg interface {
+	Cleanup(func())
+	Errorf(string, ...any)
+}
+
+// mdRegisterPoolClose registers a cleanup that closes pool in a goroutine and
+// waits up to mdCloseTimeout. On timeout it reports through reg.Errorf and
+// intentionally leaves the goroutine running: pool.Close blocks until every
+// acquired connection is released, and abandoning it is the only way to
+// surface the leak. The returned channel closes when pool.Close returns.
+func mdRegisterPoolClose(reg mdCleanupReg, pool *pgxpool.Pool) <-chan struct{} {
+	done := make(chan struct{})
+	reg.Cleanup(func() {
+		go func() {
+			pool.Close()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(mdCloseTimeout):
+			reg.Errorf("pool close did not finish within %s (a connection is still acquired)", mdCloseTimeout)
+		}
+	})
+	return done
+}
+
+// mdDeleteUserBounded deletes a user under a deadline on the whole operation and
+// a lock_timeout on the row lock, so a held lock or a drained pool errors out.
+func mdDeleteUserBounded(pool *pgxpool.Pool, id uuid.UUID) error {
+	ctx, cancel := context.WithTimeout(context.Background(), mdDeleteTimeout)
+	defer cancel()
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return fmt.Errorf("begin user delete: %w", err)
+	}
+	defer func() {
+		rctx, rcancel := context.WithTimeout(context.Background(), mdRollbackTimeout)
+		defer rcancel()
+		_ = tx.Rollback(rctx)
+	}()
+	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '`+mdDeleteLockTimeout+`'`); err != nil {
+		return fmt.Errorf("set lock_timeout: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, id); err != nil {
+		return fmt.Errorf("delete user: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit user delete: %w", err)
+	}
+	return nil
+}
+
+// mdRegisterUserDelete registers a cleanup that deletes the user with
+// mdDeleteUserBounded and reports any failure through reg.Errorf.
+func mdRegisterUserDelete(reg mdCleanupReg, pool *pgxpool.Pool, id uuid.UUID) {
+	reg.Cleanup(func() {
+		if err := mdDeleteUserBounded(pool, id); err != nil {
+			reg.Errorf("cleanup of user %s: %v", id, err)
+		}
+	})
 }
 
 func mdSeedUser(ctx context.Context, t *testing.T, pool *pgxpool.Pool) uuid.UUID {
@@ -48,7 +131,7 @@ func mdSeedUser(ctx context.Context, t *testing.T, pool *pgxpool.Pool) uuid.UUID
 	if _, err := pool.Exec(ctx, `INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x')`, id, "md-"+id.String()+"@e2e"); err != nil {
 		t.Fatalf("seed user: %v", err)
 	}
-	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, id) })
+	mdRegisterUserDelete(t, pool, id)
 	return id
 }
 

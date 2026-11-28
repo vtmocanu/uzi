@@ -146,6 +146,8 @@ Routes: `GET`, `PUT` and `DELETE /api/modules/{module_id}/user-data`.
 | `PUT` | `{"data": <any JSON except null>, "expected_revision": <string\|null>}` | 200 `{"revision": "<r>"}` | 409 `{"revision": <current or null>}` on a stale or unknown revision, nothing changes; 409 `too many module documents`; 413; 400 |
 | `DELETE` | `?expected_revision=<r>` (required) | 204 | 400 when the parameter is absent; 409 with the current revision when it is present but empty or stale |
 
+A revision conflict (`409`) reports the revision observed while preparing the response, or `null` if no document was observed. After a failed conditional write, a concurrent change can make that revision differ from the one the write checked. Re-read the document before retrying.
+
 `PUT` rules:
 
 - Both keys are required, with exactly these names, and no others are allowed. A `null` `expected_revision` means create: no document may exist.
