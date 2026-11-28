@@ -432,18 +432,21 @@ configuration throughout so cutover preserves the rest of the stack.
 The new Compose file preserves the logical volume name. When its default mount
 exposes an unmigrated PostgreSQL 17 volume, the image refuses to start.
 
-1. Stop the uzi API and workers, and any other database writers. Keep the old
-   `db` service on PostgreSQL 17 long enough to take the final dump. Run from the
-   old Compose project with the same files and environment used to start it.
+1. **Back up PostgreSQL 17 before changing the image or mount.** Pause the uzi API,
+   workers and any other database writers. Keep the old `db` service running.
+   From the old Compose project, use the same files and environment used to
+   start it. The command writes the backup to a file on the host, outside the
+   database volume.
 
    ```sh
-   umask 077
-   docker compose exec -T db sh -c 'exec pg_dumpall -U "$POSTGRES_USER"' > uzi-pg17.sql
+   (umask 077; docker compose exec -T db sh -c 'exec pg_dumpall -U "$POSTGRES_USER"' > uzi-pg17.sql) &&
+     test -s uzi-pg17.sql
    ```
 
-   Check the command succeeded and store the dump securely. It includes global
-   roles and password hashes as well as the databases. Stop the old `db`
-   service and retain its volume.
+   Require both commands to succeed. Store the dump securely because it includes
+   global roles and password hashes. Verify it by restoring it with `psql -X` and
+   `ON_ERROR_STOP=1` into a disposable PostgreSQL instance and checking the uzi
+   database. After verification, stop the old `db` service and retain its volume.
 
 2. Initialize a standalone PostgreSQL 18 container on a **new** named volume,
    mounted at `/var/lib/postgresql`. Its default data directory is
@@ -489,14 +492,22 @@ exposes an unmigrated PostgreSQL 17 volume, the image refuses to start.
 
 The simple StatefulSet keeps its existing mount and explicit
 `PGDATA=/var/lib/postgresql/data/pgdata`. PostgreSQL 18 refuses to start on the
-old 17 files there. Pause writers, take a logical backup, and restore into a
-separate PostgreSQL 18 instance on a **new** PVC. Preserve the existing role
-and password, or arrange for the API's database Secret to use the restored
-credentials. Verify the restored database before switching the API. You can
-cut over to a separately managed PostgreSQL StatefulSet by using
-`database.mode: external` and pointing `api.database.secretName` and
-`api.database.secretKey` at its DSN in the API namespace. Preserve the released
-chart's old PVC and database Secret during the cutover.
+old 17 files there.
+
+1. **Back up the old instance before upgrading Helm.** Pause writers and run
+   `pg_dumpall` as a database superuser, writing the output to a secure host
+   file outside the PVC. Require a successful dump and a nonempty file. Restore
+   it into a disposable PostgreSQL instance with `psql -X -v ON_ERROR_STOP=1`
+   and check the restored uzi database. Keep the old PVC and database Secret.
+2. Restore the verified backup into a separate PostgreSQL 18 instance on a
+   **new** PVC. Preserve the existing role and password, or arrange for the API's
+   database Secret to use the restored credentials. Verify the restored database
+   before switching the API.
+3. To cut over to a separately managed PostgreSQL StatefulSet, use
+   `database.mode: external` and point `api.database.secretName` and
+   `api.database.secretKey` at its DSN in the API namespace. Check API health,
+   existing data and credentials before resuming writers. Retain the old PVC
+   and Secret until cutover is verified and rollback is no longer needed.
 
 Old and new checksum settings can differ for logical dump and restore.
 Physical `pg_upgrade` requires matching settings. PostgreSQL 18 enables
@@ -504,23 +515,32 @@ checksums by default when it initializes new storage.
 
 ### CloudNativePG
 
-Use a CNPG operator that supports PostgreSQL 18 and major upgrades. For an
-in-place upgrade, select a target operand image based on the same Linux
-distribution as the source and verify extensions, storage, checksums and backup
-tooling. Rehearse first, pause writers, and take a full backup with a tested
-restore. Update `postgres.cluster.imageName` and
-`postgres.version.postgresql` together. The operator shuts down the cluster and
-runs `pg_upgrade`; plan for database downtime. If WAL archiving is enabled,
-follow the operator's instructions for a separate archive namespace for the
-new major. Take a fresh base backup and run `ANALYZE` after the upgrade, then
-verify the API and resume writers. See the
-[CloudNativePG major-upgrade guide](https://cloudnative-pg.io/docs/1.30/postgres_upgrades/#major-version-upgrades).
+1. **Take both backups before changing the cluster image.** Pause writers.
+   Create an on-demand CNPG `Backup` resource for the source cluster using its
+   configured backup method. Wait for `.status.phase` to be `completed` and
+   verify the backup is restorable. Also take a custom-format logical copy
+   with `pg_dump -Fc` of the uzi database and store it outside the cluster's
+   storage. Check that the dump succeeded, the file is nonempty, and
+   `pg_restore --list` can read the archive. Keep the physical and logical copies.
+   See [CloudNativePG backups](https://cloudnative-pg.io/docs/1.30/backup/).
+2. Use a CNPG operator that supports PostgreSQL 18 and major upgrades. Rehearse
+   with a target image based on the same Linux distribution as the source.
+   Verify extensions, storage, checksums and backup tooling. Update
+   `postgres.cluster.imageName` and `postgres.version.postgresql` together.
+   If using Barman, configure a distinct `serverName` or archive destination
+   for PostgreSQL 18 in the same change. Preserve the old archive for recovery.
+   The operator shuts down the cluster and runs `pg_upgrade` during the outage.
+3. Take a fresh base backup using the PostgreSQL 18 backup configuration and confirm it
+   completes. Run `ANALYZE`, verify the API and resume writers. See the
+   [CloudNativePG major-upgrade guide](https://cloudnative-pg.io/docs/1.30/postgres_upgrades/#major-version-upgrades).
 
 ### External PostgreSQL
 
-Have the database operator handle the major upgrade and the backup and restore
-plan. Pause uzi writers for the cutover, update the database DSN if it changed,
-then verify the target before resuming traffic.
+1. **Require a verified backup before the upgrade.** Pause uzi and other
+   database writers. Have the database operator take a backup, verify that it
+   restores, and retain it independently of the upgraded storage.
+2. Have the database operator perform the major upgrade. Update the database
+   DSN if it changed and verify the target before resuming traffic.
 
 ## Reference
 
