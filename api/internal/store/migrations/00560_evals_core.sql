@@ -93,7 +93,7 @@ CREATE TABLE eval_trials (
     status text NOT NULL DEFAULT 'not_started' CHECK (status IN ('not_started', 'running', 'completed', 'failed', 'infra_failure', 'cancelled')),
     failure_reason text,
     base_sha text NOT NULL CHECK (base_sha ~ '^[0-9a-f]{40}([0-9a-f]{24})?$'),
-    deadline_at timestamptz,
+    wall_deadline_at timestamptz,
     finished_at timestamptz,
     artifact_receipt_id uuid UNIQUE,
     artifact_worker_id uuid,
@@ -134,7 +134,7 @@ CREATE UNIQUE INDEX eval_trials_one_running_idx ON eval_trials (eval_id) WHERE s
 -- +goose StatementBegin
 CREATE FUNCTION fn_eval_trial_immutable_deadline() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    IF OLD.deadline_at IS NOT NULL AND NEW.deadline_at IS DISTINCT FROM OLD.deadline_at THEN
+    IF OLD.wall_deadline_at IS NOT NULL AND NEW.wall_deadline_at IS DISTINCT FROM OLD.wall_deadline_at THEN
         RAISE EXCEPTION 'eval trial deadline is immutable' USING ERRCODE = '23514';
     END IF;
     RETURN NEW;
@@ -142,7 +142,7 @@ END;
 $$;
 -- +goose StatementEnd
 CREATE TRIGGER eval_trials_immutable_deadline
-    BEFORE UPDATE OF deadline_at ON eval_trials
+    BEFORE UPDATE OF wall_deadline_at ON eval_trials
     FOR EACH ROW EXECUTE FUNCTION fn_eval_trial_immutable_deadline();
 
 -- +goose Down

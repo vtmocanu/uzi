@@ -32,10 +32,10 @@ func (s *Service) evalTrialClaim(ctx context.Context, runID uuid.UUID) (*ClaimEv
 	if err != nil {
 		return nil, fmt.Errorf("read eval trial claim: %w", err)
 	}
-	if trial.Status != "running" || trial.BaseSha == "" || !trial.DeadlineAt.Valid {
+	if trial.Status != "running" || trial.BaseSha == "" || !trial.WallDeadlineAt.Valid {
 		return nil, errors.New("eval trial claim requires an active trial with a pinned base and deadline")
 	}
-	return &ClaimEvalTrial{BaseSHA: trial.BaseSha, WallDeadlineAt: trial.DeadlineAt.Time.UTC()}, nil
+	return &ClaimEvalTrial{BaseSHA: trial.BaseSha, WallDeadlineAt: trial.WallDeadlineAt.Time.UTC()}, nil
 }
 
 const evalClaudeAuthMode = "oauth"

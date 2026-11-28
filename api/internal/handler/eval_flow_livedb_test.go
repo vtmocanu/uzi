@@ -151,7 +151,7 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 		t.Fatalf("unexpected trial claim for run %q: %v", claim.RunID, err)
 	}
 	trial, err := fixture.q.GetEvalTrialByRun(ctx, pgconv.UUID(runID))
-	if err != nil || trial.ID != *confirmed.TrialID || !trial.DeadlineAt.Time.Equal(claim.EvalTrial.WallDeadlineAt) {
+	if err != nil || trial.ID != *confirmed.TrialID || !trial.WallDeadlineAt.Time.Equal(claim.EvalTrial.WallDeadlineAt) {
 		t.Fatalf("claimed run did not match the confirmed trial and deadline: %v", err)
 	}
 

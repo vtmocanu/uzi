@@ -55,7 +55,7 @@ WITH next_trial AS (
 )
 UPDATE eval_trials SET run_id = new_run.id, status = 'running'
 FROM new_run WHERE eval_trials.id = $1
-RETURNING eval_trials.id, eval_trials.eval_id, eval_trials.candidate_id, eval_trials.ordinal, eval_trials.run_id, eval_trials.status, eval_trials.failure_reason, eval_trials.base_sha, eval_trials.deadline_at, eval_trials.finished_at, eval_trials.artifact_receipt_id, eval_trials.artifact_worker_id, eval_trials.artifact_claim_generation, eval_trials.artifact_digest, eval_trials.head_sha, eval_trials.tree_sha, eval_trials.patch, eval_trials.patch_sha256, eval_trials.patch_size, eval_trials.neutral_pack, eval_trials.artifacts_purged_at, eval_trials.queue_ms, eval_trials.active_ms, eval_trials.elapsed_ms, eval_trials.limit_wait_count, eval_trials.usage_finalized_at, eval_trials.usage_snapshot, eval_trials.cost_usd, eval_trials.cost_status
+RETURNING eval_trials.id, eval_trials.eval_id, eval_trials.candidate_id, eval_trials.ordinal, eval_trials.run_id, eval_trials.status, eval_trials.failure_reason, eval_trials.base_sha, eval_trials.wall_deadline_at, eval_trials.finished_at, eval_trials.artifact_receipt_id, eval_trials.artifact_worker_id, eval_trials.artifact_claim_generation, eval_trials.artifact_digest, eval_trials.head_sha, eval_trials.tree_sha, eval_trials.patch, eval_trials.patch_sha256, eval_trials.patch_size, eval_trials.neutral_pack, eval_trials.artifacts_purged_at, eval_trials.queue_ms, eval_trials.active_ms, eval_trials.elapsed_ms, eval_trials.limit_wait_count, eval_trials.usage_finalized_at, eval_trials.usage_snapshot, eval_trials.cost_usd, eval_trials.cost_status
 `
 
 type AdmitEvalTrialParams struct {
@@ -78,7 +78,7 @@ func (q *Queries) AdmitEvalTrial(ctx context.Context, arg AdmitEvalTrialParams) 
 		&i.Status,
 		&i.FailureReason,
 		&i.BaseSha,
-		&i.DeadlineAt,
+		&i.WallDeadlineAt,
 		&i.FinishedAt,
 		&i.ArtifactReceiptID,
 		&i.ArtifactWorkerID,
@@ -293,7 +293,7 @@ INSERT INTO eval_trials (eval_id, candidate_id, ordinal, base_sha)
 SELECT c.eval_id, c.id, $1::int, e.base_sha
 FROM eval_candidates c JOIN evals e ON e.id = c.eval_id
 WHERE c.id = $2 AND $1::int BETWEEN 1 AND c.trials
-RETURNING id, eval_id, candidate_id, ordinal, run_id, status, failure_reason, base_sha, deadline_at, finished_at, artifact_receipt_id, artifact_worker_id, artifact_claim_generation, artifact_digest, head_sha, tree_sha, patch, patch_sha256, patch_size, neutral_pack, artifacts_purged_at, queue_ms, active_ms, elapsed_ms, limit_wait_count, usage_finalized_at, usage_snapshot, cost_usd, cost_status
+RETURNING id, eval_id, candidate_id, ordinal, run_id, status, failure_reason, base_sha, wall_deadline_at, finished_at, artifact_receipt_id, artifact_worker_id, artifact_claim_generation, artifact_digest, head_sha, tree_sha, patch, patch_sha256, patch_size, neutral_pack, artifacts_purged_at, queue_ms, active_ms, elapsed_ms, limit_wait_count, usage_finalized_at, usage_snapshot, cost_usd, cost_status
 `
 
 type CreateEvalTrialParams struct {
@@ -313,7 +313,7 @@ func (q *Queries) CreateEvalTrial(ctx context.Context, arg CreateEvalTrialParams
 		&i.Status,
 		&i.FailureReason,
 		&i.BaseSha,
-		&i.DeadlineAt,
+		&i.WallDeadlineAt,
 		&i.FinishedAt,
 		&i.ArtifactReceiptID,
 		&i.ArtifactWorkerID,
@@ -464,7 +464,7 @@ func (q *Queries) GetEvalForOwner(ctx context.Context, arg GetEvalForOwnerParams
 }
 
 const getEvalTrialByRun = `-- name: GetEvalTrialByRun :one
-SELECT id, eval_id, candidate_id, ordinal, run_id, status, failure_reason, base_sha, deadline_at, finished_at, artifact_receipt_id, artifact_worker_id, artifact_claim_generation, artifact_digest, head_sha, tree_sha, patch, patch_sha256, patch_size, neutral_pack, artifacts_purged_at, queue_ms, active_ms, elapsed_ms, limit_wait_count, usage_finalized_at, usage_snapshot, cost_usd, cost_status FROM eval_trials WHERE run_id = $1
+SELECT id, eval_id, candidate_id, ordinal, run_id, status, failure_reason, base_sha, wall_deadline_at, finished_at, artifact_receipt_id, artifact_worker_id, artifact_claim_generation, artifact_digest, head_sha, tree_sha, patch, patch_sha256, patch_size, neutral_pack, artifacts_purged_at, queue_ms, active_ms, elapsed_ms, limit_wait_count, usage_finalized_at, usage_snapshot, cost_usd, cost_status FROM eval_trials WHERE run_id = $1
 `
 
 func (q *Queries) GetEvalTrialByRun(ctx context.Context, runID pgtype.UUID) (EvalTrial, error) {
@@ -479,7 +479,7 @@ func (q *Queries) GetEvalTrialByRun(ctx context.Context, runID pgtype.UUID) (Eva
 		&i.Status,
 		&i.FailureReason,
 		&i.BaseSha,
-		&i.DeadlineAt,
+		&i.WallDeadlineAt,
 		&i.FinishedAt,
 		&i.ArtifactReceiptID,
 		&i.ArtifactWorkerID,
@@ -591,7 +591,7 @@ func (q *Queries) LockEvalOwner(ctx context.Context, ownerUserID uuid.UUID) erro
 }
 
 const lockEvalTrialByRun = `-- name: LockEvalTrialByRun :one
-SELECT id, eval_id, candidate_id, ordinal, run_id, status, failure_reason, base_sha, deadline_at, finished_at, artifact_receipt_id, artifact_worker_id, artifact_claim_generation, artifact_digest, head_sha, tree_sha, patch, patch_sha256, patch_size, neutral_pack, artifacts_purged_at, queue_ms, active_ms, elapsed_ms, limit_wait_count, usage_finalized_at, usage_snapshot, cost_usd, cost_status FROM eval_trials WHERE run_id = $1 FOR UPDATE
+SELECT id, eval_id, candidate_id, ordinal, run_id, status, failure_reason, base_sha, wall_deadline_at, finished_at, artifact_receipt_id, artifact_worker_id, artifact_claim_generation, artifact_digest, head_sha, tree_sha, patch, patch_sha256, patch_size, neutral_pack, artifacts_purged_at, queue_ms, active_ms, elapsed_ms, limit_wait_count, usage_finalized_at, usage_snapshot, cost_usd, cost_status FROM eval_trials WHERE run_id = $1 FOR UPDATE
 `
 
 func (q *Queries) LockEvalTrialByRun(ctx context.Context, runID pgtype.UUID) (EvalTrial, error) {
@@ -606,7 +606,7 @@ func (q *Queries) LockEvalTrialByRun(ctx context.Context, runID pgtype.UUID) (Ev
 		&i.Status,
 		&i.FailureReason,
 		&i.BaseSha,
-		&i.DeadlineAt,
+		&i.WallDeadlineAt,
 		&i.FinishedAt,
 		&i.ArtifactReceiptID,
 		&i.ArtifactWorkerID,
@@ -632,18 +632,18 @@ func (q *Queries) LockEvalTrialByRun(ctx context.Context, runID pgtype.UUID) (Ev
 }
 
 const stampEvalTrialDeadline = `-- name: StampEvalTrialDeadline :one
-UPDATE eval_trials t SET deadline_at = COALESCE(t.deadline_at,
+UPDATE eval_trials t SET wall_deadline_at = COALESCE(t.wall_deadline_at,
     r.claimed_at + make_interval(secs => e.trial_wall_seconds))
 FROM runs r, evals e
 WHERE t.run_id = r.id AND e.id = t.eval_id AND t.run_id = $1
   AND t.status = 'running' AND r.claimed_at IS NOT NULL
-RETURNING t.deadline_at
+RETURNING t.wall_deadline_at
 `
 
 // Stamp at first claim so cache preparation and limit waits use the same wall deadline.
 func (q *Queries) StampEvalTrialDeadline(ctx context.Context, runID pgtype.UUID) (pgtype.Timestamptz, error) {
 	row := q.db.QueryRow(ctx, stampEvalTrialDeadline, runID)
-	var deadline_at pgtype.Timestamptz
-	err := row.Scan(&deadline_at)
-	return deadline_at, err
+	var wall_deadline_at pgtype.Timestamptz
+	err := row.Scan(&wall_deadline_at)
+	return wall_deadline_at, err
 }

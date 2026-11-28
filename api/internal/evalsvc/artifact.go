@@ -141,7 +141,7 @@ func (s *Service) IngestArtifact(ctx context.Context, worker store.Worker, runID
 		return ArtifactReceipt{}, ErrArtifactConflict
 	}
 	var expired bool
-	if err := tx.QueryRow(ctx, "SELECT $1::timestamptz IS NULL OR clock_timestamp() >= $1", trial.DeadlineAt).Scan(&expired); err != nil {
+	if err := tx.QueryRow(ctx, "SELECT $1::timestamptz IS NULL OR clock_timestamp() >= $1", trial.WallDeadlineAt).Scan(&expired); err != nil {
 		return ArtifactReceipt{}, err
 	}
 	if expired {

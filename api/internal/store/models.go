@@ -503,7 +503,7 @@ type EvalTrial struct {
 	Status                  string             `json:"status"`
 	FailureReason           pgtype.Text        `json:"failure_reason"`
 	BaseSha                 string             `json:"base_sha"`
-	DeadlineAt              pgtype.Timestamptz `json:"deadline_at"`
+	WallDeadlineAt          pgtype.Timestamptz `json:"wall_deadline_at"`
 	FinishedAt              pgtype.Timestamptz `json:"finished_at"`
 	ArtifactReceiptID       pgtype.UUID        `json:"artifact_receipt_id"`
 	ArtifactWorkerID        pgtype.UUID        `json:"artifact_worker_id"`

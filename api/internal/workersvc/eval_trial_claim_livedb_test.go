@@ -108,9 +108,9 @@ func TestEvalTrialClaimLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	if payload.RunID != id.String() || payload.EvalTrial == nil || payload.EvalTrial.BaseSHA != trial.BaseSha ||
-		!run.ClaimedAt.Valid || run.FirstStartedAt.Valid || !stamped.DeadlineAt.Valid ||
-		!stamped.DeadlineAt.Time.Equal(run.ClaimedAt.Time.Add(2*time.Hour)) ||
-		!payload.EvalTrial.WallDeadlineAt.Equal(stamped.DeadlineAt.Time) {
+		!run.ClaimedAt.Valid || run.FirstStartedAt.Valid || !stamped.WallDeadlineAt.Valid ||
+		!stamped.WallDeadlineAt.Time.Equal(run.ClaimedAt.Time.Add(2*time.Hour)) ||
+		!payload.EvalTrial.WallDeadlineAt.Equal(stamped.WallDeadlineAt.Time) {
 		t.Fatal("claim did not return the pinned base and deadline stamped at claim")
 	}
 	if payload.Secrets.ForgePAT != "" || payload.Secrets.ForgeFetchPAT == "" || payload.Repo.CloneURL == "" ||

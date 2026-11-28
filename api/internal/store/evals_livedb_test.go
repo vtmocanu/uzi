@@ -278,7 +278,7 @@ func TestEvalsMigrationCatalogAndDownLiveDB(t *testing.T) {
 	if err != nil || !stamped.Time.Equal(started.Add(2*time.Hour)) {
 		t.Fatalf("stamp deadline: got %v, err=%v", stamped, err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE eval_trials SET deadline_at = NULL WHERE id = $1`, trial.ID); !isCheckViolation(err) {
+	if _, err := pool.Exec(ctx, `UPDATE eval_trials SET wall_deadline_at = NULL WHERE id = $1`, trial.ID); !isCheckViolation(err) {
 		t.Fatalf("clearing an assigned deadline: %v", err)
 	}
 

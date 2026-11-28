@@ -5,9 +5,9 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { describe, test } from "node:test";
 import { WorkerClient } from "../src/client.js";
-import { EVAL_ARTIFACT_LIMIT, validateEvalClaim } from "../src/eval-trial.js";
+import { EVAL_ARTIFACT_LIMIT, EvalTrialError, validateEvalClaim } from "../src/eval-trial.js";
 import { LimitReachedError } from "../src/limit.js";
-import { GitCache, gitEnv } from "../src/git.js";
+import { GitCache, gitBasicCredential, gitEnv } from "../src/git.js";
 import type { ClaimResponse } from "../src/protocol.js";
 import { deriveCloneKey } from "../src/run-kind.js";
 import { makeFixture } from "./fixture-repo.js";
@@ -282,6 +282,31 @@ describe("eval worker delivery", () => {
   const inspectGit = (dir: string, ...args: string[]) =>
     execFileSync("git", ["-C", dir, ...args], { env: gitEnv(), encoding: "utf8" }).trim();
 
+  const traceGit = async (run: () => Promise<void>): Promise<string[][]> => {
+    const trace = path.join(fx.dataDir, "eval-git-trace.jsonl");
+    const config = path.join(fx.dataDir, "eval-trace.gitconfig");
+    fs.writeFileSync(config, `[trace2]\n\teventTarget = ${JSON.stringify(trace)}\n`);
+    const previous = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = config;
+    try {
+      await run();
+    } finally {
+      if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = previous;
+    }
+    return fs.readFileSync(trace, "utf8").trim().split("\n")
+      .map(line => JSON.parse(line) as { event: string; argv?: string[] })
+      .filter(event => event.event === "start").map(event => event.argv!);
+  };
+
+  const forgeGitCalls = (argv: string[][]) => argv.filter(args =>
+    args.includes("fetch") || args.includes("ls-remote") || args.includes("push") || args.includes("send-pack") ||
+    (args.includes("remote") && args.includes("set-head")) ||
+    (args.includes("clone") && args.includes(fx.originPath))).map(args => args.slice(1));
+  const pinnedFetch = (bare: string, base: string) =>
+    ["-C", bare, "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules",
+      "--no-write-fetch-head", "--refmap=", "--", fx.originPath, base];
+
   for (const cacheState of ["cold", "warm miss", "warm hit"] as const) {
     test(`eval caller uses only the pinned base on a ${cacheState}`, async () => {
       if (cacheState !== "cold") await git.ensureClone(fx.originPath);
@@ -300,36 +325,17 @@ describe("eval worker delivery", () => {
       if (cacheState === "warm hit") fs.renameSync(fx.originPath, fx.originPath + "-offline");
 
       // Trace actual Git argv without intercepting the worker's subprocess or transport.
-      const trace = path.join(fx.dataDir, "eval-git-trace.jsonl");
-      const config = path.join(fx.dataDir, "eval-trace.gitconfig");
-      fs.writeFileSync(config, `[trace2]\n\teventTarget = ${JSON.stringify(trace)}\n`);
-      const previous = process.env.GIT_CONFIG_GLOBAL;
-      process.env.GIT_CONFIG_GLOBAL = config;
       let checkedOut: string | undefined;
-      try {
-        await runner({
-          async run(ctx) {
-            checkedOut = inspectGit(ctx.worktreePath, "rev-parse", "HEAD");
-            assert.equal(inspectGit(ctx.worktreePath, "remote", "get-url", "origin"), bare);
-            return { branch: ctx.branch };
-          },
-        }, fakeGitlab().gitlab).execute(trialClaim(base));
-      } finally {
-        if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
-        else process.env.GIT_CONFIG_GLOBAL = previous;
-      }
+      const argv = await traceGit(() => runner({
+        async run(ctx) {
+          checkedOut = inspectGit(ctx.worktreePath, "rev-parse", "HEAD");
+          assert.equal(inspectGit(ctx.worktreePath, "remote", "get-url", "origin"), bare);
+          return { branch: ctx.branch };
+        },
+      }, fakeGitlab().gitlab).execute(trialClaim(base)));
       assert.equal(checkedOut, base);
-      const argv = fs.readFileSync(trace, "utf8").trim().split("\n")
-        .map(line => JSON.parse(line) as { event: string; argv?: string[] })
-        .filter(event => event.event === "start").map(event => event.argv!);
       assert.ok(argv.some(args => args.includes("clone") && args.includes(bare)), "trace includes the local runner clone");
-      const remote = argv.filter(args => args.includes("fetch") || args.includes("ls-remote") ||
-        (args.includes("remote") && args.includes("set-head")) ||
-        (args.includes("clone") && args.includes(fx.originPath)));
-      assert.deepEqual(remote.map(args => args.slice(1)), cacheState === "warm hit" ? [] : [
-        ["-C", bare, "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules",
-          "--no-write-fetch-head", "--refmap=", "--", fx.originPath, base],
-      ]);
+      assert.deepEqual(forgeGitCalls(argv), cacheState === "warm hit" ? [] : [pinnedFetch(bare, base)]);
       assert.equal(inspectGit(bare, ...refs), before);
       assert.equal(fs.existsSync(fetchHead) ? fs.readFileSync(fetchHead, "utf8") : undefined, beforeFetchHead);
     });
@@ -365,7 +371,7 @@ describe("eval worker delivery", () => {
     });
   });
 
-  for (const outcome of ["artifact", "credential", "credential_path", "scan_error", "limit_wait", "limit_wall", "unacknowledged", "question", "pause", "shutdown", "approval_blocked", "expired"] as const) {
+  for (const outcome of ["direct publish", "artifact", "credential", "credential_path", "scan_error", "limit_wait", "limit_wall", "unacknowledged", "question", "pause", "shutdown", "approval_blocked", "expired"] as const) {
     test(`keeps the forge silent on ${outcome}`, async t => {
       requests.length = 0;
       refuseMessages = outcome === "unacknowledged";
@@ -387,6 +393,20 @@ describe("eval worker delivery", () => {
       const trialRunner = runner({
         async run(ctx) {
           executed = true;
+          if (outcome === "artifact") {
+            const pat = claim.secrets.forge_fetch_pat!;
+            const basic = gitBasicCredential(pat, claim.secrets.forge_username);
+            const entries = fs.readdirSync(ctx.worktreePath, { recursive: true, withFileTypes: true });
+            assert.ok(entries.some(entry => entry.name === "README.md"));
+            assert.ok(entries.some(entry => entry.name === "config" && entry.parentPath === path.join(ctx.worktreePath, ".git")));
+            for (const entry of entries) {
+              assert.ok(!entry.name.includes(pat) && !entry.name.includes(basic));
+              if (entry.isFile()) {
+                const bytes = fs.readFileSync(path.join(entry.parentPath, entry.name));
+                assert.ok(!bytes.includes(pat) && !bytes.includes(basic), "credential in workspace file");
+              }
+            }
+          }
           fs.writeFileSync(path.join(ctx.worktreePath, "eval.txt"), "trial work\n");
           assert.ok(!JSON.stringify(ctx).includes(claim.secrets.forge_fetch_pat!));
           assert.equal(ctx.claimGeneration, 1);
@@ -410,7 +430,38 @@ describe("eval worker delivery", () => {
           return { branch: ctx.branch };
         },
       }, forge.gitlab);
-      await trialRunner.execute(claim);
+      let directPublish: Promise<void> | undefined;
+      let directRequestCount = 0;
+      if (outcome === "direct publish") {
+        const phases = trialRunner as unknown as {
+          phasePreflightHandoff(claim: ClaimResponse, flight: unknown, ...args: unknown[]): Promise<unknown>;
+          phasePublish(claim: ClaimResponse, flight: unknown): Promise<void>;
+        };
+        const handoff = phases.phasePreflightHandoff.bind(phases);
+        t.mock.method(phases, "phasePreflightHandoff", async (c: ClaimResponse, flight: unknown, ...args: unknown[]) => {
+          const result = await handoff(c, flight, ...args);
+          assert.equal(c.secrets.forge_pat, "");
+          const before = requests.length;
+          // Eval execute normally goes straight from handoff to artifact capture.
+          directPublish = phases.phasePublish(c, flight).finally(() => {
+            directRequestCount = requests.length - before;
+          });
+          await directPublish;
+          return result;
+        });
+      }
+      if (outcome === "direct publish" || outcome === "pause" || outcome === "shutdown") {
+        const argv = await traceGit(() => trialRunner.execute(claim));
+        assert.deepEqual(forgeGitCalls(argv), [pinnedFetch(git.barePathFor(fx.originPath), base)]);
+      } else {
+        await trialRunner.execute(claim);
+      }
+      if (outcome === "direct publish") {
+        assert.ok(directPublish, "the prepared trial reached phasePublish");
+        await assert.rejects(directPublish, (error: unknown) =>
+          error instanceof EvalTrialError && error.message === "eval_trial_failed");
+        assert.equal(directRequestCount, 0);
+      }
       const preflightStop = outcome === "approval_blocked" || outcome === "expired";
       assert.equal(executed, !preflightStop);
       assert.equal(waited, outcome === "limit_wait");

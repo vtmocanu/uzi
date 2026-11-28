@@ -52,6 +52,7 @@ Acceptance examples:
 - Run kind: `runkind_migration_test.go` drift test, the Delivery/Supporting partition test, a table test asserting every predicate's value for `eval_trial`, the agent profile exhaustiveness check, the web mirror test.
 - Capability: claim tests that a worker without `eval_trial_v1` never claims a trial and that health names the reason.
 - Forge silence: a route-table test of every worker route (refused or allowed for `eval_trial`); an agent test that a trial reaching delivery with an empty `forge_pat` throws before any network call, including the park and shutdown paths, using the existing fake-forge and fake-git fixtures.
+- Guard mutation results at `6f25eaa86`: in a disposable export, removing the worker claim check for a non-empty `forge_pat` made the focused agent test fail with `Missing expected exception`. With the API guard intact, the API route-table and refusal tests passed. Removing the API guard from `POST /runs/{id}/publish` then made the route-table test fail for both routers. The original tests passed with both guards present.
 - Sequential admission, spend threshold and no-human endings: evalsvc unit tests with a fake clock and fake usage.
 - E2E: `e2e/forge-fake/` gains no route; a phase asserting zero forge writes for an eval is listed as owed in the PR, not run in-run.
 

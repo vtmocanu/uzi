@@ -145,7 +145,7 @@ func (s *Service) setEvalTrialState(ctx context.Context, wkr store.Worker, obser
 	if err != nil {
 		return l.run, false, err
 	}
-	if !l.trial.DeadlineAt.Valid {
+	if !l.trial.WallDeadlineAt.Valid {
 		return l.run, false, ErrStaleClaim
 	}
 	status, reason := evalReportOutcome(l.run, req, expired)
@@ -236,7 +236,7 @@ func (s *Service) recordEvalRunning(ctx context.Context, q *store.Queries, run s
 
 func evalTrialExpired(ctx context.Context, tx pgx.Tx, trial store.EvalTrial) (bool, error) {
 	var expired bool
-	err := tx.QueryRow(ctx, "SELECT COALESCE(clock_timestamp() >= $1::timestamptz, false)", trial.DeadlineAt).Scan(&expired)
+	err := tx.QueryRow(ctx, "SELECT COALESCE(clock_timestamp() >= $1::timestamptz, false)", trial.WallDeadlineAt).Scan(&expired)
 	return expired, err
 }
 
@@ -340,9 +340,9 @@ func (s *Service) evalSweepCandidates(ctx context.Context, staleAfter pgtype.Int
 		WHERE t.status = 'running' AND r.kind = 'eval_trial' AND r.claim_generation = 1
 		  AND r.claim_released_at IS NULL AND r.stop_kind IS NULL
 		  AND r.status IN ('claimed', 'running', 'limit_wait')
-		  AND (t.deadline_at <= statement_timestamp()
+		  AND (t.wall_deadline_at <= statement_timestamp()
 		       OR ($1::interval IS NOT NULL AND (w.last_heartbeat_at IS NULL OR w.last_heartbeat_at < statement_timestamp() - $1::interval)))
-		ORDER BY t.deadline_at NULLS LAST, r.id LIMIT 64`, staleAfter)
+		ORDER BY t.wall_deadline_at NULLS LAST, r.id LIMIT 64`, staleAfter)
 	if err != nil {
 		return nil, err
 	}
@@ -378,7 +378,7 @@ func (s *Service) sweepEvalTrial(ctx context.Context, c evalSweepCandidate, stal
 	if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&dbNow); err != nil {
 		return l.run, false, err
 	}
-	expired := l.trial.DeadlineAt.Valid && !dbNow.Before(l.trial.DeadlineAt.Time)
+	expired := l.trial.WallDeadlineAt.Valid && !dbNow.Before(l.trial.WallDeadlineAt.Time)
 	status, reason := "failed", evalWallExceeded
 	if !expired {
 		cutoff := dbNow.Add(-time.Duration(staleAfter.Microseconds) * time.Microsecond)
