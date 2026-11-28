@@ -44,8 +44,8 @@ from run commands. Provisioning reads the root `devbox.json` packages, not the n
 uxlab scripts or lockfile. A warning can mean repo extras were skipped, so a started
 run alone does not establish that `freeze` is available.
 
-Generation runs `go test`, so Go must match or exceed the `api/go.mod` toolchain
-(currently **1.27.3**), with that toolchain available in the run environment. Provisioning
+Generation runs `go test`, so the run environment needs the Go version named
+by the `toolchain` directive in [api/go.mod](../../../go.mod) or a newer version. Provisioning
 `freeze` does not fix the separate Go toolchain issue **#3305**.
 
 Local contributors keep the Devbox entry point:
