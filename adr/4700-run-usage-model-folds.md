@@ -195,9 +195,7 @@ DELETE FROM run_usage_fold_state s WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE 
   through `runs`, so an orphan is never read or folded. Clean them with the statement above.
 - **`TRUNCATE` of `run_usage` alone is unsupported.** It leaves the runs and their fresh
   fold markers in place, so Spend keeps serving the stored totals of usage that no longer
-  exists. Do it only together with, in the same transaction, invalidating the fold state
-  (`UPDATE run_usage_fold_state SET stale = true`) or clearing it
-  (`TRUNCATE run_usage_model_folds, run_usage_fold_state`).
+  exists. Empty it only with the procedure in [Emptying run_usage](#emptying-run_usage).
 - **Disabled triggers and the replica role** skip the `runs` delete trigger. The same orphan
   handling applies.
 - **Rollback boundary.** For a rollback to a pre-#4700 build and a later re-upgrade, stop and
@@ -207,6 +205,58 @@ DELETE FROM run_usage_fold_state s WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE 
   fold marked fresh. The API Deployment's strategy is hard-coded to `Recreate`
   (`deploy/chart/templates/api-deployment.yaml`), so a forward deploy stops every old writer
   before a new one starts and never overlaps them; only a rollback needs this step.
+
+### Emptying run_usage
+
+Follow these steps in order.
+
+1. **Stop and drain.** Stop the API writers, the sweeper pass and its kicks, the boot refold
+   loop and the analytics precompute builder. **Wait for any running build to finish**: its
+   open REPEATABLE READ transaction holds AccessShareLock on `run_usage` until it ends.
+   Writers take RowExclusiveLock on `run_usage` before their lock CTE runs, and the
+   materializer holds state rows between its steps b and d
+   (`00549_run_usage_model_folds.sql:65-74`). Without the drain, either statement order can
+   therefore deadlock; one transaction aborts and rolls back, and no data is lost.
+2. **Run one READ COMMITTED transaction.** Do not raise the isolation level or reorder the
+   statements:
+
+   ```sql
+   BEGIN;
+   SET LOCAL lock_timeout = '5s';
+   TRUNCATE run_usage, run_usage_model_folds, run_usage_fold_state;
+   UPDATE analytics_precomputed_state
+   SET invalidation = invalidation + 1, invalidated_xact = pg_current_xact_id()
+   WHERE id;
+   DELETE FROM analytics_precomputed_docs;
+   COMMIT;
+   ```
+
+   - `run_usage_model_folds` references `run_usage_fold_state` (`00549:53`), so the two are
+     truncated together. Instead of clearing them, you can invalidate the fold state with
+     `UPDATE run_usage_fold_state SET stale = true` alongside `TRUNCATE run_usage`. That
+     also works, but it rewrites every state row.
+   - The `UPDATE` mirrors the users and repos delete trigger
+     (`00559_analytics_precomputed_docs.sql:67-69`). Without it and the `DELETE`, admin
+     all-users all-time Spend keeps serving the stored document (`readAllTimeSpendDoc`,
+     `handler/analytics_precomputed.go:71`).
+   - The counter is bumped before the documents are deleted. An in-flight builder's publish
+     guard (`GuardAnalyticsPrecomputePublish`, `queries/analytics_precomputed.sql:34-36`)
+     then either matches nothing, or the set it just published is deleted.
+   - If the transaction fails with `55P03` (lock_timeout), retry it.
+3. **Outcome.** An abort rolls everything back. After the commit, a fresh Spend statement
+   computes live (`queries/analytics.sql:629-653`). The precomputed endpoint answers 503
+   "snapshot pending" with `Retry-After: 60` (`handler/analytics_precomputed.go:87-90`) until
+   the next rebuild. Every terminal run is re-folded over time.
+
+Costs and caveats:
+
+- While `TRUNCATE` waits up to `lock_timeout` for ACCESS EXCLUSIVE, new readers of those
+  tables queue behind it.
+- `TRUNCATE` is not MVCC-safe for snapshots taken before it.
+- This `TRUNCATE` is exempt from the [manual DML rule](#manual-dml-rule)'s
+  `fn_run_usage_fold_lock` requirement: the writers are drained, and ACCESS EXCLUSIVE
+  excludes every writer.
+- Nothing here is durable beyond an ordinary PostgreSQL commit.
 
 ### Rejected alternative
 
