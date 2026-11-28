@@ -269,7 +269,7 @@ Scope: Claude runs with the worker memory guard on, at a parked human plan gate.
 ### The m1a outcome
 
 - Reproduced with the unchanged fake: a revision-bound clarification answer delivered while a deferred switch stamp is pending is refused (APPLIED 409 `switch_pending`), because the server admits only own `revise_plan` rows under the stamp (`applyUnderSwitch` in `api/internal/workersvc/input_receipts.go`). `clarification_settled` is never sent.
-- On base, the run then attempted the v1 release: a non-negotiated worker or the fake released, and an api serving `credential_switch_apply_v1` refused it (D8 409), leaving a retained stop. Now it fails closed with custody kept before any release attempt.
+- On base, the run then attempted the v1 release: an api serving `credential_switch_apply_v1` refused it for this in-place-negotiated worker (D8 409), leaving a retained stop (the fake, like a non-negotiated worker, released). Now it fails closed with custody kept before any release attempt.
 - The mid-run review was a status line plus an owner question. Under the owner's guidance, choosing (a) permits only a proposal for separate review, not an implementation on this approval; the proposal is below, and the receipt decision itself stays open.
 - #4806's deferral-control clarification case therefore stays open, and this PR is non-closing.
 
@@ -295,7 +295,7 @@ Proposed tests, none written yet:
 
 ### Validation
 
-Covered by `agent/test/runner-worker-memory-claude.test.ts`, `agent/test/runner-credential-switch-revision-memory.test.ts` the shared harness `agent/test/gate-switch-harness.ts`, `agent/test/runner-credential-switch-in-place.test.ts` and `agent/test/sdk-executor-credential-switch.test.ts`. These are fake-provider and fake-API tests; the proposal above has no tests.
+Covered by `agent/test/runner-worker-memory-claude.test.ts`, `agent/test/runner-credential-switch-revision-memory.test.ts`, the shared harness `agent/test/gate-switch-harness.ts`, `agent/test/runner-credential-switch-in-place.test.ts` and `agent/test/sdk-executor-credential-switch.test.ts`. These are fake-provider and fake-API tests; the proposal above has no tests.
 
 ## Consequences
 
