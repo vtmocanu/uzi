@@ -171,12 +171,14 @@ func (r *mdRecorder) captured() ([]func(), []string, []error) {
 	return append([]func(){}, r.cleanups...), append([]string{}, r.msgs...), append([]error{}, r.errs...)
 }
 
-// mdRunCallback runs f in a goroutine, requires it to start within 5s, and
-// returns a channel that closes when f returns.
-func mdRunCallback(t *testing.T, f func()) <-chan struct{} {
+// mdRunCallback runs f in a goroutine and stores, before anything can fail,
+// a channel that closes when f returns into *out, so the caller's deferred
+// cleanup can always join it. It then requires f to start within 5s.
+func mdRunCallback(t *testing.T, out *<-chan struct{}, f func()) {
 	t.Helper()
 	started := make(chan struct{})
 	done := make(chan struct{})
+	*out = done
 	go func() {
 		close(started)
 		defer close(done)
@@ -187,7 +189,6 @@ func mdRunCallback(t *testing.T, f func()) <-chan struct{} {
 	case <-time.After(5 * time.Second):
 		t.Fatal("callback goroutine did not start within 5s")
 	}
-	return done
 }
 
 const mdWatchdog = 30 * time.Second
@@ -200,6 +201,17 @@ func TestModuleUserDataBoundedTeardownLiveDB(t *testing.T) {
 	obs := mdNewPool(t, dsn, WithMaxConns(2))
 	mdRegisterPoolClose(t, obs)
 
+	// obsQueryBy runs a count query bounded by 2s and by the caller's deadline.
+	obsQueryBy := func(deadline time.Time, sql string, args ...any) (int, error) {
+		if d := time.Now().Add(2 * time.Second); d.Before(deadline) {
+			deadline = d
+		}
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		defer cancel()
+		var n int
+		err := obs.QueryRow(ctx, sql, args...).Scan(&n)
+		return n, err
+	}
 	obsQuery := func(sql string, args ...any) (int, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -282,9 +294,16 @@ func TestModuleUserDataBoundedTeardownLiveDB(t *testing.T) {
 					t.Errorf("terminate holder backend: %v", err)
 				}
 				gone := false
-				for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-					if n, err := obsQuery(`SELECT count(*) FROM pg_stat_activity WHERE pid = $1`, pid); err == nil && n == 0 {
+				// One shared 5s deadline bounds every query and sleep in the poll.
+				deadline := time.Now().Add(5 * time.Second)
+				for time.Now().Before(deadline) {
+					if n, err := obsQueryBy(deadline, `SELECT count(*) FROM pg_stat_activity WHERE pid = $1`, pid); err == nil && n == 0 {
 						gone = true
+						break
+					}
+					if rem := time.Until(deadline); rem > 50*time.Millisecond {
+						time.Sleep(50 * time.Millisecond)
+					} else {
 						break
 					}
 				}
@@ -320,7 +339,7 @@ func TestModuleUserDataBoundedTeardownLiveDB(t *testing.T) {
 		if len(fns) != 1 {
 			t.Fatalf("want 1 recorded cleanup, got %d", len(fns))
 		}
-		done = mdRunCallback(t, fns[0])
+		mdRunCallback(t, &done, fns[0])
 		select {
 		case <-done:
 		case <-time.After(mdWatchdog):
@@ -364,7 +383,7 @@ func TestModuleUserDataBoundedTeardownLiveDB(t *testing.T) {
 		if len(fns) != 1 {
 			t.Fatalf("want 1 recorded cleanup, got %d", len(fns))
 		}
-		done = mdRunCallback(t, fns[0])
+		mdRunCallback(t, &done, fns[0])
 		select {
 		case <-done:
 		case <-time.After(mdWatchdog):
@@ -394,6 +413,18 @@ func TestModuleUserDataBoundedTeardownLiveDB(t *testing.T) {
 			if held != nil {
 				held.Release()
 			}
+			if cbDone == nil {
+				// The tested close callback never started (an earlier step
+				// failed): this defer owns the pool and closes it, bounded.
+				fallback := make(chan struct{})
+				go func() { casePool.Close(); close(fallback) }()
+				select {
+				case <-fallback:
+				case <-time.After(5 * time.Second):
+					t.Errorf("fallback pool close did not finish within 5s")
+				}
+				return
+			}
 			waitExit(t, cbDone)
 			if closeDone != nil {
 				select {
@@ -418,7 +449,7 @@ func TestModuleUserDataBoundedTeardownLiveDB(t *testing.T) {
 		if len(fns) != 1 {
 			t.Fatalf("want 1 recorded cleanup, got %d", len(fns))
 		}
-		cbDone = mdRunCallback(t, fns[0])
+		mdRunCallback(t, &cbDone, fns[0])
 		select {
 		case <-cbDone:
 		case <-time.After(mdWatchdog):
