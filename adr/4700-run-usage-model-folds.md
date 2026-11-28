@@ -183,7 +183,7 @@ FROM (SELECT DISTINCT unnest($1::uuid[]) AS r ORDER BY 1) s;
 A refold after the commit is not enough: a reader can use the stale-but-fresh-marked fold
 in between.
 
-Orphan state rows (see TRUNCATE below) are cleaned with:
+Orphan state rows (see the `TRUNCATE` of `runs` exclusion below) are cleaned with:
 
 ```sql
 DELETE FROM run_usage_fold_state s WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = s.run_id);
@@ -213,10 +213,12 @@ Follow these steps in order.
 1. **Stop and drain.** Stop the API writers, the sweeper pass and its kicks, the boot refold
    loop and the analytics precompute builder. **Wait for any running build to finish**: its
    open REPEATABLE READ transaction holds AccessShareLock on `run_usage` until it ends.
-   Writers take RowExclusiveLock on `run_usage` before their lock CTE runs, and the
-   materializer holds state rows between its steps b and d
-   (`00549_run_usage_model_folds.sql:65-74`). Without the drain, either statement order can
-   therefore deadlock; one transaction aborts and rolls back, and no data is lost.
+   Writers take RowExclusiveLock on `run_usage` before their lock CTE takes the state row
+   (`00549_run_usage_model_folds.sql:65-74`). The [materializer](#materializer) takes the
+   opposite order: it locks state rows at step b and reads `run_usage` at step d
+   (`queries/run_usage_folds.sql:81-105`). Without the drain, whatever table order the
+   `TRUNCATE` uses, it can deadlock with one of the two. One transaction then aborts and
+   rolls back, and no data is lost.
 2. **Run one READ COMMITTED transaction.** Do not raise the isolation level or reorder the
    statements:
 
@@ -232,21 +234,32 @@ Follow these steps in order.
    ```
 
    - `run_usage_model_folds` references `run_usage_fold_state` (`00549:53`), so the two are
-     truncated together. Instead of clearing them, you can invalidate the fold state with
-     `UPDATE run_usage_fold_state SET stale = true` alongside `TRUNCATE run_usage`. That
-     also works, but it rewrites every state row.
-   - The `UPDATE` mirrors the users and repos delete trigger
-     (`00559_analytics_precomputed_docs.sql:67-69`). Without it and the `DELETE`, admin
-     all-users all-time Spend keeps serving the stored document (`readAllTimeSpendDoc`,
-     `handler/analytics_precomputed.go:71`).
+     truncated together.
+   - Alternative: keep the fold tables and invalidate them instead. Replace the `TRUNCATE`
+     line with `TRUNCATE run_usage;` followed by
+     `UPDATE run_usage_fold_state SET stale = true WHERE NOT stale;`, in that order, and
+     keep the two analytics statements. It rewrites every state row and leaves the old
+     fold rows until each run is re-folded; the stale lane then works through them at its
+     usual rate (see [Terminal coverage](#terminal-coverage)).
+   - The `UPDATE` uses the same `SET` as the users and repos delete trigger
+     (`00559_analytics_precomputed_docs.sql:67-69`). It must report `UPDATE 1`; on
+     `UPDATE 0` the state row is missing, so `ROLLBACK` instead of committing. Without it and
+     the `DELETE`, the admin all-users all-time Spend view (`readAllTimeSpendDoc`,
+     `handler/analytics_precomputed.go:71`) keeps serving the stored document.
    - The counter is bumped before the documents are deleted. An in-flight builder's publish
      guard (`GuardAnalyticsPrecomputePublish`, `queries/analytics_precomputed.sql:34-36`)
      then either matches nothing, or the set it just published is deleted.
    - If the transaction fails with `55P03` (lock_timeout), retry it.
-3. **Outcome.** An abort rolls everything back. After the commit, a fresh Spend statement
-   computes live (`queries/analytics.sql:629-653`). The precomputed endpoint answers 503
-   "snapshot pending" with `Retry-After: 60` (`handler/analytics_precomputed.go:87-90`) until
-   the next rebuild. Every terminal run is re-folded over time.
+3. **Restart** the components stopped in step 1.
+4. **Outcome.** An abort rolls everything back. After the commit, a fresh Spend statement
+   computes live (`queries/analytics.sql:629-653`). The admin all-users all-time Spend view
+   answers 503 "snapshot pending" with `Retry-After: 60`
+   (`handler/analytics_precomputed.go:87-90`) until the restarted builder publishes again.
+   The restarted folder re-folds every eligible terminal run (see
+   [Terminal coverage](#terminal-coverage)) over time; other runs are read live.
+   `run_usage` does not stay empty: live runs keep writing usage, and the boot refold loop
+   rebuilds it from `run_messages` for any terminal run still marked
+   `usage_refolded = false`.
 
 Costs and caveats:
 
