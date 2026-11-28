@@ -139,7 +139,7 @@ func checkAnalyticsPrecomputeSchedulerAST(t *testing.T) {
 			return true
 		}
 		for _, l := range a.Lhs {
-			if id, ok := l.(*ast.Ident); ok && id.Name == x {
+			if id, ok := ast.Unparen(l).(*ast.Ident); ok && id.Name == x {
 				assigns++
 			}
 		}
