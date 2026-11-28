@@ -8639,7 +8639,7 @@ SELECT r.id, r.kind, r.status, r.issue_iid, r.issue_title, r.branch, r.mr_iid, r
        rp.path_with_namespace AS repo_path, rp.web_url AS repo_web_url
 FROM runs r
 LEFT JOIN repos rp ON rp.id = r.repo_id
-WHERE r.id = $1 AND r.user_id = $2 AND r.kind NOT IN ('judge', 'job', 'cross_check')
+WHERE r.id = $1 AND r.user_id = $2 AND r.kind NOT IN ('judge', 'job', 'cross_check', 'eval_trial')
 `
 
 type GetRunForWorkerUserParams struct {
@@ -15895,7 +15895,7 @@ SELECT r.id, r.kind, r.status, r.issue_iid, r.issue_title, r.branch, r.mr_iid,
        rp.path_with_namespace AS repo_path, rp.web_url AS repo_web_url
 FROM runs r
 LEFT JOIN repos rp ON rp.id = r.repo_id
-WHERE r.user_id = $1 AND r.kind NOT IN ('judge', 'job', 'cross_check')
+WHERE r.user_id = $1 AND r.kind NOT IN ('judge', 'job', 'cross_check', 'eval_trial')
 ORDER BY r.created_at DESC
 LIMIT $2
 `
