@@ -493,9 +493,10 @@ func TestCheckerLaneVendorCodexLiftedLiveDB(t *testing.T) {
 				if cc.LeadRunID != s.lead.String() || cc.CandidateDigest != hex.EncodeToString(persisted.CandidateDigest) {
 					t.Fatalf("claimed lead %s digest %s, want lead %s digest %x", cc.LeadRunID, cc.CandidateDigest, s.lead, persisted.CandidateDigest)
 				}
-				if stage == "plan" && (cc.PlanMd != s.candidate.PlanMd || cc.BaseCommit != s.candidate.BaseCommit) ||
+				if stage == "plan" && (cc.PlanMd != s.candidate.PlanMd || cc.BaseCommit != s.candidate.BaseCommit ||
+					s.candidate.PlanningDiff == "" || cc.PlanningDiff != s.candidate.PlanningDiff) ||
 					stage == "code" && (cc.BaseCommit != strings.Repeat("a", 40) || cc.HeadCommit != strings.Repeat("b", 40)) {
-					t.Fatalf("claimed candidate plan=%q base=%q head=%q, want the submitted one", cc.PlanMd, cc.BaseCommit, cc.HeadCommit)
+					t.Fatalf("claimed candidate plan=%q base=%q head=%q diff=%q, want the submitted one (diff %q)", cc.PlanMd, cc.BaseCommit, cc.HeadCommit, cc.PlanningDiff, s.candidate.PlanningDiff)
 				}
 				if p.Secrets.Codex == nil || p.Secrets.Provider != nil || p.Secrets.AnthropicOAuthToken != "" {
 					t.Fatalf("checker secrets = %+v, want only the vendor Codex credential", p.Secrets)
@@ -792,6 +793,7 @@ func TestCheckerLaneLockOrderLiveDB(t *testing.T) {
 					}()
 				}
 				t.Cleanup(func() { fx.svc.checkerDecidedHook = nil })
+				runsBefore := fx.runCount()
 				cc, err := fx.submit(w, lead.ID, stage)
 				if !hookRan {
 					t.Fatal("the lane hook never ran")
@@ -823,7 +825,7 @@ func TestCheckerLaneLockOrderLiveDB(t *testing.T) {
 				case "vendor", "vendor CP/XV":
 					fx.wantVendorChild(cc, err)
 				default:
-					fx.wantUnavailable(stage, cc, err, fx.runCount())
+					fx.wantUnavailable(stage, cc, err, runsBefore)
 				}
 			})
 		}
