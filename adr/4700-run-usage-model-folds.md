@@ -147,8 +147,9 @@ failure or power loss.
     finds nothing.
 - A batch that hit a lane deadline is retried run by run on the next pass; a run that fails
   alone is skipped for 10 minutes. A single run cut short by the deadline is skipped only when
-  at least half a lane budget remained after it acquired the semaphore; one that waited behind
-  a kick or ran short of budget is retried on the next tick. One semaphore serialises every materializer call, because
+  at least half a lane budget remained after it acquired the semaphore; one that never acquired
+  it (ctx ended while it waited behind a kick) or acquired it with less than half a lane budget
+  left is retried on the next tick. One semaphore serialises every materializer call, because
   two concurrent calls on the same new run fail a whole batch with `55P03`. `UsageFolder.Wait` starts after
   the HTTP drain and runs alongside the generated-output and prerequisite drain
   (`drainShutdownWork` in `api/cmd/server/main.go`), bounded to 5 s.
@@ -220,11 +221,12 @@ Follow these steps in order.
    (`queries/run_usage_folds.sql:81-105`). Without the drain, whatever table order the
    `TRUNCATE` uses, it can deadlock with one of the two. One transaction then aborts and
    rolls back, and no data is lost.
-2. **Run one READ COMMITTED transaction.** Do not raise the isolation level or reorder the
+2. **Run one READ COMMITTED transaction.** The `BEGIN` sets the level explicitly, so a
+   session default (`default_transaction_isolation`) cannot raise it. Do not reorder the
    statements:
 
    ```sql
-   BEGIN;
+   BEGIN ISOLATION LEVEL READ COMMITTED;
    SET LOCAL lock_timeout = '5s';
    TRUNCATE run_usage, run_usage_model_folds, run_usage_fold_state;
    DO $$

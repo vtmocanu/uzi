@@ -40,7 +40,7 @@ import (
 // as a string literal, which is lexed as code; ALTER TABLE ... USING, DROP TABLE, DML through views
 // or rules, and triggers at or below migration 00549; a function or DO body given as a
 // single-quoted string (AS 'DELETE FROM run_usage'); a catalog-qualified db.schema.run_usage (only
-// one qualifier is matched); TRUNCATE public.on, run_usage (the ON stop fires after a dot); a
+// one qualifier is matched); a
 // plpgsql #variable_conflict use_variable directive with a variable named run_id; the refold check
 // does not verify that the lock and the delete run on the transaction-bound queries (qtx, not q);
 // and the shutdown-wiring check is a presence check that does not reject an extra Wait added before
@@ -63,7 +63,9 @@ var (
 	truncateHeadRE     = regexp.MustCompile(`(?is)^\s*(?:TABLE\b\s*)?`)
 	// CASCADE, RESTART etc. are unreserved keywords, so they only end the list in their option
 	// position: CASCADE/RESTRICT before the end, ";" or ")", RESTART/CONTINUE before IDENTITY.
-	truncateListEndRE = regexp.MustCompile(`(?i);|\bON\b|\b(?:CASCADE|RESTRICT)\b\s*(?:;|\)|$)|\b(?:RESTART|CONTINUE)\s+IDENTITY\b`)
+	// A stop word must be a whole SQL token: not preceded or followed by an identifier byte
+	// (letters, digits, "_", "$", non-ASCII) or a ".", so scratch$on / public.on stay relation names.
+	truncateListEndRE = regexp.MustCompile(`(?i);|(?:^|[^A-Za-z0-9_$.\x{80}-\x{10FFFF}])(?:ON(?:[^A-Za-z0-9_$.\x{80}-\x{10FFFF}]|$)|(?:CASCADE|RESTRICT)\s*(?:;|\)|$)|(?:RESTART|CONTINUE)\s+IDENTITY(?:[^A-Za-z0-9_$.\x{80}-\x{10FFFF}]|$))`)
 	truncateTargetRE  = regexp.MustCompile(`(?is)(?:^|,)\s*(?:ONLY\b\s*\(?\s*)?(?:"?[A-Za-z_]\w*"?\s*\.\s*)?"?run_usage"?\s*\*?\s*(?:,|\)|$)`)
 	// The lock CTE must be defined as lk AND be the one the main statement reads. These run on the
 	// mask, so text in a string or quoted identifier never satisfies them.
@@ -177,8 +179,11 @@ func splitWithClause(mask string) (cteStart, mainStart int, ok bool) {
 	return 0, 0, false
 }
 
+// isUsageWordByte reports whether b continues a PostgreSQL identifier: letters, digits, "_", "$"
+// and any non-ASCII byte. "$" and non-ASCII must count, or flag$case / xéor would be read as a
+// keyword CASE / OR inside an identifier.
 func isUsageWordByte(b byte) bool {
-	return b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+	return b == '_' || b == '$' || b >= 0x80 || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
 }
 
 // balancedArg returns mask[open:close) where close is the ")" closing the "(" just before open.
@@ -492,6 +497,9 @@ func TestRunUsageWriterClassifier(t *testing.T) {
 		"TRUNCATE run_usage_legs, run_usage",
 		"TRUNCATE ONLY x, public.\"run_usage\"",
 		"TRUNCATE run_usage, run_usage_legs",
+		// ON inside an identifier ("$" continues it) or after a dot is a relation name, not a stop.
+		"TRUNCATE scratch$on, run_usage",
+		"TRUNCATE public.on, run_usage",
 		"DELETE FROM run_usage* WHERE run_id = $1",
 		// A plpgsql body whose lock and FROM lk exist only in a comment.
 		"DO $$ BEGIN -- WITH lk AS (SELECT fn_run_usage_fold_lock(1)) FROM lk\n DELETE FROM run_usage WHERE run_id = x; END $$",
@@ -539,6 +547,9 @@ func TestRunUsageWriterClassifier(t *testing.T) {
 		{lk1 + "DELETE FROM run_usage WHERE run_id = $1 RETURNING (SELECT 1 FROM lk)", "lacks an EXISTS"},
 		{lk1 + "DELETE FROM run_usage WHERE run_id = $1 AND x OR true AND" + lkOK, "top-level OR"},
 		{lk1 + "DELETE FROM run_usage WHERE run_id = $1 AND" + lkOK + " OR true", "top-level OR"},
+		// "$" and non-ASCII bytes continue an identifier: flag$case / xéor are not CASE / OR.
+		{lk1 + "DELETE FROM run_usage USING t WHERE run_id = $1 AND" + lkOK + " AND flag$case OR true", "top-level OR"},
+		{lk1 + "DELETE FROM run_usage USING t WHERE run_id = $1 AND" + lkOK + " AND xéend OR true", "top-level OR"},
 		{lk1 + "DELETE FROM run_usage WHERE x BETWEEN y AND run_id = $1 AND" + lkOK, "lacks a run_id"},
 		{lk1 + "DELETE FROM run_usage WHERE CASE WHEN a THEN b AND run_id = $1 AND c END AND" + lkOK, "lacks a run_id"},
 		{lk1 + "DELETE FROM run_usage WHERE" + lkOK + " RETURNING a AND run_id = $1", "lacks a run_id"},

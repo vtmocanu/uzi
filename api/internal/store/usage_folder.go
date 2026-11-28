@@ -196,6 +196,12 @@ func (f *UsageFolder) materialize(ctx context.Context, ids []uuid.UUID, site bud
 		}
 	}
 	defer func() { <-f.mat }()
+	// The blocking select picks at random when the slot frees as ctx ends, so a call can win
+	// the slot with ctx already cancelled (a cancel leaves a far deadline, so fullBudget would
+	// report true). Such a call never attempts the run: class it busy, not as its own failure.
+	if cerr := ctx.Err(); cerr != nil {
+		return 0, false, &materializerBusyError{err: cerr}
+	}
 	full = f.fullBudget(ctx, site)
 	n, err = f.opt.Materialize(ctx, ids)
 	return n, full, err

@@ -324,6 +324,7 @@ type pauseState struct {
 	rel     chan struct{}
 	hold    chan struct{} // optional second gate, behind rel, that release does not open
 	relOnce sync.Once
+	finOnce sync.Once // finishPause runs once: a second call must not restore over a later entry
 	restore func()
 	fired   atomic.Int32 // times the hook was invoked, at any step
 	mu      sync.Mutex
@@ -377,6 +378,11 @@ func (e *foldEnv) installPause(step string, hold chan struct{}) *pauseState {
 // finishPause is the pauseAt cleanup: release, cancel the operations started under this token,
 // join them, report a join failure, then restore the entry and clear the active token.
 func (e *foldEnv) finishPause(t *testing.T, ps *pauseState) {
+	t.Helper()
+	ps.finOnce.Do(func() { e.finishPauseOnce(t, ps) })
+}
+
+func (e *foldEnv) finishPauseOnce(t *testing.T, ps *pauseState) {
 	t.Helper()
 	ps.release()
 	ops := ps.snapshot()
@@ -805,6 +811,19 @@ func TestRunUsageFoldDeleteAndRefoldVsMaterializerLiveDB(t *testing.T) {
 				wpool, app := e.appPool(t)
 				op := e.bg(t, func(ctx context.Context, _ *pgxpool.Conn) (int64, error) {
 					return 0, workersvc.RefoldRunUsage(ctx, wpool, store.New(wpool), store.Run{ID: run})
+				})
+				// Registered after appPool's pool.Close, so it runs first (LIFO): release the
+				// parked materializer, cancel and join the refold, and only then close the pool.
+				// Otherwise a failing test's Close waits on a refold blocked behind the materializer.
+				ps := e.activePause()
+				t.Cleanup(func() {
+					if ps != nil {
+						ps.release()
+					}
+					op.cancel()
+					if err := joinOps([]*bgOp{op}, 20*time.Second); err != nil {
+						t.Errorf("refold writer: %v", err)
+					}
 				})
 				return op, waitSel{app: app}
 			}},
@@ -1394,6 +1413,9 @@ func TestPauseAtCleanupJoinsParkedMaterializerLiveDB(t *testing.T) {
 			t.Cleanup(openHold)
 			stuckRun := mk(t) // t must not be used inside the goroutine
 			old := e.installPause("b", hold)
+			// Idempotent backstop: if anything below fails before the explicit finishPause, the
+			// entry and the active token are still restored (finishPause runs once).
+			t.Cleanup(func() { openHold(); e.finishPause(t, old) })
 			stuck := e.bg(t, func(ctx context.Context, conn *pgxpool.Conn) (int64, error) {
 				return store.MaterializeRunUsageFolds(context.WithoutCancel(ctx), conn, []uuid.UUID{stuckRun})
 			})

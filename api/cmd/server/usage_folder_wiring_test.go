@@ -301,6 +301,31 @@ func shutdownWaitViolations(src, folderVar string) []string {
 	if lcIdx < 0 {
 		return []string{"run: top-level lifecycle.Wait() not found after the folder drain receive"}
 	}
+	// The bounded ctx must reach the Wait unchanged: no assignment to, or redeclaration of, its
+	// name between the WithTimeout and the receive (in run or inside the goroutine).
+	for _, st := range stmts[ctxIdx+1 : recvIdx] {
+		rebound := false
+		ast.Inspect(st, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.AssignStmt:
+				for _, l := range x.Lhs {
+					if id, ok := l.(*ast.Ident); ok && id.Name == ctxName {
+						rebound = true
+					}
+				}
+			case *ast.ValueSpec:
+				for _, id := range x.Names {
+					if id.Name == ctxName {
+						rebound = true
+					}
+				}
+			}
+			return !rebound
+		})
+		if rebound {
+			return []string{"run: the WithTimeout ctx " + ctxName + " is reassigned before the folder Wait"}
+		}
+	}
 	// Between drainWG.Wait and lifecycle.Wait no return (outside a func literal) may skip the drain.
 	for _, st := range stmts[drainIdx+1 : lcIdx] {
 		returns := false
@@ -351,6 +376,9 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 	}
 	bad := map[string]string{
 		"unlaunched closure":      build(map[string]string{"launch": "func() {\ndefer close(done)\nusageFolder.Wait(c)\n}()\n"}),
+		"uninvoked closure":       build(map[string]string{"launch": "_ = func() {\ndefer close(done)\nusageFolder.Wait(c)\n}\n"}),
+		"ctx rebound in run":      build(map[string]string{"ch": base["ch"] + "c = context.Background()\n"}),
+		"ctx redeclared in go":    build(map[string]string{"launch": "go func() {\ndefer close(done)\nvar c = context.Background()\nusageFolder.Wait(c)\n}()\n"}),
 		"wait in inner closure":   build(map[string]string{"launch": "go func() {\ndefer close(done)\nfunc() { usageFolder.Wait(c) }()\n}()\n"}),
 		"wait in if body":         build(map[string]string{"launch": "go func() {\ndefer close(done)\nif x {\nusageFolder.Wait(c)\n}\n}()\n"}),
 		"early return before":     build(map[string]string{"launch": "go func() {\ndefer close(done)\nif x {\nreturn\n}\nusageFolder.Wait(c)\n}()\n"}),
@@ -369,6 +397,9 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 	// The reason each fixture must be rejected for, so none passes by tripping an earlier check.
 	want := map[string]string{
 		"unlaunched closure":      "no launched",
+		"uninvoked closure":       "no launched",
+		"ctx rebound in run":      "is reassigned before the folder Wait",
+		"ctx redeclared in go":    "not the folder Wait",
 		"wait in inner closure":   "not the folder Wait",
 		"wait in if body":         "not the folder Wait",
 		"early return before":     "not the folder Wait",
