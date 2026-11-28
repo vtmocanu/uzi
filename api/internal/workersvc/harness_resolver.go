@@ -475,8 +475,8 @@ func explicitHarnessRefusal(ctx context.Context, q harnessResolverStore, userID 
 // follows the lane decision, with the lead's provider-boundness unknown (false) at enable time:
 //   - Codex half: checkerLaneDecision for a Codex checker. Provider (a selected Codex source) is usable
 //     exactly when that source is usable, and a selected but unusable source is not usable even with a
-//     usable vendor Codex credential (a Provider decision never resolves to vendor). Refused (a selected
-//     Claude source and no Codex source) is not usable, as before. Vendor keeps today's rule: the
+//     usable vendor Codex credential (a Provider decision never resolves to vendor). A selected Claude
+//     source no longer refuses the Codex half (#4762): with no Codex source it is Vendor. Vendor keeps today's rule: the
 //     Codex credential must be usable under the user's codex_account_mode (resolveUsableCodexCredential);
 //     no usage score is read.
 //   - Claude half: a selected Claude source is usable exactly when that source is usable (a selected but
@@ -494,6 +494,7 @@ func (s *Service) BothHarnessesUsable(ctx context.Context, userID uuid.UUID) (bo
 	var codexVendor bool
 	switch checkerLaneDecision(false, HarnessCodex, sources) {
 	case checkerLaneRefused:
+		// Defensive: unreachable since #4762 (a Codex checker is never Refused; this site always asks for Codex).
 		return false, nil
 	case checkerLaneProvider:
 		usable, err := s.providerSourceUsable(ctx, q, userID, HarnessCodex)
@@ -1307,8 +1308,9 @@ const (
 // checkerLaneDecision is the one pure decision for a cross-check checker creation, its recheck and its
 // attestation (PRD #4574 M2), over the lead's provider-boundness, the checker's engine and one
 // GetUserProviderLaneSources read:
-//   - Codex checker: a selected Codex source is Provider; otherwise a provider-bound lead or a selected
-//     Claude source is Refused (today's refusal), else Vendor.
+//   - Codex checker: a selected Codex source is Provider; otherwise Vendor, whatever the lead's
+//     provider-boundness or a selected Claude source (CV/XV and CP/XV run the vendor Codex checker,
+//     #4762; the same-model guard still reads the lead's frozen binding at claim).
 //   - Claude checker: a selected Claude source or a provider-bound lead is Refused (PRD #4322 M2 widens
 //     it), else Vendor.
 //
@@ -1318,9 +1320,6 @@ func checkerLaneDecision(leadProviderBound bool, checkerEngine Harness, sources 
 	case HarnessCodex:
 		if sources.CodexProviderID.Valid {
 			return checkerLaneProvider
-		}
-		if leadProviderBound || sources.ClaudeProviderID.Valid {
-			return checkerLaneRefused
 		}
 		return checkerLaneVendor
 	case HarnessClaude:
@@ -1347,6 +1346,7 @@ func (s *Service) checkerLaneNonAtomic(ctx context.Context, q providerLaneSource
 	}
 	switch checkerLaneDecision(leadProviderBound, lane, sources) {
 	case checkerLaneRefused:
+		// For a Codex checker this is unreachable since #4762; it still guards the Claude checker.
 		return ErrProviderLaneUnsupported
 	case checkerLaneProvider:
 		return errProviderCreateRequiresTx

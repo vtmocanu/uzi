@@ -265,6 +265,51 @@ describe("Run defaults — plan cross-check consent", () => {
   });
 });
 
+// Issue #4762: a selected Claude source with no Codex source no longer refuses the Codex half;
+// the vendor Codex credential decides. The api setters delegate to the REAL mock setters, and
+// refresh() re-reads the mock session user, as the real AuthContext would.
+describe("Run defaults — Claude source with vendor Codex credential (issue #4762)", () => {
+  afterEach(() => {
+    mockApi.setPlanCrossCheckEnabled.mockReset();
+    mockApi.setCodeCrossCheckEnabled.mockReset();
+    refresh.mockReset();
+    vi.resetModules();
+    window.localStorage.clear();
+  });
+
+  const cases = [
+    ["plan", "Plan cross-check · Required before implementation", "setPlanCrossCheckEnabled"],
+    ["code", "Code cross-check · Advisory before publication", "setCodeCrossCheckEnabled"],
+  ] as const;
+
+  it.each(cases)("%s cross-check can be enabled and reads back checked", async (_stage, label, setter) => {
+    vi.resetModules();
+    window.localStorage.setItem("uzi_mock_scenario", "providers");
+    const { mockApi: realMock } = await import("../mocks/mockApi");
+    // Usable Claude source, vendor Codex credential left usable, no Codex source selected.
+    await realMock.setClaudeProviderSource("prov-gateway");
+    const delegate = (on: boolean) =>
+      setter === "setPlanCrossCheckEnabled" ? realMock.setPlanCrossCheckEnabled(on) : realMock.setCodeCrossCheckEnabled(on);
+    mockApi[setter].mockImplementation(delegate);
+
+    const sessionUser = async () => ({ ...((await realMock.me()).user as User) });
+    mockAuth(await sessionUser());
+    const view = render(<MemoryRouter><RunDefaults /></MemoryRouter>);
+    refresh.mockImplementation(async () => {
+      mockAuth(await sessionUser(), { refresh });
+      view.rerender(<MemoryRouter><RunDefaults /></MemoryRouter>);
+    });
+
+    const box = () => screen.getByLabelText(label) as HTMLInputElement;
+    expect(box().checked).toBe(false);
+    fireEvent.click(box());
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(box().checked).toBe(true));
+    expect(screen.queryByText("both Claude and Codex credentials must be usable")).toBeNull();
+    expect(box().disabled).toBe(false);
+  });
+});
+
 describe("Run defaults — run judge opt-in (PRD #46, Decision 7)", () => {
   const judgeToggle = () =>
     screen.getByLabelText("Judge my finished runs") as HTMLInputElement;
