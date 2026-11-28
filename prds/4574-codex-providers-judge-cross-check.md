@@ -65,7 +65,7 @@ Reuse merged #4322 M1a judge authority, settlement and capability seams, made en
 
 - **Codex checker:**
   - A selected Codex source gives Provider, which freezes that source and fails closed (`ErrProviderSourceUnusable`, giving the stage's unavailable sink) when the source is unusable. The source resolves through the same source resolver the Codex judge uses, so an admin-shared Codex definition with the owner's own key (#4633) is covered.
-  - With no Codex source, a provider-bound lead or a selected Claude source gives Refused (today's refusal).
+  - With no Codex source, a provider-bound lead or a selected Claude source gave Refused at M2 (lifted by #4762: Vendor).
   - Otherwise the result is Vendor (today's path).
 - **Claude checker:** today's rule unchanged. A selected Claude source or a provider-bound lead gives Refused, otherwise Vendor (#4322 M2 widens it).
 
@@ -82,7 +82,7 @@ The attestation accepts Refused, and accepts Provider when the re-read source is
 - **Codex half**, three cases:
   - selected, usable Codex source: usable (the Provider path);
   - selected, unusable Codex source: not usable (409), even with a usable vendor Codex credential, since a Provider decision never resolves to vendor;
-  - no selected Codex source: today's rule (a selected Claude source refuses; otherwise the vendor Codex check).
+  - no selected Codex source: at M2 a selected Claude source refused, otherwise the vendor Codex check (lifted by #4762: the vendor Codex check decides).
 - **Claude half**, three cases:
   - selected, usable Claude source: usable, so CP/XP owners without a vendor Anthropic token can consent;
   - selected, unusable Claude source: not usable (409), even with a vendor Anthropic token;
@@ -211,7 +211,7 @@ Migration `00546_placement_codex_provider_checker_capability.sql` (the number is
   - Claude source usable, no vendor Anthropic token, Codex source usable (200);
   - Codex source unusable with a usable vendor Codex credential, Claude half usable (409);
   - Claude source unusable with a vendor Anthropic token present, Codex source usable (409);
-  - Claude source usable with no Codex source, vendor Codex credential usable (409, today's rule);
+  - Claude source usable with no Codex source, vendor Codex credential usable (409 at M2; lifted by #4762: 200);
   - vendor/vendor unchanged.
   The existing `TestProviderLaneSettingsSelectionBeforeCredentials` flips for the source-usable cases; update it. The web mock mirror and `RunDefaults.test.tsx` carry the same cases, and the mock's code toggle returns 409 (today 400) to match the handler.
 - LiveDB tests run via `e2e/run-store-it.sh`; otherwise report them pending.
@@ -345,7 +345,7 @@ Landing obligations, outside milestones: **full agent suite: exact-head PR CI** 
   - **Provider-only fast-fail.** At code-stage creation a provider-bound checker requires the lead's worker to advertise the provider checker capabilities, else `checker_unavailable` with no child (in the Go check and the guarded SQL write). The plan stage has no such check.
   - **Provider usage without pricing.** A provider checker reports tokens with cost unreported; no vendor pricing is applied to a gateway model.
   - **Provider-only no-transaction refusal.** The no-transaction arms (`createRunAtomic` with a nil `txBeginner`, `createRunResolved`'s fake arm) refuse a Provider decision with `errProviderCreateRequiresTx`; the creation sinks map it to the stage's unavailable sink (plan: human gate; code: `checker_unavailable`). Reason: the freeze needs the atomic create.
-  - **Consent toggle and docs.** Both toggle halves are source-first (Q3); the Codex half uses the lane decision, so a Claude source with no Codex source refuses it, and the Claude half does not; the web mock mirrors it and its code toggle now returns 409. Docs, ADR-4320 D9, ADR-2149, ARCHITECTURE.md and `specs/human.md` updated.
+  - **Consent toggle and docs.** Both toggle halves are source-first (Q3); the Codex half uses the lane decision, so a Claude source with no Codex source refused it (since lifted by #4762), and the Claude half does not; the web mock mirrors it and its code toggle now returns 409. Docs, ADR-4320 D9, ADR-2149, ARCHITECTURE.md and `specs/human.md` updated.
 - **2026-11-27: Accepted limits of the same-model guard.** Aliases (Q6; a vendor alias is not an exact match for a mapped id); model IDs compared case-sensitively; different gateway hosts always count as different models even for the same model id; the lead-config record is best-effort, so a missing record fails the check closed (`checker_unavailable`); a dropped later record leaves the guard judging an earlier one; a truncation record (seq 32) is used as it stands. Documented in `docs/cross-check.md`. Not shipped: a Claude-provider checker lane (#4322 M2), CV/XV and CP/XV (#4762; since lifted, see ADR-4320's #4762 amendment), and Codex-lead checks for owners with both sources (until #4322 M2).
 - **2026-11-27: Non-blocking risks recorded as accepted or deferred.**
   - **R5 convoy (accepted, deferred).** No `lock_timeout` is set while checker creation waits on the lead row under the shared secret-mutation lock, so a slow lead-row holder can queue checker creations behind it. Accepted; a bound is deferred.
