@@ -74,8 +74,10 @@ var (
 	usageLockArgRE    = regexp.MustCompile(`^(?:\$\d+|@\w+|sqlc\.n?arg\(\w+\))$`)
 	usageLockExistsRE = regexp.MustCompile(`(?is)^\s*EXISTS\s*\(\s*SELECT\b.*\bFROM\s+lk\b.*\)\s*$`)
 	// The alias after the target: an optional closing ")" (ONLY (t)) and "*", an optional AS, then a
-	// bare word or a quoted identifier (group 1; its interior is x-filled in the mask).
-	usageAliasRE     = regexp.MustCompile(`(?is)^\s*\)?\s*\*?\s*(?:AS\s+)?([A-Za-z_]\w*|"[^"]*")`)
+	// bare word or a quoted identifier (group 1; its interior is x-filled in the mask). A bare word
+	// is a PostgreSQL identifier: it may continue with "$" and any non-ASCII rune, so the capture
+	// must not truncate at one (run_usage a$ / aé would otherwise be read as alias "a").
+	usageAliasRE     = regexp.MustCompile(`(?is)^\s*\)?\s*\*?\s*(?:AS\s+)?([A-Za-z_\x{80}-\x{10FFFF}][A-Za-z0-9_$\x{80}-\x{10FFFF}]*|"[^"]*")`)
 	usageAliasSkipRE = regexp.MustCompile(`^\s*\)?\s*\*?`)
 )
 
@@ -235,13 +237,36 @@ func splitConjuncts(mask string) (spans [][2]int, hasOR bool) {
 	return append(spans, [2]int{start, len(mask)}), hasOR
 }
 
+// sqlIdentQual builds a regexp fragment matching one qualifier the way PostgreSQL resolves it. A
+// quoted identifier matches byte-exactly (case-sensitive). An unquoted one folds only ASCII
+// letters, so each ASCII letter becomes [xX] and every other rune (non-ASCII, "$", digits, "_") is
+// matched exactly: "É" does not match "é". The (?-i:) wrapper cancels the surrounding (?is).
+func sqlIdentQual(id string) string {
+	if strings.HasPrefix(id, `"`) {
+		return `(?-i:` + regexp.QuoteMeta(id) + `)`
+	}
+	var b strings.Builder
+	b.WriteString(`(?-i:`)
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
+			lo, up := r|0x20, r&^0x20
+			b.WriteString(`[` + string(lo) + string(up) + `]`)
+		default:
+			b.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	b.WriteString(`)`)
+	return b.String()
+}
+
 // deleteScopeReason returns "" when the DELETE writer w (the leading statement of the lexed main
 // statement) has a WHERE clause with no top-level OR and, as top-level AND conjuncts, both
 // run_id = <arg> (or <arg> = run_id; run_id bare or qualified by the target name or its alias) and
 // EXISTS (SELECT ... FROM lk ...); otherwise it names what is missing. arg is the token the
 // statement passes to fn_run_usage_fold_lock.
 func deleteScopeReason(norm, mask string, w usageWrite, arg string) string {
-	quals := []string{`run_usage`, `"run_usage"`}
+	quals := []string{sqlIdentQual(`run_usage`), sqlIdentQual(`"run_usage"`)}
 	// An alias hides the table name (PostgreSQL), so with one only <alias>.run_id qualifies; a
 	// run_usage.run_id would resolve to some USING item.
 	// The alias is read from the mask (quote interiors filled) and its text taken from norm.
@@ -250,7 +275,7 @@ func deleteScopeReason(norm, mask string, w usageWrite, arg string) string {
 		switch strings.ToUpper(tail[m[2]:m[3]]) {
 		case "WHERE", "USING", "RETURNING":
 		default:
-			quals = []string{regexp.QuoteMeta(norm[w.end+m[2] : w.end+m[3]])}
+			quals = []string{sqlIdentQual(norm[w.end+m[2] : w.end+m[3]])}
 		}
 	} else if rest := strings.TrimSpace(usageAliasSkipRE.ReplaceAllString(tail, "")); rest != "" && rest[0] != ';' {
 		return "DELETE target is followed by something other than an alias, WHERE, USING or RETURNING"
@@ -525,6 +550,16 @@ func TestRunUsageWriterClassifier(t *testing.T) {
 		{lk1 + "DELETE FROM ONLY (run_usage) ru USING other AS run_usage WHERE run_usage.run_id = $1 AND" + lkOK, "lacks a run_id"},
 		{lk1 + "DELETE FROM run_usage \"ru\" USING other AS run_usage WHERE run_usage.run_id = $1 AND" + lkOK, "lacks a run_id"},
 		{lk1 + "DELETE FROM run_usage AS \"ru\" USING other AS run_usage WHERE run_usage.run_id = $1 AND" + lkOK, "lacks a run_id"},
+		// A quoted qualifier is case-sensitive: "RU" and "ru" are different names.
+		{lk1 + "DELETE FROM run_usage \"RU\" USING other AS \"ru\" WHERE \"ru\".run_id = $1 AND" + lkOK, "lacks a run_id"},
+		{lk1 + "DELETE FROM run_usage \"Ru\" USING other \"ru\" WHERE \"ru\".run_id = $1 AND" + lkOK, "lacks a run_id"},
+		{lk1 + "DELETE FROM run_usage AS \"RU\" USING other AS \"rU\" WHERE \"rU\".run_id = $1 AND" + lkOK, "lacks a run_id"},
+		{lk1 + "DELETE FROM run_usage \"ru\" USING other AS \"RU\" WHERE \"RU\".run_id = $1 AND" + lkOK, "lacks a run_id"},
+		{lk1 + "DELETE FROM run_usage USING other AS \"RUN_USAGE\" WHERE \"RUN_USAGE\".run_id = $1 AND" + lkOK, "lacks a run_id"},
+		// An unquoted alias runs through "$" and non-ASCII runes; only ASCII letters fold case.
+		{lk1 + "DELETE FROM run_usage aé USING other AS a WHERE a.run_id = $1 AND" + lkOK, "lacks a run_id"},
+		{lk1 + "DELETE FROM run_usage a$ USING other AS a WHERE a.run_id = $1 AND" + lkOK, "lacks a run_id"},
+		{lk1 + "DELETE FROM run_usage É USING other AS é WHERE é.run_id = $1 AND" + lkOK, "lacks a run_id"},
 		// Fail closed on a token after the target that is not an alias or a clause keyword.
 		{lk1 + "DELETE FROM run_usage (a) WHERE run_id = $1 AND" + lkOK, "something other than an alias"},
 	}
