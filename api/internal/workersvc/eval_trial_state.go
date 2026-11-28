@@ -170,7 +170,7 @@ func evalReportOutcome(run store.Run, req StateRequest, expired bool) (status, r
 	}
 	if req.FailureReason != nil {
 		switch *req.FailureReason {
-		case evalQuestion, evalApprovalBlocked, "artifact_capture", evalWallExceeded:
+		case evalQuestion, evalApprovalBlocked, "artifact_capture", "eval_usage_unacknowledged", evalWallExceeded:
 			return "failed", *req.FailureReason
 		case "infra_failure: worker_lost":
 			return "infra_failure", evalWorkerLost

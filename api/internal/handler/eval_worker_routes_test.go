@@ -265,7 +265,7 @@ func TestEvalTrialWorkerRefusals(t *testing.T) {
 		"legacy chat messages after reassignment", "foreign owner", "non-eval",
 	} {
 		t.Run(name, func(t *testing.T) {
-			const token = "eval-route-fixture"
+			const token = "eval-route-fixture" //nolint:gosec // G101: inert worker route test fixture.
 			worker := store.Worker{ID: uuid.New(), UserID: uuid.New(), TokenHash: jointoken.Hash(token)}
 			db := &evalRouteDB{t: t, worker: worker, run: store.Run{ID: uuid.New(), UserID: worker.UserID, WorkerID: pgconv.UUID(worker.ID), Kind: "eval_trial"}}
 			method, routePrefix := http.MethodPost, "/api/worker/runs/"
