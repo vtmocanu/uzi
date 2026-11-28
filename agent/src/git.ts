@@ -7186,9 +7186,47 @@ export class GitCache {
     return (await this.tryGit(barePath, ["check-ref-format", `refs/heads/${name}`])) === 0;
   }
 
+  /** Prepare the worker bare for a trial under the caller's recovery deadline. */
+  async ensureEvalBase(repoUrl: string, commit: string, pat: string, username?: string): Promise<string> {
+    if (!SHA40_RE.test(commit)) throw new Error("invalid eval base");
+    const barePath = this.barePathFor(repoUrl);
+    return this.withLock(barePath, async () => {
+      await fs.mkdir(this.reposRoot, { recursive: true });
+      if (await lstatPresent(barePath)) {
+        await this.assertOwedBare(barePath);
+        await this.assertBareOriginIdentity(barePath, repoUrl);
+        await this.assertBareNotShallow(barePath);
+      } else {
+        await this.assertWorkerBareDirectory(this.reposRoot);
+        await fs.mkdir(barePath);
+        try {
+          await this.runGit(barePath, ["init", "--bare", "--template=", "--object-format=sha1"]);
+          await this.runGit(barePath, ["config", BARE_CACHE_ORIGIN_KEY_CONFIG, repoUrl]);
+          await this.runGit(barePath, ["config", "remote.origin.url", repoUrl]);
+          // A later ordinary run can refresh this same cache.
+          await this.runGit(barePath, ["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+          await this.disableAutoMaintenance(barePath);
+        } catch (error) {
+          await fs.rm(barePath, { recursive: true, force: true });
+          throw error;
+        }
+      }
+      const present = async () => (await this.tryGitStdout(barePath,
+        ["--no-replace-objects", "rev-parse", "--verify", `${commit}^{commit}`],
+        { GIT_ALLOW_PROTOCOL: RUNNER_GIT_NO_PROTOCOL })) === commit;
+      if (!(await present())) {
+        // Use the claim URL and an empty refmap so the shared cache's origin mapping is never applied.
+        await this.runGit(barePath, ["fetch", "--no-tags", "--no-prune", "--no-recurse-submodules",
+          "--no-write-fetch-head", "--refmap=", "--", repoUrl, commit], pat, httpScopeForUrl(repoUrl), username);
+        if (!(await present())) throw new Error("eval base unavailable");
+      }
+      return barePath;
+    });
+  }
+
   /** Clone the repo bare if absent, else fetch to refresh. Returns the bare path. */
   async ensureClone(repoUrl: string, pat?: string, username?: string, checkpointKey?: string, onDirectSuccess?: () => void,
-    defaultBranch?: { name: string; tip?: string }, options?: { mirrorCheckpoints: boolean }): Promise<string> {
+    defaultBranch?: { name: string; tip?: string }): Promise<string> {
     const barePath = this.barePathFor(repoUrl);
     const scope = httpScopeForUrl(repoUrl);
     return this.withLock(barePath, async () => {
@@ -7205,7 +7243,7 @@ export class GitCache {
         // never receive these keys at all. That is the exact case the bare-repo reasoning
         // below is about, so writing it only in cloneBare left it applied to none of them.
         await this.disableAutoMaintenance(barePath);
-        await withForgeRetry(() => this.fetch(barePath, pat, scope, username, options?.mirrorCheckpoints), {
+        await withForgeRetry(() => this.fetch(barePath, pat, scope, username), {
           schedule: this.retry?.schedule,
           sleep: this.retry?.sleep,
           log: this.log,
@@ -7217,7 +7255,7 @@ export class GitCache {
           throw new BareCacheIdentityError(path.basename(barePath));
         }
         this.log.info("repo cache: cloning bare", { url: repoUrl, bare: barePath });
-        await withForgeRetry(() => this.cloneBare(repoUrl, barePath, pat, scope, username, options?.mirrorCheckpoints), {
+        await withForgeRetry(() => this.cloneBare(repoUrl, barePath, pat, scope, username), {
           schedule: this.retry?.schedule,
           sleep: this.retry?.sleep,
           log: this.log,
@@ -28349,7 +28387,7 @@ try {
     return Number.isFinite(n) && n > 0 ? n : 0;
   }
 
-  private async cloneBare(repoUrl: string, dest: string, pat?: string, scope?: string, username?: string, mirrorCheckpoints = true): Promise<void> {
+  private async cloneBare(repoUrl: string, dest: string, pat?: string, scope?: string, username?: string): Promise<void> {
     // Widen the cleanup over the WHOLE body: a transient blip on the post-clone
     // authenticated fetch (or the config/disableAutoMaintenance steps) must also rm
     // `dest` before rethrowing. Otherwise a retry would run `git clone --bare` into a
@@ -28373,14 +28411,14 @@ try {
       // `git maintenance run --task=incremental-repack` taken inside `withLock(barePath)`,
       // which already serializes every bare operation and so is race-free by construction.
       await this.disableAutoMaintenance(dest);
-      await this.fetch(dest, pat, scope, username, mirrorCheckpoints);
+      await this.fetch(dest, pat, scope, username);
     } catch (err) {
       await fs.rm(dest, { recursive: true, force: true });
       throw err;
     }
   }
 
-  private async fetch(barePath: string, pat?: string, scope?: string, username?: string, mirrorCheckpoints = true): Promise<void> {
+  private async fetch(barePath: string, pat?: string, scope?: string, username?: string): Promise<void> {
     // issue #781 — the `--prune` FLAG (NOT the config form `fetch.prune` /
     // `remote.origin.prune`) prunes only the ref namespace of this fetch's configured
     // refspec `+refs/heads/*:refs/remotes/origin/*` — i.e. `refs/remotes/origin/*` — so a
@@ -28393,7 +28431,6 @@ try {
     // Refresh origin/HEAD so a remote default-branch change takes effect. Best
     // effort: defaultBranchRef has fallbacks if this symref is absent.
     await this.tryGit(barePath, ["remote", "set-head", "origin", "--auto"]);
-    if (!mirrorCheckpoints) return;
     // PRD #122 M8 — mirror origin's brokered checkpoint refs into the bare, BEST-EFFORT.
     // This is the CROSS-WORKER signal path: a worker with no local refs/uzi-runner/<branch>
     // can still pull ANOTHER worker's published refs/uzi-checkpoints/<checkpoint-key> and seed off
@@ -30566,19 +30603,21 @@ try {
     }
   }
 
+  private async assertWorkerBareDirectory(dir: string, automatic?: AutomaticPreservation): Promise<void> {
+    const st = await this.automaticPreservationRead(automatic, () => this.retainedIO(() => fs.lstat(dir)));
+    if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid?.() ||
+        (st.mode & 0o002) !== 0 ||
+        ((st.mode & 0o020) !== 0 && (st.gid !== process.getgid?.() ||
+          (uidSplitActive() && st.gid === RUNNER_UID)))) throw new Error("unsafe worker bare directory");
+  }
+
   /** Worker-only directories are the ownership root; runner-provided Git config is not. */
   private async assertOwedBare(barePath: string, readOptions?: BoundedReadOptions, automatic?: AutomaticPreservation): Promise<void> {
     const root = path.resolve(this.reposRoot);
     if (typeof barePath !== "string" || path.dirname(barePath) !== root || path.resolve(barePath) !== barePath) {
       throw new Error("owed candidates require a known worker bare path");
     }
-    for (const dir of [root, barePath]) {
-      const st = await this.automaticPreservationRead(automatic, () => this.retainedIO(() => fs.lstat(dir)));
-      if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid?.() ||
-          (st.mode & 0o002) !== 0 ||
-          ((st.mode & 0o020) !== 0 && (st.gid !== process.getgid?.() ||
-            (uidSplitActive() && st.gid === RUNNER_UID)))) throw new Error("unsafe worker bare directory");
-    }
+    for (const dir of [root, barePath]) await this.assertWorkerBareDirectory(dir, automatic);
     await this.assertCanonicalAlternatesAbsent(barePath, automatic);
     const args = ["rev-parse", "--is-bare-repository"];
     const read = readOptions ? await this.readBare(barePath, args, readOptions) : undefined;

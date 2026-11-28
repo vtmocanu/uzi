@@ -15839,7 +15839,8 @@ export class RunRunner {
     // a run's first claim and every Codex run. The worker-wide check runs on EVERY claim.
     await this.checkWorkerResidueBeforeFetch(runId, "pre_clone", runLog);
     let barePath: string;
-    const defaultBranch = this.defaultBranchCapture(claim);
+    const evalBase = claim.eval_trial?.base_sha;
+    const defaultBranch = evalBase === undefined ? this.defaultBranchCapture(claim) : undefined;
     try {
       // PRD #1809 D6: a clone/fetch that fails because the data volume is full runs the D7
       // reclaim and retries once; still full → DataVolumeFullError, which executeClaim parks
@@ -15849,37 +15850,31 @@ export class RunRunner {
         flight,
         "clone/fetch",
         this.git.barePathFor(claim.repo.clone_url),
-        () =>
-          this.git.ensureClone(
+        () => evalBase !== undefined
+          ? this.git.ensureEvalBase(claim.repo.clone_url, evalBase, claim.secrets.forge_fetch_pat!, claim.secrets.forge_username)
+          : this.git.ensureClone(
             claim.repo.clone_url,
-            claim.eval_trial ? claim.secrets.forge_fetch_pat! : claim.secrets.forge_pat,
+            claim.secrets.forge_pat,
             claim.secrets.forge_username,
             flight.runKind === "task" ? flight.checkpointCoordinates?.checkpoint_key : undefined,
             () => {
               // Exactly one report per ordinary clone flight; never join model execution.
-              if (claim.eval_trial || flight.forgeCloneSuccess) return;
+              if (flight.forgeCloneSuccess) return;
               flight.forgeCloneSuccess = new AbortController();
               this.client.reportForgeCloneSuccess(claim, AbortSignal.any([
                 flight.forgeCloneSuccess.signal, flight.cancel.signal, this.shutdownSignal.signal,
               ]));
             },
             defaultBranch,
-            claim.eval_trial ? { mirrorCheckpoints: false } : undefined,
           ),
       );
-      flight.defaultBranchTip = defaultBranch?.tip;
+      flight.defaultBranchTip = evalBase ?? defaultBranch?.tip;
     } catch (err) {
       if (err instanceof DataVolumeFullError) throw err;
       if (classifyForgeError(err) === "transient") {
         throw new ForgeUnreachableAtCloneError(errMessage(err), err);
       }
       throw err;
-    }
-    if (claim.eval_trial) {
-      const { base_sha: base } = claim.eval_trial;
-      if (!await this.git.ensureCommitPresent(barePath, base, claim.repo.clone_url,
-        claim.secrets.forge_fetch_pat!, claim.secrets.forge_username)) throw new EvalTrialError("eval_trial_failed");
-      flight.defaultBranchTip = base;
     }
     const capturedSource = this.capturedRepoAgentSource(claim, flight.defaultBranchTip);
     if ("unresolved" in capturedSource && !claim.repo_agent_source_commit && claim.publication_resume === undefined &&

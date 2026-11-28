@@ -11,7 +11,7 @@ import type { ClaimResponse } from "../src/protocol.js";
 import { deriveCloneKey } from "../src/run-kind.js";
 import { makeFixture } from "./fixture-repo.js";
 import { noProofReseed, nullLogger } from "./helpers.js";
-import { api, fakeGitlab, fx, gitlabClaim, installHarness, runner } from "./runner-harness.js";
+import { api, fakeGitlab, fx, git, gitlabClaim, installHarness, runner } from "./runner-harness.js";
 
 const runId = "b7659d3e-4f0b-4bd7-b0f3-d881ccf82d3b";
 
@@ -50,8 +50,7 @@ test("eval clone pins the requested commit and captures pending binary work with
   const originHead = git(originPath, ["rev-parse", "HEAD"]);
   const cache = new GitCache(dataDir, nullLogger());
   const pat = "fetch-only-fixture";
-  const bare = await cache.ensureClone(originPath, pat, undefined, undefined, undefined, undefined, { mirrorCheckpoints: false });
-  assert.ok(await cache.ensureCommitPresent(bare, base, originPath, pat));
+  const bare = await cache.ensureEvalBase(originPath, base, pat);
   const { branch, slug } = deriveCloneKey({ kind: "eval_trial", runId })!;
   const clone = await cache.runnerCloneForBranch(bare, branch, slug, noProofReseed, runId, false,
     undefined, undefined, { selfContained: true, checkpointKey: null, evalBase: base });
@@ -126,6 +125,101 @@ describe("eval worker delivery", () => {
       return fetch(url, init);
     },
   });
+  const trialClaim = (base: string, deadlineMs = 45_000) => gitlabClaim(1, {
+    kind: "eval_trial",
+    issue_iid: null,
+    claim_generation: 1,
+    auto_approve: true,
+    plan_approved: true,
+    eval_trial: { base_sha: base, wall_deadline_at: new Date(Date.now() + deadlineMs).toISOString() },
+    secrets: { forge_pat: "", forge_fetch_pat: "fetch-only-fixture" },
+  });
+  const inspectGit = (dir: string, ...args: string[]) =>
+    execFileSync("git", ["-C", dir, ...args], { env: gitEnv(), encoding: "utf8" }).trim();
+
+  for (const cacheState of ["cold", "warm miss", "warm hit"] as const) {
+    test(`eval caller uses only the pinned base on a ${cacheState}`, async () => {
+      if (cacheState !== "cold") await git.ensureClone(fx.originPath);
+      if (cacheState === "warm miss") inspectGit(fx.originPath, "commit", "--allow-empty", "-m", "New eval base");
+      const base = inspectGit(fx.originPath, "rev-parse", "HEAD");
+      inspectGit(fx.originPath, "commit", "--allow-empty", "-m", "New default tip");
+      const newer = inspectGit(fx.originPath, "rev-parse", "HEAD");
+      inspectGit(fx.originPath, "tag", "unrelated");
+      inspectGit(fx.originPath, "update-ref", "refs/uzi-checkpoints/unrelated", newer);
+
+      const bare = git.barePathFor(fx.originPath);
+      const refs = ["for-each-ref", "--format=%(refname) %(objectname)"];
+      const before = cacheState === "cold" ? "" : inspectGit(bare, ...refs);
+      const fetchHead = path.join(bare, "FETCH_HEAD");
+      const beforeFetchHead = fs.existsSync(fetchHead) ? fs.readFileSync(fetchHead, "utf8") : undefined;
+      if (cacheState === "warm hit") fs.renameSync(fx.originPath, fx.originPath + "-offline");
+
+      // Trace actual Git argv without intercepting the worker's subprocess or transport.
+      const trace = path.join(fx.dataDir, "eval-git-trace.jsonl");
+      const config = path.join(fx.dataDir, "eval-trace.gitconfig");
+      fs.writeFileSync(config, `[trace2]\n\teventTarget = ${JSON.stringify(trace)}\n`);
+      const previous = process.env.GIT_CONFIG_GLOBAL;
+      process.env.GIT_CONFIG_GLOBAL = config;
+      let checkedOut: string | undefined;
+      try {
+        await runner({
+          async run(ctx) {
+            checkedOut = inspectGit(ctx.worktreePath, "rev-parse", "HEAD");
+            assert.equal(inspectGit(ctx.worktreePath, "remote", "get-url", "origin"), bare);
+            return { branch: ctx.branch };
+          },
+        }, fakeGitlab().gitlab).execute(trialClaim(base));
+      } finally {
+        if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+        else process.env.GIT_CONFIG_GLOBAL = previous;
+      }
+      assert.equal(checkedOut, base);
+      const argv = fs.readFileSync(trace, "utf8").trim().split("\n")
+        .map(line => JSON.parse(line) as { event: string; argv?: string[] })
+        .filter(event => event.event === "start").map(event => event.argv!);
+      assert.ok(argv.some(args => args.includes("clone") && args.includes(bare)), "trace includes the local runner clone");
+      const remote = argv.filter(args => args.includes("fetch") || args.includes("ls-remote") ||
+        (args.includes("remote") && args.includes("set-head")) ||
+        (args.includes("clone") && args.includes(fx.originPath)));
+      assert.deepEqual(remote.map(args => args.slice(1)), cacheState === "warm hit" ? [] : [
+        ["-C", bare, "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules",
+          "--no-write-fetch-head", "--refmap=", "--", fx.originPath, base],
+      ]);
+      assert.equal(inspectGit(bare, ...refs), before);
+      assert.equal(fs.existsSync(fetchHead) ? fs.readFileSync(fetchHead, "utf8") : undefined, beforeFetchHead);
+    });
+  }
+
+  test("eval wall deadline expires while waiting for the bare cache lock", async t => {
+    const bare = git.barePathFor(fx.originPath);
+    const base = inspectGit(fx.originPath, "rev-parse", "HEAD");
+    let markHeld!: () => void;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { markHeld = resolve; });
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const holder = git.withBareLock(bare, async () => {
+      markHeld();
+      await released;
+    });
+    await held;
+    const prepare = t.mock.method(git, "ensureEvalBase");
+    const execute = t.mock.fn(async (ctx: { branch: string }) => ({ branch: ctx.branch }));
+    const claim = trialClaim(base, 2_000);
+    try {
+      await runner({ run: execute }, fakeGitlab().gitlab).execute(claim);
+      assert.equal(prepare.mock.callCount(), 1);
+      assert.equal(execute.mock.callCount(), 0);
+      const states = api.states.filter(state => state.runId === claim.run_id);
+      assert.equal(states.at(-1)?.body.failure_reason, "wall_exceeded");
+    } finally {
+      release();
+      await holder;
+    }
+    await git.withBareLock(bare, async () => {
+      assert.equal(fs.existsSync(bare), false, "the expired waiter must not initialize the cache");
+    });
+  });
+
   for (const outcome of ["artifact", "question", "pause", "shutdown", "approval_blocked", "expired"] as const) {
     test(`keeps the forge silent on ${outcome}`, async () => {
       requests.length = 0;
