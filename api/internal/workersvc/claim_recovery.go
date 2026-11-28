@@ -344,6 +344,12 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		if !ok {
 			return nil, "", errClaimRecoveryNoTx
 		}
+		// Secret mutators take the owner lock before worker and run rows.
+		if !providerBoundRun(run) {
+			if err := store.LockSecretMutationShared(ctx, live.tx, run.UserID); err != nil {
+				return nil, "", err
+			}
+		}
 		worker, err := live.GetWorkerForUpdate(ctx, identity.workerID)
 		if err != nil {
 			return nil, "", err
@@ -475,6 +481,15 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		}
 		if expired {
 			return s.finishEvalClaimRefusal(ctx, live, evalClaim, evalWallExceeded, "agent_failure")
+		}
+		if !providerBoundRun(run) {
+			err := checkEvalVendorClaim(ctx, live.Queries, locked)
+			if errors.Is(err, errEvalVendorBindingStale) {
+				return s.finishEvalClaimRefusal(ctx, live, evalClaim, err.Error(), "credential_unavailable")
+			}
+			if err != nil {
+				return nil, "", err
+			}
 		}
 	}
 

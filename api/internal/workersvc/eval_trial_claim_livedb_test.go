@@ -19,9 +19,29 @@ import (
 
 func admitEvalTrialForClaim(t *testing.T, pf *pcFix) store.EvalTrial {
 	t.Helper()
-	ctx, q := pf.env.ctx, pf.env.q
+	pf.rotate()
+	return admitEvalCandidateForClaim(t, pf.cdFix, store.CreateEvalCandidateParams{
+		Label: "a", Harness: "claude", Model: "haiku", Effort: "medium", Trials: 1,
+		ProviderID: pgconv.UUID(pf.provider), ProviderRevision: pgtype.Int4{Int32: 1, Valid: true},
+		ProviderKeyMode: pgconv.TextOrNull("user_key"), ProviderKeySecretID: pgconv.UUID(pf.key),
+		ProviderKeyRev: pgtype.Int8{Int64: pf.keyRev(t), Valid: true},
+	})
+}
+
+func admitEvalCandidateForClaim(t *testing.T, fx *cdFix, params store.CreateEvalCandidateParams) store.EvalTrial {
+	t.Helper()
+	ctx := fx.env.ctx
+	tx, err := fx.env.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := store.LockSecretMutationShared(ctx, tx, fx.userID); err != nil {
+		t.Fatal(err)
+	}
+	q := fx.env.q.WithTx(tx)
 	eval, err := q.CreateEval(ctx, store.CreateEvalParams{
-		OwnerUserID: pf.userID, RepoID: pf.repoID, IdempotencyKey: "trial-fixture",
+		OwnerUserID: fx.userID, RepoID: fx.repoID, IdempotencyKey: "trial-fixture",
 		IssueIid: 42, IssueTitle: "frozen title", IssueBody: "frozen body",
 		IssueDigest: strings.Repeat("b", 64), BaseSha: strings.Repeat("a", 40),
 		MaxTrials: 1, TrialWallSeconds: 7200, AdmissionSummary: []byte("{}"),
@@ -29,13 +49,8 @@ func admitEvalTrialForClaim(t *testing.T, pf *pcFix) store.EvalTrial {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pf.rotate()
-	candidate, err := q.CreateEvalCandidate(ctx, store.CreateEvalCandidateParams{
-		EvalID: eval.ID, Label: "a", Harness: "claude", Model: "haiku", Effort: "medium", Trials: 1,
-		ProviderID: pgconv.UUID(pf.provider), ProviderRevision: pgtype.Int4{Int32: 1, Valid: true},
-		ProviderKeyMode: pgconv.TextOrNull("user_key"), ProviderKeySecretID: pgconv.UUID(pf.key),
-		ProviderKeyRev: pgtype.Int8{Int64: pf.keyRev(t), Valid: true},
-	})
+	params.EvalID = eval.ID
+	candidate, err := q.CreateEvalCandidate(ctx, params)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,12 +59,20 @@ func admitEvalTrialForClaim(t *testing.T, pf *pcFix) store.EvalTrial {
 		t.Fatal(err)
 	}
 	if _, err := q.ConfirmEval(ctx, store.ConfirmEvalParams{
-		ID: eval.ID, OwnerUserID: pf.userID, Revision: eval.Revision,
+		ID: eval.ID, OwnerUserID: fx.userID, Revision: eval.Revision,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	trial, err = q.AdmitEvalTrial(ctx, store.AdmitEvalTrialParams{TrialID: trial.ID, OwnerUserID: pf.userID})
+	trial, err = q.AdmitEvalTrial(ctx, store.AdmitEvalTrialParams{TrialID: trial.ID, OwnerUserID: fx.userID})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if candidate.VendorSecretID.Valid {
+		if err := fx.svc.BindEvalVendorCredential(ctx, q, fx.userID, uuid.UUID(trial.RunID.Bytes), candidate); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
 	return trial
@@ -116,20 +139,7 @@ func TestEvalTrialProviderRefusalFailsLiveDB(t *testing.T) {
 			pf := newPCFix(t)
 			trial := admitEvalTrialForClaim(t, pf)
 			enableEvalClaim(pf)
-			pf.svc.SetEvalTrialSettler(func(ctx context.Context, tx pgx.Tx, _ store.Worker, _ store.Eval, trial store.EvalTrial, run store.Run, status, reason string) error {
-				if status != "failed" || !strings.Contains(reason, "provider_binding_stale") {
-					t.Fatalf("claim refusal settlement = %s / %s", status, reason)
-				}
-				_, err := tx.Exec(ctx, `UPDATE runs SET status = 'failed', failure_reason = $2,
-				    finished_at = now(), claim_released_at = now() WHERE id = $1`, run.ID, reason)
-				if err != nil {
-					return err
-				}
-				_, err = tx.Exec(ctx, `UPDATE eval_trials SET status = $2, finished_at = now(),
-				    usage_finalized_at = now(), usage_snapshot = '{}', cost_status = 'unreported'
-				    WHERE id = $1`, trial.ID, status)
-				return err
-			})
+			stubEvalClaimRefusal(t, pf.svc, "provider_binding_stale")
 			if when == "before assembly" {
 				pf.rotate()
 			} else {
@@ -155,5 +165,93 @@ func TestEvalTrialProviderRefusalFailsLiveDB(t *testing.T) {
 					run.Status, run.HoldReason, run.FailOrigin, run.FailureReason)
 			}
 		})
+	}
+}
+
+func stubEvalClaimRefusal(t *testing.T, svc *Service, reasonFragment string) {
+	t.Helper()
+	svc.SetEvalTrialSettler(func(ctx context.Context, tx pgx.Tx, _ store.Worker, _ store.Eval, trial store.EvalTrial, run store.Run, status, reason string) error {
+		if status != "failed" || !strings.Contains(reason, reasonFragment) {
+			t.Fatalf("claim refusal settlement = %s / %s", status, reason)
+		}
+		_, err := tx.Exec(ctx, `UPDATE runs SET status = 'failed', failure_reason = $2,
+		    finished_at = now(), claim_released_at = now() WHERE id = $1`, run.ID, reason)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE eval_trials SET status = $2, finished_at = now(),
+		    usage_finalized_at = now(), usage_snapshot = '{}', cost_status = 'unreported'
+		    WHERE id = $1`, trial.ID, status)
+		return err
+	})
+}
+
+func TestEvalTrialVendorBindingClaimLiveDB(t *testing.T) {
+	for _, harness := range []Harness{HarnessClaude, HarnessCodex} {
+		t.Run(string(harness), func(t *testing.T) {
+			for _, scenario := range []string{"new default", "deleted before assembly", "enablement changed after assembly"} {
+				t.Run(scenario, func(t *testing.T) {
+					testEvalVendorBindingClaim(t, harness, scenario)
+				})
+			}
+		})
+	}
+}
+
+func testEvalVendorBindingClaim(t *testing.T, harness Harness, scenario string) {
+	t.Helper()
+	fx := newCDFix(t)
+	ctx := fx.env.ctx
+	original, replacement, mode, model := fx.defTok, fx.otherTok, evalClaudeAuthMode, "haiku"
+	caps := []string{capability.EvalTrialV1}
+	const originalKey = "eval-original-key"
+	if harness == HarnessCodex {
+		original = fx.env.seedStaticAPIKey(t, fx.userID, "original", originalKey)
+		replacement = fx.env.seedStaticAPIKey(t, fx.userID, "replacement", "eval-replacement-key")
+		makeCodexDefault(t, fx.env, original)
+		mode, model = codexAuthModeAPIKey, "gpt-6-sol"
+		caps = append(caps, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3)
+	}
+	trial := admitEvalCandidateForClaim(t, fx, store.CreateEvalCandidateParams{
+		Label: "a", Harness: string(harness), Model: model, Effort: "medium", Trials: 1,
+		VendorSecretID: pgconv.UUID(original), VendorAuthMode: pgconv.TextOrNull(mode),
+		VendorEnablementRev: pgtype.Int8{Int64: 0, Valid: true},
+	})
+	fx.env.exec(`UPDATE workers SET protocol_capabilities = protocol_capabilities || $2::text[] WHERE id = $1`, fx.workerID, caps)
+	fx.env.exec(`UPDATE user_secrets SET is_default=false WHERE id=$1`, original)
+	fx.env.exec(`UPDATE user_secrets SET is_default=true WHERE id=$1`, replacement)
+	const reason = "eval vendor binding stale"
+	stubEvalClaimRefusal(t, fx.svc, reason)
+	switch scenario {
+	case "deleted before assembly":
+		fx.env.exec(`DELETE FROM user_secrets WHERE id=$1`, original)
+	case "enablement changed after assembly":
+		fx.svc.claimHooks = &claimTestHooks{afterAssembly: func(_ context.Context, _ store.Run, payload *ClaimPayload, err error) {
+			if err != nil || payload == nil {
+				t.Fatalf("assembly before enablement change: payload=%t err=%v", payload != nil, err)
+			}
+			fx.setEnabled(original, false)
+			fx.setEnabled(original, true)
+		}}
+	}
+	payload, err := fx.svc.Claim(ctx, fx.worker(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := mustRun(t, fx.env, uuid.UUID(trial.RunID.Bytes))
+	if scenario == "new default" {
+		if payload == nil {
+			t.Fatal("claim did not return a payload")
+		}
+		if harness == HarnessClaude && (payload.Secrets.AnthropicOAuthToken == "" || run.AnthropicSecretID != pgconv.UUID(original)) ||
+			harness == HarnessCodex && (payload.Secrets.Codex == nil || payload.Secrets.Codex.AccessToken != originalKey) {
+			t.Fatal("claim did not spend the draft's alias")
+		}
+		return
+	}
+	if payload != nil || run.Status != "failed" || run.FailOrigin.String != "credential_unavailable" ||
+		!run.ClaimReleasedAt.Valid || !strings.Contains(run.FailureReason.String, reason) {
+		t.Fatalf("stale claim: payload=%t status=%s origin=%s reason=%s",
+			payload != nil, run.Status, run.FailOrigin.String, run.FailureReason.String)
 	}
 }

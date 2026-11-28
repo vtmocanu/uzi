@@ -489,6 +489,9 @@ type EvalCandidate struct {
 	ProviderKeyMode     pgtype.Text `json:"provider_key_mode"`
 	ProviderKeySecretID pgtype.UUID `json:"provider_key_secret_id"`
 	ProviderKeyRev      pgtype.Int8 `json:"provider_key_rev"`
+	VendorSecretID      pgtype.UUID `json:"vendor_secret_id"`
+	VendorAuthMode      pgtype.Text `json:"vendor_auth_mode"`
+	VendorEnablementRev pgtype.Int8 `json:"vendor_enablement_rev"`
 }
 
 type EvalTrial struct {

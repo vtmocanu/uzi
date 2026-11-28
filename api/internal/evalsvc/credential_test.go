@@ -12,10 +12,11 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/store"
+	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
 type evalProviderResolver struct {
-	HarnessResolver
+	VendorCredentialBinder
 	allowed string
 }
 
@@ -172,6 +173,108 @@ func TestProviderDraftBindingLiveDB(t *testing.T) {
 			var runs int
 			if err := pool.QueryRow(ctx, `SELECT count(*) FROM runs WHERE user_id=$1`, owner).Scan(&runs); err != nil || runs != 1 {
 				t.Fatalf("owner runs = %d, err=%v; want only the original trial", runs, err)
+			}
+		})
+	}
+}
+
+func TestVendorDraftBindingLiveDB(t *testing.T) {
+	dsn := os.Getenv("UZI_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("UZI_TEST_DATABASE_URL is unset")
+	}
+	ctx := t.Context()
+	if err := store.Migrate(ctx, dsn); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := store.OpenPool(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	q := store.New(pool)
+	for _, tc := range []struct{ harness, kind, mode, model string }{
+		{"claude", store.KindAnthropicToken, "oauth", "sonnet"},
+		{"codex", store.KindOpenAIAPIKey, "api_key", "gpt-6-sol"},
+	} {
+		t.Run(tc.harness, func(t *testing.T) {
+			ctx := t.Context()
+			exec := func(sql string, args ...any) {
+				t.Helper()
+				if _, err := pool.Exec(ctx, sql, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			owner, conn, repo := uuid.New(), uuid.New(), uuid.New()
+			exec(`INSERT INTO users (id,email,password_hash) VALUES ($1,$2,'x')`, owner, owner.String()+"@eval.test")
+			exec(`INSERT INTO forge_connections
+				(id,user_id,forge_type,base_url,bot_username,bot_forge_user_id,token_ciphertext)
+				VALUES ($1,$2,'gitlab','https://forge.test','bot',1,$3)`, conn, owner, []byte{1})
+			exec(`INSERT INTO repos (id,connection_id,forge_project_id,path_with_namespace,web_url,default_branch,enabled)
+				VALUES ($1,$2,42,'g/eval','https://forge.test/g/eval','main',true)`, repo, conn)
+			addAlias := func(label string, primary bool) uuid.UUID {
+				t.Helper()
+				id := uuid.New()
+				exec(`INSERT INTO user_secrets (id,user_id,kind,label,ciphertext,sealed_with,is_default)
+					VALUES ($1,$2,$3,$4,$5,'master',$6)`, id, owner, tc.kind, label, []byte{1}, primary)
+				if tc.harness == "codex" {
+					if _, err := q.InsertCodexCredentialState(ctx, store.InsertCodexCredentialStateParams{
+						UserSecretID: id, UserID: owner, Status: "static",
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return id
+			}
+			original, replacement := addAlias("original", true), addAlias("replacement", false)
+			src := &sourceFixture{base: strings.Repeat("a", 40), issue: forge.Issue{IID: 9, State: "opened"}}
+			svc := New(pool, src, workersvc.New(q, nil, workersvc.Params{}))
+			req := CreateRequest{RepoID: repo, IssueIID: 9, IdempotencyKey: "frozen",
+				Candidates: []Candidate{{Label: "a", Harness: tc.harness, Model: tc.model, Trials: 1}}}
+			draft, err := svc.Create(ctx, owner, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.IdempotencyKey = "stale"
+			stale, err := svc.Create(ctx, owner, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			candidates, err := q.ListEvalCandidates(ctx, draft.ID)
+			if err != nil || len(candidates) != 1 {
+				t.Fatalf("candidates = %d, err=%v", len(candidates), err)
+			}
+			c := candidates[0]
+			if c.VendorSecretID != pgconv.UUID(original) || c.VendorAuthMode != pgconv.TextOrNull(tc.mode) ||
+				!c.VendorEnablementRev.Valid || c.VendorEnablementRev.Int64 != 0 {
+				t.Fatalf("draft vendor binding = %v / %v / %v", c.VendorSecretID, c.VendorAuthMode, c.VendorEnablementRev)
+			}
+			exec(`UPDATE user_secrets SET is_default=false WHERE id=$1`, original)
+			exec(`UPDATE user_secrets SET is_default=true WHERE id=$1`, replacement)
+			confirmed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
+			if err != nil || confirmed.TrialID == nil {
+				t.Fatalf("confirm after moving default: trial=%v err=%v", confirmed.TrialID, err)
+			}
+			var runID uuid.UUID
+			if err := pool.QueryRow(ctx, "SELECT run_id FROM eval_trials WHERE id=$1", *confirmed.TrialID).Scan(&runID); err != nil {
+				t.Fatal(err)
+			}
+			run, err := q.GetRunByID(ctx, runID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.harness == "claude" && (run.CredentialOverrideMode.String != "pinned" || run.CredentialOverrideSecretID != pgconv.UUID(original)) ||
+				tc.harness == "codex" && (run.CodexAuthMode.String != tc.mode || run.CodexSecretID != pgconv.UUID(original)) {
+				t.Fatal("confirmation did not bind the original alias")
+			}
+			exec(`UPDATE user_secrets SET disabled_at=now(), enablement_rev=enablement_rev+1 WHERE id=$1`, original)
+			exec(`UPDATE user_secrets SET disabled_at=NULL, enablement_rev=enablement_rev+1 WHERE id=$1`, original)
+			if _, err := svc.Confirm(ctx, owner, stale.ID, stale.Revision); !errors.Is(err, ErrAdmissionChanged) {
+				t.Fatalf("confirm after disable and re-enable: %v", err)
+			}
+			view, err := svc.Get(ctx, owner, stale.ID)
+			if err != nil || view.Status != "draft" || view.TrialID != nil {
+				t.Fatalf("stale eval = %+v, err=%v", view, err)
 			}
 		})
 	}

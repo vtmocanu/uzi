@@ -199,6 +199,15 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	if evalTrial && !slices.Contains(wkr.ProtocolCapabilities, capability.EvalTrialV1) {
 		return nil, errors.New(reasonNoEvalTrialCapableWorker)
 	}
+	if evalTrial && !providerBoundRun(run) {
+		q, ok := s.q.(evalVendorClaimReader)
+		if !ok {
+			return nil, errors.New("eval vendor claim store unavailable")
+		}
+		if err := checkEvalVendorClaim(ctx, q, run); err != nil {
+			return nil, err
+		}
+	}
 	pending, pendingErr := CompletionPending(run)
 	if pendingErr != nil {
 		return nil, pendingErr

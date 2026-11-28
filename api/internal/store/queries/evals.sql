@@ -41,8 +41,9 @@ DELETE FROM evals WHERE id = $1 AND owner_user_id = $2
 -- name: CreateEvalCandidate :one
 INSERT INTO eval_candidates (
     eval_id, label, harness, model, effort, trials, provider_id, provider_revision,
-    provider_key_mode, provider_key_secret_id, provider_key_rev
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+    provider_key_mode, provider_key_secret_id, provider_key_rev,
+    vendor_secret_id, vendor_auth_mode, vendor_enablement_rev
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 RETURNING *;
 
 -- name: ListEvalCandidates :many
@@ -57,7 +58,8 @@ RETURNING *;
 
 -- name: AdmitEvalTrial :one
 -- Hold the eval row lock, owner's shared secret-mutation lock and frozen provider
--- share lock in the caller's admission transaction. Check spend there too.
+-- share lock in the caller's admission transaction. For a vendor candidate,
+-- bind its frozen alias to the new run before committing. Check spend there too.
 WITH next_trial AS (
     SELECT t.id, e.owner_user_id, e.repo_id, e.issue_title, e.issue_body, e.trial_wall_seconds,
            c.harness, c.model, c.effort, c.provider_id, c.provider_revision, c.provider_key_mode,
@@ -104,6 +106,12 @@ RETURNING eval_trials.*;
 
 -- name: GetEvalTrialByRun :one
 SELECT * FROM eval_trials WHERE run_id = $1;
+
+-- name: GetEvalCandidateByRunForOwner :one
+SELECT c.* FROM eval_candidates c
+JOIN eval_trials t ON t.eval_id = c.eval_id AND t.candidate_id = c.id
+JOIN evals e ON e.id = t.eval_id
+WHERE t.run_id = @run_id AND e.owner_user_id = @owner_user_id;
 
 -- name: LockEvalTrialByRun :one
 SELECT * FROM eval_trials WHERE run_id = $1 FOR UPDATE;

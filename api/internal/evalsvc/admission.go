@@ -194,32 +194,40 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if err != nil {
 		return View{}, err
 	}
-	trial, err = q.AdmitEvalTrial(ctx, store.AdmitEvalTrialParams{TrialID: trial.ID, OwnerUserID: ownerID})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return View{}, ErrAdmissionChanged
-	}
+	trial, err = s.admitTrial(ctx, q, ownerID, trial.ID, candidate)
 	if err != nil {
 		return View{}, err
-	}
-	if !trial.RunID.Valid {
-		return View{}, errors.New("eval admission did not attach a run")
-	}
-	if candidate.Harness == "codex" && !candidate.ProviderID.Valid {
-		binder, ok := s.harness.(CodexCredentialBinder)
-		if !ok {
-			return View{}, ErrCredentialBinding
-		}
-		if err := binder.BindEvalCodexCredential(ctx, q, ownerID, uuid.UUID(trial.RunID.Bytes)); err != nil {
-			if errors.Is(err, workersvc.ErrNoCredentialForHarness) {
-				return View{}, ErrCredentialUnavailable
-			}
-			return View{}, err
-		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return View{}, err
 	}
 	return View{ID: row.ID, Revision: row.Revision, Status: row.Status, AdmissionSummary: admission, TrialID: &trial.ID}, nil
+}
+
+// admitTrial attaches the run and its candidate binding in the same transaction.
+func (s *Service) admitTrial(ctx context.Context, q *store.Queries, ownerID, trialID uuid.UUID, candidate store.EvalCandidate) (store.EvalTrial, error) {
+	trial, err := q.AdmitEvalTrial(ctx, store.AdmitEvalTrialParams{TrialID: trialID, OwnerUserID: ownerID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.EvalTrial{}, ErrAdmissionChanged
+	}
+	if err != nil {
+		return store.EvalTrial{}, err
+	}
+	if !trial.RunID.Valid {
+		return store.EvalTrial{}, errors.New("eval admission did not attach a run")
+	}
+	if !candidate.ProviderID.Valid {
+		if s.harness == nil {
+			return store.EvalTrial{}, ErrCredentialBinding
+		}
+		if err := s.harness.BindEvalVendorCredential(ctx, q, ownerID, uuid.UUID(trial.RunID.Bytes), candidate); err != nil {
+			if errors.Is(err, workersvc.ErrNoCredentialForHarness) {
+				return store.EvalTrial{}, ErrAdmissionChanged
+			}
+			return store.EvalTrial{}, err
+		}
+	}
+	return trial, nil
 }
 
 func (s *Service) Get(ctx context.Context, ownerID, id uuid.UUID) (View, error) {

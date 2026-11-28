@@ -67,6 +67,16 @@ CREATE TABLE eval_candidates (
        AND (provider_id IS NULL) = (provider_key_mode IS NULL)
        AND (provider_id IS NULL) = (provider_key_secret_id IS NULL)
        AND (provider_id IS NULL) = (provider_key_rev IS NULL)),
+    -- Retain the alias identity when the secret is deleted.
+    vendor_secret_id uuid,
+    vendor_auth_mode text,
+    vendor_enablement_rev bigint CHECK (vendor_enablement_rev >= 0),
+    CHECK ((vendor_secret_id IS NULL) = (vendor_auth_mode IS NULL)
+       AND (vendor_secret_id IS NULL) = (vendor_enablement_rev IS NULL)),
+    CHECK (vendor_secret_id IS NULL OR (provider_id IS NULL AND (
+        (harness = 'claude' AND vendor_auth_mode = 'oauth')
+        OR (harness = 'codex' AND vendor_auth_mode IN ('api_key', 'subscription'))
+    ))),
     UNIQUE (eval_id, label),
     UNIQUE (eval_id, id)
 );

@@ -48,16 +48,11 @@ type RepoSides interface {
 	CodeHostForRepo(context.Context, uuid.UUID, uuid.UUID) (forge.CodeHost, error)
 }
 
-type HarnessResolver interface {
-	ResolveHarnessForUserOn(context.Context, *store.Queries, uuid.UUID, *workersvc.Harness) (workersvc.Harness, error)
-}
-
-// CodexCredentialBinder is the transaction-aware vendor Codex seam. It must
-// apply the ordinary Codex alias selection and fencing rules using q. Evalsvc
-// holds the owner's shared secret-mutation lock in both calls.
-type CodexCredentialBinder interface {
-	ValidateEvalCodexCredential(context.Context, *store.Queries, uuid.UUID) error
-	BindEvalCodexCredential(ctx context.Context, q *store.Queries, ownerID, runID uuid.UUID) error
+// VendorCredentialBinder resolves at draft creation and binds the same alias
+// at admission. Both calls run under the owner's shared secret-mutation lock.
+type VendorCredentialBinder interface {
+	ResolveEvalVendorCredential(context.Context, *store.Queries, uuid.UUID, workersvc.Harness) (workersvc.EvalVendorCredential, error)
+	BindEvalVendorCredential(ctx context.Context, q *store.Queries, ownerID, runID uuid.UUID, candidate store.EvalCandidate) error
 }
 
 // EvalProviderDestinationChecker uses the worker service's provider allowlist.
@@ -69,10 +64,10 @@ type Service struct {
 	db      DB
 	q       *store.Queries
 	forges  RepoSides
-	harness HarnessResolver
+	harness VendorCredentialBinder
 }
 
-func New(db DB, forges RepoSides, harness HarnessResolver) *Service {
+func New(db DB, forges RepoSides, harness VendorCredentialBinder) *Service {
 	return &Service{db: db, q: store.New(db), forges: forges, harness: harness}
 }
 
@@ -168,34 +163,6 @@ func getOwnedRepo(ctx context.Context, q *store.Queries, ownerID, repoID uuid.UU
 		return row, mapNotFound(err)
 	}
 	return row, store.RefuseNeverEnabled(row.AwaitingFirstEnable, row.IssueSourceLocked)
-}
-
-func (s *Service) checkVendorCredential(ctx context.Context, q *store.Queries, ownerID uuid.UUID, harness workersvc.Harness) error {
-	if s.harness == nil {
-		return ErrCredentialBinding
-	}
-	resolved, err := s.harness.ResolveHarnessForUserOn(ctx, q, ownerID, &harness)
-	if err != nil {
-		if errors.Is(err, workersvc.ErrNoCredentialForHarness) {
-			return ErrCredentialUnavailable
-		}
-		return err
-	}
-	if resolved != harness {
-		return ErrCredentialUnavailable
-	}
-	if harness == workersvc.HarnessCodex {
-		binder, ok := s.harness.(CodexCredentialBinder)
-		if !ok {
-			return ErrCredentialBinding
-		}
-		err := binder.ValidateEvalCodexCredential(ctx, q, ownerID)
-		if errors.Is(err, workersvc.ErrNoCredentialForHarness) {
-			return ErrCredentialUnavailable
-		}
-		return err
-	}
-	return nil
 }
 
 func hasRepoEnv(ctx context.Context, tx store.DBTX, ownerID, repoID uuid.UUID) (bool, error) {

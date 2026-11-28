@@ -64,7 +64,8 @@ type AdmitEvalTrialParams struct {
 }
 
 // Hold the eval row lock, owner's shared secret-mutation lock and frozen provider
-// share lock in the caller's admission transaction. Check spend there too.
+// share lock in the caller's admission transaction. For a vendor candidate,
+// bind its frozen alias to the new run before committing. Check spend there too.
 func (q *Queries) AdmitEvalTrial(ctx context.Context, arg AdmitEvalTrialParams) (EvalTrial, error) {
 	row := q.db.QueryRow(ctx, admitEvalTrial, arg.TrialID, arg.OwnerUserID)
 	var i EvalTrial
@@ -226,9 +227,10 @@ func (q *Queries) CreateEval(ctx context.Context, arg CreateEvalParams) (Eval, e
 const createEvalCandidate = `-- name: CreateEvalCandidate :one
 INSERT INTO eval_candidates (
     eval_id, label, harness, model, effort, trials, provider_id, provider_revision,
-    provider_key_mode, provider_key_secret_id, provider_key_rev
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-RETURNING id, eval_id, label, harness, model, effort, trials, provider_id, provider_revision, provider_key_mode, provider_key_secret_id, provider_key_rev
+    provider_key_mode, provider_key_secret_id, provider_key_rev,
+    vendor_secret_id, vendor_auth_mode, vendor_enablement_rev
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+RETURNING id, eval_id, label, harness, model, effort, trials, provider_id, provider_revision, provider_key_mode, provider_key_secret_id, provider_key_rev, vendor_secret_id, vendor_auth_mode, vendor_enablement_rev
 `
 
 type CreateEvalCandidateParams struct {
@@ -243,6 +245,9 @@ type CreateEvalCandidateParams struct {
 	ProviderKeyMode     pgtype.Text `json:"provider_key_mode"`
 	ProviderKeySecretID pgtype.UUID `json:"provider_key_secret_id"`
 	ProviderKeyRev      pgtype.Int8 `json:"provider_key_rev"`
+	VendorSecretID      pgtype.UUID `json:"vendor_secret_id"`
+	VendorAuthMode      pgtype.Text `json:"vendor_auth_mode"`
+	VendorEnablementRev pgtype.Int8 `json:"vendor_enablement_rev"`
 }
 
 func (q *Queries) CreateEvalCandidate(ctx context.Context, arg CreateEvalCandidateParams) (EvalCandidate, error) {
@@ -258,6 +263,9 @@ func (q *Queries) CreateEvalCandidate(ctx context.Context, arg CreateEvalCandida
 		arg.ProviderKeyMode,
 		arg.ProviderKeySecretID,
 		arg.ProviderKeyRev,
+		arg.VendorSecretID,
+		arg.VendorAuthMode,
+		arg.VendorEnablementRev,
 	)
 	var i EvalCandidate
 	err := row.Scan(
@@ -273,6 +281,9 @@ func (q *Queries) CreateEvalCandidate(ctx context.Context, arg CreateEvalCandida
 		&i.ProviderKeyMode,
 		&i.ProviderKeySecretID,
 		&i.ProviderKeyRev,
+		&i.VendorSecretID,
+		&i.VendorAuthMode,
+		&i.VendorEnablementRev,
 	)
 	return i, err
 }
@@ -381,6 +392,41 @@ func (q *Queries) GetEvalByIdempotencyKey(ctx context.Context, arg GetEvalByIdem
 	return i, err
 }
 
+const getEvalCandidateByRunForOwner = `-- name: GetEvalCandidateByRunForOwner :one
+SELECT c.id, c.eval_id, c.label, c.harness, c.model, c.effort, c.trials, c.provider_id, c.provider_revision, c.provider_key_mode, c.provider_key_secret_id, c.provider_key_rev, c.vendor_secret_id, c.vendor_auth_mode, c.vendor_enablement_rev FROM eval_candidates c
+JOIN eval_trials t ON t.eval_id = c.eval_id AND t.candidate_id = c.id
+JOIN evals e ON e.id = t.eval_id
+WHERE t.run_id = $1 AND e.owner_user_id = $2
+`
+
+type GetEvalCandidateByRunForOwnerParams struct {
+	RunID       pgtype.UUID `json:"run_id"`
+	OwnerUserID uuid.UUID   `json:"owner_user_id"`
+}
+
+func (q *Queries) GetEvalCandidateByRunForOwner(ctx context.Context, arg GetEvalCandidateByRunForOwnerParams) (EvalCandidate, error) {
+	row := q.db.QueryRow(ctx, getEvalCandidateByRunForOwner, arg.RunID, arg.OwnerUserID)
+	var i EvalCandidate
+	err := row.Scan(
+		&i.ID,
+		&i.EvalID,
+		&i.Label,
+		&i.Harness,
+		&i.Model,
+		&i.Effort,
+		&i.Trials,
+		&i.ProviderID,
+		&i.ProviderRevision,
+		&i.ProviderKeyMode,
+		&i.ProviderKeySecretID,
+		&i.ProviderKeyRev,
+		&i.VendorSecretID,
+		&i.VendorAuthMode,
+		&i.VendorEnablementRev,
+	)
+	return i, err
+}
+
 const getEvalForOwner = `-- name: GetEvalForOwner :one
 SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at FROM evals WHERE id = $1 AND owner_user_id = $2
 `
@@ -459,7 +505,7 @@ func (q *Queries) GetEvalTrialByRun(ctx context.Context, runID pgtype.UUID) (Eva
 }
 
 const listEvalCandidates = `-- name: ListEvalCandidates :many
-SELECT id, eval_id, label, harness, model, effort, trials, provider_id, provider_revision, provider_key_mode, provider_key_secret_id, provider_key_rev FROM eval_candidates WHERE eval_id = $1 ORDER BY label
+SELECT id, eval_id, label, harness, model, effort, trials, provider_id, provider_revision, provider_key_mode, provider_key_secret_id, provider_key_rev, vendor_secret_id, vendor_auth_mode, vendor_enablement_rev FROM eval_candidates WHERE eval_id = $1 ORDER BY label
 `
 
 func (q *Queries) ListEvalCandidates(ctx context.Context, evalID uuid.UUID) ([]EvalCandidate, error) {
@@ -484,6 +530,9 @@ func (q *Queries) ListEvalCandidates(ctx context.Context, evalID uuid.UUID) ([]E
 			&i.ProviderKeyMode,
 			&i.ProviderKeySecretID,
 			&i.ProviderKeyRev,
+			&i.VendorSecretID,
+			&i.VendorAuthMode,
+			&i.VendorEnablementRev,
 		); err != nil {
 			return nil, err
 		}

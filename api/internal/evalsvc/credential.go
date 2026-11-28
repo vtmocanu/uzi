@@ -31,7 +31,20 @@ func (s *Service) freezeCandidate(ctx context.Context, q *store.Queries, ownerID
 		}
 	}
 	if !id.Valid {
-		return frozen, s.checkVendorCredential(ctx, q, ownerID, workersvc.Harness(c.Harness))
+		if s.harness == nil {
+			return frozen, ErrCredentialBinding
+		}
+		binding, err := s.harness.ResolveEvalVendorCredential(ctx, q, ownerID, workersvc.Harness(c.Harness))
+		if errors.Is(err, workersvc.ErrNoCredentialForHarness) || errors.Is(err, workersvc.ErrCodexPoolUnavailable) {
+			return frozen, ErrCredentialUnavailable
+		}
+		if err != nil {
+			return frozen, err
+		}
+		frozen.VendorSecretID = pgconv.UUID(binding.SecretID)
+		frozen.VendorAuthMode = pgconv.TextOrNull(binding.AuthMode)
+		frozen.VendorEnablementRev = pgtype.Int8{Int64: binding.EnablementRev, Valid: true}
+		return frozen, nil
 	}
 
 	_, err := q.LockModelProviderForShare(ctx, store.LockModelProviderForShareParams{
@@ -87,7 +100,7 @@ func (s *Service) validateFrozenCredential(ctx context.Context, q *store.Queries
 		if selected.Valid {
 			return ErrAdmissionChanged
 		}
-		return s.checkVendorCredential(ctx, q, ownerID, workersvc.Harness(c.Harness))
+		return nil
 	}
 
 	id := uuid.UUID(c.ProviderID.Bytes)
