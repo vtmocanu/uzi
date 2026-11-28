@@ -1662,7 +1662,9 @@ export class Worker {
           const releaseProtection = this.terminalRejections?.protectExecution(claim.run_id);
           let exec: Promise<void>;
           try {
-            exec = claim.kind === "cross_check"
+            exec = claim.kind === "eval_trial" || claim.eval_trial !== undefined || claim.secrets?.forge_fetch_pat !== undefined
+            ? this.runner.execute(claim)
+            : claim.kind === "cross_check"
             ? this.crossCheckRunner
               ? this.crossCheckRunner.execute(claim, signal)
               : this.client.reportState(claim.run_id, { status: "failed", claim_generation: claim.claim_generation,

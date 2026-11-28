@@ -1,3 +1,4 @@
+import type { EvalArtifact } from "./eval-trial.js";
 import {
   validatePolicyHoldRequest, decodePolicyHoldReply, POLICY_HOLD_MAX_BYTES, normalizePolicyPreserveClaim,
   validatePolicyRecoveryVerifiedRequest, decodePolicyRecoveryVerifiedReply, POLICY_RECOVERY_VERIFIED_MAX_BYTES,
@@ -4119,6 +4120,43 @@ export class WorkerClient {
       return { ok: false, httpStatus: res.status, reason: "malformed_response" };
     }
     return { ok: true, body: body as HeldPublicationResponse };
+  }
+
+  /** Retry the same frozen upload once on a lost response or server failure. */
+  async uploadEvalArtifact(runId: string, generation: number, artifact: EvalArtifact, signal: AbortSignal): Promise<void> {
+    const oversized = "patchSize" in artifact;
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.token}`,
+      "X-Client-Version": this.version,
+      "Content-Type": "application/octet-stream",
+      "X-Eval-Claim-Generation": String(generation),
+      "X-Eval-Patch-Size": String(oversized ? artifact.patchSize : artifact.patch.length),
+      "X-Eval-Pack-Size": String(oversized ? artifact.packSize : artifact.pack.length),
+    };
+    if (oversized) {
+      headers["X-Eval-Outcome"] = "diff_too_large";
+    } else {
+      headers["X-Eval-Base-Sha"] = artifact.base;
+      headers["X-Eval-Head-Sha"] = artifact.head;
+      headers["X-Eval-Tree-Sha"] = artifact.tree;
+      headers["X-Eval-Neutral-Sha"] = artifact.neutral;
+    }
+    const body = oversized ? undefined : Buffer.concat([artifact.patch, artifact.pack]);
+    const url = this.baseUrl + `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/eval-artifact`;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      signal.throwIfAborted();
+      const response = await (this.transport ?? fetch)(url, {
+        method: "POST", headers, body: body as RequestInit["body"], redirect: "error",
+        signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+      }).catch(error => {
+        if (attempt !== 0 || signal.aborted) throw error;
+        return undefined;
+      });
+      if (!response) continue;
+      await response.body?.cancel().catch(() => undefined);
+      if (response.ok) return;
+      if (response.status < 500 || attempt !== 0) throw new Error(`eval artifact HTTP ${response.status}`);
+    }
   }
 
   /**

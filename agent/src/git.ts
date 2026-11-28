@@ -1,3 +1,4 @@
+import { EVAL_ARTIFACT_LIMIT, type EvalArtifact } from "./eval-trial.js";
 import type { PodEpochReclaimScope } from "../templates/pod-epoch-init.cjs";
 import { countPartialCause, mergePartialCauses, type PartialCause, type PartialCauses } from "./pod-epoch-partial-causes.js";
 import { TrustedExecutionRefusal } from "./trusted-execution-refusal.js";
@@ -7187,7 +7188,7 @@ export class GitCache {
 
   /** Clone the repo bare if absent, else fetch to refresh. Returns the bare path. */
   async ensureClone(repoUrl: string, pat?: string, username?: string, checkpointKey?: string, onDirectSuccess?: () => void,
-    defaultBranch?: { name: string; tip?: string }): Promise<string> {
+    defaultBranch?: { name: string; tip?: string }, options?: { mirrorCheckpoints: boolean }): Promise<string> {
     const barePath = this.barePathFor(repoUrl);
     const scope = httpScopeForUrl(repoUrl);
     return this.withLock(barePath, async () => {
@@ -7204,7 +7205,7 @@ export class GitCache {
         // never receive these keys at all. That is the exact case the bare-repo reasoning
         // below is about, so writing it only in cloneBare left it applied to none of them.
         await this.disableAutoMaintenance(barePath);
-        await withForgeRetry(() => this.fetch(barePath, pat, scope, username), {
+        await withForgeRetry(() => this.fetch(barePath, pat, scope, username, options?.mirrorCheckpoints), {
           schedule: this.retry?.schedule,
           sleep: this.retry?.sleep,
           log: this.log,
@@ -7216,7 +7217,7 @@ export class GitCache {
           throw new BareCacheIdentityError(path.basename(barePath));
         }
         this.log.info("repo cache: cloning bare", { url: repoUrl, bare: barePath });
-        await withForgeRetry(() => this.cloneBare(repoUrl, barePath, pat, scope, username), {
+        await withForgeRetry(() => this.cloneBare(repoUrl, barePath, pat, scope, username, options?.mirrorCheckpoints), {
           schedule: this.retry?.schedule,
           sleep: this.retry?.sleep,
           log: this.log,
@@ -7872,7 +7873,7 @@ export class GitCache {
     resume = false,
     expectedCheckpointTip?: string,
     attempt?: AttemptSeedOptions,
-    opts?: { selfContained?: boolean; checkpointKey?: string | null; checkpointWriteUnresolved?: boolean },
+    opts?: { selfContained?: boolean; checkpointKey?: string | null; checkpointWriteUnresolved?: boolean; evalBase?: string },
   ): Promise<RunnerClone> {
     if (attempt) return this.attemptCloneForBranch(barePath, branch, key, runId, resume, expectedCheckpointTip, attempt, opts);
     return this.withLock(barePath, async () => {
@@ -8139,7 +8140,7 @@ export class GitCache {
     resume: boolean,
     expectedCheckpointTip: string | undefined,
     attempt: AttemptSeedOptions,
-    opts?: { selfContained?: boolean; checkpointKey?: string | null; checkpointWriteUnresolved?: boolean },
+    opts?: { selfContained?: boolean; checkpointKey?: string | null; checkpointWriteUnresolved?: boolean; evalBase?: string },
   ): Promise<RunnerClone> {
     // A key must never be mistaken for a retained artifact (or be one): a git branch component
     // cannot start with `.`, so a key derived from a valid branch never does either.
@@ -8636,7 +8637,7 @@ export class GitCache {
     expectedCheckpointTip: string | undefined,
     opts?: { selfContained?: boolean; recoveryTip?: string; restoreTip?: string; checkpointKey?: string | null; checkpointWriteUnresolved?: boolean;
       /** issue #4628: a fresh resume seeds from the server-named artifact. `artifactSha` stays separate from the execution base. */
-      freshResume?: FreshSeedArtifact },
+      freshResume?: FreshSeedArtifact; evalBase?: string },
   ): Promise<RunnerClone> {
     // (A bare block: the body below kept its original indentation when issue #1783 M2 lifted it
     // out of runnerCloneForBranch's lock callback, so its diff stays reviewable.)
@@ -8653,7 +8654,7 @@ export class GitCache {
       // documented above. All three candidate refs live in the bare (the clone does not
       // necessarily carry the default branch), so the resolution happens here.
       const originRef = `refs/remotes/origin/${branch}`;
-      const publicationFloor = await this.capturePublicationFloor(barePath, originRef);
+      const publicationFloor = opts?.evalBase === undefined ? await this.capturePublicationFloor(barePath, originRef) : undefined;
       const trackingRef = runnerTrackingRef(branch);
       // issue #781 — disjoint-history guard. Resolve the default ref ONCE up front, then
       // qualify EACH candidate base ref: it counts as existing only if it also shares
@@ -8740,7 +8741,11 @@ export class GitCache {
       let baseRef: string;
       let seededFrom: RunnerClone["seededFrom"];
       let checkpointSetAside = false;
-      if (ownedHere && originExists) {
+      if (opts?.evalBase !== undefined) {
+        if (!SHA40_RE.test(opts.evalBase)) throw new Error("invalid eval base");
+        baseRef = opts.evalBase;
+        seededFrom = "default";
+      } else if (ownedHere && originExists) {
         // Both present: prefer the recovered local work ONLY when it strictly descends
         // from origin; on divergence origin wins so a published commit is never dropped.
         const descends = await this.isAncestor(barePath, originRef, trackingRef);
@@ -8886,6 +8891,7 @@ export class GitCache {
         checkpointSetAside = false;
       }
       let baseSha = (await this.runGit(barePath, ["rev-parse", "--verify", `${baseRef}^{commit}`])).trim();
+      if (opts?.evalBase !== undefined && baseSha !== opts.evalBase) throw new Error("eval base unavailable");
       // PRD #1062 M2 (#1036) — peel a `.github/workflows` overlay transport wrapper. When the
       // adopted base is a `ckpt(overlay):` commit (built by checkpointPack for a branch behind
       // `main` on workflows, pushed UNCHANGED by the broker), its swapped `.github/workflows`
@@ -9978,6 +9984,65 @@ export class GitCache {
   async revParse(barePath: string, rev: string): Promise<string | null> {
     const sha = (await this.tryGitStdout(barePath, ["rev-parse", "--verify", rev])).trim();
     return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+  }
+
+  /** Snapshot the run's worktree and verify the binary patch in a separate index. */
+  async captureEvalArtifact(clonePath: string, base: string): Promise<EvalArtifact> {
+    if (!SHA40_RE.test(base)) throw new Error("invalid eval base");
+    const index = path.join(clonePath, ".git", `uzi-eval-index-${randomUUID()}`);
+    const identity = {
+      GIT_AUTHOR_DATE: "@0 +0000",
+      GIT_COMMITTER_DATE: "@0 +0000",
+      GIT_AUTHOR_NAME: "Uzi Eval",
+      GIT_COMMITTER_NAME: "Uzi Eval",
+      GIT_AUTHOR_EMAIL: "eval@uzi.invalid",
+      GIT_COMMITTER_EMAIL: "eval@uzi.invalid",
+    };
+    const env = { GIT_INDEX_FILE: index, GIT_NO_REPLACE_OBJECTS: "1", GIT_ALLOW_PROTOCOL: "" };
+    const git = (args: string[], input?: Buffer, extraEnv?: NodeJS.ProcessEnv) => this.runGitAsRunner(
+      clonePath, ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", ...args],
+      { env: { ...env, ...extraEnv }, input },
+    );
+    const bytes = (args: string[], input?: Buffer) => this.runGitAsRunnerBytes(clonePath, args, {
+      env, input, maxBuffer: EVAL_ARTIFACT_LIMIT + 1,
+    });
+    try {
+      const parent = (await git(["rev-parse", "--verify", "HEAD^{commit}"])).trim();
+      await git(["read-tree", parent]);
+      await git(["add", "-u"]);
+      const untracked = await this.runGitAsRunner(clonePath, ["ls-files", "-z", "--others", "--exclude-standard",
+        "--", ":(exclude,top).uzi/scratch"], { env, encoding: "latin1" });
+      if (untracked.length > 0) {
+        if (untracked.includes("/\0")) throw new Error("nested eval worktree");
+        await git(["--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"],
+          Buffer.from(untracked, "latin1"));
+      }
+      const tree = (await git(["write-tree"])).trim();
+      if (await git(["ls-tree", tree, "--", ".uzi/scratch"])) throw new Error("tracked eval scratch");
+      const message = Buffer.from("Eval artifact\n");
+      const head = (await git(["commit-tree", tree, "-p", parent], message, identity)).trim();
+      const neutral = parent === base ? head : (await git(["commit-tree", tree, "-p", base], message, identity)).trim();
+
+      const patch = await bytes(["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames",
+        "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base, head, "--"]);
+      if (!patch.exceeded && patch.code !== 0) throw new Error("eval diff failed");
+      // The bounded producer stops at overflow. Its size header is the observed lower bound.
+      const patchSize = patch.exceeded ? EVAL_ARTIFACT_LIMIT + 1 : patch.stdout.length;
+      if (patchSize <= EVAL_ARTIFACT_LIMIT) {
+        await git(["read-tree", "--reset", base]);
+        if (patchSize > 0) await git(["apply", "--cached", "--binary", "--whitespace=nowarn", "-"], patch.stdout);
+        if ((await git(["write-tree"])).trim() !== tree) throw new Error("eval patch tree mismatch");
+      }
+
+      const pack = await bytes(["pack-objects", "--stdout", "--thin", "--revs", "--quiet"],
+        Buffer.from(`${neutral}\n^${base}\n`));
+      if (!pack.exceeded && pack.code !== 0) throw new Error("eval pack failed");
+      const packSize = pack.exceeded ? EVAL_ARTIFACT_LIMIT + 1 : pack.stdout.length;
+      if (patchSize > EVAL_ARTIFACT_LIMIT || packSize > EVAL_ARTIFACT_LIMIT) return { patchSize, packSize };
+      return { patch: patch.stdout, pack: pack.stdout, base, head, tree, neutral };
+    } finally {
+      await Promise.all([fs.rm(index, { force: true }), fs.rm(index + ".lock", { force: true })]);
+    }
   }
 
   /** Read-only: the bare's origin ref tip for the default branch, or undefined when the name or ref is absent. */
@@ -28284,7 +28349,7 @@ try {
     return Number.isFinite(n) && n > 0 ? n : 0;
   }
 
-  private async cloneBare(repoUrl: string, dest: string, pat?: string, scope?: string, username?: string): Promise<void> {
+  private async cloneBare(repoUrl: string, dest: string, pat?: string, scope?: string, username?: string, mirrorCheckpoints = true): Promise<void> {
     // Widen the cleanup over the WHOLE body: a transient blip on the post-clone
     // authenticated fetch (or the config/disableAutoMaintenance steps) must also rm
     // `dest` before rethrowing. Otherwise a retry would run `git clone --bare` into a
@@ -28308,14 +28373,14 @@ try {
       // `git maintenance run --task=incremental-repack` taken inside `withLock(barePath)`,
       // which already serializes every bare operation and so is race-free by construction.
       await this.disableAutoMaintenance(dest);
-      await this.fetch(dest, pat, scope, username);
+      await this.fetch(dest, pat, scope, username, mirrorCheckpoints);
     } catch (err) {
       await fs.rm(dest, { recursive: true, force: true });
       throw err;
     }
   }
 
-  private async fetch(barePath: string, pat?: string, scope?: string, username?: string): Promise<void> {
+  private async fetch(barePath: string, pat?: string, scope?: string, username?: string, mirrorCheckpoints = true): Promise<void> {
     // issue #781 — the `--prune` FLAG (NOT the config form `fetch.prune` /
     // `remote.origin.prune`) prunes only the ref namespace of this fetch's configured
     // refspec `+refs/heads/*:refs/remotes/origin/*` — i.e. `refs/remotes/origin/*` — so a
@@ -28328,6 +28393,7 @@ try {
     // Refresh origin/HEAD so a remote default-branch change takes effect. Best
     // effort: defaultBranchRef has fallbacks if this symref is absent.
     await this.tryGit(barePath, ["remote", "set-head", "origin", "--auto"]);
+    if (!mirrorCheckpoints) return;
     // PRD #122 M8 — mirror origin's brokered checkpoint refs into the bare, BEST-EFFORT.
     // This is the CROSS-WORKER signal path: a worker with no local refs/uzi-runner/<branch>
     // can still pull ANOTHER worker's published refs/uzi-checkpoints/<checkpoint-key> and seed off
