@@ -22,6 +22,8 @@ import (
 //	cd api && UZI_ANALYTICS_PLAN_EVIDENCE=1 UZI_EVIDENCE_LOG=/abs/log UZI_TEST_DATABASE_URL=... \
 //	  go test -tags analyticsevidence -count=1 -v -timeout 50m \
 //	  -run TestAnalyticsOptionsPlanEvidenceLiveDB ./internal/store
+//
+// This harness never calls seed(), so UZI_EVIDENCE_QUALITY_SEED does not apply.
 func TestAnalyticsOptionsPlanEvidenceLiveDB(t *testing.T) {
 	if os.Getenv("UZI_ANALYTICS_PLAN_EVIDENCE") != "1" {
 		t.Skip("UZI_ANALYTICS_PLAN_EVIDENCE=1 not set; this is a measurement harness, not a gate")
