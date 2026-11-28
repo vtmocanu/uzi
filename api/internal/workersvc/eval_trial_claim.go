@@ -62,14 +62,26 @@ func (s *Service) ResolveEvalVendorCredential(ctx context.Context, q *store.Quer
 		}
 		binding.SecretID, binding.AuthMode = meta.ID, evalClaudeAuthMode
 	case HarnessCodex:
-		withinBudget, err := q.EvalCodexPoolWithinBudget(ctx, ownerID)
+		mode, err := q.GetUserCodexAccountMode(ctx, ownerID)
 		if err != nil {
 			return binding, err
 		}
-		if !withinBudget {
-			return binding, ErrNoCredentialForHarness
+		var choice codexCredentialChoice
+		var usable bool
+		if mode == codexAccountModeAuto {
+			withinBudget, budgetErr := q.EvalCodexPoolWithinBudget(ctx, ownerID)
+			if budgetErr != nil {
+				return binding, budgetErr
+			}
+			if !withinBudget.Valid || !withinBudget.Bool {
+				return binding, ErrNoCredentialForHarness
+			}
+			choice, usable, err = s.resolveUsableCodexCredential(ctx, ownerID, q)
+		} else {
+			// A concurrent mode change cannot make the default path scan a pool
+			// that did not pass the draft's bounded check.
+			choice, usable, err = s.resolveDefaultCodexCredential(ctx, ownerID, q)
 		}
-		choice, usable, err := s.resolveUsableCodexCredential(ctx, ownerID, q)
 		if err != nil {
 			return binding, err
 		}

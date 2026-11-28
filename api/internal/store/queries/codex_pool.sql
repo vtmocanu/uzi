@@ -34,7 +34,6 @@ ORDER BY us.id;
 -- count and the resolver reads the same pool before releasing that lock.
 SELECT NOT EXISTS (
     SELECT 1 FROM user_secrets us
-    JOIN users u ON u.id = us.user_id AND u.codex_account_mode = 'auto'
     WHERE us.user_id = @user_id AND us.kind = 'codex_auth' AND us.auto_eligible
     OFFSET 1024 LIMIT 1
 )::boolean;

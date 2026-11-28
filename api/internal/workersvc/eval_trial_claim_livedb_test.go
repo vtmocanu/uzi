@@ -141,15 +141,15 @@ func TestEvalVendorCodexPoolBudgetLiveDB(t *testing.T) {
 		SELECT $1, 'codex_auth', 'pool-fixture-' || i, decode('01','hex'), 'master', true
 		FROM generate_series(1, 1025) i`, pf.userID)
 	withinBudget, err := pf.env.q.EvalCodexPoolWithinBudget(ctx, pf.userID)
-	if err != nil || withinBudget {
-		t.Fatalf("oversize pool budget=%t err=%v", withinBudget, err)
+	if err != nil || !withinBudget.Valid || withinBudget.Bool {
+		t.Fatalf("oversize pool budget=%v err=%v", withinBudget, err)
 	}
 	if _, err := pf.svc.ResolveEvalVendorCredential(ctx, pf.env.q, pf.userID, HarnessCodex); !errors.Is(err, ErrNoCredentialForHarness) {
 		t.Fatalf("oversize pool credential resolution: %v", err)
 	}
 	pf.env.exec("UPDATE user_secrets SET auto_eligible = false WHERE user_id = $1 AND label = 'pool-fixture-1025'", pf.userID)
-	if withinBudget, err := pf.env.q.EvalCodexPoolWithinBudget(ctx, pf.userID); err != nil || !withinBudget {
-		t.Fatalf("boundary pool budget=%t err=%v", withinBudget, err)
+	if withinBudget, err := pf.env.q.EvalCodexPoolWithinBudget(ctx, pf.userID); err != nil || !withinBudget.Valid || !withinBudget.Bool {
+		t.Fatalf("boundary pool budget=%v err=%v", withinBudget, err)
 	}
 }
 
