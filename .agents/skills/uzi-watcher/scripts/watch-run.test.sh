@@ -399,6 +399,18 @@ wreset; clock 1
 rc=0; out=$(WATCH_ATTENTION_ACK=$W WATCH_WITHHELD_ACK_MAX_SECS=30m crun) || rc=$?
 [ "$rc" -eq 2 ] || fail "bad WATCH_WITHHELD_ACK_MAX_SECS: want exit 2, got $rc: $out"
 
+# 12g. the expiry marker is per poll: an expired withheld poll, then ok, then a NEW stalled
+#      episode must stop without ack_expired (that episode was never acked)
+reset running "$(printf 'publication_withheld\nok\nstalled\nstalled\nstalled\nstalled')" "" '[]'
+echo "2026-11-28T21:43:30Z" > "$WORK/since"; clock 2000
+rc=0; out=$(WATCH_ATTENTION_ACK=$W crun) || rc=$?
+[ "$rc" -eq 4 ] || fail "withheld then stalled: want exit 4, got $rc: $out"
+case "$out" in *"health=stalled"*) ;; *) fail "stalled evidence missing: $out";; esac
+case "$out" in *ack_expired*) fail "ack_expired leaked onto an unacked episode: $out";; esac
+wreset; clock 1
+rc=0; out=$(WATCH_ATTENTION_ACK=$W WATCH_WITHHELD_ACK_MAX_SECS=99999999999999999999 crun) || rc=$?
+[ "$rc" -eq 2 ] || fail "out-of-range WATCH_WITHHELD_ACK_MAX_SECS: want exit 2, got $rc: $out"
+
 # 12f. an override is honoured and carried in REARM
 wreset; clock 100
 rc=0; out=$(WATCH_ATTENTION_ACK=$W WATCH_WITHHELD_ACK_MAX_SECS=150 crun) || rc=$?

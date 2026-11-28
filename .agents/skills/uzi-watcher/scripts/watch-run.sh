@@ -114,7 +114,7 @@ HB_STALE="${WATCH_HEARTBEAT_STALE_SECS:-180}"
 ATTN_IGNORE="${WATCH_ATTENTION_IGNORE_HEALTH:-slow}"
 ATTN_ACK="${WATCH_ATTENTION_ACK:-}"
 ACK_MAX="${WATCH_WITHHELD_ACK_MAX_SECS:-1800}"
-case "$ACK_MAX" in ''|*[!0-9]*) echo "watch-run.sh: WATCH_WITHHELD_ACK_MAX_SECS must be a non-negative integer" >&2; exit 2 ;; esac
+case "$ACK_MAX" in ''|*[!0-9]*|??????????*) echo "watch-run.sh: WATCH_WITHHELD_ACK_MAX_SECS must be a non-negative integer of at most 9 digits" >&2; exit 2 ;; esac
 ARMED_AT="$(date +%s)"
 ACK_EXPIRED=0
 
@@ -142,6 +142,7 @@ attention_check() {
   since="$(printf '%s' "$rj" | jq -r '.health_since // ""')"
   wid="$(printf '%s' "$rj" | jq -r '.worker_id // ""')"
   ATTN_EPISODE=""
+  ACK_EXPIRED=0
   case "$health" in
     ''|ok) ;;
     *) case ",$ATTN_IGNORE," in
