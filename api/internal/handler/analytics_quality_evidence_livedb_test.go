@@ -358,8 +358,9 @@ func TestQualityHTTPEvidenceLiveDB(t *testing.T) {
 		}
 		logf("   internal %-38s %s", sc.name, samples.summary())
 		// Like the HTTP "no 200" check: a scope with no successful internal sample fails the run
-		// (its samples are still reported above), unless the timeouts were injected on purpose.
-		if len(samples.ok) == 0 && !inject {
+		// (its samples are still reported above), unless injection makes every sample time out
+		// (k = 0); with k >= 1 the first samples must succeed, so an all-fail loop is still a failure.
+		if len(samples.ok) == 0 && !(inject && injectAfter == 0) {
 			t.Errorf("internal %s: no successful sample in %d runs", sc.name, samples.timeouts+samples.errors)
 		}
 	}
