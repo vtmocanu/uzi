@@ -70,6 +70,18 @@ func (q *queryTrace) anyMentions(needle string) bool {
 	return false
 }
 
+// mentionsOutside reports whether any statement other than one starting with exceptPrefix names needle.
+func (q *queryTrace) mentionsOutside(needle, exceptPrefix string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, r := range q.records {
+		if !strings.HasPrefix(r.sql, exceptPrefix) && strings.Contains(r.sql, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // seedOperatorDefinition creates an organization-funded definition with one revision and a sealed key,
 // and registers its cleanup (selections cleared first, since a selected definition cannot be deleted).
 func seedOperatorDefinition(t *testing.T, env codexTestEnv) uuid.UUID {
@@ -143,7 +155,12 @@ func TestOperatorSelectionFreezeFenceLiveDB(t *testing.T) {
 	if reads := trace.named("-- name: GetUserProviderSource :one"); len(reads) != 1 {
 		t.Fatalf("GetUserProviderSource ran %d times, want exactly 1 (the in-lock re-read must never run)", len(reads))
 	}
-	if trace.anyMentions("model_provider_operator_keys") {
-		t.Fatal("the freeze read the organization key custody table")
+	// The selected-source resolver joins the custody row for identity and enablement (PRD #4540 R5 (c)); no
+	// other freeze statement may touch the custody table, and none may name the sealed key.
+	if trace.mentionsOutside("model_provider_operator_keys", "-- name: GetUserProviderSource :one") {
+		t.Fatal("the freeze read the organization key custody table outside the selected-source resolver")
+	}
+	if trace.anyMentions("ciphertext") {
+		t.Fatal("the freeze named a ciphertext column")
 	}
 }

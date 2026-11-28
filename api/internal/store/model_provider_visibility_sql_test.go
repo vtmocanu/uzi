@@ -71,6 +71,15 @@ type visEntry struct {
 	// prior visibility check; a shared-admin or custody statement's authority is the admin route. Either
 	// way a new caller must be reviewed here.
 	callers []string
+	// grantAware marks a recipient statement that carries the R5 (a) grant-aware predicate
+	// (grantAwarePredicate with its id): the whole statement for a plain entry, the Claude part only when
+	// codexFrom is set. Its callers are pinned (callers), it may name the grants table only through that
+	// predicate, and its Codex part keeps the per-user-key rule.
+	grantAware bool
+	// operatorCustodyReader marks the selected-source resolver, the one recipient statement that joins the
+	// custody row for its identity, revision and enablement (R5 (c)); it may never name the ciphertext, the
+	// setter or the Test evidence.
+	operatorCustodyReader bool
 }
 
 const (
@@ -104,6 +113,20 @@ const (
 	// user id.
 	grantCountSubquery = "(SELECT count(*) FROM model_provider_grants g WHERE g.provider_id = p.id)::bigint AS named_grant_count"
 )
+
+// grantAwarePredicate is the exact R5 (a) visibility predicate of a grant-aware recipient statement, with
+// id the one caller-id expression of that statement: the per-user-key predicate, OR an organization-funded
+// definition the caller is granted (all-users, or an exact named grant for that same id). It is a
+// literal so a widening, a dropped grant term or a grant compared to another id cannot pass.
+func grantAwarePredicate(id string) string {
+	return "(p.owner_user_id = " + id + " OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key') OR " +
+		"(p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users OR " +
+		"EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = " + id + "))))"
+}
+
+// recipientCustodyJoinReaders are the two recipient readers that join the custody row for its STATUS only
+// (R5 (b)); adminProjectionLeaks pins their projection.
+var recipientCustodyJoinReaders = []string{"ListVisibleProviders", "GetVisibleProviderForUse"}
 
 // bothSelectionArms pins that a shared definition's selection count covers both engines' nil-scope
 // selections; dropping either arm would let a delete pass over a selected definition's users.
@@ -144,20 +167,33 @@ var visibilityTable = map[string]visEntry{
 	// text at the base of PRD #4540 M1 (exactSQL): an organization-funded definition is invisible here.
 	"GetProviderKeyForUpdate": {class: classVIS, id: "k.user_id", exact: exactSQL["GetProviderKeyForUpdate"]},
 	"InsertProviderKeySecret": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["InsertProviderKeySecret"]},
+	// The selected-source resolver (R5 (c), D15): its Claude part carries the grant-aware predicate and joins
+	// the custody row for identity and enablement; a denied operator selection NULLs every column through the
+	// join (not_granted). Its Codex part keeps the per-user-key rule.
 	"GetUserProviderSource": {class: classVIS, id: "u.id", codexFrom: " UNION ALL ", exact: exactSQL["GetUserProviderSource"],
-		claudeMust: []string{"p.engine = @engine", "@engine::text = 'claude'"},
-		codexMust:  []string{"p.engine = @engine", "@engine::text = 'codex'"}},
+		claudeMust: []string{"p.engine = @engine", "@engine::text = 'claude'", "p.scope_owner_id = u.claude_provider_scope_id", "d.scope_owner_id = u.claude_provider_scope_id"},
+		codexMust:  []string{"p.engine = @engine", "@engine::text = 'codex'", "p.scope_owner_id = u.codex_provider_scope_id"},
+		grantAware: true, operatorCustodyReader: true,
+		callers: []string{"workersvc/credential_override.go", "workersvc/provider_source.go"}},
 	"SetUserProviderSource": {class: classVIS, id: "u.id", codexFrom: "(@engine::text = 'codex' AND EXISTS", exact: exactSQL["SetUserProviderSource"],
 		claudeMust: []string{"p.engine = 'claude'"},
-		codexMust:  []string{"p.engine = 'codex'"}},
+		codexMust:  []string{"p.engine = 'codex'"},
+		grantAware: true, callers: []string{"handler/providers_source.go"}},
 	"LockModelProviderForShare":                    {class: classVIS, id: "@owner_user_id::uuid", exact: exactSQL["LockModelProviderForShare"]},
 	"GetModelProviderRevisionForOwner":             {class: classVIS, id: "@owner_user_id::uuid", exact: exactSQL["GetModelProviderRevisionForOwner"]},
 	"LockProviderBindingRevisionForKeyShareNowait": {class: classVIS, id: "@owner_user_id::uuid", exact: exactSQL["LockProviderBindingRevisionForKeyShareNowait"]},
-	"ListRunProviderNames":                         {class: classVIS, id: "r.user_id", exact: exactSQL["ListRunProviderNames"]},
-	"ListVisibleProviders":                         {class: classVIS, id: "@user_id::uuid", exact: exactSQL["ListVisibleProviders"]},
-	"GetVisibleProviderForUse":                     {class: classVIS, id: "@user_id::uuid", exact: exactSQL["GetVisibleProviderForUse"]},
-	"LockVisibleProviderForKeyMutation":            {class: classVIS, id: "@user_id::uuid", exact: exactSQL["LockVisibleProviderForKeyMutation"]},
-	"LockVisibleProviderForEvidence":               {class: classVIS, id: "@user_id::uuid", exact: exactSQL["LockVisibleProviderForEvidence"]},
+	"ListRunProviderNames": {class: classVIS, id: "r.user_id", exact: exactSQL["ListRunProviderNames"],
+		grantAware: true, callers: []string{"workersvc/run_provider_names.go"}},
+	"ListVisibleProviders": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["ListVisibleProviders"],
+		grantAware: true, callers: []string{"handler/providers.go"}},
+	"GetVisibleProviderForUse": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["GetVisibleProviderForUse"],
+		grantAware: true, callers: []string{"handler/providers.go", "handler/providers_probe.go", "handler/providers_source.go"}},
+	// The select lock (R6): FOR SHARE, the same predicate; the grant and usability are re-read by a separate
+	// statement after it (a locking statement's own predicate sees its pre-wait snapshot).
+	"LockProviderForSelect": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["LockProviderForSelect"],
+		must: []string{"FOR SHARE OF p"}, grantAware: true, callers: []string{"handler/providers_source.go"}},
+	"LockVisibleProviderForKeyMutation": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["LockVisibleProviderForKeyMutation"]},
+	"LockVisibleProviderForEvidence":    {class: classVIS, id: "@user_id::uuid", exact: exactSQL["LockVisibleProviderForEvidence"]},
 
 	// shared-admin: NULL owner and either credential mode, with the authorized caller and the exact set
 	// of production files that call it (all in the admin handler, which is where the route's cookie +
@@ -330,8 +366,22 @@ func visibilityViolations(sqlText string, table map[string]visEntry) []string {
 				out = append(out, name+": owner-only query tests credential_mode (it must not see shared rows)")
 			}
 		case classVIS:
+			pred := grantAwarePredicate(e.id)
+			if e.grantAware && e.codexFrom == "" {
+				// A whole-statement grant-aware reader or lock: the exact R5 (a) predicate, once, with no OR
+				// attached to the owner arm beyond it.
+				if strings.Count(stmt, pred) != 1 {
+					out = append(out, name+": grant-aware recipient query lacks the exact R5 (a) predicate for "+e.id)
+				}
+				if ownerOrRE.MatchString(strings.Replace(stmt, pred, "", 1)) {
+					out = append(out, name+": grant-aware recipient query attaches an OR to the owner arm")
+				}
+				break
+			}
 			ms := visRE.FindAllStringSubmatch(stmt, -1)
-			if len(ms) == 0 {
+			if e.grantAware {
+				ms = nil // a two-part statement: each part is checked below
+			} else if len(ms) == 0 {
 				out = append(out, name+": recipient query lacks the exact visibility predicate (own OR shared per-user-key)")
 			}
 			for _, m := range ms {
@@ -349,6 +399,25 @@ func visibilityViolations(sqlText string, table map[string]visEntry) []string {
 					label, part string
 					must        []string
 				}{{"claude", stmt[:i], e.claudeMust}, {"codex", stmt[i:], e.codexMust}} {
+					if e.grantAware && arm.label == "claude" {
+						// The Claude part carries the grant-aware predicate; the Codex part below keeps the
+						// per-user-key rule (operator mode is Claude-only).
+						if strings.Count(arm.part, pred) != 1 {
+							out = append(out, name+": claude part lacks the exact R5 (a) predicate for "+e.id)
+						}
+						for _, m := range arm.must {
+							if !strings.Contains(arm.part, m) {
+								out = append(out, name+": claude part lacks "+m)
+							}
+						}
+						if ownerOrRE.MatchString(strings.Replace(arm.part, pred, "", 1)) {
+							out = append(out, name+": claude part attaches an OR to the owner arm")
+						}
+						continue
+					}
+					if arm.label == "codex" && (strings.Contains(arm.part, "'operator_key'") || strings.Contains(arm.part, "model_provider_grants")) {
+						out = append(out, name+": codex part names the operator mode or the grants table (operator mode is Claude-only)")
+					}
 					ams := visRE.FindAllStringSubmatch(arm.part, -1)
 					if len(ams) == 0 {
 						out = append(out, name+": "+arm.label+" part lacks the exact owner-or-shared predicate")
@@ -395,14 +464,35 @@ func visibilityViolations(sqlText string, table map[string]visEntry) []string {
 		}
 		// Whatever its class, a statement naming a custody table is a custody statement.
 		if e.class != classOperatorCustody && !slices.Contains(adminCustodyJoinReaders, name) &&
+			!slices.Contains(recipientCustodyJoinReaders, name) && !e.operatorCustodyReader &&
 			strings.Contains(strings.ToLower(stmt), custodyTableMarker) {
 			out = append(out, name+": names an organization key table outside classOperatorCustody")
+		}
+		// R5 (b): the two recipient readers join custody for status only; the resolver for identity,
+		// revision and enablement. Neither may reach the sealed key, its setter or the Test evidence.
+		if slices.Contains(recipientCustodyJoinReaders, name) || e.operatorCustodyReader {
+			if strings.Contains(stmt, "ciphertext") || strings.Contains(stmt, "set_by") || strings.Contains(strings.ToLower(stmt), "model_provider_operator_key_test_results") {
+				out = append(out, name+": the recipient read reaches the sealed key, its setter or the Test evidence")
+			}
+		}
+		if slices.Contains(recipientCustodyJoinReaders, name) {
+			if bad := adminProjectionLeaks(stmt); len(bad) != 0 {
+				out = append(out, name+": the recipient read projects custody internals: "+strings.Join(bad, ", "))
+			}
 		}
 		// R5 (e): the grants table is named only by classOperatorGrant statements and, through its one
 		// count subquery, the admin list and get.
 		if e.class != classOperatorGrant && strings.Contains(strings.ToLower(stmt), grantsTableMarker) {
 			rest := strings.ReplaceAll(stmt, grantCountSubquery, "")
+			if e.grantAware {
+				// (a): only through the exact predicate, never a projected or compared user id of another shape.
+				rest = strings.ReplaceAll(rest, grantAwarePredicate(e.id), "")
+			}
 			switch {
+			case e.grantAware:
+				if strings.Contains(strings.ToLower(rest), grantsTableMarker) || strings.Contains(rest, "g.user_id") {
+					out = append(out, name+": names the grants table beyond the exact R5 (a) predicate")
+				}
 			case !slices.Contains(grantsCountReaders, name):
 				out = append(out, name+": names the grants table outside classOperatorGrant")
 			case strings.Contains(strings.ToLower(rest), grantsTableMarker) || strings.Contains(rest, "g.user_id"):
@@ -637,7 +727,7 @@ func TestIdentityQueryCallersArePinned(t *testing.T) {
 		// Identity-only, shared-admin and custody statements carry no ownership predicate of the
 		// caller's own (or, for the shared and custody ones, one only the admin route makes safe), so
 		// the exact set of production files that call each is pinned; an empty set means no caller.
-		if e.class != classIdentity && e.class != classShared && e.class != classOperatorCustody && e.class != classOperatorGrant {
+		if e.class != classIdentity && e.class != classShared && e.class != classOperatorCustody && e.class != classOperatorGrant && !e.grantAware {
 			continue
 		}
 		got := methodRefsOf(files, name)
@@ -1168,6 +1258,26 @@ func TestOperatorCustodyPinFiresOnItsCanaries(t *testing.T) {
 		{"grant insert upserts instead of doing nothing", "InsertModelProviderGrant", repl("ON CONFLICT DO NOTHING", "ON CONFLICT (provider_id, user_id) DO UPDATE SET user_id = EXCLUDED.user_id"), "lacks required text"},
 		{"all-users switch widened to a personal definition", "SetOperatorAllUsers", repl("credential_mode = 'operator_key'", "credential_mode IN ('per_user_key', 'operator_key')"), exact},
 		{"a recipient reader widened to both modes", "LockVisibleProviderForEvidence", repl("p.credential_mode = 'per_user_key'", "p.credential_mode IN ('per_user_key', 'operator_key')"), exact},
+		// PRD #4540 M2 R5 (a)-(b): the grant-aware recipient class, its select lock and the custody status join.
+		{"GetVisibleProviderForUse drops the grant term", "GetVisibleProviderForUse", repl(" OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid)", ""), "lacks the exact R5 (a) predicate"},
+		{"ListVisibleProviders drops the grant term", "ListVisibleProviders", repl(" OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid)", ""), "lacks the exact R5 (a) predicate"},
+		{"the select lock drops the grant term", "LockProviderForSelect", repl(" OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid)", ""), "lacks the exact R5 (a) predicate"},
+		{"the select lock weakens to FOR KEY SHARE", "LockProviderForSelect", repl("FOR SHARE OF p", "FOR KEY SHARE OF p"), "lacks required text FOR SHARE OF p"},
+		{"run names compare the grant to the provider owner", "ListRunProviderNames", repl("g.user_id = r.user_id", "g.user_id = p.owner_user_id"), "lacks the exact R5 (a) predicate"},
+		{"SetUserProviderSource Claude part drops the grant term", "SetUserProviderSource", repl(" OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = u.id)", ""), "claude part lacks the exact R5 (a) predicate"},
+		{"SetUserProviderSource Codex part admits the operator mode", "SetUserProviderSource", repl("p.credential_mode = 'per_user_key')) AND p.engine = 'codex'", "p.credential_mode IN ('per_user_key', 'operator_key')) AND p.engine = 'codex'"), "codex part"},
+		{"the resolver Claude part drops the grant term", "GetUserProviderSource", repl(" OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = u.id)", ""), "claude part lacks the exact R5 (a) predicate"},
+		{"the resolver Codex part names the operator mode", "GetUserProviderSource", repl("NULL::text AS credential_mode", "'operator_key'::text AS credential_mode"), "codex part names the operator mode or the grants table"},
+		{"a recipient list projects the custody key revision", "ListVisibleProviders", repl("cust.disabled_at AS operator_key_disabled_at", "cust.key_rev AS operator_key_disabled_at"), "the recipient read projects custody internals"},
+		{"a recipient get projects the custody id", "GetVisibleProviderForUse", repl("cust.disabled_at AS operator_key_disabled_at", "cust.id AS operator_key_disabled_at"), "the recipient read projects custody internals"},
+		{"a recipient get projects the sealed key", "GetVisibleProviderForUse", repl("cust.disabled_at AS operator_key_disabled_at", "cust.ciphertext AS operator_key_disabled_at"), "the recipient read reaches the sealed key, its setter or the Test evidence"},
+		{"a recipient get projects the setter", "GetVisibleProviderForUse", repl("cust.disabled_at AS operator_key_disabled_at", "cust.set_by AS operator_key_disabled_at"), "the recipient read reaches the sealed key, its setter or the Test evidence"},
+		{"a recipient list joins the operator Test evidence", "ListVisibleProviders", repl("LEFT JOIN model_provider_key_test_results t", "LEFT JOIN model_provider_operator_key_test_results t"), "the recipient read reaches the sealed key, its setter or the Test evidence"},
+		{"a recipient list projects a grantee", "ListVisibleProviders", repl("cust.disabled_at AS operator_key_disabled_at", "(SELECT g.user_id FROM model_provider_grants g LIMIT 1) AS operator_key_disabled_at"), "names the grants table beyond the exact R5 (a) predicate"},
+		{"the resolver Claude join drops the scope pair", "GetUserProviderSource", repl(" AND p.scope_owner_id = u.claude_provider_scope_id", ""), "claude part lacks p.scope_owner_id = u.claude_provider_scope_id"},
+		{"the resolver denial join drops the scope pair", "GetUserProviderSource", repl(" AND d.scope_owner_id = u.claude_provider_scope_id", ""), "claude part lacks d.scope_owner_id = u.claude_provider_scope_id"},
+		{"the resolver Codex join drops the scope pair", "GetUserProviderSource", repl(" AND p.scope_owner_id = u.codex_provider_scope_id", ""), "codex part lacks p.scope_owner_id = u.codex_provider_scope_id"},
+		{"the resolver reads the sealed key", "GetUserProviderSource", repl("cust.disabled_at AS operator_key_disabled_at", "cust.ciphertext AS operator_key_disabled_at"), "the recipient read reaches the sealed key, its setter or the Test evidence"},
 	}
 	for _, c := range cases {
 		got := strings.Join(visibilityViolations(fileWith(t, c.stmt, c.edit), visibilityTable), "\n")

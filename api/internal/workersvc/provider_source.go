@@ -62,6 +62,9 @@ const (
 	SourceUnusableKeyMissing      = "key_missing"
 	SourceUnusableKeyDisabled     = "key_disabled"
 	SourceUnusableInvalid         = "provider_invalid"
+	// SourceUnusableNotGranted: the selected definition is organization-funded and the owner is not (or no
+	// longer) granted it (PRD #4540 D11, D15). The resolver reads nothing else about it.
+	SourceUnusableNotGranted = "not_granted"
 )
 
 // ProviderSourceUnusableError carries the nonsecret reason. errors.Is(err, ErrProviderSourceUnusable).
@@ -101,6 +104,12 @@ type providerSource struct {
 	ModelMap    providers.ModelMap
 	KeySecretID uuid.UUID
 	KeyRev      int64
+	// Operator is set for an organization-funded definition (PRD #4540 R7, Claude only): its key is the
+	// custody row (OperatorKeyID, OperatorKeyRev), KeySecretID and KeyRev stay zero, and there is no personal
+	// key. Run binding still refuses it until the freeze and claim learn the mode.
+	Operator       bool
+	OperatorKeyID  uuid.UUID
+	OperatorKeyRev int64
 }
 
 // ProviderSourceState is the three-way answer of the source resolution.
@@ -171,6 +180,11 @@ func EvaluateProviderSource(engine string, row store.GetUserProviderSourceRow, a
 	unusable := func(reason string) ProviderSourceResult {
 		return ProviderSourceResult{State: ProviderSourceUnusable, ProviderID: pid, Reason: reason}
 	}
+	if row.NotGranted {
+		// A denied organization-funded selection: the read NULLed every metadata and key column, so this is the
+		// whole answer (no URL, auth style, map or key fact exists to leak).
+		return unusable(SourceUnusableNotGranted)
+	}
 	if !row.CurrentRevision.Valid {
 		return unusable(SourceUnusableProviderMissing)
 	}
@@ -187,11 +201,22 @@ func EvaluateProviderSource(engine string, row store.GetUserProviderSourceRow, a
 	if !ok {
 		return unusable(SourceUnusableBaseURL)
 	}
-	if !row.KeySecretID.Valid || !row.KeyKind.Valid || row.KeyKind.String != providerKeyKind(engine) ||
+	operator := row.CredentialMode.Valid && row.CredentialMode.String == providerKeyModeOperator
+	if operator {
+		if engine != providers.EngineClaude {
+			return unusable(SourceUnusableInvalid)
+		}
+		if !row.OperatorKeyID.Valid || !row.OperatorKeyRev.Valid {
+			return unusable(SourceUnusableKeyMissing)
+		}
+		if row.OperatorKeyDisabledAt.Valid {
+			return unusable(SourceUnusableKeyDisabled)
+		}
+	} else if !row.KeySecretID.Valid || !row.KeyKind.Valid || row.KeyKind.String != providerKeyKind(engine) ||
 		!row.KeyProviderID.Valid || uuid.UUID(row.KeyProviderID.Bytes) != pid || !row.KeyEnablementRev.Valid {
 		return unusable(SourceUnusableKeyMissing)
 	}
-	if row.KeyDisabledAt.Valid {
+	if !operator && row.KeyDisabledAt.Valid {
 		return unusable(SourceUnusableKeyDisabled)
 	}
 	if providers.ValidateAuthStyle(row.AuthStyle.String) != nil {
@@ -201,16 +226,21 @@ func EvaluateProviderSource(engine string, row store.GetUserProviderSourceRow, a
 	if err := json.Unmarshal(row.ModelMap, &mm); err != nil || !row.Protocol.Valid || providers.ValidateProfile(engine, row.Protocol.String, row.AuthStyle.String, mm) != nil {
 		return unusable(SourceUnusableInvalid)
 	}
-	return ProviderSourceResult{State: ProviderSourceUsable, ProviderID: pid, Source: providerSource{
-		Engine:      engine,
-		ProviderID:  pid,
-		Revision:    row.CurrentRevision.Int32,
-		BaseURL:     entry,
-		AuthStyle:   row.AuthStyle.String,
-		ModelMap:    mm,
-		KeySecretID: uuid.UUID(row.KeySecretID.Bytes),
-		KeyRev:      row.KeyEnablementRev.Int64,
-	}}
+	src := providerSource{
+		Engine:     engine,
+		ProviderID: pid,
+		Revision:   row.CurrentRevision.Int32,
+		BaseURL:    entry,
+		AuthStyle:  row.AuthStyle.String,
+		ModelMap:   mm,
+	}
+	if operator {
+		src.Operator = true
+		src.OperatorKeyID, src.OperatorKeyRev = uuid.UUID(row.OperatorKeyID.Bytes), row.OperatorKeyRev.Int64
+	} else {
+		src.KeySecretID, src.KeyRev = uuid.UUID(row.KeySecretID.Bytes), row.KeyEnablementRev.Int64
+	}
+	return ProviderSourceResult{State: ProviderSourceUsable, ProviderID: pid, Source: src}
 }
 
 // providerAllow is the service's allowlist matcher (Params mirrors config's operator settings).
@@ -228,7 +258,11 @@ type bindingParams struct {
 	KeyRev     pgtype.Int8
 }
 
-const providerKeyModeUser = "user_key"
+const (
+	providerKeyModeUser = "user_key"
+	// providerKeyModeOperator is the credential mode of an organization-funded definition.
+	providerKeyModeOperator = "operator_key"
+)
 
 // bindingOf is the binding a resolution freezes: all NULL without a provider source.
 func bindingOf(res resolvedHarness) bindingParams {

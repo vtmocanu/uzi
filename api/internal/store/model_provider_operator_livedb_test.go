@@ -222,6 +222,47 @@ func TestOperatorProviderRecipientQueriesLiveDB(t *testing.T) {
 	}
 }
 
+// TestGetUserProviderSourceDeniedSelectionNullsEverythingLiveDB: a user selects an organization-funded
+// definition while granted, the grant is revoked, and the resolver still reads the selection (provider_id,
+// not_granted) while every metadata, key and custody column is NULL: the denial join reads nothing of the
+// definition. While granted the same read resolves the definition (control).
+func TestGetUserProviderSourceDeniedSelectionNullsEverythingLiveDB(t *testing.T) {
+	ctx, _, pool, q, admin := opHeadDB(t, "operator_denied_")
+	op := newOperatorProvider(ctx, t, q, "org-denied")
+	setOperatorKey(ctx, t, q, opBox(t), op.ID, admin, "org-gateway-key")
+	user, _ := newProductUser(ctx, t, pool)
+	if n, err := q.InsertModelProviderGrant(ctx, store.InsertModelProviderGrantParams{ProviderID: op.ID, UserID: user}); err != nil || n != 1 {
+		t.Fatalf("grant: %d rows, %v", n, err)
+	}
+	if _, err := q.SetUserProviderSource(ctx, store.SetUserProviderSourceParams{ID: user, Engine: "claude", ProviderID: pgUUID(op.ID)}); err != nil {
+		t.Fatalf("select while granted: %v", err)
+	}
+	get := func() store.GetUserProviderSourceRow {
+		t.Helper()
+		row, err := q.GetUserProviderSource(ctx, store.GetUserProviderSourceParams{Engine: "claude", ID: user})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	if g := get(); g.NotGranted || !g.BaseUrl.Valid || !g.OperatorKeyID.Valid {
+		t.Fatalf("granted control = %+v, want a resolved, granted definition", g)
+	}
+	if n, err := q.DeleteModelProviderGrant(ctx, store.DeleteModelProviderGrantParams{ProviderID: op.ID, UserID: user}); err != nil || n != 1 {
+		t.Fatalf("revoke: %d rows, %v", n, err)
+	}
+	d := get()
+	if !d.NotGranted || !d.ProviderID.Valid || d.ProviderID.Bytes != op.ID {
+		t.Fatalf("denied row = %+v, want not_granted with the selection %s", d, op.ID)
+	}
+	if d.Engine.Valid || d.Protocol.Valid || d.CurrentRevision.Valid || d.RetiredAt.Valid || d.BaseUrl.Valid ||
+		d.AuthStyle.Valid || d.ModelMap != nil || d.KeySecretID.Valid || d.KeyKind.Valid || d.KeyProviderID.Valid ||
+		d.KeyDisabledAt.Valid || d.KeyEnablementRev.Valid || d.CredentialMode.Valid ||
+		d.OperatorKeyID.Valid || d.OperatorKeyRev.Valid || d.OperatorKeyDisabledAt.Valid {
+		t.Fatalf("denied row = %+v, want every metadata, key and custody column NULL", d)
+	}
+}
+
 // TestOperatorKeyAADLiveDB: the sealed key is bound to its definition. A ciphertext swapped onto another
 // definition's custody row, and a read for the wrong definition, both refuse; the sink returns the
 // ciphertext only for the exact (id, provider, key_rev) while enabled.
