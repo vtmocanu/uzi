@@ -277,11 +277,12 @@ func TestPcPreflightRunsBeforeMigrations(t *testing.T) {
 	}
 }
 
-// pcNonTestStringLits reports each string literal outside the bodies of Test* functions.
-func pcNonTestStringLits(f *ast.File, contains string) []string {
+// pcNonTestStringLits reports each string literal outside the bodies of the Test* functions named in
+// exempt. The opt-in harness test is never exempt: the removed cluster-wide lookup lived in its body.
+func pcNonTestStringLits(f *ast.File, contains string, exempt func(name string) bool) []string {
 	var hits []string
 	for _, d := range f.Decls {
-		if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && strings.HasPrefix(fd.Name.Name, "Test") {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && exempt(fd.Name.Name) {
 			continue
 		}
 		ast.Inspect(d, func(n ast.Node) bool {
@@ -327,9 +328,15 @@ func TestPcBuildOnceReadsSessionPIDFirst(t *testing.T) {
 	if !resolved {
 		t.Error("pcBuildOnce must resolve the pid lookup from d.sessionPID")
 	}
+	// The evidence file exempts nothing (its only Test* is the harness itself); the unit file exempts
+	// its own tests, one of which reads pg_locks as the oracle.
+	exempt := map[string]func(string) bool{
+		pcEvidenceFile: func(string) bool { return false },
+		pcUnitFile:     func(n string) bool { return strings.HasPrefix(n, "Test") },
+	}
 	for _, name := range []string{pcEvidenceFile, pcUnitFile} {
-		if hits := pcNonTestStringLits(pcParse(t, name), "pg_locks"); len(hits) != 0 {
-			t.Errorf("%s: a non-test helper reads pg_locks (%d literals): the build pid must come from the snapshot's own backend", name, len(hits))
+		if hits := pcNonTestStringLits(pcParse(t, name), "pg_locks", exempt[name]); len(hits) != 0 {
+			t.Errorf("%s: the harness or a helper reads pg_locks (%d literals): the build pid must come from the snapshot's own backend", name, len(hits))
 		}
 	}
 }
@@ -489,6 +496,10 @@ func TestPcSessionPIDIsTheSnapshotBackendLiveDB(t *testing.T) {
 	t.Cleanup(func() {
 		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		// Unlock first: Close releases the session lock only once the backend exits, which a
+		// following test taking the same lock could race.
+		var unlocked bool
+		_ = decoy.QueryRow(cctx, `SELECT pg_advisory_unlock($1, 0)`, store.AnalyticsPrecomputeLockClass).Scan(&unlocked)
 		_ = decoy.Close(cctx)
 	})
 	lctx, lcancel := context.WithTimeout(ctx, 5*time.Second)
