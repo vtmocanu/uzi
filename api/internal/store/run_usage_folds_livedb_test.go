@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,6 +34,9 @@ type foldEnv struct {
 	userID uuid.UUID
 	connID uuid.UUID
 	repoID uuid.UUID
+
+	mu     sync.Mutex
+	active *pauseState // the pauseAt entry whose token new background operations carry
 }
 
 var foldIIDMu sync.Mutex
@@ -157,45 +161,124 @@ type opResult struct {
 }
 
 // bgOp runs fn on a dedicated pool connection in a goroutine and remembers its backend pid, so
-// the test can wait until that backend is blocked on a lock.
+// the test can wait until that backend is blocked on a lock. finished is closed once the
+// goroutine has fully ended (result sent, connection released); cancel ends the operation's ctx.
 type bgOp struct {
-	pid  uint32
-	done chan opResult
+	pid      uint32
+	done     chan opResult
+	finished chan struct{}
+	cancel   context.CancelFunc
 }
 
+// activePause returns the pauseAt entry currently installed on this env, if any.
+func (e *foldEnv) activePause() *pauseState {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.active
+}
+
+// bg starts fn on an acquired connection. The operation's ctx carries the active pauseAt token
+// (read here, on the test goroutine, before the goroutine starts) and its own cancel, so a step
+// hook bound to that token fires for this operation and for no other.
 func (e *foldEnv) bg(t *testing.T, fn func(ctx context.Context, conn *pgxpool.Conn) (int64, error)) *bgOp {
 	t.Helper()
+	ps := e.activePause()
 	conn, err := e.pool.Acquire(e.ctx)
 	if err != nil {
 		t.Fatalf("acquire: %v", err)
 	}
-	op := &bgOp{pid: conn.Conn().PgConn().PID(), done: make(chan opResult, 1)}
+	parent := e.ctx
+	if ps != nil {
+		parent = store.WithStepToken(parent, ps.token)
+	}
+	ctx, cancel := context.WithCancel(parent)
+	op := &bgOp{pid: conn.Conn().PgConn().PID(), done: make(chan opResult, 1), finished: make(chan struct{}), cancel: cancel}
+	if ps != nil {
+		ps.add(op)
+	}
 	go func() {
+		defer close(op.finished)
+		defer cancel()
 		defer conn.Release()
-		n, err := fn(e.ctx, conn)
+		n, err := fn(ctx, conn)
 		op.done <- opResult{n, err}
 	}()
 	return op
 }
 
-func (op *bgOp) waitBlocked(t *testing.T, e *foldEnv) {
+// waitSel selects the waiter: one backend by pid, or by application_name (a dedicated pool).
+type waitSel struct {
+	pid uint32
+	app string
+}
+
+// waitBlockedBy polls (autocommit, from the shared pool) until exactly one backend matching
+// sel waits on a Lock that the holder backend is among the blockers of. A selector matching
+// several waiting backends is ambiguous and fails; finished ending first fails too.
+func (e *foldEnv) waitBlockedBy(t *testing.T, sel waitSel, holder uint32, finished <-chan struct{}) {
 	t.Helper()
+	if sel.pid == 0 && sel.app == "" {
+		t.Fatal("waitBlockedBy needs a pid or an application_name selector")
+	}
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		var wt *string
-		if err := e.pool.QueryRow(e.ctx, `SELECT wait_event_type FROM pg_stat_activity WHERE pid::bigint = $1`, op.pid).Scan(&wt); err != nil {
+		var n int
+		if err := e.pool.QueryRow(e.ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock'
+			  AND ($1::bigint = 0 OR pid::bigint = $1) AND ($2::text = '' OR application_name = $2)
+			  AND $3::int = ANY(pg_blocking_pids(pid))`, int64(sel.pid), sel.app, int32(holder)).Scan(&n); err != nil { //nolint:gosec // G115: pids fit int32.
 			t.Fatalf("pg_stat_activity: %v", err)
 		}
-		if wt != nil && *wt == "Lock" {
+		if n > 1 {
+			t.Fatalf("%d backends matching %+v wait on holder %d, want exactly one waiter", n, sel, holder)
+		}
+		if n == 1 {
 			return
 		}
 		select {
-		case r := <-op.done:
-			t.Fatalf("operation finished (%v) instead of blocking on a lock", r.err)
+		case <-finished:
+			t.Fatalf("operation %+v finished instead of blocking on holder %d", sel, holder)
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	t.Fatal("operation never blocked on a lock")
+	t.Fatalf("no backend matching %+v ever blocked on holder %d", sel, holder)
+}
+
+// waitBlocked waits until this operation's own backend is blocked by the holder backend.
+func (op *bgOp) waitBlocked(t *testing.T, e *foldEnv, holder uint32) {
+	t.Helper()
+	e.waitBlockedBy(t, waitSel{pid: op.pid}, holder, op.finished)
+}
+
+// txPID is the backend pid of the connection a transaction runs on.
+func (e *foldEnv) txPID(t *testing.T, tx pgx.Tx) uint32 {
+	t.Helper()
+	var pid int32
+	if err := tx.QueryRow(e.ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatalf("pg_backend_pid: %v", err)
+	}
+	return uint32(pid) //nolint:gosec // G115: a backend pid is positive.
+}
+
+// appPool opens a dedicated pool whose connections carry a unique application_name (well under
+// the 63 byte limit), closed at test cleanup, so a statement that runs on a connection the test
+// did not acquire (workersvc.RefoldRunUsage begins its own transaction) is still identified.
+func (e *foldEnv) appPool(t *testing.T) (*pgxpool.Pool, string) {
+	t.Helper()
+	app := "fold-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	cfg := e.pool.Config()
+	params := map[string]string{}
+	for k, v := range cfg.ConnConfig.RuntimeParams {
+		params[k] = v
+	}
+	params["application_name"] = app
+	cfg.ConnConfig.RuntimeParams = params
+	pool, err := pgxpool.NewWithConfig(e.ctx, cfg)
+	if err != nil {
+		t.Fatalf("app pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return pool, app
 }
 
 func (op *bgOp) wait(t *testing.T) opResult {
@@ -209,27 +292,122 @@ func (op *bgOp) wait(t *testing.T) opResult {
 	}
 }
 
-// pauseAt installs a materializer hook that parks at the given step until release is closed. It
-// returns the channel closed when the step is reached.
-func pauseAt(t *testing.T, step string) (reached <-chan struct{}, release func()) {
-	t.Helper()
-	r := make(chan struct{})
-	rel := make(chan struct{})
+var errPauseJoinTimeout = errors.New("operations still running after the join timeout")
+
+// joinOps waits for every operation's finished channel, all within one timeout.
+func joinOps(ops []*bgOp, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for _, op := range ops {
+		select {
+		case <-op.finished:
+		case <-timer.C:
+			unfinished := 0
+			for _, o := range ops {
+				select {
+				case <-o.finished:
+				default:
+					unfinished++
+				}
+			}
+			return fmt.Errorf("%w (%v): %d of %d operations unfinished", errPauseJoinTimeout, timeout, unfinished, len(ops))
+		}
+	}
+	return nil
+}
+
+// pauseState is one pauseAt installation: the token its step hook is bound to, the operations
+// started under that token, and the gates that park them.
+type pauseState struct {
+	token   *store.StepToken
+	reached chan struct{}
+	rel     chan struct{}
+	hold    chan struct{} // optional second gate, behind rel, that release does not open
+	relOnce sync.Once
+	restore func()
+	fired   atomic.Int32 // times the hook was invoked, at any step
+	mu      sync.Mutex
+	ops     []*bgOp
+}
+
+func (ps *pauseState) add(op *bgOp) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.ops = append(ps.ops, op)
+}
+
+func (ps *pauseState) release() { ps.relOnce.Do(func() { close(ps.rel) }) }
+
+func (ps *pauseState) snapshot() []*bgOp {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return append([]*bgOp(nil), ps.ops...)
+}
+
+// installPause installs a step hook bound to a fresh token that parks the operations carrying
+// that token at step until released, and makes the token the one new background operations
+// carry. It registers no cleanup; finishPause is the cleanup.
+func (e *foldEnv) installPause(step string, hold chan struct{}) *pauseState {
+	ps := &pauseState{token: store.NewStepToken(), reached: make(chan struct{}), rel: make(chan struct{}), hold: hold}
 	var once sync.Once
-	restore := store.SetRunUsageFoldStepHook(func(ctx context.Context, s string) {
+	ps.restore = store.SetRunUsageFoldStepHookFor(ps.token, func(_ context.Context, s string) {
+		ps.fired.Add(1)
 		if s != step {
 			return
 		}
-		once.Do(func() { close(r) })
+		once.Do(func() { close(ps.reached) })
+		// Deliberately ignores ctx: a parked materializer is released only by the test.
 		select {
-		case <-rel:
+		case <-ps.rel:
 		case <-time.After(30 * time.Second):
 		}
+		if ps.hold != nil {
+			select {
+			case <-ps.hold:
+			case <-time.After(30 * time.Second):
+			}
+		}
 	})
-	var relOnce sync.Once
-	release = func() { relOnce.Do(func() { close(rel) }) }
-	t.Cleanup(func() { release(); restore() })
-	return r, release
+	e.mu.Lock()
+	e.active = ps
+	e.mu.Unlock()
+	return ps
+}
+
+// finishPause is the pauseAt cleanup: release, cancel the operations started under this token,
+// join them, report a join failure, then restore the entry and clear the active token.
+func (e *foldEnv) finishPause(t *testing.T, ps *pauseState) {
+	t.Helper()
+	ps.release()
+	ops := ps.snapshot()
+	for _, op := range ops {
+		op.cancel()
+	}
+	if err := joinOps(ops, store.PauseJoinTimeout); err != nil {
+		store.PauseJoinReport(t, err)
+	}
+	ps.restore()
+	e.mu.Lock()
+	if e.active == ps {
+		e.active = nil
+	}
+	e.mu.Unlock()
+}
+
+// pauseAtState installs a pause at step and registers its cleanup.
+func (e *foldEnv) pauseAtState(t *testing.T, step string) *pauseState {
+	t.Helper()
+	ps := e.installPause(step, nil)
+	t.Cleanup(func() { e.finishPause(t, ps) })
+	return ps
+}
+
+// pauseAt installs a materializer hook that parks the operations started by bg/matBG at the given
+// step until release is called. It returns the channel closed when the step is reached.
+func (e *foldEnv) pauseAt(t *testing.T, step string) (reached <-chan struct{}, release func()) {
+	t.Helper()
+	ps := e.pauseAtState(t, step)
+	return ps.reached, ps.release
 }
 
 func mustReach(t *testing.T, reached <-chan struct{}) {
@@ -241,9 +419,11 @@ func mustReach(t *testing.T, reached <-chan struct{}) {
 	}
 }
 
+// matBG runs the materializer on an acquired connection, so op.pid is the materializer's backend.
 func (e *foldEnv) matBG(t *testing.T, ids ...uuid.UUID) *bgOp {
-	return e.bg(t, func(ctx context.Context, _ *pgxpool.Conn) (int64, error) {
-		return store.MaterializeRunUsageFolds(ctx, e.pool, ids)
+	t.Helper()
+	return e.bg(t, func(ctx context.Context, conn *pgxpool.Conn) (int64, error) {
+		return store.MaterializeRunUsageFolds(ctx, conn, ids)
 	})
 }
 
@@ -532,7 +712,7 @@ func TestRunUsageFoldMaterializerSeesWriteAfterFirstStatementLiveDB(t *testing.T
 		t.Fatal(err)
 	}
 	e.wantState(t, "precondition", run, true, true)
-	reached, release := pauseAt(t, "a0")
+	reached, release := e.pauseAt(t, "a0")
 	mat := e.matBG(t, run)
 	mustReach(t, reached)
 	if err := e.upsert(t, e.q, run, "s1", "model-a", 0, 5000); err != nil {
@@ -556,13 +736,14 @@ func TestRunUsageFoldMaterializerHoldsLockWriterWaitsLiveDB(t *testing.T) {
 	if err := e.upsert(t, e.q, run, "s1", "model-a", 0, 1000); err != nil {
 		t.Fatal(err)
 	}
-	reached, release := pauseAt(t, "b")
+	reached, release := e.pauseAt(t, "b")
 	mat := e.matBG(t, run)
 	mustReach(t, reached)
+	arg := upsertArg(t, run, "s1", "model-a", 0, 5000) // built here: t must not be used inside the goroutine
 	w := e.bg(t, func(ctx context.Context, conn *pgxpool.Conn) (int64, error) {
-		return 0, store.New(conn).UpsertRunUsage(ctx, upsertArg(t, run, "s1", "model-a", 0, 5000))
+		return 0, store.New(conn).UpsertRunUsage(ctx, arg)
 	})
-	w.waitBlocked(t, e)
+	w.waitBlocked(t, e, mat.pid)
 	release()
 	if r := mat.wait(t); r.err != nil || r.n != 1 {
 		t.Fatalf("materializer = %d, %v", r.n, r.err)
@@ -580,26 +761,6 @@ func TestRunUsageFoldMaterializerHoldsLockWriterWaitsLiveDB(t *testing.T) {
 	}
 }
 
-// waitQueryBlocked polls until some backend of this database waits on a Lock while running a
-// statement containing like. Used when the blocked statement runs on a connection the test did
-// not acquire (RefoldRunUsage opens its own transaction from the pool).
-func (e *foldEnv) waitQueryBlocked(t *testing.T, like string) {
-	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		var n int
-		if err := e.pool.QueryRow(e.ctx, `SELECT count(*) FROM pg_stat_activity
-			WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE $1`, like).Scan(&n); err != nil {
-			t.Fatalf("pg_stat_activity: %v", err)
-		}
-		if n > 0 {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatalf("no backend blocked on a lock in a statement like %q", like)
-}
-
 // The other two run_usage invalidating writers, DeleteRunUsage and workersvc.RefoldRunUsage,
 // against the real materializer in both orders (UpsertRunUsage has its own tests above).
 //
@@ -615,15 +776,22 @@ func TestRunUsageFoldDeleteAndRefoldVsMaterializerLiveDB(t *testing.T) {
 	type writer struct {
 		name string
 		hold func(ctx context.Context, e *foldEnv, tx pgx.Tx, run uuid.UUID) error
-		run  func(ctx context.Context, e *foldEnv, run uuid.UUID) error
+		// start runs the writer on its own backend (a bg operation) and returns the waiter
+		// selector that identifies it: its acquired connection's pid, or, for
+		// workersvc.RefoldRunUsage (which begins its own transaction from a pool), the unique
+		// application_name of a dedicated test pool.
+		start func(t *testing.T, e *foldEnv, run uuid.UUID) (*bgOp, waitSel)
 	}
 	writers := []writer{
 		{"DeleteRunUsage",
 			func(ctx context.Context, e *foldEnv, tx pgx.Tx, run uuid.UUID) error {
 				return e.q.WithTx(tx).DeleteRunUsage(ctx, run)
 			},
-			func(ctx context.Context, e *foldEnv, run uuid.UUID) error {
-				return e.q.DeleteRunUsage(ctx, run)
+			func(t *testing.T, e *foldEnv, run uuid.UUID) (*bgOp, waitSel) {
+				op := e.bg(t, func(ctx context.Context, conn *pgxpool.Conn) (int64, error) {
+					return 0, store.New(conn).DeleteRunUsage(ctx, run)
+				})
+				return op, waitSel{pid: op.pid}
 			}},
 		{"RefoldRunUsage",
 			func(ctx context.Context, e *foldEnv, tx pgx.Tx, run uuid.UUID) error {
@@ -633,8 +801,12 @@ func TestRunUsageFoldDeleteAndRefoldVsMaterializerLiveDB(t *testing.T) {
 				}
 				return qtx.DeleteRunUsage(ctx, run)
 			},
-			func(ctx context.Context, e *foldEnv, run uuid.UUID) error {
-				return workersvc.RefoldRunUsage(ctx, e.pool, e.q, store.Run{ID: run})
+			func(t *testing.T, e *foldEnv, run uuid.UUID) (*bgOp, waitSel) {
+				wpool, app := e.appPool(t)
+				op := e.bg(t, func(ctx context.Context, _ *pgxpool.Conn) (int64, error) {
+					return 0, workersvc.RefoldRunUsage(ctx, wpool, store.New(wpool), store.Run{ID: run})
+				})
+				return op, waitSel{app: app}
 			}},
 	}
 	// freshRun is a completed run with one run_usage row, folded and fresh.
@@ -705,12 +877,11 @@ func TestRunUsageFoldDeleteAndRefoldVsMaterializerLiveDB(t *testing.T) {
 			// A fresh state would still be locked and re-folded; make it stale so the
 			// materializer has work, as it does after any earlier write.
 			mustExec(e.ctx, t, e.pool, `UPDATE run_usage_fold_state SET stale = true WHERE run_id = $1`, run)
-			reached, release := pauseAt(t, "b")
+			reached, release := e.pauseAt(t, "b")
 			mat := e.matBG(t, run)
 			mustReach(t, reached)
-			wop := &bgOp{done: make(chan opResult, 1)}
-			go func() { wop.done <- opResult{err: w.run(e.ctx, e, run)} }()
-			e.waitQueryBlocked(t, "%fn_run_usage_fold_lock%")
+			wop, sel := w.start(t, e, run)
+			e.waitBlockedBy(t, sel, mat.pid, wop.finished)
 			release()
 			if r := mat.wait(t); r.err != nil || r.n != 1 {
 				t.Fatalf("materializer = %d, %v; want 1, nil", r.n, r.err)
@@ -759,14 +930,14 @@ func TestRunUsageFoldMaterializerVsRunDeleteLiveDB(t *testing.T) {
 			t.Fatal(err)
 		}
 		mustExec(e.ctx, t, e.pool, `DELETE FROM run_usage_fold_state WHERE run_id = $1`, run) // no state: a0 selects it
-		reached, release := pauseAt(t, "a0")
+		reached, release := e.pauseAt(t, "a0")
 		mat := e.matBG(t, run)
 		mustReach(t, reached)
 		del := e.bg(t, func(ctx context.Context, conn *pgxpool.Conn) (int64, error) {
 			tag, err := conn.Exec(ctx, `DELETE FROM runs WHERE id = $1`, run)
 			return tag.RowsAffected(), err
 		})
-		del.waitBlocked(t, e)
+		del.waitBlocked(t, e, mat.pid)
 		release()
 		if r := mat.wait(t); r.err != nil || r.n != 1 {
 			t.Fatalf("materializer = %d, %v", r.n, r.err)
@@ -782,14 +953,14 @@ func TestRunUsageFoldMaterializerVsRunDeleteLiveDB(t *testing.T) {
 		if err := e.upsert(t, e.q, run, "s", "m", 0, 100); err != nil {
 			t.Fatal(err)
 		}
-		reached, release := pauseAt(t, "b")
+		reached, release := e.pauseAt(t, "b")
 		mat := e.matBG(t, run)
 		mustReach(t, reached)
 		del := e.bg(t, func(ctx context.Context, conn *pgxpool.Conn) (int64, error) {
 			tag, err := conn.Exec(ctx, `DELETE FROM runs WHERE id = $1`, run)
 			return tag.RowsAffected(), err
 		})
-		del.waitBlocked(t, e)
+		del.waitBlocked(t, e, mat.pid)
 		release()
 		if r := mat.wait(t); r.err != nil || r.n != 1 {
 			t.Fatalf("materializer = %d, %v", r.n, r.err)
@@ -817,13 +988,13 @@ func TestRunUsageFoldMaterializerVsRunDeleteLiveDB(t *testing.T) {
 			}
 			ids = append(ids, id)
 		}
-		reached, release := pauseAt(t, "a0")
+		reached, release := e.pauseAt(t, "a0")
 		mat := e.matBG(t, ids...)
 		mustReach(t, reached)
 		del := e.bg(t, func(ctx context.Context, conn *pgxpool.Conn) (int64, error) {
 			return store.New(conn).DeleteRepoForUser(ctx, store.DeleteRepoForUserParams{ID: repoID, UserID: userID})
 		})
-		del.waitBlocked(t, e)
+		del.waitBlocked(t, e, mat.pid)
 		release()
 		if r := mat.wait(t); r.err != nil || r.n != int64(len(ids)) {
 			t.Fatalf("materializer = %d, %v; want %d, nil", r.n, r.err, len(ids))
@@ -883,21 +1054,31 @@ func TestRunUsageFoldAtomicityLiveDB(t *testing.T) {
 	t.Run("backend terminated before commit", func(t *testing.T) {
 		e := newFoldEnv(t)
 		run := setup(e, t)
-		restore := store.SetRunUsageFoldStepHook(func(ctx context.Context, s string) {
+		// The materializer runs on an acquired connection, the same one its transaction uses, so
+		// the backend to terminate is known exactly: no pg_stat_activity query guesses it.
+		conn, err := e.pool.Acquire(e.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Release()
+		pid := conn.Conn().PgConn().PID()
+		restore := store.SetRunUsageFoldStepHook(func(_ context.Context, s string) {
 			if s != "d" {
 				return
 			}
 			var killed bool
-			err := e.pool.QueryRow(context.Background(), `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-				WHERE datname = current_database() AND state = 'idle in transaction' AND query LIKE '%INSERT INTO run_usage_model_folds%'
-				ORDER BY query_start DESC LIMIT 1`).Scan(&killed)
-			if err != nil || !killed {
-				t.Errorf("could not terminate the materializer backend: killed=%t err=%v", killed, err)
+			if err := e.pool.QueryRow(context.Background(), `SELECT pg_terminate_backend($1::int, 5000)`, int32(pid)).Scan(&killed); err != nil || !killed { //nolint:gosec // G115: pids fit int32.
+				t.Errorf("could not terminate the materializer backend %d: killed=%t err=%v", pid, killed, err)
 			}
 		})
 		defer restore()
-		if _, err := store.MaterializeRunUsageFolds(e.ctx, e.pool, []uuid.UUID{run}); err == nil {
+		_, err = store.MaterializeRunUsageFolds(e.ctx, conn, []uuid.UUID{run})
+		var pgErr *pgconn.PgError
+		if err == nil {
 			t.Fatal("materialization on a terminated backend returned nil")
+		}
+		if !(errors.As(err, &pgErr) && pgErr.Code == "57P01") && !conn.Conn().IsClosed() {
+			t.Fatalf("materialization on a terminated backend = %v, want SQLSTATE 57P01 or a closed connection", err)
 		}
 		restore()
 		assertIntact(e, t, run)
@@ -914,7 +1095,7 @@ func TestRunUsageFoldAtomicityLiveDB(t *testing.T) {
 		if got := e.foldRows(t, rr, run); len(got) != 1 {
 			t.Fatalf("reader setup: %v", got)
 		}
-		reached, release := pauseAt(t, "d")
+		reached, release := e.pauseAt(t, "d")
 		mat := e.matBG(t, run)
 		mustReach(t, reached)
 		if got := e.foldRows(t, rr, run); len(got) != 1 || !strings.HasPrefix(got[0], "model-a:1000:") {
@@ -986,12 +1167,13 @@ func TestRunUsageFoldWriterVsRunDeleteLiveDB(t *testing.T) {
 				}
 				e.materialize(t, child) // child has state fresh, no rows
 
+				arg := upsertArg(t, lead, "s", "m", 1, 900) // built here: t must not be used inside the goroutine
 				writerTx := func(ctx context.Context, tx pgx.Tx) error {
 					var id uuid.UUID
 					if err := tx.QueryRow(ctx, `SELECT id FROM runs WHERE id = $1 FOR UPDATE`, lead).Scan(&id); err != nil {
 						return err
 					}
-					return store.New(tx).UpsertRunUsage(ctx, upsertArg(t, lead, "s", "m", 1, 900))
+					return store.New(tx).UpsertRunUsage(ctx, arg)
 				}
 
 				if writerFirst {
@@ -1003,10 +1185,11 @@ func TestRunUsageFoldWriterVsRunDeleteLiveDB(t *testing.T) {
 					if err := writerTx(e.ctx, tx); err != nil {
 						t.Fatal(err)
 					}
+					holder := e.txPID(t, tx)
 					del := e.bg(t, func(ctx context.Context, conn *pgxpool.Conn) (int64, error) {
 						return d.del(ctx, store.New(conn), e, e.userID, e.repoID, e.connID)
 					})
-					del.waitBlocked(t, e)
+					del.waitBlocked(t, e, holder)
 					if err := tx.Commit(e.ctx); err != nil {
 						t.Fatal(err)
 					}
@@ -1022,6 +1205,7 @@ func TestRunUsageFoldWriterVsRunDeleteLiveDB(t *testing.T) {
 					if n, err := d.del(e.ctx, store.New(tx), e, e.userID, e.repoID, e.connID); err != nil || n != 1 {
 						t.Fatalf("delete = %d, %v", n, err)
 					}
+					holder := e.txPID(t, tx)
 					w := e.bg(t, func(ctx context.Context, conn *pgxpool.Conn) (int64, error) {
 						wtx, err := conn.Begin(ctx)
 						if err != nil {
@@ -1033,7 +1217,7 @@ func TestRunUsageFoldWriterVsRunDeleteLiveDB(t *testing.T) {
 						}
 						return 0, wtx.Commit(ctx)
 					})
-					w.waitBlocked(t, e)
+					w.waitBlocked(t, e, holder)
 					if err := tx.Commit(e.ctx); err != nil {
 						t.Fatal(err)
 					}
@@ -1118,5 +1302,142 @@ func TestRunUsageFoldPlanPropertiesLiveDB(t *testing.T) {
 	}
 	if regexp.MustCompile(`Seq Scan on run_usage(\s|$)`).MatchString(fold) {
 		t.Errorf("fold insert scans run_usage sequentially:\n%s", fold)
+	}
+}
+
+// -----------------------------------------------------------------------------------------
+
+// pauseAt's cleanup must end the operations it parked, and a step hook must be bound to the
+// operations started under its token: an operation that outlives its pauseAt (a materializer
+// stuck past the join timeout) must never fire a hook installed by a later one.
+func TestPauseAtCleanupJoinsParkedMaterializerLiveDB(t *testing.T) {
+	e := newFoldEnv(t)
+	if store.StepHookInstalledForTest() {
+		t.Fatal("a step hook is already installed: an earlier test leaked its entry")
+	}
+	mk := func() uuid.UUID {
+		run := e.run(t, "completed")
+		if err := e.upsert(t, e.q, run, "s1", "model-a", 0, 1000); err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+
+	// Part (i): a subtest parks a materializer at step b and returns without releasing it. Its
+	// cleanup (release, cancel, join, restore) must have run by the time the subtest returns.
+	var parked *bgOp
+	var fired *atomic.Int32
+	t.Run("parks and returns without releasing", func(t *testing.T) {
+		pause := e.pauseAtState(t, "b")
+		fired = &pause.fired
+		parked = e.matBG(t, mk())
+		mustReach(t, pause.reached)
+	})
+	select {
+	case <-parked.finished:
+	default:
+		t.Fatal("the parked materializer was not joined by the pauseAt cleanup")
+	}
+	if store.StepHookInstalledForTest() {
+		t.Fatal("the pauseAt entry was not restored")
+	}
+	if e.activePause() != nil {
+		t.Fatal("the active pause token was not cleared")
+	}
+	before := fired.Load()
+	if n := e.materialize(t, mk()); n != 1 {
+		t.Fatalf("fresh materialize = %d, want 1", n)
+	}
+	if r := e.matBG(t, mk()).wait(t); r.err != nil || r.n != 1 {
+		t.Fatalf("fresh background materializer = %d, %v; want 1, nil", r.n, r.err)
+	}
+	if got := fired.Load(); got != before {
+		t.Fatalf("the old hook fired %d more times for fresh materializers", got-before)
+	}
+
+	// Part (ii): the cleanup's join times out on a stuck operation. The stuck operation ignores
+	// cancellation (it runs on context.WithoutCancel of its ctx, which keeps the old token) and
+	// parks behind a gate release does not open. The join timeout and the reporter are swapped
+	// so the timeout is observed, never failing the real t. With the old entry restored, a
+	// replacement entry is installed on the same env; the stuck operation's continuation, and a
+	// direct dispatcher call with the old token's ctx, must fire neither replacement.
+	rounds := []struct {
+		name string
+		// install installs the replacement entry and returns how often it fired, a ctx that
+		// positively fires it, and a function that unparks it.
+		install func(t *testing.T) (fired func() int64, positive context.Context, unpark func())
+	}{
+		{"token-bound replacement", func(t *testing.T) (func() int64, context.Context, func()) {
+			pause := e.pauseAtState(t, "b")
+			return func() int64 { return int64(pause.fired.Load()) }, store.WithStepToken(e.ctx, pause.token), pause.release
+		}},
+		{"tokenless replacement", func(t *testing.T) (func() int64, context.Context, func()) {
+			var n atomic.Int64
+			restore := store.SetRunUsageFoldStepHook(func(context.Context, string) { n.Add(1) })
+			t.Cleanup(restore)
+			return n.Load, e.ctx, func() {}
+		}},
+	}
+	for _, r := range rounds {
+		t.Run(r.name, func(t *testing.T) {
+			oldTimeout, oldReport := store.PauseJoinTimeout, store.PauseJoinReport
+			var reported []error
+			store.PauseJoinTimeout = 50 * time.Millisecond
+			store.PauseJoinReport = func(_ *testing.T, err error) { reported = append(reported, err) }
+			t.Cleanup(func() { store.PauseJoinTimeout, store.PauseJoinReport = oldTimeout, oldReport })
+
+			hold := make(chan struct{})
+			var holdOnce sync.Once
+			openHold := func() { holdOnce.Do(func() { close(hold) }) }
+			t.Cleanup(openHold)
+			old := e.installPause("b", hold)
+			stuck := e.bg(t, func(ctx context.Context, conn *pgxpool.Conn) (int64, error) {
+				return store.MaterializeRunUsageFolds(context.WithoutCancel(ctx), conn, []uuid.UUID{mk()})
+			})
+			mustReach(t, old.reached)
+
+			// The real cleanup path: it times out on the stuck operation and reports it.
+			e.finishPause(t, old)
+			if len(reported) != 1 || !errors.Is(reported[0], errPauseJoinTimeout) {
+				t.Fatalf("join reports = %v, want exactly one join timeout", reported)
+			}
+			select {
+			case <-stuck.finished:
+				t.Fatal("the stuck operation finished before its gate opened")
+			default:
+			}
+			if store.StepHookInstalledForTest() {
+				t.Fatal("the old entry was not restored after the join timeout")
+			}
+
+			// Replacement entry, same env, while the stuck operation still carries the old token.
+			fired, positive, unpark := r.install(t)
+			unpark() // a token-bound replacement would park a firing hook; fired counts entries
+			oldCtx := store.WithStepToken(e.ctx, old.token)
+			store.DispatchStepHookForTest(oldCtx, "b")
+			if got := fired(); got != 0 {
+				t.Fatalf("a dispatcher call with the old token's ctx fired the replacement %d times", got)
+			}
+
+			// The stuck operation's continuation: it must reach the dispatcher, with the old token,
+			// while the replacement is installed, and fire nothing.
+			baseline := old.token.Calls()
+			openHold()
+			if err := joinOps([]*bgOp{stuck}, 20*time.Second); err != nil {
+				t.Fatalf("stuck operation: %v", err)
+			}
+			if got := old.token.Calls() - baseline; got < 1 {
+				t.Fatalf("the continuation made %d dispatcher calls with the old token, want at least 1 (non-vacuous)", got)
+			}
+			if got := fired(); got != 0 {
+				t.Fatalf("the old operation's continuation fired the replacement %d times", got)
+			}
+
+			// Positive control: a ctx the replacement is meant for does fire it.
+			store.DispatchStepHookForTest(positive, "b")
+			if got := fired(); got != 1 {
+				t.Fatalf("a matching ctx fired the replacement %d times, want 1", got)
+			}
+		})
 	}
 }

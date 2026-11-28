@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -202,8 +203,14 @@ func TestUsageFolderPassFoldsNonKickingTerminalWriteLiveDB(t *testing.T) {
 
 	bound := e.passBound(t)
 	passUntil(t, f, bound, func() bool { return e.isFresh(t, direct) && e.isFresh(t, stale) })
-	if rows := e.foldRows(t, e.pool, stale); len(rows) != 1 {
-		t.Fatalf("stale run fold rows = %v, want exactly one model row", rows)
+	// The exact fold row of staleRun's single upsert (model m1, 1000 input tokens; cache read,
+	// cache creation and output tokens are a fifth, 1/25th and a tenth of it; cost 0.5, metered),
+	// so a fold that swaps or drops a column is caught.
+	if rows := e.foldRows(t, e.pool, stale); !slices.Equal(rows, []string{"m1:1000:200:40:100:0.500000:metered"}) {
+		t.Fatalf("stale run fold rows = %v, want exactly [m1:1000:200:40:100:0.500000:metered]", rows)
+	}
+	if rows := e.foldRows(t, e.pool, direct); len(rows) != 0 {
+		t.Fatalf("run without usage has fold rows %v, want none", rows)
 	}
 }
 
@@ -371,10 +378,12 @@ func TestUsageFolderLaneIsolationLiveDB(t *testing.T) {
 // lanes block, and Pass still returns within the parent bound.
 func TestUsageFolderParentDeadlineBoundsPassLiveDB(t *testing.T) {
 	e := newFolderEnv(t)
+	var entered atomic.Int32
 	f := store.NewUsageFolder(e.pool, store.UsageFolderOptions{
 		ParentTimeout: 300 * time.Millisecond,
 		LaneTimeout:   20 * time.Second,
 		Materialize: func(ctx context.Context, _ []uuid.UUID) (int64, error) {
+			entered.Add(1)
 			<-ctx.Done()
 			return 0, ctx.Err()
 		},
@@ -390,6 +399,10 @@ func TestUsageFolderParentDeadlineBoundsPassLiveDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Pass err = %v, want nil: running out of the parent budget is routine, not an error", err)
 	}
+	// Without this, a Pass that returned before running any lane would satisfy both checks above.
+	if entered.Load() < 1 {
+		t.Fatal("Materialize was never entered: the Pass bounded nothing")
+	}
 }
 
 // A run that fails on its own is retried alone, skipped for the TTL, and picked up again once
@@ -404,7 +417,8 @@ func TestUsageFolderPoisonRunSkipTTLAndBackoffLiveDB(t *testing.T) {
 	clock := time.Now()
 	db := &recordingDB{UsageFolderDB: e.pool}
 	f := store.NewUsageFolder(db, store.UsageFolderOptions{
-		Now: func() time.Time { mu.Lock(); defer mu.Unlock(); return clock },
+		Now:    func() time.Time { mu.Lock(); defer mu.Unlock(); return clock },
+		OnLane: db.OnLane,
 		Materialize: func(ctx context.Context, ids []uuid.UUID) (int64, error) {
 			mu.Lock()
 			hit := containsID(ids, poison)
@@ -442,11 +456,12 @@ func TestUsageFolderPoisonRunSkipTTLAndBackoffLiveDB(t *testing.T) {
 	bound := e.passBound(t)
 	backedOff := false
 	for i := 0; i < bound && !backedOff; i++ {
-		before := db.begins.Load()
+		mark := db.beginCount()
 		if _, err := f.Pass(context.Background()); err != nil {
 			t.Fatalf("settling Pass %d: %v", i, err)
 		}
-		backedOff = db.begins.Load()-before == 1
+		// A backed-off missing lane begins no transaction: only the stale lane's.
+		backedOff = slices.Equal(db.lanesSince(mark), []string{"stale"})
 	}
 	if !backedOff {
 		t.Fatalf("the missing lane never backed off in %d Passes", bound)
@@ -542,13 +557,16 @@ func TestUsageFolderNotifyFoldsRealRunLiveDB(t *testing.T) {
 func TestUsageFolderDeadlineBatchRetriedRunByRunLiveDB(t *testing.T) {
 	e := newFolderEnv(t)
 	var slow uuid.UUID
-	var slowCalls atomic.Int32
+	var slowCalls, slowAlone atomic.Int32
 	f := store.NewUsageFolder(e.pool, store.UsageFolderOptions{
 		ParentTimeout: 10 * time.Second,
 		LaneTimeout:   600 * time.Millisecond,
 		Materialize: func(ctx context.Context, ids []uuid.UUID) (int64, error) {
 			if containsID(ids, slow) {
 				slowCalls.Add(1)
+				if len(ids) == 1 {
+					slowAlone.Add(1)
+				}
 				<-ctx.Done()
 				return 0, ctx.Err()
 			}
@@ -562,6 +580,11 @@ func TestUsageFolderDeadlineBatchRetriedRunByRunLiveDB(t *testing.T) {
 	passUntil(t, f, 6, func() bool { return e.isFresh(t, n1) && e.isFresh(t, n2) && e.isFresh(t, n3) })
 	if e.isFresh(t, slow) {
 		t.Fatal("the slow run was folded")
+	}
+	// The deadline-failed batch was retried run by run: the slow run was attempted ALONE (and
+	// timed out alone), which is what justifies skipping it, not merely leaving it unfolded.
+	if slowAlone.Load() < 1 {
+		t.Fatalf("the slow run was never attempted alone (%d calls in all): the batch was not retried run by run", slowCalls.Load())
 	}
 	// It was skipped for the TTL: further Passes do not attempt it again.
 	calls := slowCalls.Load()
@@ -676,8 +699,37 @@ type recordingDB struct {
 	mu     sync.Mutex
 	execs  []string
 	ro     []bool
+	lane   string   // the lane of the Pass in progress, set through OnLane
+	lanes  []string // the lane active at each BeginTx, failed begins included
 	failTx atomic.Bool
 	begins atomic.Int32
+}
+
+// OnLane is the UsageFolderOptions.OnLane hook of a folder built over this db.
+func (d *recordingDB) OnLane(lane string) {
+	d.mu.Lock()
+	d.lane = lane
+	d.mu.Unlock()
+}
+
+// beginCount is how many begins have been recorded; lanesSince(mark) are the lanes after it.
+func (d *recordingDB) beginCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.lanes)
+}
+
+func (d *recordingDB) lanesSince(mark int) []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.lanes[mark:])
+}
+
+func wantLanes(t *testing.T, label string, got []string, want ...string) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Fatalf("%s: transactions begun by lanes %v, want %v", label, got, want)
+	}
 }
 
 type recordingTx struct {
@@ -687,6 +739,9 @@ type recordingTx struct {
 
 func (d *recordingDB) BeginTx(ctx context.Context, o pgx.TxOptions) (pgx.Tx, error) {
 	d.begins.Add(1)
+	d.mu.Lock()
+	d.lanes = append(d.lanes, d.lane)
+	d.mu.Unlock()
 	if d.failTx.Load() {
 		return nil, errors.New("injected begin failure")
 	}
@@ -719,7 +774,7 @@ func TestUsageFolderLaneQueriesAreBoundedAndLanesAlternateLiveDB(t *testing.T) {
 		Materialize: e.realMaterialize, // only the lane transactions go through recordingDB
 		LaneTimeout: 1500 * time.Millisecond,
 		Now:         func() time.Time { return time.Unix(0, 0).Add(time.Duration(clock.Add(1)) * time.Hour) },
-		OnLane:      func(l string) { mu.Lock(); order = append(order, l); mu.Unlock() },
+		OnLane:      func(l string) { db.OnLane(l); mu.Lock(); order = append(order, l); mu.Unlock() },
 	})
 	for i := 0; i < 4; i++ {
 		if _, err := f.Pass(context.Background()); err != nil {
@@ -734,6 +789,11 @@ func TestUsageFolderLaneQueriesAreBoundedAndLanesAlternateLiveDB(t *testing.T) {
 	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	// Each lane begins exactly one transaction, so the lanes of the begins are the lane order.
+	wantLanes(t, "lane queries", db.lanes, "stale", "missing", "missing", "stale", "stale", "missing", "missing", "stale")
+	if len(db.ro) != 8 {
+		t.Fatalf("recorded %d read-only flags, want one per begin (8)", len(db.ro))
+	}
 	if len(db.execs) != 8 {
 		t.Fatalf("lane queries ran %d SET statements, want 8 (one per lane per Pass): %v", len(db.execs), db.execs)
 	}
@@ -759,31 +819,29 @@ func TestUsageFolderLaneQueryErrorBacksOffMissingLaneLiveDB(t *testing.T) {
 	f := store.NewUsageFolder(db, store.UsageFolderOptions{
 		Materialize: e.realMaterialize,
 		Now:         func() time.Time { cmu.Lock(); defer cmu.Unlock(); return clock },
+		OnLane:      db.OnLane,
 	})
 	db.failTx.Store(true)
+	mark := db.beginCount()
 	if _, err := f.Pass(context.Background()); err == nil {
 		t.Fatal("Pass with failing lane queries returned nil, want the query error")
 	}
-	if got := db.begins.Load(); got != 2 {
-		t.Fatalf("begins after the failing Pass = %d, want 2 (stale + missing)", got)
-	}
+	wantLanes(t, "the failing Pass", db.lanesSince(mark), "stale", "missing")
 	// Immediately again: the missing lane is backing off, the stale lane tries once more.
+	mark = db.beginCount()
 	if _, err := f.Pass(context.Background()); err == nil {
 		t.Fatal("second failing Pass returned nil")
 	}
-	if got := db.begins.Load(); got != 3 {
-		t.Fatalf("begins after the second Pass = %d, want 3 (stale only: the missing lane backs off)", got)
-	}
+	wantLanes(t, "the second Pass (the missing lane backs off)", db.lanesSince(mark), "stale")
 	// After the backoff the missing lane is retried.
 	cmu.Lock()
 	clock = clock.Add(6 * time.Minute)
 	cmu.Unlock()
+	mark = db.beginCount()
 	if _, err := f.Pass(context.Background()); err == nil {
 		t.Fatal("third failing Pass returned nil")
 	}
-	if got := db.begins.Load(); got != 5 {
-		t.Fatalf("begins after the backoff = %d, want 5", got)
-	}
+	wantLanes(t, "the Pass after the backoff", db.lanesSince(mark), "stale", "missing")
 	// And the folder recovers once the database does.
 	db.failTx.Store(false)
 	r := e.missingRun(t)
@@ -795,72 +853,74 @@ func TestUsageFolderLaneQueryErrorBacksOffMissingLaneLiveDB(t *testing.T) {
 
 // A missing-lane query that fails after the run-by-run retry of a remembered deadline batch has
 // consumed more than half of the lane budget says nothing about the query (the retry ate its
-// time), so it must NOT start the MissingBackoff: the next Pass queries again at once.
+// time), so it must NOT start the MissingBackoff: the next Pass queries again at once. The
+// budget is injected through the folder's budget seam, so no wall-clock time decides anything.
 func TestUsageFolderLaneQueryErrorAfterRetryDoesNotBackOffLiveDB(t *testing.T) {
 	e := newFolderEnv(t)
+	const laneTimeout = 30 * time.Second
 	db := &recordingDB{UsageFolderDB: e.pool}
-	var batchPhase atomic.Bool // true: a multi-run batch holding the marked runs hangs until the lane deadline
-	var retryPhase atomic.Bool // true: the first single-run call takes 400ms (more than half of 600ms)
-	var slept atomic.Bool
-	var a, b uuid.UUID
+	var phase, missingReads atomic.Int32
+	ids := e.pinnedMissingRuns(t, 2)
+	a, b := ids[0], ids[1]
+	pass1, cancelPass1 := context.WithCancel(context.Background())
+	defer cancelPass1()
 	f := store.NewUsageFolder(db, store.UsageFolderOptions{
-		ParentTimeout: 10 * time.Second,
-		LaneTimeout:   600 * time.Millisecond,
+		ParentTimeout: 60 * time.Second,
+		LaneTimeout:   laneTimeout,
 		// 3, with only two missing runs: the retried batch of two leaves one attempt of the
-		// per-tick allowance, so the lane still reaches its query after the retry.
+		// per-tick allowance, so the lane still reaches its query after the retries.
 		LaneLimit: 3,
 		Now:       func() time.Time { return time.Unix(1_700_000_000, 0) }, // frozen: never passes the backoff
+		OnLane:    db.OnLane,
 		Materialize: func(ctx context.Context, ids []uuid.UUID) (int64, error) {
-			if batchPhase.Load() && len(ids) > 1 && (containsID(ids, a) || containsID(ids, b)) {
-				<-ctx.Done()
+			if phase.Load() == 1 && len(ids) > 1 && (containsID(ids, a) || containsID(ids, b)) {
+				cancelPass1() // the batch is interrupted: both runs are remembered for a retry
 				return 0, ctx.Err()
-			}
-			if retryPhase.Load() && len(ids) == 1 && slept.CompareAndSwap(false, true) {
-				select {
-				case <-time.After(400 * time.Millisecond):
-				case <-ctx.Done():
-				}
 			}
 			return e.realMaterialize(ctx, ids)
 		},
 	})
-	a = e.missingRun(t)
-	b = e.missingRun(t)
+	store.SetBudgetHookForTest(f, func(_ context.Context, site string) time.Duration {
+		if phase.Load() == 2 && site == "missingQuery" {
+			missingReads.Add(1)
+			return laneTimeout/2 - time.Millisecond // just under half a lane: the retries "ate" the budget
+		}
+		return laneTimeout
+	})
 
-	// Pass 1: the batch of the two newest missing runs hangs to the lane deadline and is remembered.
-	batchPhase.Store(true)
-	if _, err := f.Pass(context.Background()); err != nil {
-		t.Fatalf("Pass 1: %v", err)
+	// Pass 1: the batch of the two newest missing runs is cancelled and both are remembered.
+	phase.Store(1)
+	if _, err := f.Pass(pass1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Pass 1: got %v, want context cancellation", err)
 	}
-	batchPhase.Store(false)
+	retry := f.RetryMissingForTest()
+	if len(retry) != 2 || !containsID(retry, a) || !containsID(retry, b) {
+		t.Fatalf("retry queue after Pass 1 = %v, want exactly {%s, %s}", retry, a, b)
+	}
 
-	// Pass 2: the missing lane runs first (lanes alternate); its retry takes 400ms of the 600ms
-	// budget and succeeds, then the lane query fails with less than half a budget left.
-	retryPhase.Store(true)
+	// Pass 2: the missing lane runs first (lanes alternate); the real run-by-run retries fold both
+	// runs, then the lane query fails with just under half a lane budget left.
+	phase.Store(2)
 	db.failTx.Store(true)
-	before2 := db.begins.Load()
+	mark := db.beginCount()
 	if _, err := f.Pass(context.Background()); err == nil {
 		t.Fatal("Pass 2 with failing lane queries returned nil, want the query error")
 	}
-	if !slept.Load() {
-		t.Fatal("the run-by-run retry never ran: the deadline batch was not remembered")
+	if got := missingReads.Load(); got != 1 {
+		t.Fatalf("missing-query budget reads in Pass 2 = %d, want exactly 1", got)
 	}
-	// Non-vacuity: the missing lane must actually have reached its (failing) query with the short
-	// budget left after the retry; if the retry overran the lane deadline instead, Pass 3 below
-	// would see 2 begins on fixed and reverted code alike.
-	if got := db.begins.Load() - before2; got != 2 {
-		t.Fatalf("lane queries begun by Pass 2 = %d, want 2 (the missing lane did not reach its query after the retry)", got)
-	}
-	retryPhase.Store(false)
+	e.wantFresh(t, "run a retried in Pass 2", a)
+	e.wantFresh(t, "run b retried in Pass 2", b)
+	// Non-vacuity: the missing lane reached its (failing) query after the retries, then the stale lane.
+	wantLanes(t, "Pass 2", db.lanesSince(mark), "missing", "stale")
 
 	// Pass 3, same frozen clock: no backoff was started, so both lanes query again.
-	before := db.begins.Load()
+	phase.Store(3)
+	mark = db.beginCount()
 	if _, err := f.Pass(context.Background()); err == nil {
 		t.Fatal("Pass 3 with failing lane queries returned nil")
 	}
-	if got := db.begins.Load() - before; got != 2 {
-		t.Fatalf("lane queries begun by Pass 3 = %d, want 2 (stale + missing: a query failure after the retry ate the budget must not back off)", got)
-	}
+	wantLanes(t, "Pass 3 (a query failure after the retries ate the budget must not back off)", db.lanesSince(mark), "stale", "missing")
 }
 
 // What this proves: with sequential scans disabled and the generic plan forced, the missing-lane

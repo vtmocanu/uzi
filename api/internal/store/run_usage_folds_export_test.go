@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/google/uuid"
@@ -36,10 +38,83 @@ var (
 	InsertRunUsageModelFoldsSQL = insertRunUsageModelFolds
 )
 
-// SetRunUsageFoldStepHook installs a hook the materializer calls after each step and returns
-// a restore function. Tests using it must not run in parallel with each other.
-func SetRunUsageFoldStepHook(h func(ctx context.Context, step string)) (restore func()) {
-	prev := runUsageFoldStepHook
-	runUsageFoldStepHook = h
-	return func() { runUsageFoldStepHook = prev }
+// StepToken identifies the operation (a materializer call started by a test helper) that a
+// token-bound step hook may fire for. It is carried on the operation's ctx (WithStepToken) and
+// counts every dispatcher call made with a ctx that carries it, whichever entry then fires.
+type StepToken struct{ calls atomic.Int64 }
+
+// NewStepToken mints a fresh token.
+func NewStepToken() *StepToken { return &StepToken{} }
+
+// Calls is how many dispatcher calls have carried this token on their ctx.
+func (k *StepToken) Calls() int64 { return k.calls.Load() }
+
+type stepTokenKey struct{}
+
+// WithStepToken returns ctx carrying k.
+func WithStepToken(ctx context.Context, k *StepToken) context.Context {
+	return context.WithValue(ctx, stepTokenKey{}, k)
 }
+
+// hookEntry is the single installed step hook. tok nil means a tokenless entry.
+type hookEntry struct {
+	tok *StepToken
+	fn  func(ctx context.Context, step string)
+}
+
+var stepEntry atomic.Pointer[hookEntry]
+
+func init() { runUsageFoldStepHook = dispatchStepHook }
+
+// dispatchStepHook is installed once into runUsageFoldStepHook. An entry bound to token T fires
+// only for a ctx carrying T; a tokenless entry fires only for a ctx carrying no token; nothing
+// else fires, so a parked operation that outlives its test cannot trigger a later test's hook.
+func dispatchStepHook(ctx context.Context, step string) {
+	tok, _ := ctx.Value(stepTokenKey{}).(*StepToken)
+	if tok != nil {
+		tok.calls.Add(1)
+	}
+	e := stepEntry.Load()
+	if e == nil || e.fn == nil {
+		return
+	}
+	if e.tok != nil {
+		if tok != e.tok {
+			return
+		}
+	} else if tok != nil {
+		return
+	}
+	e.fn(ctx, step)
+}
+
+// DispatchStepHookForTest calls the same dispatcher the materializer does.
+func DispatchStepHookForTest(ctx context.Context, step string) { dispatchStepHook(ctx, step) }
+
+// StepHookInstalledForTest reports whether any step hook entry is installed.
+func StepHookInstalledForTest() bool { return stepEntry.Load() != nil }
+
+func setStepEntry(tok *StepToken, h func(ctx context.Context, step string)) (restore func()) {
+	prev := stepEntry.Swap(&hookEntry{tok: tok, fn: h})
+	return func() { stepEntry.Store(prev) }
+}
+
+// SetRunUsageFoldStepHook installs a tokenless hook (it fires only for a ctx carrying no step
+// token) and returns a restore function. Tests using it must not run in parallel with each other.
+func SetRunUsageFoldStepHook(h func(ctx context.Context, step string)) (restore func()) {
+	return setStepEntry(nil, h)
+}
+
+// SetRunUsageFoldStepHookFor installs a hook bound to tok: it fires only for operations whose
+// ctx carries tok (WithStepToken).
+func SetRunUsageFoldStepHookFor(tok *StepToken, h func(ctx context.Context, step string)) (restore func()) {
+	return setStepEntry(tok, h)
+}
+
+// PauseJoinTimeout bounds how long a pauseAt cleanup waits for the operations started under its
+// token; PauseJoinReport receives a join failure (default: t.Errorf). Tests that provoke a
+// timeout on purpose swap both and restore them.
+var (
+	PauseJoinTimeout = 30 * time.Second
+	PauseJoinReport  = func(t *testing.T, err error) { t.Helper(); t.Errorf("pauseAt cleanup: %v", err) }
+)
