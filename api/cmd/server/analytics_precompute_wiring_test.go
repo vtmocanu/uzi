@@ -302,10 +302,32 @@ func checkAnalyticsPrecomputeSchedulerAST(t *testing.T) {
 				walk(lit.Body, true)
 				return false
 			}
-			if es, ok := m.(*ast.ExprStmt); ok && !inLit && isStop(es.X) {
-				topLevelStop = true
-				if !guarded[es] {
-					t.Errorf("%s.Stop() at %s must be directly inside `if %s != nil { ... }`", x, fset.Position(es.Pos()), x)
+			if inLit {
+				return true
+			}
+			// A defer or go statement evaluates its receiver at once, so an unguarded `defer x.Stop()`
+			// would call Stop on the nil handle; it must be guarded like a plain call.
+			var st ast.Stmt
+			switch s := m.(type) {
+			case *ast.ExprStmt:
+				if isStop(s.X) {
+					st = s
+				}
+			case *ast.DeferStmt:
+				if isStop(s.Call) {
+					st = s
+				}
+			case *ast.GoStmt:
+				if isStop(s.Call) {
+					st = s
+				}
+			}
+			if st != nil {
+				if _, plain := st.(*ast.ExprStmt); plain {
+					topLevelStop = true
+				}
+				if !guarded[st] {
+					t.Errorf("%s.Stop() at %s must be directly inside `if %s != nil { ... }`", x, fset.Position(st.Pos()), x)
 				}
 			}
 			return true
