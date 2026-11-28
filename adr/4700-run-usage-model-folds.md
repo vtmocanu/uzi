@@ -213,7 +213,8 @@ Follow these steps in order.
 1. **Stop and drain.** Stop the API writers, the sweeper pass and its kicks, the boot refold
    loop and the analytics precompute builder. **Wait for any running build to finish**: its
    open REPEATABLE READ transaction holds AccessShareLock on `run_usage` until it ends.
-   Writers take RowExclusiveLock on `run_usage` before their lock CTE takes the state row
+   Writers take RowExclusiveLock on `run_usage` when their statement starts, before its
+   lock CTE (`queries/runtime.sql:9971`, `:10604`) takes the state row
    (`00549_run_usage_model_folds.sql:65-74`). The [materializer](#materializer) takes the
    opposite order: it locks state rows at step b and reads `run_usage` at step d
    (`queries/run_usage_folds.sql:81-105`). Without the drain, whatever table order the
@@ -226,9 +227,16 @@ Follow these steps in order.
    BEGIN;
    SET LOCAL lock_timeout = '5s';
    TRUNCATE run_usage, run_usage_model_folds, run_usage_fold_state;
-   UPDATE analytics_precomputed_state
-   SET invalidation = invalidation + 1, invalidated_xact = pg_current_xact_id()
-   WHERE id;
+   DO $$
+   BEGIN
+       UPDATE analytics_precomputed_state
+       SET invalidation = invalidation + 1, invalidated_xact = pg_current_xact_id()
+       WHERE id;
+       IF NOT FOUND THEN
+           RAISE EXCEPTION 'analytics_precomputed_state row is missing';
+       END IF;
+   END
+   $$;
    DELETE FROM analytics_precomputed_docs;
    COMMIT;
    ```
@@ -238,13 +246,13 @@ Follow these steps in order.
    - Alternative: keep the fold tables and invalidate them instead. Replace the `TRUNCATE`
      line with `TRUNCATE run_usage;` followed by
      `UPDATE run_usage_fold_state SET stale = true WHERE NOT stale;`, in that order, and
-     keep the two analytics statements. It rewrites every state row and leaves the old
+     keep the two analytics statements. It rewrites every fresh state row and leaves the old
      fold rows until each run is re-folded; the stale lane then works through them at its
      usual rate (see [Terminal coverage](#terminal-coverage)).
-   - The `UPDATE` uses the same `SET` as the users and repos delete trigger
-     (`00559_analytics_precomputed_docs.sql:67-69`). It must report `UPDATE 1`; on
-     `UPDATE 0` the state row is missing, so `ROLLBACK` instead of committing. Without it and
-     the `DELETE`, the admin all-users all-time Spend view (`readAllTimeSpendDoc`,
+   - The `DO` block's `UPDATE` uses the same `SET` as the users and repos delete trigger
+     (`00559_analytics_precomputed_docs.sql:67-76`), and raises like the trigger when the
+     state row is missing, so the transaction aborts and the `COMMIT` rolls back. Without it
+     and the `DELETE`, the admin all-users all-time Spend view (`readAllTimeSpendDoc`,
      `handler/analytics_precomputed.go:71`) keeps serving the stored document.
    - The counter is bumped before the documents are deleted. An in-flight builder's publish
      guard (`GuardAnalyticsPrecomputePublish`, `queries/analytics_precomputed.sql:34-36`)
