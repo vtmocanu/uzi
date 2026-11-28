@@ -611,8 +611,8 @@ Codex-lead checks for owners with both sources until #4322 M2. A Codex checker w
 whatever the lead or a Claude source, so CV/XV and CP/XV run on the vendor Codex credential (#4762; the
 guard sees one provider side for CP/XV, host compared only when both sides are provider-bound; hosted
 acceptance pending). (AI-synced 2026-11-28, #4762)
-A provider-bound Codex checker claim (not a vendor checker) needs `codex_provider_checker_v1` (migration 00554), a custody of exactly one Codex
-credential source, and every provider-bound checker claim takes the lead lock first, so a provider refusal on
+A Codex checker claim needs a custody of exactly one Codex credential source; a provider-bound one (not a
+vendor checker) also needs `codex_provider_checker_v1` (migration 00554), and every provider-bound checker claim takes the lead lock first, so a provider refusal on
 a checker child settles the check `checker_unavailable` and never parks the child. At code-stage creation the
 lead's worker must advertise the capability (the checker runs there), else the check fails fast; at the plan
 stage the child waits up to its deadline. A same-model guard (`cross_check_same_model.go`, identity functions
