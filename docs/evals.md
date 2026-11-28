@@ -22,7 +22,9 @@ the forge. It will require a worker that supports `eval_trial_v1`.
    Use `--base SHA` to pin a specific commit. By default the draft pins the
    default branch head. Reuse the same `--idempotency-key` to retry creation.
 2. Review the draft's revision and admission summary, then confirm using that
-   revision. Creating the draft consumes no trial slot.
+   revision. Creating the draft consumes no trial slot. If the repo has
+   enabled environment variables, the summary warns that trials omit them
+   and tests that depend on them may fail.
 
    ```sh
    uzi eval confirm EVAL_ID --revision REVISION
