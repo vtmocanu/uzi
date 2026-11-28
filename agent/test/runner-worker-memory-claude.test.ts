@@ -9,7 +9,8 @@ import { WorkerMemoryRuntime } from "../src/worker-memory-runtime.js";
 import { nullLogger } from "./helpers.js";
 import { SecretSet } from "../src/redact.js";
 import { api, client, fakeGitlab, git, gitlabClaim, homeDir, installHarness, runnerWith } from "./runner-harness.js";
-import { NEW_TOKEN, OLD_TOKEN, assertContinuedAtTheSameGate, assertNoAdmissionAndRetired, gateDrive } from "./gate-switch-harness.js";
+import { row, send } from "./gate-revision-harness.js";
+import { NEW_TOKEN, OLD_TOKEN, assertContinuedAtTheSameGate, assertNoAdmissionAndRetired, doneFrames, gateDrive } from "./gate-switch-harness.js";
 
 
 installHarness();
@@ -392,6 +393,13 @@ describe("issue #4806: renewal keeps the memory allowance, the pressure path and
       `the preservation callback parked the run: ${r.states.map(s => `${s.status}:${s.recovery_cause ?? ""}`).join(",")}`);
   });
 
+  it("a gated claim whose kind the check does not cover presents an ordinary gate and still re-joins its wait", async () => {
+    // plan_cross_check_gated is set but self_improve is not check-eligible, so the gate is ordinary while the claim's
+    // continuation is the checked one: it must still find the saved ordinary wait instead of republishing.
+    const r = await gateDrive({ lane: "ordinary", kind: "self_improve", claimExtra: { plan_cross_check_gated: true } });
+    assertContinuedAtTheSameGate(r);
+  });
+
   for (const lane of ["checked", "ordinary"] as const) {
     it(`ci_fix (${lane}): a human approve of the revised plan applies and the pre-push guard sees the human approval`, async () => {
       const r = await gateDrive({ lane, kind: "ci_fix" });
@@ -401,6 +409,26 @@ describe("issue #4806: renewal keeps the memory allowance, the pressure path and
       assert.ok(api.isApplied(r.runId, approves[0]!.id), "the exact human approve applied");
       const implement = r.turns.at(-1)!;
       assert.equal(implement.ciFixHumanApproved, true, "ciFixHumanApproved was true when implementation started");
+    });
+
+    it(`ci_fix (${lane}): a human approve of the ORIGINAL gate through the re-joined wait sets the human approval`, async () => {
+      let approve: ReturnType<typeof send>[number] | undefined;
+      let gatesAtApprove = -1;
+      const r = await gateDrive({ lane, kind: "ci_fix", scriptOverride: { 1: doneFrames }, drive: async x => {
+        const gates = () => x.acks.filter(a => a.body.status === "awaiting_approval");
+        assert.ok(await x.waitFor(() => api.applyRequests.length >= 1 && x.waitTrace.filter(e => e === "enter").length >= 2),
+          "the switch applied and the original wait was re-joined");
+        gatesAtApprove = gates().length;
+        approve = send(x.runId, row("approve_plan"))[0]!;
+        assert.ok(await x.waitFor(() => x.finished()), "the run finished");
+      } });
+      assert.equal(gatesAtApprove, 1, "no gate was republished after the apply");
+      assert.ok(approve && api.isApplied(r.runId, approve.id), "the exact human approve applied");
+      assert.equal(r.acks.filter(a => a.body.status === "awaiting_approval").length, 1, "the approve answered the original gate");
+      const implement = r.turns.at(-1)!;
+      assert.equal(implement.token, NEW_TOKEN, "implementation ran on the new token");
+      assert.equal(implement.ciFixHumanApproved, true, "ciFixHumanApproved was set through the re-joined wait");
+      assert.ok(r.states.some(s => s.status === "completed"), r.states.map(s => s.status).join(","));
     });
   }
 });

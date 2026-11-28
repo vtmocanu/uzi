@@ -265,6 +265,8 @@ Scope: Claude runs with the worker memory guard on, at a parked human plan gate.
 3. A now pause routed at the implement-turn site shows `completed: 0` in the paused feed line. This is display only.
 4. A milestone pause that coincides with a tagged receipt signal is classified fail-closed. That is safe and costs only availability; it is a follow-up.
 5. Give-up followed by a revise is unchanged (#4081).
+6. An explicitly unbound human revise (no source gate revision) that steering accepts at the gate releases the renewed phase hold, as it releases the hold of an unrenewed parked gate today. Only steering's acceptance gates it, and refusing the release would stop the revision turn it starts.
+7. The revision's defer window closes at the verdict wait only after THIS gate's report came back applied at `awaiting_approval`. If an unapplied ACK with no refusal reason still reaches the wait, the window stays open until the gate exits, so a switch requested during that wait is deferred until then.
 
 ### The m1a outcome
 
