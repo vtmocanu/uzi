@@ -702,7 +702,6 @@ type recordingDB struct {
 	lane   string   // the lane of the Pass in progress, set through OnLane
 	lanes  []string // the lane active at each BeginTx, failed begins included
 	failTx atomic.Bool
-	begins atomic.Int32
 }
 
 // OnLane is the UsageFolderOptions.OnLane hook of a folder built over this db.
@@ -738,7 +737,6 @@ type recordingTx struct {
 }
 
 func (d *recordingDB) BeginTx(ctx context.Context, o pgx.TxOptions) (pgx.Tx, error) {
-	d.begins.Add(1)
 	d.mu.Lock()
 	d.lanes = append(d.lanes, d.lane)
 	d.mu.Unlock()

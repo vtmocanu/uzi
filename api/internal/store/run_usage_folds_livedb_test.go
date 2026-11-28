@@ -1077,7 +1077,7 @@ func TestRunUsageFoldAtomicityLiveDB(t *testing.T) {
 		if err == nil {
 			t.Fatal("materialization on a terminated backend returned nil")
 		}
-		if !(errors.As(err, &pgErr) && pgErr.Code == "57P01") && !conn.Conn().IsClosed() {
+		if (!errors.As(err, &pgErr) || pgErr.Code != "57P01") && !conn.Conn().IsClosed() {
 			t.Fatalf("materialization on a terminated backend = %v, want SQLSTATE 57P01 or a closed connection", err)
 		}
 		restore()
@@ -1315,7 +1315,9 @@ func TestPauseAtCleanupJoinsParkedMaterializerLiveDB(t *testing.T) {
 	if store.StepHookInstalledForTest() {
 		t.Fatal("a step hook is already installed: an earlier test leaked its entry")
 	}
-	mk := func() uuid.UUID {
+	// mk takes the calling test's t and is only ever called on that test's goroutine.
+	mk := func(t *testing.T) uuid.UUID {
+		t.Helper()
 		run := e.run(t, "completed")
 		if err := e.upsert(t, e.q, run, "s1", "model-a", 0, 1000); err != nil {
 			t.Fatal(err)
@@ -1330,7 +1332,7 @@ func TestPauseAtCleanupJoinsParkedMaterializerLiveDB(t *testing.T) {
 	t.Run("parks and returns without releasing", func(t *testing.T) {
 		pause := e.pauseAtState(t, "b")
 		fired = &pause.fired
-		parked = e.matBG(t, mk())
+		parked = e.matBG(t, mk(t))
 		mustReach(t, pause.reached)
 	})
 	select {
@@ -1345,10 +1347,10 @@ func TestPauseAtCleanupJoinsParkedMaterializerLiveDB(t *testing.T) {
 		t.Fatal("the active pause token was not cleared")
 	}
 	before := fired.Load()
-	if n := e.materialize(t, mk()); n != 1 {
+	if n := e.materialize(t, mk(t)); n != 1 {
 		t.Fatalf("fresh materialize = %d, want 1", n)
 	}
-	if r := e.matBG(t, mk()).wait(t); r.err != nil || r.n != 1 {
+	if r := e.matBG(t, mk(t)).wait(t); r.err != nil || r.n != 1 {
 		t.Fatalf("fresh background materializer = %d, %v; want 1, nil", r.n, r.err)
 	}
 	if got := fired.Load(); got != before {
@@ -1390,9 +1392,10 @@ func TestPauseAtCleanupJoinsParkedMaterializerLiveDB(t *testing.T) {
 			var holdOnce sync.Once
 			openHold := func() { holdOnce.Do(func() { close(hold) }) }
 			t.Cleanup(openHold)
+			stuckRun := mk(t) // t must not be used inside the goroutine
 			old := e.installPause("b", hold)
 			stuck := e.bg(t, func(ctx context.Context, conn *pgxpool.Conn) (int64, error) {
-				return store.MaterializeRunUsageFolds(context.WithoutCancel(ctx), conn, []uuid.UUID{mk()})
+				return store.MaterializeRunUsageFolds(context.WithoutCancel(ctx), conn, []uuid.UUID{stuckRun})
 			})
 			mustReach(t, old.reached)
 
@@ -1417,6 +1420,14 @@ func TestPauseAtCleanupJoinsParkedMaterializerLiveDB(t *testing.T) {
 			store.DispatchStepHookForTest(oldCtx, "b")
 			if got := fired(); got != 0 {
 				t.Fatalf("a dispatcher call with the old token's ctx fired the replacement %d times", got)
+			}
+			// The other cross case: a token-bound replacement must not fire for a tokenless ctx
+			// (a tokenless replacement is meant to, which its positive control below covers).
+			if positive != e.ctx {
+				store.DispatchStepHookForTest(e.ctx, "b")
+				if got := fired(); got != 0 {
+					t.Fatalf("a tokenless dispatcher call fired the token-bound replacement %d times", got)
+				}
 			}
 
 			// The stuck operation's continuation: it must reach the dispatcher, with the old token,
