@@ -34039,9 +34039,9 @@ export class RunRunner {
     let appliedAck: StateAck | undefined;
     let epoch: number;
     let pendingSwitchDefer = releaseSwitchDefer;
-    // Issue #4806: true once THIS gate's report came back applied at awaiting_approval; only then may the
-    // revision's switch defer window close at the verdict wait.
+    // Issue #4806: release at the verdict wait only after this presentation applied or was explicitly declined.
     let gatePersisted = false;
+    let gateDeclined = false;
     const presentAndWait = async (): Promise<PlanVerdict> => {
     if (!confirmed) {
     let ack: StateAck;
@@ -34090,6 +34090,7 @@ export class RunRunner {
     if (ack.applied === true && ack.status === "awaiting_approval" && ack.gateRevision !== undefined)
       steering.setGateRevision(ack.gateRevision);
     gatePersisted = ack.applied === true && ack.status === "awaiting_approval";
+    gateDeclined = ack.applied === false;
     if (this.gatedRuns.has(runId)) steering.bumpEpoch();
     else this.gatedRuns.add(runId);
     epoch = steering.currentEpoch();
@@ -34130,12 +34131,12 @@ export class RunRunner {
     // receipt settles the revise through a plain APPLIED receipt, which must land first.
     // The receipt wait runs once per gate: a re-join after the window closed (an applied switch, a retried
     // wait) skips it, so it does not wait on receipts again.
-    // Without the applied awaiting_approval ACK the revised plan is not proven durable, so the window stays open
-    // and the executor's finally closes it when the gate exits.
-    if (pendingSwitchDefer && gatePersisted) {
+    // A definite decline leaves the revise replayable and lets a pending switch proceed without settling it.
+    // An unknown ACK keeps the window open until the gate exits.
+    if (pendingSwitchDefer && (gatePersisted || gateDeclined)) {
       const release = pendingSwitchDefer;
       pendingSwitchDefer = undefined;
-      if (settles !== undefined && request.revision_input_id === undefined) {
+      if (gatePersisted && settles !== undefined && request.revision_input_id === undefined) {
         try { await steering.awaitReceiptSettlement(); } finally { release(); }
       } else release();
     }

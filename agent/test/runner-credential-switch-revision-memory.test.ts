@@ -891,28 +891,38 @@ describe("issue #4806 m2 (11): settleGateVerdict releases the phase only for a h
 });
 
 // ---------------------------------------------------------------------------------------------
-// (11a) the revision's defer window closes at the verdict wait only on the applied awaiting_approval ACK
+// (11a) a known decline ends deferral without settling the revise; an unknown result cannot release the window
 // ---------------------------------------------------------------------------------------------
-describe("issue #4806 (11a): an unapplied (non-refusal) ACK of the revised gate keeps the switch window open", { timeout: 90_000 }, () => {
-  it("ordinary: the verdict wait runs with the window still open; the executor closes it when the gate exits", async () => {
-    let atWait: { begins: number; ends: number } | undefined;
-    const r = await gateDrive({ lane: "ordinary", control: true, approve: false,
-      drive: async x => {
-        assert.ok(await x.waitFor(() => x.acks.some(a => a.body.status === "awaiting_approval") && x.waitTrace.length >= 1), "first gate waits");
-        // The revised gate's report comes back unapplied (409) with no refusal reason: not proven durable.
-        api.answerStateOnce(x.runId, isV2Gate, { httpStatus: 409, runStatus: "awaiting_approval", gateRevision: 2 });
-        x.sendRevise();
-        assert.ok(await x.waitFor(() => x.acks.some(a => isV2Gate(a.body)) && x.waitTrace.filter(e => e === "enter").length >= 2),
-          "the revised gate's verdict wait was entered");
-        assert.notEqual(x.acks.find(a => isV2Gate(a.body))?.ack.applied, true, "the revised gate's ACK was not applied");
-        atWait = { begins: x.defer.begins, ends: x.defer.ends };
-        x.cancel();
-        await x.waitFor(() => x.finished());
-      } });
-    assert.ok(atWait);
-    assert.equal(atWait.begins, atWait.ends + 1, `the window stayed open at the verdict wait: ${JSON.stringify(atWait)}`);
-    assert.equal(r.defer.begins, r.defer.ends, "the executor released the window when the gate exited");
-  });
+describe("issue #4806 (11a): acknowledgement of a declined or unconfirmed revised gate", { timeout: 90_000 }, () => {
+  for (const outcome of ["declined", "unknown"] as const) {
+    it(`ordinary: ${outcome} does not settle the revise and only a known decline releases the window`, async () => {
+      let atWait: { begins: number; ends: number } | undefined;
+      const r = await gateDrive({ lane: "ordinary", control: true, approve: false,
+        install: x => {
+          if (outcome === "unknown") {
+            x.spy(client, "reportState", async (orig, _client, args) => {
+              const ack = await orig(...args) as Awaited<ReturnType<typeof client.reportState>>;
+              return isV2Gate(args[1] as Parameters<typeof isV2Gate>[0]) ? { ...ack, applied: undefined } : ack;
+            });
+          }
+          return [];
+        },
+        drive: async x => {
+          assert.ok(await x.waitFor(() => x.acks.some(a => a.body.status === "awaiting_approval") && x.waitTrace.length >= 1), "first gate waits");
+          api.answerStateOnce(x.runId, isV2Gate, { httpStatus: 409, runStatus: "running", gateRevision: 1 });
+          const revise = x.sendRevise();
+          assert.ok(await x.waitFor(() => x.acks.some(a => isV2Gate(a.body)) && x.waitTrace.filter(e => e === "enter").length >= 2),
+            "the revised gate's verdict wait was entered");
+          assert.equal(api.isApplied(x.runId, revise.id), false, "the revise is still replayable");
+          atWait = { begins: x.defer.begins, ends: x.defer.ends };
+          x.cancel();
+          await x.waitFor(() => x.finished());
+        } });
+      assert.ok(atWait);
+      assert.deepEqual(atWait, { begins: 1, ends: outcome === "declined" ? 1 : 0 });
+      assert.equal(r.defer.begins, r.defer.ends, "the executor released the window when the gate exited");
+    });
+  }
 });
 
 describe("issue #4806: an unapplied ordinary gate after an in-place switch", { timeout: 90_000 }, () => {

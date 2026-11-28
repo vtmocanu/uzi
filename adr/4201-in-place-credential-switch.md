@@ -245,7 +245,7 @@ Scope: Claude runs with the worker memory guard on, at a parked human plan gate.
 
 ### Extended deferral
 
-- For bound human revisions, the credential-switch deferral now spans the revision turn, its clarification sub-park, and the revised gate's checkpoint and publication, up to the applied `awaiting_approval` ACK. On the legacy lane it also waits for the revise's APPLIED receipt, once per gate. The executor always releases it (`humanDefer` in `agent/src/sdk-executor.ts`).
+- For human revisions, the credential-switch deferral spans the revision turn, its clarification sub-park, and the revised gate's checkpoint and publication. An applied `awaiting_approval` ACK releases the window after any separate APPLIED receipt settles. A definitive decline releases the window without settling the revise, so the next claim can replay it. The executor always releases it on exit (`humanDefer` in `agent/src/sdk-executor.ts`).
 - Automatic checker revisions keep the turn-only window.
 - A deferred trip still revokes checkpoint authority.
 - On an in-place (draining) worker, inputs are delivered and only their APPLIED receipt is refused under the stamp, except own-revise batches.
@@ -266,7 +266,7 @@ Scope: Claude runs with the worker memory guard on, at a parked human plan gate.
 4. A milestone pause that coincides with a tagged receipt signal is classified fail-closed. That is safe and costs only availability; it is a follow-up.
 5. Give-up followed by a revise is unchanged (#4081).
 6. An explicitly unbound human revise (no source gate revision) that steering accepts at the gate releases the renewed phase hold, as it releases the hold of an unrenewed parked gate today. Only steering's acceptance gates it, and refusing the release would stop the revision turn it starts.
-7. The revision's defer window closes at the verdict wait only after THIS gate's report came back applied at `awaiting_approval`. If an unapplied ACK with no refusal reason (a 409, or a reply whose body carries no `applied` flag) still reaches the wait, the window stays open until the gate exits, so a switch requested during that wait is deferred until then, up to the plan-approval timeout. This fails closed and costs only availability.
+7. If a reply that proves neither application nor refusal reaches the verdict wait, the revision's defer window stays open until the gate exits. A switch requested during that wait can be delayed up to the plan-approval timeout. An explicit 409 is a refusal even when it supplies no reason, so it does not delay the switch.
 
 ### The m1a outcome
 

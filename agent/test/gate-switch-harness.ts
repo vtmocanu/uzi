@@ -193,7 +193,7 @@ export async function gateDrive(o: GateOpts) {
 
   let xRef: GateX | undefined;
   const { logger, lines: logs } = recordingLogger();
-  const ledger = new CredentialSwitchOpLedger(path.join(homeDir, "..", `ledger-4806-${runId}`));
+  const ledger = new CredentialSwitchOpLedger(path.join(homeDir, "switch-ledger"));
   const flights: Array<Record<string, unknown>> = [];
   // The ordered event log every ordering assertion reads (worker-side events only).
   const events: string[] = [];
