@@ -37,6 +37,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -182,13 +183,13 @@ func (s *Service) autoStopWedgedRuns(ctx context.Context, now time.Time) int64 {
 // evaluateAutoStop runs the remaining guards for one candidate and takes the
 // action they allow. Returns whether the run was stopped or a stop was requested.
 func (s *Service) evaluateAutoStop(ctx context.Context, now time.Time, c persistFailCandidate) bool {
-	// The run lock serializes the authority check and mutation with owner reset,
-	// release and recording. Worker liveness is read through the same querier;
-	// no worker lock is acquired after this run lock.
+	// The run lock serializes with owner reset, release and recording. Eval
+	// settlement also needs the worker lock, which must be acquired first.
 	locked := s
 	var run store.Run
 	var err error
 	var tx pgx.Tx
+	var settleEval func() (bool, error)
 	if s.txBeginner != nil {
 		tx, err = s.beginReadCommitted(ctx)
 		if err != nil {
@@ -198,7 +199,23 @@ func (s *Service) evaluateAutoStop(ctx context.Context, now time.Time, c persist
 		defer func() { _ = tx.Rollback(ctx) }()
 		q := store.New(tx)
 		locked = s.boundClaimControlService(q)
-		run, err = q.GetRunByIDForUpdate(ctx, c.runID)
+		run, err = q.GetRunByID(ctx, c.runID)
+		if err == nil && run.Kind == runkind.EvalTrial {
+			if !run.WorkerID.Valid {
+				return false
+			}
+			var l lockedEvalTrial
+			l, err = lockEvalAutoStop(ctx, q, run)
+			if err == nil {
+				run = l.run
+				if !l.active() || run.ClaimGeneration != c.generation {
+					return false
+				}
+				settleEval = func() (bool, error) { return s.settleEvalAutoStop(ctx, tx, q, l) }
+			}
+		} else if err == nil {
+			run, err = q.GetRunByIDForUpdate(ctx, c.runID)
+		}
 		if err != nil {
 			if !errors.Is(err, pgx.ErrNoRows) {
 				slog.Error("workersvc: auto-stop locked read failed", "run_id", c.runID.String(), "error", err)
@@ -232,7 +249,7 @@ func (s *Service) evaluateAutoStop(ctx context.Context, now time.Time, c persist
 	}
 	terminal := false
 	var afterCommit func()
-	acted := locked.evaluateAutoStopLocked(ctx, now, c, run, &terminal, &afterCommit)
+	acted := locked.evaluateAutoStopLocked(ctx, now, c, run, settleEval, &terminal, &afterCommit)
 	if !acted {
 		return false
 	}
@@ -244,7 +261,9 @@ func (s *Service) evaluateAutoStop(ctx context.Context, now time.Time, c persist
 	}
 	if terminal {
 		s.publishSwept(c.runID, "failed")
-		s.maybeEnqueueJudgeByID(ctx, c.runID)
+		if run.Kind != runkind.EvalTrial {
+			s.maybeEnqueueJudgeByID(ctx, c.runID)
+		}
 		s.persistFail.evict(c.runID, c.generation)
 	} else {
 		s.persistFail.markStopRequested(c.runID, now, c.generation)
@@ -255,7 +274,7 @@ func (s *Service) evaluateAutoStop(ctx context.Context, now time.Time, c persist
 	return true
 }
 
-func (s *Service) evaluateAutoStopLocked(ctx context.Context, now time.Time, c persistFailCandidate, run store.Run, terminal *bool, afterCommit *func()) bool {
+func (s *Service) evaluateAutoStopLocked(ctx context.Context, now time.Time, c persistFailCandidate, run store.Run, settleEval func() (bool, error), terminal *bool, afterCommit *func()) bool {
 	// The kill's status set is IDENTICAL to the flag's. runningTarget is reached only
 	// from healthTargetFor's "running" arm, so a run in any other status was never
 	// flagged — and killing a run that was never flagged breaks the "health first,
@@ -329,6 +348,21 @@ func (s *Service) evaluateAutoStopLocked(ctx context.Context, now time.Time, c p
 		return false
 	}
 
+	if run.Kind == runkind.EvalTrial {
+		// A generic cancel verdict would fence out eval settlement via stop_kind.
+		// Settle the trial and close its claim together, even with a live poller.
+		if settleEval == nil {
+			return false
+		}
+		applied, err := settleEval()
+		if err != nil {
+			slog.Error("workersvc: auto-stop could not settle the eval trial", "run_id", c.runID.String(), "error", err)
+			return false
+		}
+		*terminal = applied
+		return applied
+	}
+
 	live, err := s.hasLivePoller(ctx, run)
 	if err != nil {
 		slog.Error("workersvc: auto-stop could not resolve the run's poller", "run_id", c.runID.String(), "error", err)
@@ -368,6 +402,28 @@ func (s *Service) evaluateAutoStopLocked(ctx context.Context, now time.Time, c p
 		return s.failRunAutoStop(ctx, run, c, now, peers, live, "escalated", terminal, afterCommit)
 	}
 	return false
+}
+
+func lockEvalAutoStop(ctx context.Context, q *store.Queries, observed store.Run) (lockedEvalTrial, error) {
+	worker, err := q.GetWorkerForUpdate(ctx, uuid.UUID(observed.WorkerID.Bytes))
+	if err != nil {
+		return lockedEvalTrial{}, err
+	}
+	return lockEvalTrial(ctx, q, worker, observed.ID)
+}
+
+func (s *Service) settleEvalAutoStop(ctx context.Context, tx pgx.Tx, q *store.Queries, l lockedEvalTrial) (bool, error) {
+	pending, err := q.RunHasPendingOutcomeLease(ctx, l.run.ID)
+	if err != nil || pending {
+		return false, err
+	}
+	if _, err := s.finishEvalTrial(ctx, tx, l, "failed", autoStopReason); err != nil {
+		return false, err
+	}
+	// The settlement fence requires an open claim with no stop verdict.
+	// Stamp the auto-stop identity after closing the claim in the same transaction.
+	_, err = tx.Exec(ctx, "UPDATE runs SET stop_kind = $2, fail_origin = $2 WHERE id = $1", l.run.ID, stopKindAutoStopped)
+	return err == nil, err
 }
 
 // failRunAutoStop performs the server-side terminal transition and the side effects

@@ -343,9 +343,9 @@ func (s *Service) evalSweepCandidates(ctx context.Context, cutoff pgtype.Timesta
 		WHERE t.status = 'running' AND r.kind = 'eval_trial' AND r.claim_generation = 1
 		  AND r.claim_released_at IS NULL AND r.stop_kind IS NULL
 		  AND r.status IN ('claimed', 'running', 'limit_wait')
-		  AND (t.deadline_at <= statement_timestamp()
+		  AND (t.deadline_at <= $2::timestamptz
 		       OR ($1::timestamptz IS NOT NULL AND (w.last_heartbeat_at IS NULL OR w.last_heartbeat_at < $1)))
-		ORDER BY t.deadline_at NULLS LAST, r.id LIMIT 64`, cutoff)
+		ORDER BY t.deadline_at NULLS LAST, r.id LIMIT 64`, cutoff, pgconv.Time(s.now()))
 	if err != nil {
 		return nil, err
 	}
@@ -377,10 +377,7 @@ func (s *Service) sweepEvalTrial(ctx context.Context, c evalSweepCandidate, cuto
 	if err != nil || !l.active() {
 		return l.run, false, err
 	}
-	expired, err := evalTrialExpired(ctx, tx, l.trial)
-	if err != nil {
-		return l.run, false, err
-	}
+	expired := l.trial.DeadlineAt.Valid && !s.now().Before(l.trial.DeadlineAt.Time)
 	status, reason := "failed", evalWallExceeded
 	if !expired {
 		if !cutoff.Valid || (worker.LastHeartbeatAt.Valid && !worker.LastHeartbeatAt.Time.Before(cutoff.Time)) {

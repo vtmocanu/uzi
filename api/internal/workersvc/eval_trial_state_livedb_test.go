@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -121,13 +122,14 @@ func claimedEvalTrial(t *testing.T, expired bool) (*pcFix, uuid.UUID) {
 	t.Helper()
 	pf := newPCFix(t)
 	trial := admitEvalTrialForClaim(t, pf)
-	if expired {
-		pf.env.exec("UPDATE eval_trials SET deadline_at = now() - interval '1 second' WHERE id = $1", trial.ID)
-	}
 	enableEvalClaim(pf)
 	payload, err := pf.svc.Claim(pf.env.ctx, pf.worker(t), nil)
 	if err != nil || payload == nil {
 		t.Fatalf("claim eval payload=%t err=%v", payload != nil, err)
+	}
+	if expired {
+		afterWall := payload.EvalTrial.WallDeadlineAt.Add(time.Second)
+		pf.svc.now = func() time.Time { return afterWall }
 	}
 	return pf, uuid.UUID(trial.RunID.Bytes)
 }

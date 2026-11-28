@@ -8151,14 +8151,35 @@ func (s *Service) DeleteWorker(ctx context.Context, userID, workerID uuid.UUID) 
 // deleteWorkerGuarded is one guarded delete attempt for DeleteWorker: the active-runs and
 // custody refusals, then the owner-scoped DELETE. It returns the deleted row count.
 func (s *Service) deleteWorkerGuarded(ctx context.Context, userID, workerID uuid.UUID) (int64, error) {
-	active, err := s.q.CountWorkerNonTerminalRuns(ctx, store.CountWorkerNonTerminalRunsParams{
+	q := s.q
+	var tx pgx.Tx
+	if s.txBeginner != nil {
+		var err error
+		tx, err = s.beginReadCommitted(ctx)
+		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		// Claim locks the worker before assigning a run. Check for active runs
+		// in a separate statement after acquiring that same lock.
+		var id uuid.UUID
+		err = tx.QueryRow(ctx, "SELECT id FROM workers WHERE id = $1 AND user_id = $2 FOR UPDATE", workerID, userID).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, ErrWorkerNotFound
+		}
+		if err != nil {
+			return 0, err
+		}
+		q = store.New(tx)
+	}
+	active, err := q.CountWorkerNonTerminalRuns(ctx, store.CountWorkerNonTerminalRunsParams{
 		WorkerID: pgconv.UUID(workerID), UserID: userID,
 	})
 	if err != nil {
 		return 0, err
 	}
 	if active > 0 {
-		rows, err := s.q.ListWorkerNonTerminalRuns(ctx, store.ListWorkerNonTerminalRunsParams{
+		rows, err := q.ListWorkerNonTerminalRuns(ctx, store.ListWorkerNonTerminalRunsParams{
 			WorkerID: pgconv.UUID(workerID), UserID: userID,
 		})
 		if err != nil {
@@ -8170,7 +8191,7 @@ func (s *Service) deleteWorkerGuarded(ctx context.Context, userID, workerID uuid
 	// returns 0 here and falls through to the owner-scoped DeleteWorkerForUser → 404, instead
 	// of leaking the worker's existence + hold count as a 409. Every other sibling check in
 	// this method is owner-scoped for the same reason.
-	holds, err := s.q.CountOpenCustodyHoldsForWorker(ctx, store.CountOpenCustodyHoldsForWorkerParams{
+	holds, err := q.CountOpenCustodyHoldsForWorker(ctx, store.CountOpenCustodyHoldsForWorkerParams{
 		WorkerID: workerID,
 		UserID:   userID,
 	})
@@ -8180,7 +8201,7 @@ func (s *Service) deleteWorkerGuarded(ctx context.Context, userID, workerID uuid
 	if holds > 0 {
 		// #3921: name the blocking holds (same predicate as the count, capped). A listing
 		// failure is returned as-is (500), mirroring the active-runs listing above.
-		list, err := s.q.ListOpenCustodyHoldsForWorker(ctx, store.ListOpenCustodyHoldsForWorkerParams{
+		list, err := q.ListOpenCustodyHoldsForWorker(ctx, store.ListOpenCustodyHoldsForWorkerParams{
 			WorkerID: workerID,
 			UserID:   userID,
 		})
@@ -8191,7 +8212,11 @@ func (s *Service) deleteWorkerGuarded(ctx context.Context, userID, workerID uuid
 	}
 	// PRD #4206: an unsettled hibernation cache prune keeps its claim fence until settled, and the
 	// delete query repeats the predicate so a concurrent attempt cannot slip past this read.
-	return s.q.DeleteWorkerForUser(ctx, store.DeleteWorkerForUserParams{ID: workerID, UserID: userID})
+	n, err := q.DeleteWorkerForUser(ctx, store.DeleteWorkerForUserParams{ID: workerID, UserID: userID})
+	if err == nil && n > 0 && tx != nil {
+		err = tx.Commit(ctx)
+	}
+	return n, err
 }
 
 // CreateRun queues a manually-started run from a board card. The issue must be a

@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/capability"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/secretopen"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -338,7 +339,7 @@ func codexSwitchLaneEligible(r store.Run) bool {
 		return false
 	}
 	switch r.Kind {
-	case "chat", "judge", "job", "cross_check":
+	case "chat", "judge", "job", "cross_check", runkind.EvalTrial:
 		return false
 	}
 	return true
