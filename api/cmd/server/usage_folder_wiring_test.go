@@ -148,8 +148,9 @@ func TestMainWiresUsageFolderPassAndWait(t *testing.T) {
 // checkSweepPassesFlow pins how the sweepPasses slice reaches sweeper.New, inside the function that
 // builds it: the literal flows only into the single wireAnalyticsPrecompute call (as its fourth
 // argument, whole) and back out of it, and that result is what sweeper.New spreads. Any other
-// reference between the literal and sweeper.New (an alias, a slice or index expression, an append, a
-// swap, a helper argument) could reorder or truncate the passes and fails. It then replays the
+// reference after the literal, including after sweeper.New, which keeps the caller's slice (an alias,
+// a slice or index expression, an append, a swap, a helper argument), could reorder or truncate the
+// passes and fails. It then replays the
 // literal's elements through the real wireAnalyticsPrecompute and asserts the complete output.
 func checkSweepPassesFlow(t *testing.T, fset *token.FileSet, file *ast.File, passVar string) {
 	t.Helper()

@@ -148,6 +148,16 @@ func checkAnalyticsPrecomputeSchedulerAST(t *testing.T) {
 	if assigns != 1 {
 		t.Errorf("%s is assigned %d times in main.go, want only by the wireAnalyticsPrecompute call", x, assigns)
 	}
+	// Taking the handle's address would let a write through the pointer (p := &x; *p = nil) bypass the
+	// assignment count above, so it is refused outright.
+	ast.Inspect(file, func(n ast.Node) bool {
+		if u, ok := n.(*ast.UnaryExpr); ok && u.Op == token.AND {
+			if id, ok := u.X.(*ast.Ident); ok && id.Name == x {
+				t.Errorf("main.go takes the address of %s at %s; the handle must only be written by the wireAnalyticsPrecompute call", x, fset.Position(u.Pos()))
+			}
+		}
+		return true
+	})
 
 	// The handle name must be declared exactly once in the file (the `var` before the wire call). An
 	// inner-scope redeclaration (var, :=, a parameter or result, a range variable) would make a later
