@@ -2034,7 +2034,7 @@ web_containerSecurityContext:
 # converge on the api's single DATABASE_URL secret ref (api.database), so the api
 # Deployment is identical across modes.
 #   simple   (DEFAULT — public / self-host): the chart runs a single plain
-#            postgres:18 StatefulSet + PVC in-namespace and auto-generates the
+#            postgres:18.7 StatefulSet + PVC in-namespace and auto-generates the
 #            password, so a stranger's `helm install` just works with no operator and
 #            no external deps. NOT highly available (one replica).
 #   cnpg     (production): the CloudNativePG operator subchart (postgres.* below).
@@ -2048,7 +2048,7 @@ database:
   simple:
     image:
       repository: postgres
-      tag: "18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
+      tag: "18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
       pullPolicy: IfNotPresent
     # DB name + owning role, created on first boot by the postgres image entrypoint.
     user: uzi

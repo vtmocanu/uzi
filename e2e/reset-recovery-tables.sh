@@ -35,7 +35,7 @@
 # Usage:
 #   UZI_TEST_DATABASE_URL=postgres://uzi:PASS@127.0.0.1:PORT/uzi?sslmode=disable e2e/reset-recovery-tables.sh
 #   e2e/reset-recovery-tables.sh --dsn 'postgres://uzi:PASS@127.0.0.1:PORT/uzi?sslmode=disable'
-# Delivery: a host `psql` if present, else a throwaway postgres:18 container on the host
+# Delivery: a host `psql` if present, else a throwaway postgres:18.7 container on the host
 # network (Linux/CI, where the throwaway DB is published on host loopback), matching
 # run-store-it.sh's image knob UZI_STORE_IT_PG_IMAGE.
 set -euo pipefail
@@ -76,7 +76,7 @@ case "$DSN" in
     exit 3 ;;
 esac
 
-PGIMAGE="${UZI_STORE_IT_PG_IMAGE:-postgres:18}"
+PGIMAGE="${UZI_STORE_IT_PG_IMAGE:-postgres:18.7}"
 
 # run_psql — read the SQL script from stdin. Host psql if available, else a throwaway
 # postgres container sharing the host network so the loopback DSN resolves.

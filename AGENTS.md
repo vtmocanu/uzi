@@ -156,7 +156,7 @@ git grep -F ... -- <file>                 2                <- index-aware, finds
 
 Full detail in `ARCHITECTURE.md`; read it for any cross-service work. The short map:
 
-- **Services**: `web` (nginx-unprivileged; serves the SPA, reverse-proxies `/api/*` same-origin, no CORS anywhere), `api` (Go, distroless, sole holder of secrets/keys), `db` (postgres:18, `pgdata` volume), `agent` (profile-gated worker, outbound-only to `api`).
+- **Services**: `web` (nginx-unprivileged; serves the SPA, reverse-proxies `/api/*` same-origin, no CORS anywhere), `api` (Go, distroless, sole holder of secrets/keys), `db` (postgres:18.7, `pgdata` volume), `agent` (profile-gated worker, outbound-only to `api`).
 - **Trust boundaries**: only `web` publishes a port, on loopback. nginx overwrites `X-Forwarded-For`; `api` trusts it only from `TRUSTED_PROXIES`. Session = HttpOnly JWT + CSRF cookie (`api/internal/middleware/auth.go`). Workers use a Bearer join token (sha256 stored, shown once); no cookies or CSRF on `/api/worker/*`.
 - **Forge layer**: `api/internal/forge/forge.go` defines `Forge` as the union of `IssueTracker` (`issuetracker.go`: issues, labels, comments, state) and `CodeHost` (`codehost.go`: the rest). Callers take the narrowest half, or both as two parameters, never the union. An interface change costs four sites: three drivers and `forgetest.BaseFake`.
   - `BaseFake` implements every `Forge` method with loud defaults: an un-overridden method returns an error wrapping `forgetest.ErrNotStubbed`, except `LatestPipeline` / `LatestMRPipeline`, which return the absence sentinel `forge.ErrNoPipeline`.

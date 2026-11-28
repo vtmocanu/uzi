@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RESET="$ROOT/e2e/reset-recovery-tables.sh"
-IMAGE="${UZI_STORE_IT_PG_IMAGE:-postgres:18}"
+IMAGE="${UZI_STORE_IT_PG_IMAGE:-postgres:18.7}"
 MODE="${RESET_CLIENT_MODE:-docker}"
 case "$MODE" in
   native) command -v psql >/dev/null || { echo 'native mode requires psql; no fallback' >&2; exit 1; } ;;

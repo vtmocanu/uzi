@@ -10,6 +10,7 @@ const manager = config.customManagers.find((m) => m.datasourceTemplate === "dock
   m.matchStrings.some((s) => s.includes("UZI_CI_PG_IMAGE")));
 assert.ok(manager, "dedicated Postgres manager must exist");
 assert.equal(manager.versioningTemplate, "docker");
+assert.equal(manager.packageNameTemplate, "postgres", "CI uses Docker Hub for lookup");
 assert.equal(manager.matchStrings.length, 1);
 assert.ok(manager.managerFilePatterns.some((p) =>
   new RegExp(p.slice(1, -1)).test(".github/workflows/ci.yml")));
@@ -29,9 +30,10 @@ assert.ok(group.matchDepNames.includes("postgres"), "compose and CI must stay gr
 // Simulate Renovate's captured version/digest substitutions, including a major bump.
 const oldPin = `${dep.currentValue}@${dep.currentDigest}`;
 const newDigest = `sha256:${"a".repeat(64)}`;
-const updated = workflow.replace(oldPin, `18@${newDigest}`);
+const updated = workflow.replace(oldPin, `19.0@${newDigest}`);
 assert.equal(extract(updated).length, 1);
-assert.equal(extract(updated)[0].currentValue, "18");
+assert.equal(extract(updated)[0].depName, dep.depName, "updates preserve the CI pull mirror");
+assert.equal(extract(updated)[0].currentValue, "19.0");
 assert.equal(extract(updated)[0].currentDigest, newDigest);
 for (const invalid of [
   workflow.replace(`@${dep.currentDigest}`, ""),
@@ -70,8 +72,8 @@ for (const file of ["e2e/codex-m3b/testserver.sh", "e2e/codex-m3b/run-lifecycle.
   const pin = matches[0].groups;
   assert.equal(pin.depName, "postgres");
   extracted.push({ file, manager: "custom.regex", ...pin });
-  const update = source.replace(`${pin.currentValue}@${pin.currentDigest}`, `18@${newDigest}`);
-  assert.equal(match(update)[0].groups.currentValue, "18");
+  const update = source.replace(`${pin.currentValue}@${pin.currentDigest}`, `19.0@${newDigest}`);
+  assert.equal(match(update)[0].groups.currentValue, "19.0");
   assert.equal(match(update)[0].groups.currentDigest, newDigest);
   for (const bad of [source.replace(`@${pin.currentDigest}`, ""), source.replace(pin.currentDigest, "sha256:abc"),
     source.replace(pin.currentDigest, `${pin.currentDigest}a`)]) {
