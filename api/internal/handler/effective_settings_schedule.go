@@ -302,6 +302,9 @@ func scheduleFireRefusal(err error) (refusal, bool) {
 			schedsvc.SkipProviderSourceUnusable, schedsvc.SkipProviderLaneUnsupported,
 			schedsvc.SkipProviderModelUnmapped, schedsvc.SkipProviderBindingStale,
 			schedsvc.SkipProviderDestinationNotAllowed, schedsvc.SkipCredentialOverrideProviderSource:
+			if reason == schedsvc.SkipProviderSourceUnusable {
+				return providerSourceUnusableRefusal(err), true
+			}
 			return refusal{Token: string(reason)}, true
 		}
 		return refusal{}, false

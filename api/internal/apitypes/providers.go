@@ -45,8 +45,10 @@ type ProviderDTO struct {
 	BaseURL         string      `json:"base_url"`
 	AuthStyle       string      `json:"auth_style"`
 	ModelMap        ModelMapDTO `json:"model_map"`
-	// CredentialMode is null for a personal provider and "per_user_key" for an admin-shared
-	// definition (PRD #4324): HasKey, KeyEnabled and Probe then describe the CALLER's own key only.
+	// CredentialMode is null for a personal provider, "per_user_key" for an admin-shared definition
+	// (PRD #4324): HasKey, KeyEnabled and Probe then describe the CALLER's own key only; and
+	// "operator_key" for an organization-funded definition (PRD #4540): HasKey and KeyEnabled then
+	// describe the organization key's presence and enablement, and Probe is null.
 	CredentialMode *string           `json:"credential_mode"`
 	HasKey         bool              `json:"has_key"`
 	KeyEnabled     bool              `json:"key_enabled"`
