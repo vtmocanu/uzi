@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"strings"
 	"testing"
@@ -84,5 +87,131 @@ func TestMainWiresAnalyticsPrecomputeAndWait(t *testing.T) {
 	newSweeper := strings.Index(text, "sweeper.New(wsvc, cfg.SweepInterval, sweepPasses...)")
 	if wire < 0 || newSweeper < 0 || wire > newSweeper {
 		t.Errorf("wireAnalyticsPrecompute must run before sweeper.New (wire %d, new %d)", wire, newSweeper)
+	}
+	checkAnalyticsPrecomputeSchedulerAST(t)
+}
+
+// checkAnalyticsPrecomputeSchedulerAST pins the scheduler handle's data flow in main.go: the call to
+// wireAnalyticsPrecompute binds its second result to a named variable, nothing else reassigns that
+// variable (a discarded or overwritten handle would make every Stop a nil no-op or stop the wrong
+// scheduler), and Stop is called both in the deferred early-return cleanup and on the normal
+// shutdown path.
+func checkAnalyticsPrecomputeSchedulerAST(t *testing.T) {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isWire := func(e ast.Expr) bool {
+		call, ok := e.(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		id, ok := call.Fun.(*ast.Ident)
+		return ok && id.Name == "wireAnalyticsPrecompute"
+	}
+	var wires []*ast.AssignStmt
+	ast.Inspect(file, func(n ast.Node) bool {
+		if a, ok := n.(*ast.AssignStmt); ok && len(a.Rhs) == 1 && isWire(a.Rhs[0]) {
+			wires = append(wires, a)
+		}
+		return true
+	})
+	if len(wires) != 1 {
+		t.Fatalf("main.go has %d assignments from wireAnalyticsPrecompute, want exactly 1", len(wires))
+	}
+	if len(wires[0].Lhs) != 2 {
+		t.Fatalf("the wireAnalyticsPrecompute assignment has %d results on the left, want 2", len(wires[0].Lhs))
+	}
+	handle, ok := wires[0].Lhs[1].(*ast.Ident)
+	if !ok || handle.Name == "_" {
+		t.Fatalf("the scheduler result of wireAnalyticsPrecompute must be bound to a named variable, got %T %v", wires[0].Lhs[1], wires[0].Lhs[1])
+	}
+	x := handle.Name
+
+	// No other assignment (any operator) may write the handle; its only other mention on the left
+	// of an assignment is the var declaration, which is not an AssignStmt.
+	assigns := 0
+	ast.Inspect(file, func(n ast.Node) bool {
+		a, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for _, l := range a.Lhs {
+			if id, ok := l.(*ast.Ident); ok && id.Name == x {
+				assigns++
+			}
+		}
+		return true
+	})
+	if assigns != 1 {
+		t.Errorf("%s is assigned %d times in main.go, want only by the wireAnalyticsPrecompute call", x, assigns)
+	}
+
+	isStop := func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Stop" {
+			return false
+		}
+		id, ok := sel.X.(*ast.Ident)
+		return ok && id.Name == x
+	}
+	// Stop inside the deferred function literal, next to the process-context cancel.
+	deferredStop, deferredCancel := false, false
+	ast.Inspect(file, func(n ast.Node) bool {
+		d, ok := n.(*ast.DeferStmt)
+		if !ok {
+			return true
+		}
+		lit, ok := d.Call.Fun.(*ast.FuncLit)
+		if !ok {
+			return true
+		}
+		var stop, cancel bool
+		ast.Inspect(lit.Body, func(m ast.Node) bool {
+			if isStop(m) {
+				stop = true
+			}
+			if c, ok := m.(*ast.CallExpr); ok {
+				if id, ok := c.Fun.(*ast.Ident); ok && id.Name == "stop" {
+					cancel = true
+				}
+			}
+			return true
+		})
+		if stop {
+			deferredStop, deferredCancel = true, cancel
+		}
+		return true
+	})
+	if !deferredStop || !deferredCancel {
+		t.Errorf("no deferred func literal calls both stop() and %s.Stop() (Stop=%v, stop()=%v)", x, deferredStop, deferredCancel)
+	}
+	// Stop on the normal shutdown path: a call that is not inside any function literal.
+	topLevelStop := false
+	var walk func(n ast.Node, inLit bool)
+	walk = func(n ast.Node, inLit bool) {
+		ast.Inspect(n, func(m ast.Node) bool {
+			if m == nil || m == n {
+				return true
+			}
+			if lit, ok := m.(*ast.FuncLit); ok {
+				walk(lit.Body, true)
+				return false
+			}
+			if !inLit && isStop(m) {
+				topLevelStop = true
+			}
+			return true
+		})
+	}
+	walk(file, false)
+	if !topLevelStop {
+		t.Errorf("%s.Stop() is never called outside a function literal: the normal shutdown path would not join the build", x)
 	}
 }

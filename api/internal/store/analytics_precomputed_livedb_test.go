@@ -921,17 +921,57 @@ func TestAnalyticsPrecomputeTryLockAndEarlyExitsLiveDB(t *testing.T) {
 	})
 	t.Run("context cancelled during the build", func(t *testing.T) {
 		s := e.open(t)
+		pid := s.conn.PgConn().PID()
 		ctx, cancel := context.WithCancel(e.ctx)
-		time.AfterFunc(200*time.Millisecond, cancel)
-		err := s.RunBuild(ctx, func(ctx context.Context, snap *AnalyticsSnapshot, _ int64) error {
-			_, err := snap.tx.Exec(ctx, `SELECT pg_sleep(30)`)
-			return err
-		})
-		if err == nil {
-			t.Fatal("RunBuild returned nil after cancellation")
+		finished := make(chan struct{})
+		var buildErr error
+		go func() {
+			defer close(finished)
+			buildErr = s.RunBuild(ctx, func(ctx context.Context, snap *AnalyticsSnapshot, _ int64) error {
+				_, err := snap.tx.Exec(ctx, `SELECT pg_sleep(30)`)
+				return err
+			})
+		}()
+		join := func() bool {
+			select {
+			case <-finished:
+				return true
+			case <-time.After(10 * time.Second):
+				return false
+			}
 		}
-		_, _ = s.Close(e.ctx)
-		e.closeOK(t, e.acquire(t, 5*time.Second))
+		// Whatever happens below, cancel and join the build before the session closes.
+		defer func() {
+			cancel()
+			if !join() {
+				t.Error("the build did not return within 10s of cancellation")
+			}
+			_, _ = s.Close(e.ctx)
+			e.closeOK(t, e.acquire(t, 5*time.Second))
+		}()
+
+		// Cancel only once the server is really executing the sleep, so the error comes from the
+		// cancellation of that statement rather than from a build that never started.
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			var state, query string
+			err := e.pool.QueryRow(e.ctx, `SELECT coalesce(state, ''), coalesce(query, '') FROM pg_stat_activity WHERE pid = $1`, pid).Scan(&state, &query)
+			if err == nil && state == "active" && strings.Contains(query, "pg_sleep") {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the build never reached pg_sleep on backend %d (state=%q query=%q err=%v)", pid, state, query, err)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		cancel()
+		if !join() {
+			t.Fatal("RunBuild did not return within 10s of cancellation")
+		}
+		t.Logf("observed RunBuild error after cancellation: %v", buildErr)
+		if !errors.Is(buildErr, context.Canceled) {
+			t.Fatalf("RunBuild error = %v, want context.Canceled", buildErr)
+		}
 	})
 	t.Run("fault after the try lock", func(t *testing.T) {
 		boom := errors.New("injected")
@@ -1235,7 +1275,7 @@ func TestAnalyticsPrecomputeStatusLiveDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Present != 2 || !st.OldestGeneratedAt.Time.Equal(at) || st.FailureCount < 2 || !st.LastFailureAt.Valid || !st.LastFailureAt.Time.Equal(failAt) {
+	if st.Present != 2 || !st.OldestGeneratedAt.Time.Equal(at) || st.FailureCount != 2 || !st.LastFailureAt.Valid || !st.LastFailureAt.Time.Equal(failAt) {
 		t.Fatalf("status = %+v, want 2 present at %v and the failures recorded at %v", st, at, failAt)
 	}
 	e.publish(t, apNow(), apDocs("B", "a"))

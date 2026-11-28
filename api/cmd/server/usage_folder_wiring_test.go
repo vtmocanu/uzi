@@ -5,10 +5,13 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/vtmocanu/uzi/api/internal/sweeper"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
@@ -136,5 +139,148 @@ func TestMainWiresUsageFolderPassAndWait(t *testing.T) {
 	}
 	if !waited[folderVar] {
 		t.Errorf("%s.Wait is never called in main.go: in-flight usage-fold kicks would not be drained at shutdown", folderVar)
+	}
+	if passVar != "" {
+		checkSweepPassesFlow(t, file, passVar)
+	}
+}
+
+// checkSweepPassesFlow pins how the sweepPasses slice reaches sweeper.New, inside the function that
+// builds it: the literal flows only into the single wireAnalyticsPrecompute call (as its fourth
+// argument, whole) and back out of it, and that result is what sweeper.New spreads. Any other
+// reference between the literal and sweeper.New (an alias, a slice or index expression, an append, a
+// swap, a helper argument) could reorder or truncate the passes and fails. It then replays the
+// literal's elements through the real wireAnalyticsPrecompute and asserts the complete output.
+func checkSweepPassesFlow(t *testing.T, file *ast.File, passVar string) {
+	t.Helper()
+	isSweepPasses := func(e ast.Expr) (*ast.Ident, bool) {
+		id, ok := e.(*ast.Ident)
+		return id, ok && id.Name == "sweepPasses"
+	}
+	var fn *ast.FuncDecl
+	var lit *ast.CompositeLit
+	for _, d := range file.Decls {
+		fd, ok := d.(*ast.FuncDecl)
+		if !ok || fd.Body == nil {
+			continue
+		}
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			a, ok := n.(*ast.AssignStmt)
+			if !ok || len(a.Lhs) != 1 || len(a.Rhs) != 1 {
+				return true
+			}
+			if _, ok := isSweepPasses(a.Lhs[0]); !ok {
+				return true
+			}
+			if c, ok := a.Rhs[0].(*ast.CompositeLit); ok {
+				fn, lit = fd, c
+			}
+			return true
+		})
+	}
+	if fn == nil || lit == nil {
+		t.Fatal("main.go has no function that builds the sweepPasses slice literal")
+	}
+
+	var wireCalls, newCalls []*ast.CallExpr
+	var wireAssign *ast.AssignStmt
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.AssignStmt:
+			if len(x.Rhs) == 1 {
+				if c, ok := x.Rhs[0].(*ast.CallExpr); ok {
+					if id, ok := c.Fun.(*ast.Ident); ok && id.Name == "wireAnalyticsPrecompute" {
+						wireAssign = x
+					}
+				}
+			}
+		case *ast.CallExpr:
+			switch f := x.Fun.(type) {
+			case *ast.Ident:
+				if f.Name == "wireAnalyticsPrecompute" {
+					wireCalls = append(wireCalls, x)
+				}
+			case *ast.SelectorExpr:
+				if id, ok := f.X.(*ast.Ident); ok && id.Name == "sweeper" && f.Sel.Name == "New" {
+					newCalls = append(newCalls, x)
+				}
+			}
+		}
+		return true
+	})
+	if len(wireCalls) != 1 || wireAssign == nil {
+		t.Fatalf("the function building sweepPasses has %d wireAnalyticsPrecompute calls (assigned: %v), want exactly 1", len(wireCalls), wireAssign != nil)
+	}
+	if len(newCalls) != 1 {
+		t.Fatalf("the function building sweepPasses has %d sweeper.New calls, want exactly 1", len(newCalls))
+	}
+	wire, newCall := wireCalls[0], newCalls[0]
+	if len(wireAssign.Lhs) < 1 || len(wire.Args) != 4 || len(newCall.Args) < 1 || !newCall.Ellipsis.IsValid() {
+		t.Fatalf("unexpected call shapes: wire lhs=%d args=%d, sweeper.New args=%d ellipsis=%v", len(wireAssign.Lhs), len(wire.Args), len(newCall.Args), newCall.Ellipsis.IsValid())
+	}
+	lhs0, ok1 := isSweepPasses(wireAssign.Lhs[0])
+	arg3, ok2 := isSweepPasses(wire.Args[3])
+	spread, ok3 := isSweepPasses(newCall.Args[len(newCall.Args)-1])
+	if !ok1 || !ok2 || !ok3 {
+		t.Fatalf("wireAnalyticsPrecompute must be called as `sweepPasses, x = wireAnalyticsPrecompute(..., sweepPasses)` and sweeper.New must spread sweepPasses (first result ident=%v, fourth arg ident=%v, spread ident=%v)", ok1, ok2, ok3)
+	}
+	allowed := map[*ast.Ident]bool{lhs0: true, arg3: true, spread: true}
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok || id.Name != "sweepPasses" || id.Pos() <= lit.Pos() || id.Pos() >= newCall.End() {
+			return true
+		}
+		if !allowed[id] {
+			t.Errorf("sweepPasses is referenced at an unexpected place between its literal and sweeper.New (offset %d)", id.Pos())
+		}
+		return true
+	})
+
+	// Replay: one fake pass per literal element, in source order, named as main.go names it.
+	noop := func(context.Context) (int64, error) { return 0, nil }
+	var in []sweeper.Pass
+	var names []string
+	for i, el := range lit.Elts {
+		name := "elem" + strconv.Itoa(i)
+		switch e := el.(type) {
+		case *ast.Ident:
+			name = e.Name
+		case *ast.CompositeLit:
+			for _, f := range e.Elts {
+				kv, ok := f.(*ast.KeyValueExpr)
+				if !ok {
+					continue
+				}
+				if k, ok := kv.Key.(*ast.Ident); ok && k.Name == "Name" {
+					if b, ok := kv.Value.(*ast.BasicLit); ok && b.Kind == token.STRING {
+						if u, err := strconv.Unquote(b.Value); err == nil {
+							name = u
+						}
+					}
+				}
+			}
+		}
+		names = append(names, name)
+		in = append(in, sweeper.Pass{Name: name, Run: noop})
+	}
+	if len(in) < 2 || names[len(names)-1] != passVar {
+		t.Fatalf("replay needs at least two passes ending in %q, got %v", passVar, names)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	got, sched := wireAnalyticsPrecompute(ctx, nil, 4*time.Hour, in)
+	if sched == nil {
+		t.Fatal("no scheduler with the setting on")
+	}
+	defer sched.Stop()
+	want := append(append(append([]string{}, names[:len(names)-1]...), "analytics_precompute"), names[len(names)-1])
+	gotNames := passNames(got)
+	if len(gotNames) != len(want) {
+		t.Fatalf("replayed passes = %v, want %v", gotNames, want)
+	}
+	for i := range want {
+		if gotNames[i] != want[i] {
+			t.Fatalf("replayed passes differ at %d: got %v, want %v", i, gotNames, want)
+		}
 	}
 }
