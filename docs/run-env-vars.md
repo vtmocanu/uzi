@@ -29,7 +29,7 @@ job receives CI variables. Tools that read the environment work unchanged.
   claim (a resume re-claims); a run keeps the set it was given until then. A
   description-only edit does not interrupt a claim in progress, so a run can
   carry the previous description.
-- **Precedence**: user variables have the lowest precedence. A name the worker
+- **Precedence**: these variables have the lowest precedence. A name the worker
   sets itself is never replaced or removed by a variable, and the worker drops
   a variable whose name breaks the rules below, with a run event naming it.
 - **Worker support**: delivery needs a worker that reports `run_env_v1`, and a

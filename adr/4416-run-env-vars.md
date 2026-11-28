@@ -1,6 +1,6 @@
 # ADR-4416: Run environment variables reach lead-lane runs, redacted and scanned
 
-**Status**: Implemented (PRD #4416 M2: runs receive the variables; M3: a per-run Docker client configuration directory, implemented, pending landing); M4 (user-level variables) implemented, pending landing; exact-head CI, the landing-head compose E2E scenarios for M2 and live-fleet acceptance pending
+**Status**: Implemented (PRD #4416 M2: runs receive the variables; M3: a per-run Docker client configuration directory, landed in #4768); M4 (user-level variables) implemented, pending landing; exact-head CI, the landing-head compose E2E scenarios for M2 and live-fleet acceptance pending
 **Date**: 2026-11-21
 **Related**: PRD #4416 (`prds/4416-repo-env-vars.md`); [ADR-319](0319-env-read-diagnostic-allowlist.md); [ADR-285](0285-worker-egress-tier-trust-model.md); [ADR-91](0091-runner-cross-run-persistence-residual.md); [ADR-3507](3507-optional-credential-vault.md); user doc `docs/run-env-vars.md`
 
@@ -864,7 +864,7 @@ Decisions:
   user one for that repo; one pending deletion or retired does not. Claim, placement, run health
   and the four claim queries all read this function, so the gate and the delivered set cannot
   disagree. The user arm has no repo-ownership predicate: it relies on `runs.repo_id` belonging to
-  `runs.user_id`, which repo creation enforces.
+  `runs.user_id`, which run creation is expected to guarantee (no database constraint enforces it; the code path was not traced here).
 - **`run_env_v2` and doubled claim bounds.** Released rc.29 workers report only `run_env_v1` and
   decode at most 50 variables and 262144 bytes per claim, so sending them a user variable would
   break them for the whole API roll. A new capability, `run_env_v2`, marks a worker whose decoder
@@ -906,7 +906,7 @@ Evidence is in the PRD (Delivery 2026-11-28). Live acceptance on both harnesses 
 
 ## Not shipped
 
-M3 and M4 are implemented and pending landing; neither is accepted on a hosted deployment (for M4
+M3 has landed (#4768) and M4 is implemented and pending landing; neither is accepted on a hosted deployment (for M4
 the hosted check on both harnesses, with a user-level variable and repo precedence, is pending). The compose E2E scenarios are authored and run at landing; they
 are not evidence here, and the M3 compose scenario is replaced by the disposable harness above
 (see the PRD Decision Log).
