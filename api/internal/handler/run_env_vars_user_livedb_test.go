@@ -119,16 +119,16 @@ func TestMeEnvWriteWithoutCSRFRefusedLiveDB(t *testing.T) {
 		f.router.ServeHTTP(rec, req)
 		return rec
 	}
-	if rec := noCSRF(http.MethodPut, "/NO_CSRF", `{"value":"abcdefgh12345"}`); rec.Code < 400 || f.rowCount("name='NO_CSRF'") != 0 {
-		t.Errorf("cookie PUT without CSRF = %d (rows %d)", rec.Code, f.rowCount("name='NO_CSRF'"))
+	if rec := noCSRF(http.MethodPut, "/NO_CSRF", `{"value":"abcdefgh12345"}`); rec.Code != http.StatusForbidden || f.rowCount("name='NO_CSRF'") != 0 {
+		t.Errorf("cookie PUT without CSRF = %d, want 403 (rows %d)", rec.Code, f.rowCount("name='NO_CSRF'"))
 	}
 	for _, c := range []struct{ method, suffix string }{
 		{http.MethodPost, "/CSRF_KEY/disable"},
 		{http.MethodPost, "/CSRF_KEY/enable"},
 		{http.MethodDelete, "/CSRF_KEY"},
 	} {
-		if rec := noCSRF(c.method, c.suffix, ""); rec.Code < 400 {
-			t.Errorf("cookie %s %s without CSRF = %d, want >= 400", c.method, c.suffix, rec.Code)
+		if rec := noCSRF(c.method, c.suffix, ""); rec.Code != http.StatusForbidden {
+			t.Errorf("cookie %s %s without CSRF = %d, want 403", c.method, c.suffix, rec.Code)
 		}
 	}
 	if got := f.rowCount("name='CSRF_KEY' AND rev=1 AND disabled_at IS NULL AND pending_delete_at IS NULL AND retired_at IS NULL"); got != 1 || f.rowCount("true") != 1 {
