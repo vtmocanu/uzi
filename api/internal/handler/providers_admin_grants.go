@@ -1,8 +1,10 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -16,7 +18,7 @@ import (
 )
 
 // Recipient grants of an organization-funded definition (PRD #4540 M2, R6). A definition's recipients
-// are its named grants (model_provider_grants) plus the all-users switch (operator_all_users); both are
+// are its named grants (the grants table) plus the all-users switch (operator_all_users); both are
 // written here and nowhere else. Who granted and when lives in the provider_audit log, never the table.
 //
 // The reader (GET) is an admin read-only route; every write is a cookie + CSRF admin write. Each write
@@ -61,6 +63,27 @@ func writeGrantError(w http.ResponseWriter, err error) bool {
 		return writeSharedProviderError(w, err)
 	}
 	return true
+}
+
+// requireNoProviderBody accepts an empty body or a JSON object with no fields and answers 400 for
+// anything else (an unknown field, a non-object) or 413 for an oversized body, so a write that takes no
+// body never silently ignores one. It reports whether the handler should continue.
+func requireNoProviderBody(w http.ResponseWriter, r *http.Request) bool {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxProviderBodyBytes+1))
+	if err != nil || len(raw) > maxProviderBodyBytes {
+		httpx.Error(w, http.StatusRequestEntityTooLarge, "the request body is too large")
+		return false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return true
+	}
+	if trimmed[0] != '{' {
+		httpx.Error(w, http.StatusBadRequest, "invalid request body")
+		return false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	return decodeProviderBody(w, r, &struct{}{})
 }
 
 // withAdminReadTx runs fn in one REPEATABLE READ, READ ONLY transaction, so a page's all-users flag,
@@ -192,6 +215,9 @@ func (h *Handler) AdminPutProviderGrant(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	if !requireNoProviderBody(w, r) {
+		return
+	}
 	added := false
 	err := h.withAdminTx(r.Context(), func(q *store.Queries) error {
 		cur, err := q.LockSharedModelProviderForEdit(r.Context(), id)
@@ -252,6 +278,9 @@ func (h *Handler) AdminDeleteProviderGrant(w http.ResponseWriter, r *http.Reques
 	}
 	userID, ok := httpx.PathUUID(w, r, "user_id", "user")
 	if !ok {
+		return
+	}
+	if !requireNoProviderBody(w, r) {
 		return
 	}
 	removed := false
@@ -337,6 +366,9 @@ func (h *Handler) AdminRevokeProviderRecipients(w http.ResponseWriter, r *http.R
 	}
 	id, ok := httpx.PathUUID(w, r, "id", "provider")
 	if !ok {
+		return
+	}
+	if !requireNoProviderBody(w, r) {
 		return
 	}
 	var removed int64

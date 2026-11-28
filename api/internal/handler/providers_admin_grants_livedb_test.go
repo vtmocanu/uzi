@@ -9,13 +9,37 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
+	"github.com/vtmocanu/uzi/api/internal/clitoken"
+	"github.com/vtmocanu/uzi/api/internal/store"
 )
+
+// waitLockBlocked polls until at least want backends are waiting on a lock while running a statement whose
+// text contains needle (a sqlc query name), so a test releases a held lock only once the callers are
+// provably queued behind it.
+func waitLockBlocked(t *testing.T, pool *pgxpool.Pool, needle string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		n := countRowsPool(t, pool, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'
+			AND query LIKE '%' || $1::text || '%'`, needle)
+		if n >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d backend(s) blocked on %q, want %d", n, needle, want)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
 
 // PRD #4540 M2 m1: the admin grant API (named grants, the all-users switch, revoke-recipients and the
 // paged grant reader), through the real router. Skipped unless UZI_TEST_DATABASE_URL points at a
@@ -110,6 +134,8 @@ func TestProviderGrantRouteAuthLiveDB(t *testing.T) {
 	user := s.seedUser(t)
 	s.mustGrant(t, id, s.seedUser(t))
 	beforeAudit := strings.Count(logs.String(), "provider_audit")
+	// A user-scope uzc_ token of the admin's OWN account: the admin role does not reach through it.
+	adminUZC := cliMintToken(t, s.f.pool, s.admin.user, clitoken.ScopeUser)
 
 	// Reads: uza_ succeeds; a non-admin session and a user token are refused.
 	if code, page, body := s.readGrants(t, id, ""); code != http.StatusOK || page.NamedGrantCount != 1 {
@@ -123,6 +149,9 @@ func TestProviderGrantRouteAuthLiveDB(t *testing.T) {
 	}
 	if rec := bearerReqBody(s.f.router, http.MethodGet, grantsPath(id), s.f.uzc, ""); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
 		t.Errorf("uzc_ read = %d, want 401/403", rec.Code)
+	}
+	if rec := bearerReqBody(s.f.router, http.MethodGet, grantsPath(id), adminUZC, ""); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
+		t.Errorf("the admin's own uzc_ read = %d, want 401/403", rec.Code)
 	}
 	if rec := bearerReqBody(s.f.router, http.MethodGet, grantsPath(id), "", ""); rec.Code != http.StatusUnauthorized {
 		t.Errorf("anonymous read = %d, want 401", rec.Code)
@@ -142,7 +171,7 @@ func TestProviderGrantRouteAuthLiveDB(t *testing.T) {
 					t.Errorf("%s: %d %s, want 403 CSRF validation failed", label, rec.Code, rec.Body.String())
 				}
 			}
-			for label, token := range map[string]string{"uza_": s.uza, "uzc_": s.f.uzc, "none": ""} {
+			for label, token := range map[string]string{"uza_": s.uza, "uzc_": s.f.uzc, "admin's own uzc_": adminUZC, "none": ""} {
 				rec := bearerReqBody(s.f.router, c.method, c.path, token, c.body)
 				if rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
 					t.Errorf("%s = %d, want 401/403", label, rec.Code)
@@ -530,6 +559,215 @@ func TestProviderRevokeIsOneTransactionLiveDB(t *testing.T) {
 	}
 }
 
+// hookTx wraps a real transaction: afterExec sees each statement after it ran, and afterCommit runs after
+// a real commit and returns the error the caller sees in its place (a lost acknowledgement).
+type hookTx struct {
+	pgx.Tx
+	afterExec   func(sql string)
+	afterCommit func() error
+}
+
+func (h hookTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	tag, err := h.Tx.Exec(ctx, sql, args...)
+	if err == nil && h.afterExec != nil {
+		h.afterExec(sql)
+	}
+	return tag, err
+}
+
+func (h hookTx) Commit(ctx context.Context) error {
+	err := h.Tx.Commit(ctx)
+	if err == nil && h.afterCommit != nil {
+		return h.afterCommit()
+	}
+	return err
+}
+
+// TestProviderRevokeFailureModelLiveDB: revoke is one transaction. (a) Between its two writes another
+// connection still reads the old state; (b) a failure after the commit and before the audit line leaves
+// the new state, writes no audit line and answers 5xx; (c) the retry of a call whose response was lost
+// is a 200 that removes only what exists now.
+func TestProviderRevokeFailureModelLiveDB(t *testing.T) {
+	s := newOpFx(t)
+	logs := captureProviderAudit(t)
+	id := s.op.ID
+	arm := func(t *testing.T, grants int) {
+		t.Helper()
+		for range grants {
+			s.mustGrant(t, id, s.seedUser(t))
+		}
+		if rec := s.adminDo(t, http.MethodPut, opPath(id, "all-users"), `{"enabled":true}`); rec.Code != http.StatusNoContent {
+			t.Fatalf("all-users = %d", rec.Code)
+		}
+	}
+	use := func(mk func(tx pgx.Tx) pgx.Tx) {
+		s.f.h.secretBeginTx = func(ctx context.Context) (pgx.Tx, error) {
+			tx, err := s.f.pool.Begin(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return mk(tx), nil
+		}
+	}
+	// revoke clears the hook after the call, so it never reaches an arm() or a later subtest.
+	revoke := func() *httptest.ResponseRecorder {
+		rec := s.adminDo(t, http.MethodPost, opPath(id, "revoke-recipients"), "")
+		s.f.h.secretBeginTx = nil
+		return rec
+	}
+	defer func() { s.f.h.secretBeginTx = nil }()
+
+	t.Run("between the two writes another connection reads the old state", func(t *testing.T) {
+		arm(t, 2)
+		fired := 0
+		use(func(tx pgx.Tx) pgx.Tx {
+			return hookTx{Tx: tx, afterExec: func(sql string) {
+				if !strings.Contains(sql, "UPDATE model_providers SET operator_all_users") {
+					return
+				}
+				fired++
+				if !s.allUsers(t, id) || s.grantCount(t, id) != 2 {
+					t.Errorf("between the writes: all-users %v, %d grant(s), want the old state (true, 2)", s.allUsers(t, id), s.grantCount(t, id))
+				}
+			}}
+		})
+		if rec := revoke(); rec.Code != http.StatusOK {
+			t.Fatalf("revoke = %d %s", rec.Code, rec.Body.String())
+		}
+		if fired != 1 {
+			t.Fatalf("the between-writes hook fired %d time(s), want 1", fired)
+		}
+		if s.allUsers(t, id) || s.grantCount(t, id) != 0 {
+			t.Errorf("after revoke: all-users %v, %d grant(s)", s.allUsers(t, id), s.grantCount(t, id))
+		}
+	})
+
+	t.Run("a failure after the commit leaves the new state, no audit line and a 5xx", func(t *testing.T) {
+		arm(t, 2)
+		before := len(auditEvents(logs, "admin_revoke_recipients"))
+		use(func(tx pgx.Tx) pgx.Tx {
+			return hookTx{Tx: tx, afterCommit: func() error { return errors.New("lost after commit") }}
+		})
+		rec := revoke()
+		if rec.Code < 500 {
+			t.Fatalf("revoke with a failure after the commit = %d %s, want 5xx", rec.Code, rec.Body.String())
+		}
+		if s.allUsers(t, id) || s.grantCount(t, id) != 0 {
+			t.Errorf("after the committed revoke: all-users %v, %d grant(s), want the new state (false, 0)", s.allUsers(t, id), s.grantCount(t, id))
+		}
+		if n := len(auditEvents(logs, "admin_revoke_recipients")) - before; n != 0 {
+			t.Errorf("a revoke that failed after the commit wrote %d audit line(s)", n)
+		}
+	})
+
+	t.Run("the retry of a call whose response was lost", func(t *testing.T) {
+		arm(t, 2)
+		// The first call commits; its response is dropped (never read).
+		_ = revoke()
+		rec := revoke()
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"named_grants_removed":0`) {
+			t.Fatalf("retry = %d %s, want 200 named_grants_removed 0", rec.Code, rec.Body.String())
+		}
+		// A grant added between the dropped call and the retry is what the retry removes.
+		s.mustGrant(t, id, s.seedUser(t))
+		rec = revoke()
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"named_grants_removed":1`) {
+			t.Fatalf("retry after a new grant = %d %s, want 200 named_grants_removed 1", rec.Code, rec.Body.String())
+		}
+		if s.allUsers(t, id) || s.grantCount(t, id) != 0 {
+			t.Errorf("after the retries: all-users %v, %d grant(s)", s.allUsers(t, id), s.grantCount(t, id))
+		}
+	})
+}
+
+// TestProviderGrantPutRacingUserDeleteLiveDB: a PUT that queues on the grantee's row while another
+// transaction deletes that user answers 404 user_not_found once the delete commits: no grant row, no 500,
+// no audit line.
+func TestProviderGrantPutRacingUserDeleteLiveDB(t *testing.T) {
+	s := newOpFx(t)
+	logs := captureProviderAudit(t)
+	id := s.op.ID
+	user := s.seedUser(t)
+	ctx := context.Background()
+	del, err := s.f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = del.Rollback(ctx) }()
+	if _, err := del.Exec(ctx, `DELETE FROM users WHERE id = $1`, user); err != nil {
+		t.Fatalf("delete the user: %v", err)
+	}
+	run := cookieReqPrepared(t, s.f.router, http.MethodPut, grantsPath(id, user.String()), s.admin.jwt, "")
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- run() }()
+	waitLockBlocked(t, s.f.pool, "LockUserForGrant", 1)
+	if err := del.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var rec *httptest.ResponseRecorder
+	select {
+	case rec = <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the put did not return after the user delete committed")
+	}
+	if rec.Code != http.StatusNotFound || providerReason(t, rec) != "user_not_found" {
+		t.Errorf("put racing a user delete = %d %s, want 404 user_not_found", rec.Code, rec.Body.String())
+	}
+	if n := s.grantCount(t, id); n != 0 {
+		t.Errorf("grants after the raced put = %d, want 0", n)
+	}
+	if n := len(auditEvents(logs, "admin_grant_add")); n != 0 {
+		t.Errorf("the raced put wrote %d audit line(s)", n)
+	}
+}
+
+// TestProviderGrantBodylessWritesRefuseBodiesLiveDB: the grant PUT and DELETE and the revoke POST take no
+// body: an empty body or {} is accepted, and anything else (an unknown field, a non-object) is a 400 that
+// changes nothing.
+func TestProviderGrantBodylessWritesRefuseBodiesLiveDB(t *testing.T) {
+	s := newOpFx(t)
+	logs := captureProviderAudit(t)
+	id := s.op.ID
+	granted, fresh := s.seedUser(t), s.seedUser(t)
+	s.mustGrant(t, id, granted)
+	if rec := s.adminDo(t, http.MethodPut, opPath(id, "all-users"), `{"enabled":true}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("all-users = %d", rec.Code)
+	}
+	beforeAudit := strings.Count(logs.String(), "provider_audit")
+	routes := []struct{ name, method, path string }{
+		{"put grant", http.MethodPut, grantsPath(id, fresh.String())},
+		{"delete grant", http.MethodDelete, grantsPath(id, granted.String())},
+		{"revoke", http.MethodPost, opPath(id, "revoke-recipients")},
+	}
+	for _, r := range routes {
+		for _, body := range []string{`{"x":1}`, `{"enabled":true}`, `[]`, `5`, `"s"`, `null`, `not json`} {
+			if rec := s.adminDo(t, r.method, r.path, body); rec.Code != http.StatusBadRequest {
+				t.Errorf("%s with body %q = %d %s, want 400", r.name, body, rec.Code, rec.Body.String())
+			}
+		}
+		if rec := s.adminDo(t, r.method, r.path, `{"x":"`+strings.Repeat("a", maxProviderBodyBytes)+`"}`); rec.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("%s with an oversized body = %d, want 413", r.name, rec.Code)
+		}
+	}
+	if n := s.grantCount(t, id); n != 1 || !s.allUsers(t, id) {
+		t.Errorf("a refused body changed the recipients: %d grant(s), all-users %v, want 1 and true", n, s.allUsers(t, id))
+	}
+	if n := strings.Count(logs.String(), "provider_audit"); n != beforeAudit {
+		t.Errorf("refused bodies wrote %d audit line(s)", n-beforeAudit)
+	}
+
+	// An empty object and an empty body (the web client sends none) are accepted.
+	if rec := s.adminDo(t, http.MethodPut, routes[0].path, `{}`); rec.Code != http.StatusNoContent {
+		t.Errorf("put grant with {} = %d %s, want 204", rec.Code, rec.Body.String())
+	}
+	if rec := s.adminDo(t, http.MethodDelete, routes[1].path, `{}`); rec.Code != http.StatusNoContent {
+		t.Errorf("delete grant with {} = %d %s, want 204", rec.Code, rec.Body.String())
+	}
+	if rec := s.adminDo(t, http.MethodPost, routes[2].path, ` {} `); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"named_grants_removed":1`) {
+		t.Errorf("revoke with {} = %d %s, want 200 named_grants_removed 1", rec.Code, rec.Body.String())
+	}
+}
+
 // TestProviderAllUsersCheckLiveDB: the CHECK refuses all-users on a per_user_key row and on a row with
 // no credential mode (a personal provider).
 func TestProviderAllUsersCheckLiveDB(t *testing.T) {
@@ -591,6 +829,17 @@ func TestProviderGrantCapLiveDB(t *testing.T) {
 	if rec := s.adminDo(t, http.MethodDelete, grantsPath(id, existing.String()), ""); rec.Code != http.StatusNoContent {
 		t.Fatalf("delete = %d", rec.Code)
 	}
+	// Force the interleave: hold the definition row's edit lock in a test transaction, start both adds, and
+	// release only once both are queued on it. Both then see cap-1 grants in turn and exactly one gets in.
+	ctx := context.Background()
+	holder, err := s.f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback(ctx) }()
+	if _, err := store.New(holder).LockSharedModelProviderForEdit(ctx, uuid.MustParse(id)); err != nil {
+		t.Fatalf("hold the definition lock: %v", err)
+	}
 	reqs := []func() *httptest.ResponseRecorder{
 		cookieReqPrepared(t, s.f.router, http.MethodPut, grantsPath(id, extra.String()), s.admin.jwt, ""),
 		cookieReqPrepared(t, s.f.router, http.MethodPut, grantsPath(id, extra2.String()), s.admin.jwt, ""),
@@ -603,6 +852,10 @@ func TestProviderGrantCapLiveDB(t *testing.T) {
 			defer wg.Done()
 			codes[i] = run().Code
 		}()
+	}
+	waitLockBlocked(t, s.f.pool, "LockSharedModelProviderForEdit", len(reqs))
+	if err := holder.Commit(ctx); err != nil {
+		t.Fatal(err)
 	}
 	wg.Wait()
 	ok, full := 0, 0

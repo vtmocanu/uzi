@@ -919,11 +919,13 @@ var custodyCallOrderPins = []callOrderPin{
 // the grant add then locks the grantee's user row, before any grant statement writes. The grant reader is
 // a read-only transaction and takes no lock.
 //
-// Two writers of the grants table are exempt, named here so a reviewer sees them: the user-delete cascade
-// (the users foreign key's ON DELETE CASCADE, which also cascades that user's runs) and
-// PruneSharedModelProviderRevisions (a revision prune after the edit commit, which never touches the
-// grants table and takes no definition lock). TestGrantWritersAreOrderPinnedOrExempt enforces that no
-// other statement writes the grants table.
+// Three writers of the grants table are exempt, named here so a reviewer sees them: the user-delete
+// cascade (the users foreign key's ON DELETE CASCADE, which also cascades that user's runs), the
+// provider-delete cascade (the model_providers foreign key's ON DELETE CASCADE, taken under the delete
+// route's own definition lock), and PruneSharedModelProviderRevisions (a revision prune after the edit
+// commit, which never touches the grants table and takes no definition lock). The two cascades are
+// foreign-key actions with no statement to scan; the prune is the one statement exemption, checked by name.
+// TestGrantWritersAreOrderPinnedOrExempt enforces that no other statement writes the grants table.
 var grantCallOrderPins = []callOrderPin{
 	{handlerGrants, "AdminPutProviderGrant", []string{"LockSharedModelProviderForEdit", "LockUserForGrant"},
 		[]string{"InsertModelProviderGrant"}},
@@ -935,8 +937,8 @@ var grantCallOrderPins = []callOrderPin{
 		[]string{"SetOperatorAllUsers", "DeleteAllModelProviderGrants"}},
 }
 
-// grantWriterExemptions are the two writers of the grants table that take no definition lock.
-var grantWriterExemptions = []string{"users foreign key ON DELETE CASCADE (user delete)", "PruneSharedModelProviderRevisions"}
+// grantWriterExemptions are the exempt writers that are query statements (the FK cascades have none).
+var grantWriterExemptions = []string{"PruneSharedModelProviderRevisions"}
 
 var grantWriteRE = regexp.MustCompile(`(?i)\b(?:INSERT\s+INTO|DELETE\s+FROM|UPDATE(?:\s+ONLY)?)\s+model_provider_grants\b`)
 
@@ -963,9 +965,14 @@ func TestGrantWritersAreOrderPinnedOrExempt(t *testing.T) {
 			t.Errorf("%s is pinned as a grant writer but does not write the grants table", name)
 		}
 	}
-	if !slices.Contains(grantWriterExemptions, "PruneSharedModelProviderRevisions") ||
-		strings.Contains(strings.ToLower(stmts["PruneSharedModelProviderRevisions"]), grantsTableMarker) {
-		t.Errorf("PruneSharedModelProviderRevisions must stay an exempt writer that never names the grants table")
+	for _, name := range grantWriterExemptions {
+		stmt, ok := stmts[name]
+		if !ok {
+			t.Errorf("exempt grant writer %s is not a statement in the queries file", name)
+		}
+		if strings.Contains(strings.ToLower(stmt), grantsTableMarker) {
+			t.Errorf("%s must stay an exempt writer that never names the grants table", name)
+		}
 	}
 	if !grantWriteRE.MatchString("DELETE FROM model_provider_grants WHERE true") || grantWriteRE.MatchString("SELECT 1 FROM model_provider_grants") {
 		t.Error("grantWriteRE is not the writer detector it claims to be")
@@ -1154,7 +1161,7 @@ func TestOperatorCustodyPinFiresOnItsCanaries(t *testing.T) {
 		}, "lacks required text p.owner_user_id IS NULL AND p.credential_mode IN ('per_user_key', 'operator_key')"},
 		{"admin get projects the grantees", "GetSharedModelProviderAdmin", repl(grantCountSubquery, grantCountSubquery+", (SELECT array_agg(g.user_id) FROM model_provider_grants g WHERE g.provider_id = p.id) AS grantees"), "names the grants table beyond the named_grant_count subquery"},
 		{"admin list counts grants without the provider bind", "ListSharedModelProvidersAdmin", repl("g.provider_id = p.id)::bigint AS named_grant_count", "g.user_id IS NOT NULL)::bigint AS named_grant_count"), "names the grants table beyond the named_grant_count subquery"},
-		{"the select lock peeks at grants", "LockUserForGrant", repl("FOR KEY SHARE", "AND EXISTS (SELECT 1 FROM model_provider_grants) FOR KEY SHARE"), "names the grants table outside classOperatorGrant"},
+		{"the user lock peeks at grants", "LockUserForGrant", repl("FOR KEY SHARE", "AND EXISTS (SELECT 1 FROM model_provider_grants) FOR KEY SHARE"), "names the grants table outside classOperatorGrant"},
 		{"a recipient reader peeks at grants", "LockVisibleProviderForEvidence", repl("FOR SHARE OF p", "AND EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id) FOR SHARE OF p"), "names the grants table outside classOperatorGrant"},
 		{"the revision prune writes grants", "PruneSharedModelProviderRevisions", repl("AND NOT EXISTS (", "AND NOT EXISTS (SELECT 1 FROM model_provider_grants WHERE provider_id = rev.provider_id) AND NOT EXISTS ("), "names the grants table outside classOperatorGrant"},
 		{"grant delete loses its provider bind", "DeleteModelProviderGrant", repl("provider_id = @provider_id AND ", ""), "lacks required text"},
@@ -1253,10 +1260,10 @@ func TestCustodyOutOfFileScanFiresAndIgnoresTestsAndGeneratedFiles(t *testing.T)
 func grantsOutOfFileViolations(goFiles, otherQueries map[string]string) []string {
 	var out []string
 	for path, src := range goFiles {
-		// The grant handler names the table once, in the foreign-key constraint it maps to
-		// user_not_found; it holds no SQL (its statements are the classOperatorGrant ones).
+		// The grant handler's one exemption is the quoted foreign-key constraint literal it maps to
+		// user_not_found; any other mention of the table there (raw SQL, say) is still flagged.
 		if path == handlerGrants {
-			continue
+			src = strings.ReplaceAll(src, `"`+grantsUserFKConstraintLiteral+`"`, "")
 		}
 		if strings.Contains(strings.ToLower(src), grantsTableMarker) {
 			out = append(out, path+": production Go names the grants table")
@@ -1270,6 +1277,9 @@ func grantsOutOfFileViolations(goFiles, otherQueries map[string]string) []string
 	sort.Strings(out)
 	return out
 }
+
+// grantsUserFKConstraintLiteral is the one string naming the grants table that the grant handler may carry.
+const grantsUserFKConstraintLiteral = "model_provider_grants_user_id_fkey"
 
 func TestGrantsTableIsNamedOnlyInItsQueryFile(t *testing.T) {
 	other := map[string]string{}
@@ -1295,5 +1305,12 @@ func TestGrantsTableIsNamedOnlyInItsQueryFile(t *testing.T) {
 		map[string]string{"queries/other.sql": "SELECT 1 FROM model_provider_grants;", "queries/fine.sql": "SELECT 1;"})
 	if len(got) != 2 || !strings.HasPrefix(got[0], "handler/leak.go: ") || !strings.HasPrefix(got[1], "queries/other.sql: ") {
 		t.Fatalf("synthetic offenders: violations = %q, want the two offenders only", got)
+	}
+	// The grant handler may carry the constraint literal and nothing else naming the table.
+	if got := grantsOutOfFileViolations(map[string]string{handlerGrants: `const c = "` + grantsUserFKConstraintLiteral + `"`}, nil); len(got) != 0 {
+		t.Errorf("the constraint literal alone was flagged: %q", got)
+	}
+	if got := grantsOutOfFileViolations(map[string]string{handlerGrants: `const c = "` + grantsUserFKConstraintLiteral + `"; q := "SELECT 1 FROM model_provider_grants"`}, nil); len(got) != 1 {
+		t.Errorf("raw SQL naming the grants table in the grant handler = %q, want one violation", got)
 	}
 }
