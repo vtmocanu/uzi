@@ -22,6 +22,7 @@ type sourceFixture struct {
 	issue    forge.Issue
 	issueErr error
 	base     string
+	baseErr  error
 }
 
 func (f *sourceFixture) IssueTrackerForRepo(context.Context, uuid.UUID, uuid.UUID) (forge.IssueTracker, error) {
@@ -36,15 +37,11 @@ func (f *sourceFixture) GetIssue(context.Context, int64, int64) (forge.Issue, er
 	return f.issue, f.issueErr
 }
 
-func (*sourceFixture) GetProject(_ context.Context, projectID int64) (forge.Project, error) {
-	return forge.Project{ForgeProjectID: projectID, DefaultBranch: "current-default"}, nil
-}
-
-func (f *sourceFixture) BranchHead(_ context.Context, _ int64, branch string) (string, error) {
-	if branch != "current-default" {
-		return "", fmt.Errorf("unexpected branch %q", branch)
+func (f *sourceFixture) LookupDefaultBranchHead(_ context.Context, projectID int64) (string, error) {
+	if projectID != 7 && projectID != 42 {
+		return "", fmt.Errorf("unexpected project ID %d", projectID)
 	}
-	return f.base, nil
+	return f.base, f.baseErr
 }
 
 type commitFixture struct {
@@ -79,6 +76,19 @@ func TestSourceAdmission(t *testing.T) {
 	f.issueErr = &forge.IssueNotFoundError{Err: errors.New("missing issue")}
 	if _, _, err := svc.freezeSource(ctx, uuid.New(), row, req); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing issue: %v", err)
+	}
+
+	identityErr := errors.New("repository identity changed")
+	f.issue, f.issueErr, f.baseErr = forge.Issue{IID: 8, State: "opened"}, nil, identityErr
+	if _, sha, err := svc.freezeSource(ctx, uuid.New(), row, req); sha != "" || !errors.Is(err, identityErr) {
+		t.Fatalf("unverified default branch: %q, %v", sha, err)
+	}
+	if sha, err := resolveBase(ctx, commitFixture{}, 7, ""); sha != "" || !errors.Is(err, ErrBaseLookupUnavailable) {
+		t.Fatalf("default branch without identity lookup: %q, %v", sha, err)
+	}
+	f.baseErr = forge.ErrRefNotFound
+	if _, sha, err := svc.freezeSource(ctx, uuid.New(), row, req); sha != "" || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing default branch: %q, %v", sha, err)
 	}
 
 	for _, tc := range []struct {

@@ -257,14 +257,11 @@ func resolveBase(ctx context.Context, code forge.CodeHost, projectID int64, requ
 	var sha string
 	var err error
 	if requested == "" {
-		project, lookupErr := code.GetProject(ctx, projectID)
-		if lookupErr != nil {
-			return "", lookupErr
-		}
-		if project.ForgeProjectID != projectID || project.DefaultBranch == "" {
+		lookup, ok := code.(forge.DefaultBranchLookup)
+		if !ok {
 			return "", ErrBaseLookupUnavailable
 		}
-		sha, err = code.BranchHead(ctx, projectID, project.DefaultBranch)
+		sha, err = lookup.LookupDefaultBranchHead(ctx, projectID)
 	} else {
 		lookup, ok := code.(forge.CommitLookup)
 		if !ok {
