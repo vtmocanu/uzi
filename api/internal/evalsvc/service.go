@@ -60,6 +60,11 @@ type CodexCredentialBinder interface {
 	BindEvalCodexCredential(ctx context.Context, q *store.Queries, ownerID, runID uuid.UUID) error
 }
 
+// EvalProviderDestinationChecker uses the worker service's provider allowlist.
+type EvalProviderDestinationChecker interface {
+	EvalProviderBaseURLAllowed(baseURL string) bool
+}
+
 type Service struct {
 	db      DB
 	q       *store.Queries
@@ -99,6 +104,7 @@ type AdmissionSummary struct {
 	CapacityNotice    string    `json:"capacity_notice"`
 	SpendNotice       string    `json:"spend_notice"`
 	HasRepoEnv        bool      `json:"has_repo_env"`
+	ProviderRevision  *int32    `json:"provider_revision,omitempty"`
 	Candidate         Candidate `json:"candidate"`
 }
 
@@ -164,27 +170,7 @@ func getOwnedRepo(ctx context.Context, q *store.Queries, ownerID, repoID uuid.UU
 	return row, store.RefuseNeverEnabled(row.AwaitingFirstEnable, row.IssueSourceLocked)
 }
 
-func (s *Service) checkCredential(ctx context.Context, q *store.Queries, ownerID uuid.UUID, c Candidate) error {
-	if c.ProviderID != nil {
-		if _, err := q.LockModelProviderForShare(ctx, store.LockModelProviderForShareParams{
-			ID: *c.ProviderID, OwnerUserID: ownerID,
-		}); err != nil {
-			return mapNotFound(err)
-		}
-		return ErrCredentialBinding
-	}
-	sources, err := q.GetUserProviderLaneSources(ctx, ownerID)
-	if err != nil {
-		return mapNotFound(err)
-	}
-	harness := workersvc.Harness(c.Harness)
-	selected := sources.ClaudeProviderID
-	if harness == workersvc.HarnessCodex {
-		selected = sources.CodexProviderID
-	}
-	if selected.Valid {
-		return ErrCredentialBinding
-	}
+func (s *Service) checkVendorCredential(ctx context.Context, q *store.Queries, ownerID uuid.UUID, harness workersvc.Harness) error {
 	if s.harness == nil {
 		return ErrCredentialBinding
 	}
@@ -203,7 +189,11 @@ func (s *Service) checkCredential(ctx context.Context, q *store.Queries, ownerID
 		if !ok {
 			return ErrCredentialBinding
 		}
-		return binder.ValidateEvalCodexCredential(ctx, q, ownerID)
+		err := binder.ValidateEvalCodexCredential(ctx, q, ownerID)
+		if errors.Is(err, workersvc.ErrNoCredentialForHarness) {
+			return ErrCredentialUnavailable
+		}
+		return err
 	}
 	return nil
 }

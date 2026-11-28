@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/vtmocanu/uzi/api/internal/store"
+	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
 func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateRequest) (View, error) {
@@ -71,8 +72,13 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 		return View{}, err
 	}
 	candidate := req.Candidates[0]
-	if err := s.checkCredential(ctx, q, ownerID, candidate); err != nil {
+	frozen, err := s.freezeCandidate(ctx, q, ownerID, candidate)
+	if err != nil {
 		return View{}, err
+	}
+	if frozen.ProviderID.Valid {
+		id := uuid.UUID(frozen.ProviderID.Bytes)
+		candidate.ProviderID = &id
 	}
 	hasEnv, err := hasRepoEnv(ctx, tx, ownerID, repo.ID)
 	if err != nil {
@@ -83,6 +89,9 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 		SpendThresholdUSD: req.SpendThresholdUSD, Candidate: candidate, HasRepoEnv: hasEnv,
 		CapacityNotice: "One trial uses an ordinary run slot at normal priority.",
 		SpendNotice:    "No estimate. The spend threshold is recorded for this draft and is not enforced by single-trial admission.",
+	}
+	if frozen.ProviderRevision.Valid {
+		summary.ProviderRevision = &frozen.ProviderRevision.Int32
 	}
 	raw, err := json.Marshal(storedAdmission{AdmissionSummary: summary, RequestDigest: requestDigest})
 	if err != nil {
@@ -97,10 +106,8 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if err != nil {
 		return View{}, mapNotFound(err)
 	}
-	if _, err := q.CreateEvalCandidate(ctx, store.CreateEvalCandidateParams{
-		EvalID: row.ID, Label: candidate.Label, Harness: candidate.Harness,
-		Model: candidate.Model, Effort: candidate.Effort, Trials: 1,
-	}); err != nil {
+	frozen.EvalID = row.ID
+	if _, err := q.CreateEvalCandidate(ctx, frozen); err != nil {
 		return View{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -133,6 +140,9 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 		return View{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		return View{}, err
+	}
 	q := s.q.WithTx(tx)
 	if err := store.LockSecretMutationShared(ctx, tx, ownerID); err != nil {
 		return View{}, err
@@ -172,12 +182,7 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 		return View{}, ErrRevisionConflict
 	}
 	candidate := candidates[0]
-	selection := Candidate{Harness: candidate.Harness}
-	if candidate.ProviderID.Valid {
-		providerID := uuid.UUID(candidate.ProviderID.Bytes)
-		selection.ProviderID = &providerID
-	}
-	if err := s.checkCredential(ctx, q, ownerID, selection); err != nil {
+	if err := s.validateFrozenCredential(ctx, q, ownerID, candidate); err != nil {
 		return View{}, err
 	}
 	row, err = q.ConfirmEval(ctx, store.ConfirmEvalParams{ID: id, OwnerUserID: ownerID, Revision: revision})
@@ -189,14 +194,24 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 		return View{}, err
 	}
 	trial, err = q.AdmitEvalTrial(ctx, store.AdmitEvalTrialParams{TrialID: trial.ID, OwnerUserID: ownerID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return View{}, ErrAdmissionChanged
+	}
 	if err != nil {
 		return View{}, err
 	}
 	if !trial.RunID.Valid {
 		return View{}, errors.New("eval admission did not attach a run")
 	}
-	if binder, ok := s.harness.(CodexCredentialBinder); candidate.Harness == "codex" && ok {
+	if candidate.Harness == "codex" && !candidate.ProviderID.Valid {
+		binder, ok := s.harness.(CodexCredentialBinder)
+		if !ok {
+			return View{}, ErrCredentialBinding
+		}
 		if err := binder.BindEvalCodexCredential(ctx, q, ownerID, uuid.UUID(trial.RunID.Bytes)); err != nil {
+			if errors.Is(err, workersvc.ErrNoCredentialForHarness) {
+				return View{}, ErrCredentialUnavailable
+			}
 			return View{}, err
 		}
 	}

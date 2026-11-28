@@ -56,7 +56,8 @@ WHERE c.id = @candidate_id AND @ordinal::int BETWEEN 1 AND c.trials
 RETURNING *;
 
 -- name: AdmitEvalTrial :one
--- Hold the eval row lock and check spend in the caller's admission transaction.
+-- Hold the eval row lock, owner's shared secret-mutation lock and frozen provider
+-- share lock in the caller's admission transaction. Check spend there too.
 WITH next_trial AS (
     SELECT t.id, e.owner_user_id, e.repo_id, e.issue_title, e.issue_body, e.trial_wall_seconds,
            c.harness, c.model, c.effort, c.provider_id, c.provider_revision, c.provider_key_mode,
@@ -71,6 +72,19 @@ WITH next_trial AS (
           WHERE prev.eval_id = e.id AND prev.id <> t.id
             AND (prev.status = 'running' OR (prev.run_id IS NOT NULL AND prev.usage_finalized_at IS NULL))
       )
+      AND (c.provider_id IS NULL OR EXISTS (
+          SELECT 1
+          FROM model_providers p
+          JOIN model_provider_revisions r
+            ON r.provider_id = p.id AND r.revision = c.provider_revision
+          JOIN user_secrets k ON k.id = c.provider_key_secret_id
+          WHERE p.id = c.provider_id AND p.engine = c.harness AND p.retired_at IS NULL
+            AND (p.owner_user_id = e.owner_user_id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+            AND c.provider_key_mode = 'user_key'
+            AND k.user_id = e.owner_user_id AND k.provider_id = p.id
+            AND k.kind = CASE c.harness WHEN 'claude' THEN 'anthropic_compatible_key' WHEN 'codex' THEN 'openai_compatible_key' END
+            AND k.disabled_at IS NULL AND k.enablement_rev = c.provider_key_rev
+      ))
     FOR UPDATE OF t
 ), new_run AS (
     INSERT INTO runs (

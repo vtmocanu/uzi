@@ -1,0 +1,174 @@
+package evalsvc
+
+import (
+	"errors"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/vtmocanu/uzi/api/internal/forge"
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/store"
+)
+
+type evalProviderResolver struct {
+	HarnessResolver
+	allowed string
+}
+
+func (r *evalProviderResolver) EvalProviderBaseURLAllowed(baseURL string) bool {
+	return baseURL == r.allowed
+}
+
+func TestProviderDraftBindingLiveDB(t *testing.T) {
+	dsn := os.Getenv("UZI_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("UZI_TEST_DATABASE_URL is unset")
+	}
+	ctx := t.Context()
+	if err := store.Migrate(ctx, dsn); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := store.OpenPool(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	q := store.New(pool)
+	for _, tc := range []struct {
+		name, engine, protocol, modelMap string
+		shared                           bool
+	}{
+		{name: "personal selected Claude", engine: "claude", protocol: "anthropic_messages", modelMap: `{"haiku":{"model":"gateway-haiku"},"sonnet":{"model":"gateway-sonnet"}}`},
+		{name: "shared explicit Codex", engine: "codex", protocol: "openai_responses", modelMap: `{"default":{"model":"gateway-default"},"gpt-6.2-sol":{"model":"gateway-sol"}}`, shared: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			exec := func(sql string, args ...any) {
+				t.Helper()
+				if _, err := pool.Exec(ctx, sql, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			owner, conn, repo := uuid.New(), uuid.New(), uuid.New()
+			exec(`INSERT INTO users (id,email,password_hash) VALUES ($1,$2,'x')`, owner, owner.String()+"@eval.test")
+			exec(`INSERT INTO forge_connections
+				(id,user_id,forge_type,base_url,bot_username,bot_forge_user_id,token_ciphertext)
+				VALUES ($1,$2,'gitlab','https://forge.test','bot',1,$3)`, conn, owner, []byte{1})
+			exec(`INSERT INTO repos (id,connection_id,forge_project_id,path_with_namespace,web_url,default_branch,enabled)
+				VALUES ($1,$2,42,'g/eval','https://forge.test/g/eval','main',true)`, repo, conn)
+
+			var provider store.ModelProvider
+			var providerErr error
+			name := "eval-" + owner.String()[:8]
+			c := Candidate{Label: "a", Harness: tc.engine, Model: "sonnet", Trials: 1}
+			if tc.shared {
+				provider, providerErr = q.InsertSharedModelProvider(ctx, store.InsertSharedModelProviderParams{Name: name, Engine: tc.engine})
+				c.ProviderID, c.Model = &provider.ID, "gpt-6.2-sol"
+			} else {
+				provider, providerErr = q.InsertModelProvider(ctx, store.InsertModelProviderParams{OwnerUserID: owner, Name: name, Engine: tc.engine})
+			}
+			if providerErr != nil {
+				t.Fatal(providerErr)
+			}
+			const baseURL = "https://gateway.test"
+			addRevision := func(rev int32) {
+				t.Helper()
+				if err := q.InsertModelProviderRevision(ctx, store.InsertModelProviderRevisionParams{
+					ProviderID: provider.ID, Revision: rev, Protocol: tc.protocol, BaseUrl: baseURL,
+					AuthStyle: "bearer", ModelMap: []byte(tc.modelMap),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			addRevision(1)
+			if !tc.shared {
+				exec(`UPDATE users SET claude_provider_id=$2, claude_provider_scope_id=$1 WHERE id=$1`, owner, provider.ID)
+			}
+			key, err := q.InsertProviderKeySecret(ctx, store.InsertProviderKeySecretParams{
+				UserID: owner, Label: provider.ID.String(), Ciphertext: []byte{1}, SealedWith: "master",
+				ProviderID: pgconv.UUID(provider.ID),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := &sourceFixture{base: strings.Repeat("a", 40), issue: forge.Issue{IID: 9, State: "opened"}}
+			resolver := &evalProviderResolver{allowed: baseURL}
+			svc := New(pool, src, resolver)
+			req := CreateRequest{RepoID: repo, IssueIID: 9, IdempotencyKey: "frozen", Candidates: []Candidate{c}}
+			draft, err := svc.Create(ctx, owner, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a := draft.AdmissionSummary; a.ProviderRevision == nil || *a.ProviderRevision != 1 ||
+				a.Candidate.ProviderID == nil || *a.Candidate.ProviderID != provider.ID {
+				t.Fatalf("provider disclosure = %+v", a)
+			}
+
+			// Both prune paths must preserve the draft's old revision and
+			// release a different revision without any reference.
+			for _, rev := range []int32{2, 3} {
+				exec(`UPDATE model_providers SET current_revision=$2 WHERE id=$1`, provider.ID, rev)
+				addRevision(rev)
+			}
+			var pruned int64
+			if tc.shared {
+				pruned, err = q.PruneSharedModelProviderRevisions(ctx, provider.ID)
+			} else {
+				pruned, err = q.PruneModelProviderRevisions(ctx, store.PruneModelProviderRevisionsParams{
+					ProviderID: provider.ID, OwnerUserID: owner,
+				})
+			}
+			if err != nil || pruned != 1 {
+				t.Fatalf("pruned %d revisions, err=%v; want only revision 2 deleted", pruned, err)
+			}
+			if _, err := q.GetModelProviderRevision(ctx, store.GetModelProviderRevisionParams{ProviderID: provider.ID, Revision: 2}); !errors.Is(err, pgx.ErrNoRows) {
+				t.Fatalf("unreferenced revision lookup = %v, want no rows", err)
+			}
+			if !tc.shared {
+				exec(`UPDATE users SET claude_provider_id=NULL, claude_provider_scope_id=NULL WHERE id=$1`, owner)
+			}
+			resolver.allowed = ""
+			if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision); !errors.Is(err, ErrCredentialUnavailable) {
+				t.Fatalf("confirm after destination removed: %v", err)
+			}
+			resolver.allowed = baseURL
+			confirmed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
+			if err != nil || confirmed.TrialID == nil {
+				t.Fatalf("confirm frozen revision: trial=%v err=%v", confirmed.TrialID, err)
+			}
+			var runProvider, runKey uuid.UUID
+			var runRev int32
+			var runKeyRev int64
+			err = pool.QueryRow(ctx, `SELECT r.model_provider_id,r.model_provider_revision,
+				r.model_provider_key_secret_id,r.model_provider_key_rev
+				FROM runs r JOIN eval_trials t ON t.run_id=r.id WHERE t.id=$1`, *confirmed.TrialID).
+				Scan(&runProvider, &runRev, &runKey, &runKeyRev)
+			if err != nil || runProvider != provider.ID || runRev != 1 || runKey != key.ID || runKeyRev != 0 {
+				t.Fatalf("run binding = %s/%d %s/%d, err=%v", runProvider, runRev, runKey, runKeyRev, err)
+			}
+
+			req.IdempotencyKey = "stale"
+			req.Candidates[0].ProviderID = &provider.ID
+			stale, err := svc.Create(ctx, owner, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec(`UPDATE user_secrets SET enablement_rev=enablement_rev+1 WHERE id=$1`, key.ID)
+			if _, err := svc.Confirm(ctx, owner, stale.ID, stale.Revision); !errors.Is(err, ErrAdmissionChanged) {
+				t.Fatalf("confirm after key rotation: %v", err)
+			}
+			view, err := svc.Get(ctx, owner, stale.ID)
+			if err != nil || view.Status != "draft" || view.TrialID != nil {
+				t.Fatalf("stale admission left side effects: status=%s trial=%v err=%v", view.Status, view.TrialID, err)
+			}
+			var runs int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM runs WHERE user_id=$1`, owner).Scan(&runs); err != nil || runs != 1 {
+				t.Fatalf("owner runs = %d, err=%v; want only the original trial", runs, err)
+			}
+		})
+	}
+}

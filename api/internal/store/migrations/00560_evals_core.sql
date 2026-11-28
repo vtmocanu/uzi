@@ -61,7 +61,8 @@ CREATE TABLE eval_candidates (
     provider_revision integer CHECK (provider_revision > 0),
     provider_key_mode text CHECK (provider_key_mode = 'user_key'),
     provider_key_secret_id uuid,
-    provider_key_rev bigint CHECK (provider_key_rev > 0),
+    -- A newly inserted user_secrets row starts at enablement revision zero.
+    provider_key_rev bigint CHECK (provider_key_rev >= 0),
     CHECK ((provider_id IS NULL) = (provider_revision IS NULL)
        AND (provider_id IS NULL) = (provider_key_mode IS NULL)
        AND (provider_id IS NULL) = (provider_key_secret_id IS NULL)
@@ -69,6 +70,9 @@ CREATE TABLE eval_candidates (
     UNIQUE (eval_id, label),
     UNIQUE (eval_id, id)
 );
+
+CREATE INDEX eval_candidates_provider_revision_idx
+    ON eval_candidates (provider_id, provider_revision) WHERE provider_id IS NOT NULL;
 
 CREATE TABLE eval_trials (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

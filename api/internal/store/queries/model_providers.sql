@@ -54,9 +54,9 @@ WHERE id = @id AND owner_user_id = @owner_user_id::uuid AND retired_at IS NULL
 RETURNING current_revision;
 
 -- name: PruneModelProviderRevisions :execrows
--- Deletes the provider's non-current revisions that NO run row references (any status). Its own
--- statement after the edit commit, never inside the edit transaction: a run-create that froze the
--- previous revision before the edit committed is visible to this statement by then.
+-- Deletes non-current revisions without a run or eval candidate reference (any status).
+-- Run this after the edit commits so a run or draft that froze the previous revision
+-- under LockModelProviderForShare is visible to this statement.
 DELETE FROM model_provider_revisions rev
 USING model_providers p
 WHERE rev.provider_id = @provider_id
@@ -66,7 +66,11 @@ WHERE rev.provider_id = @provider_id
   AND NOT EXISTS (
         SELECT 1 FROM runs r
          WHERE r.model_provider_id = rev.provider_id
-           AND r.model_provider_revision = rev.revision);
+           AND r.model_provider_revision = rev.revision)
+  AND NOT EXISTS (
+        SELECT 1 FROM eval_candidates c
+         WHERE c.provider_id = rev.provider_id
+           AND c.provider_revision = rev.revision);
 
 -- name: LockModelProviderForShare :one
 -- The freeze lock for run creation: a creator takes this share lock before it reads the current
@@ -460,8 +464,8 @@ UPDATE model_providers SET retired_at = COALESCE(retired_at, now())
 WHERE id = @id AND owner_user_id IS NULL AND credential_mode IN ('per_user_key', 'operator_key');
 
 -- name: PruneSharedModelProviderRevisions :execrows
--- Deletes a shared definition's non-current revisions that NO run row references, as
--- PruneModelProviderRevisions does for a personal one: its own statement after the edit commit.
+-- Applies the same run and eval candidate retention as PruneModelProviderRevisions.
+-- Run this after the edit commits.
 -- Authorized caller: admin edit.
 DELETE FROM model_provider_revisions rev
 USING model_providers p
@@ -472,7 +476,11 @@ WHERE rev.provider_id = @id
   AND NOT EXISTS (
         SELECT 1 FROM runs r
          WHERE r.model_provider_id = rev.provider_id
-           AND r.model_provider_revision = rev.revision);
+           AND r.model_provider_revision = rev.revision)
+  AND NOT EXISTS (
+        SELECT 1 FROM eval_candidates c
+         WHERE c.provider_id = rev.provider_id
+           AND c.provider_revision = rev.revision);
 
 -- name: DeleteSharedProviderKeys :many
 -- Deletes every user's key attached to one shared definition and returns the ids, so the delete's
