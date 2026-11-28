@@ -121,7 +121,9 @@ current `main` with one `main` CI per batch, fixing forward. Releases still gate
   obligation. It needs no PR CI slot. Use `merge.sh ... --expect-head FULL_SHA
   --main-ci-gate`. The flag refuses detected migration and trust markers or known red
   checks. All other guards run. Gate the batch on main CI and retain exact-tip release
-  coverage.
+  coverage. The flag reads the PR head's checks: if a cancelled PR CI run left a failed
+  `always()` aggregator on that head, rerun that run (`gh run rerun <id>`) and confirm
+  the new attempt clears the failure before retrying the merge.
 - **Batch grant**: have the lane owner (tower) authorize the ordered PR and full-SHA list for a
   bounded window. Run `merge.sh` per PR and report each merge SHA. Return to the owner if
   a head or the order changes, a hold arrives, or the grant expires. The report alone
