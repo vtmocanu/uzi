@@ -591,6 +591,10 @@ var wantRouteMounts = []routeMount{
 	// Issue #3811: owner-only bounded local history reads, no forge call or token spend.
 	{"GET", "/api/cross-checks", noLimiter},
 	{"GET", "/api/cross-checks/availability", noLimiter},
+	{"POST", "/api/evals", noLimiter},
+	{"GET", "/api/evals/{id}", noLimiter},
+	{"POST", "/api/evals/{id}/confirm", noLimiter},
+	{"GET", "/api/evals/{id}/trials/{trial}/patch", noLimiter},
 	{"GET", "/api/runs/", noLimiter},
 	{"GET", "/api/runs/{id}", noLimiter},
 	// PRD #1296 M2 owner recovery-archive routes. noLimiter — owner-scoped DB reads/writes
@@ -1034,6 +1038,7 @@ var wantRouteMounts = []routeMount{
 	{"POST", "/api/worker/runs/{id}/held-publication", noLimiter},
 	// Issue #4007: the terminal-preservation upload, worker-authenticated and unlimited like the held-work upload above.
 	{"POST", "/api/worker/runs/{id}/terminal-preservation", noLimiter},
+	{"POST", "/api/worker/runs/{id}/eval-artifact", noLimiter},
 	// PRD #4416 M2: the run-env redact maintenance read. Worker-authenticated, no per-user limiter.
 	{"GET", "/api/worker/runs/{id}/run-env-redact", noLimiter},
 	{"POST", "/api/worker/runs/{id}/review", noLimiter},

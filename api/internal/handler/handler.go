@@ -173,6 +173,7 @@ type Handler struct {
 	productSkillsSyncing atomic.Bool
 	svc                  *forgesvc.Service
 	evalSvc              *evalsvc.Service
+	evalArtifact         *evalArtifactRoute
 	wsvc                 *workersvc.Service
 	weeklyLimit          weeklyLimitSource // owner-only weekly-limit block (PRD #4123); nil = no block
 	heldSvc              heldPublisher     // test seam for WorkerRunHeldPublication; nil = wsvc
@@ -717,6 +718,7 @@ func New(pool *pgxpool.Pool, q *store.Queries, cfg config.Config, box *secretbox
 	}
 	if pool != nil && svc != nil && wsvc != nil {
 		hd.evalSvc = evalsvc.New(pool, svc, wsvc)
+		hd.evalArtifact = &evalArtifactRoute{db: pool, ingest: hd.evalSvc.IngestArtifact}
 	}
 	return hd
 }
@@ -1554,6 +1556,7 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		// allowlist (laneWorkerAllowlist): a profile-bound job (PRD #1976) posts its result from a
 		// lane worker, still fenced to job runs by the handler.
 		r.Post("/runs/{id}/job-result", h.WorkerJobResult)
+		r.Post("/runs/{id}/eval-artifact", h.evalArtifact.serveHTTP)
 
 		// Job input download (PRD #1909 D8): the worker pulls each attached input file named in
 		// its claim. Fenced on the worker holding the run, the claim generation (query param) and
