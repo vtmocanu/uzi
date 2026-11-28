@@ -2,8 +2,10 @@ package workersvc
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -211,30 +213,33 @@ func TestCheckerLaneProviderFreezesTheCodexSourceLiveDB(t *testing.T) {
 	})
 }
 
-// TestCheckerLaneRefusedAndUnusableLiveDB: Refused rows and an unusable Codex source land on the
-// stage's unavailable sink with no child, and an unusable source never falls back to the vendor Codex
-// credential even though it is usable.
+// TestCheckerLaneRefusedAndUnusableLiveDB: an unusable selected Codex source lands on the stage's
+// unavailable sink with no child and never falls back to the vendor Codex credential even though it is
+// usable. The CV/XV and CP/XV rows are no longer held (#4762): a Codex checker with no Codex source is
+// Vendor under a selected Claude source or a bound lead, so each creates one vendor child through
+// exactly one vendor freeze.
 func TestCheckerLaneRefusedAndUnusableLiveDB(t *testing.T) {
 	for _, stage := range []string{"plan", "code"} {
 		for _, tc := range []struct {
-			name  string
-			setup func(fx *clFix, stage string) store.Run
+			name       string
+			setup      func(fx *clFix, stage string) store.Run
+			wantVendor bool
 		}{
-			{"claude source selected after a vendor lead (CV/XV held)", func(fx *clFix, stage string) store.Run {
+			{"claude source selected after a vendor lead (CV/XV vendor)", func(fx *clFix, stage string) store.Run {
 				lead := fx.lead(stage, false)
 				fx.selectClaude()
 				return lead
-			}},
-			{"bound lead with no codex source (CP/XV held)", func(fx *clFix, stage string) store.Run {
+			}, true},
+			{"bound lead with no codex source (CP/XV vendor)", func(fx *clFix, stage string) store.Run {
 				fx.selectClaude()
 				return fx.lead(stage, true)
-			}},
+			}, true},
 			{"unusable codex source with a usable vendor codex credential", func(fx *clFix, stage string) store.Run {
 				lead := fx.lead(stage, false)
 				fx.selectCodex()
 				fx.env.exec(`UPDATE user_secrets SET disabled_at = now() WHERE id = $1`, fx.codexKey)
 				return lead
-			}},
+			}, false},
 		} {
 			t.Run(stage+"/"+tc.name, func(t *testing.T) {
 				fx := newCLFix(t)
@@ -243,6 +248,13 @@ func TestCheckerLaneRefusedAndUnusableLiveDB(t *testing.T) {
 				before := fx.runCount()
 				freezes := fx.countFreeze()
 				cc, err := fx.submit(w, lead.ID, stage)
+				if tc.wantVendor {
+					fx.wantVendorChild(cc, err)
+					if *freezes != 1 {
+						t.Fatalf("vendor freeze count = %d, want 1", *freezes)
+					}
+					return
+				}
 				fx.wantUnavailable(stage, cc, err, before)
 				if *freezes != 0 {
 					t.Fatalf("a refused checker reached the vendor freeze")
@@ -283,19 +295,42 @@ func TestCheckerLaneProviderNeverResolvesToVendorLiveDB(t *testing.T) {
 // TestCheckerLaneAttestationLiveDB: the checker_unavailable attestation uses the same decision over a
 // fresh read. It accepts Refused, accepts Provider only when its source is unusable, and keeps the
 // vendor-resolution check for Vendor. The negative cases (a usable Codex source for a CV lead and for a
-// CP lead, and a usable vendor Codex credential) are refused with ErrInvalidState.
+// CP lead, and a usable vendor Codex credential) are refused with ErrInvalidState. CV/XV and CP/XV are
+// Vendor since #4762: each is refused while a usable vendor Codex credential exists and accepted once
+// none does (the rows below run every such case both ways).
 func TestCheckerLaneAttestationLiveDB(t *testing.T) {
-	for _, tc := range []struct {
+	disableVendorCodex := func(fx *clFix) {
+		fx.env.exec(`UPDATE user_secrets SET disabled_at = now() WHERE user_id = $1 AND kind IN ('codex_auth','openai_api_key')`, fx.userID)
+	}
+	type attCase struct {
 		name   string
 		setup  func(fx *clFix) store.Run
 		accept bool
+	}
+	var vendorRows []attCase
+	for _, base := range []struct {
+		name  string
+		setup func(fx *clFix) store.Run
 	}{
-		{"refused: bound lead, no codex source", func(fx *clFix) store.Run { fx.selectClaude(); return fx.lead("plan", true) }, true},
-		{"refused: claude source after a vendor lead", func(fx *clFix) store.Run {
+		{"CV/XV: claude source after a vendor lead", func(fx *clFix) store.Run {
 			l := fx.lead("plan", false)
 			fx.selectClaude()
 			return l
-		}, true},
+		}},
+		{"CP/XV: bound lead, claude source still selected", func(fx *clFix) store.Run { fx.selectClaude(); return fx.lead("plan", true) }},
+		{"CP/XV: bound lead, source cleared after", func(fx *clFix) store.Run {
+			fx.selectClaude()
+			l := fx.lead("plan", true)
+			fx.clearSources()
+			return l
+		}},
+	} {
+		base := base
+		vendorRows = append(vendorRows,
+			attCase{"negative: " + base.name + ", usable vendor codex", base.setup, false},
+			attCase{base.name + ", no vendor codex", func(fx *clFix) store.Run { l := base.setup(fx); disableVendorCodex(fx); return l }, true})
+	}
+	for _, tc := range append([]attCase{
 		{"provider with an unusable source (CV)", func(fx *clFix) store.Run {
 			l := fx.lead("plan", false)
 			fx.selectCodex()
@@ -326,7 +361,7 @@ func TestCheckerLaneAttestationLiveDB(t *testing.T) {
 			fx.env.exec(`UPDATE user_secrets SET disabled_at = now() WHERE user_id = $1 AND kind IN ('codex_auth','openai_api_key')`, fx.userID)
 			return l
 		}, true},
-	} {
+	}, vendorRows...) {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newCLFix(t)
 			lead := tc.setup(fx)
@@ -346,6 +381,130 @@ func TestCheckerLaneAttestationLiveDB(t *testing.T) {
 				t.Fatalf("applied=%v err=%v status=%s, want ErrInvalidState and no change", applied, err, got.Status)
 			}
 		})
+	}
+}
+
+// vendorCodexCases are the three #4762 rows (a Codex checker with no Codex source, now Vendor): CV/XV
+// with a Claude source selected after a vendor lead, CP/XV with the Claude source still selected, and
+// CP/XV after the source was cleared (the lead stays frozen on its binding).
+func vendorCodexCases(stage string) []struct {
+	name  string
+	setup func(fx *clFix) store.Run
+} {
+	return []struct {
+		name  string
+		setup func(fx *clFix) store.Run
+	}{
+		{"CV/XV, claude source selected", func(fx *clFix) store.Run {
+			l := fx.lead(stage, false)
+			fx.selectClaude()
+			return l
+		}},
+		{"CP/XV, claude source still selected", func(fx *clFix) store.Run { fx.selectClaude(); return fx.lead(stage, true) }},
+		{"CP/XV, claude source cleared", func(fx *clFix) store.Run {
+			fx.selectClaude()
+			l := fx.lead(stage, true)
+			fx.clearSources()
+			return l
+		}},
+	}
+}
+
+// TestCheckerLaneCodeStageVendorSinkLiveDB is the code stage's counterpart of the attestation rows: the
+// #4762 vendor rows create their vendor child with no failure recorded while a usable vendor Codex
+// credential exists, and record checker_unavailable (no child) once none does.
+func TestCheckerLaneCodeStageVendorSinkLiveDB(t *testing.T) {
+	for _, tc := range vendorCodexCases("code") {
+		for _, withVendor := range []bool{true, false} {
+			name := tc.name + "/usable vendor codex"
+			if !withVendor {
+				name = tc.name + "/no vendor codex"
+			}
+			t.Run(name, func(t *testing.T) {
+				fx := newCLFix(t)
+				lead := tc.setup(fx)
+				if !withVendor {
+					fx.env.exec(`UPDATE user_secrets SET disabled_at = now() WHERE user_id = $1 AND kind IN ('codex_auth','openai_api_key')`, fx.userID)
+				}
+				w := fx.worker(clCaps(append(clProviderCaps, clCheckerCap)...))
+				before := fx.runCount()
+				cc, err := fx.submit(w, lead.ID, "code")
+				if !withVendor {
+					fx.wantUnavailable("code", cc, err, before)
+					return
+				}
+				fx.wantVendorChild(cc, err)
+				if cc.Outcome.String == "failed" || cc.ReasonClass.Valid || fx.runCount() != before+1 {
+					t.Fatalf("outcome=%q reason=%v runs=%d, want a pending check with no failure recorded and one child", cc.Outcome.String, cc.ReasonClass, fx.runCount()-before)
+				}
+			})
+		}
+	}
+}
+
+// TestCheckerLaneVendorCodexLiftedLiveDB: the lifted rows end to end (#4762). Each row submits through
+// the real SubmitPlanCrossCheck / SubmitCodeCrossCheck (the lane decision sees the owner's source state
+// at submit), then the lead's worker claims the child. The lead's config row requests opus, whose frozen
+// map target (CP) or observed id (CV) differs from the vendor checker's model, so the same-model guard
+// is Independent and the claim delivers the checker with the vendor Codex credential only: the submitted
+// candidate, the owner's vendor Codex secret, no provider binding and no Anthropic token. The fixture is
+// the cross-check contention fixture (the clFix worker cannot claim a plan child), so the lead is a
+// Claude lead stamped provider-bound by SQL for the CP rows.
+func TestCheckerLaneVendorCodexLiftedLiveDB(t *testing.T) {
+	for _, stage := range []string{"plan", "code"} {
+		for _, tc := range []struct {
+			name string
+			// bound stamps the lead provider-bound; source selects the owner's Claude source; clear then clears it.
+			bound, source, clear bool
+		}{
+			{"CV/XV, claude source selected", false, true, false},
+			{"CP/XV, claude source still selected", true, true, false},
+			{"CP/XV, claude source cleared", true, true, true},
+		} {
+			t.Run(stage+"/"+tc.name, func(t *testing.T) {
+				var leadProvider uuid.UUID
+				s := newSMLiveSubmitted(t, stage, func(s *smLive) {
+					if tc.bound {
+						leadProvider = s.stampLeadMap(t, pvDefaultMap)
+					} else {
+						leadProvider, _ = seedProviderFor(t, s.env, s.userID, pvDefaultMap)
+					}
+					if tc.source {
+						s.selectClaudeSource(t, leadProvider)
+					}
+					if tc.clear {
+						s.clearClaudeSource()
+					}
+					observed := "claude-opus-4-8"
+					s.env.exec(`INSERT INTO run_lead_configs (run_id, claim_generation, phase, phase_entry, seq, harness,
+						requested_model, requested_model_source, observed_model, observed_model_evidence, requested_effort_mode, requested_effort_source)
+						VALUES ($1,1,$2,1,1,'claude','opus','builtin',$3,'claude_init','runtime_default','builtin')`, s.lead, s.phase(), observed)
+				})
+				persisted, err := s.env.q.GetCrossCheckByChild(s.env.ctx, pgtype.UUID{Bytes: s.child, Valid: true})
+				if err != nil || persisted.Stage != stage {
+					t.Fatalf("persisted check stage=%q err=%v, want %s", persisted.Stage, err, stage)
+				}
+				if got := mustRun(t, s.env, s.child); !got.CodexSecretID.Valid || uuid.UUID(got.CodexSecretID.Bytes) != s.aliasID {
+					t.Fatalf("child codex secret = %v, want the owner's vendor Codex secret %s", got.CodexSecretID, s.aliasID)
+				}
+				p := s.claim(t)
+				s.wantDelivered(t, p, false)
+				cc := p.CrossCheck
+				if cc.LeadRunID != s.lead.String() || cc.CandidateDigest != hex.EncodeToString(persisted.CandidateDigest) {
+					t.Fatalf("claimed lead %s digest %s, want lead %s digest %x", cc.LeadRunID, cc.CandidateDigest, s.lead, persisted.CandidateDigest)
+				}
+				if stage == "plan" && (cc.PlanMd != s.candidate.PlanMd || cc.BaseCommit != s.candidate.BaseCommit) ||
+					stage == "code" && (cc.BaseCommit != strings.Repeat("a", 40) || cc.HeadCommit != strings.Repeat("b", 40)) {
+					t.Fatalf("claimed candidate plan=%q base=%q head=%q, want the submitted one", cc.PlanMd, cc.BaseCommit, cc.HeadCommit)
+				}
+				if p.Secrets.Codex == nil || p.Secrets.Provider != nil || p.Secrets.AnthropicOAuthToken != "" {
+					t.Fatalf("checker secrets = %+v, want only the vendor Codex credential", p.Secrets)
+				}
+				if p.Config.DefaultModel == nil || *p.Config.DefaultModel != customCodexModel {
+					t.Fatalf("checker model = %v, want %q", p.Config.DefaultModel, customCodexModel)
+				}
+			})
+		}
 	}
 }
 
@@ -538,7 +697,7 @@ func waitFor(cond func() bool) bool {
 }
 
 // TestCheckerLaneLockOrderLiveDB (R5): the checker lane takes the shared secret-mutation lock BEFORE the
-// lead row lock, on every checker creation (Provider, Vendor and Refused). In the decision hook the
+// lead row lock, on every checker creation (Provider, Vendor, CP/XV Vendor and Refused). In the decision hook the
 // create transaction holds the shared lock (pg_locks) and the lead row is still free (a NOWAIT
 // FOR UPDATE succeeds); the probe then HOLDS the lead row, so the creation closure blocks on it, and
 // the blocked backend is observed holding the granted shared lock while an exclusive source writer
@@ -552,7 +711,18 @@ func TestCheckerLaneLockOrderLiveDB(t *testing.T) {
 		}{
 			{"provider", func(fx *clFix) store.Run { l := fx.lead(stage, false); fx.selectCodex(); return l }, true},
 			{"vendor", func(fx *clFix) store.Run { return fx.lead(stage, false) }, true},
-			{"refused", func(fx *clFix) store.Run { fx.selectClaude(); return fx.lead(stage, true) }, false},
+			// CP/XV is Vendor since #4762: it reaches the lead row lock like any vendor creation.
+			{"vendor CP/XV", func(fx *clFix) store.Run { fx.selectClaude(); return fx.lead(stage, true) }, true},
+			// A genuinely refused row: a Codex lead under a selected Claude source gets a Claude checker.
+			{"refused", func(fx *clFix) store.Run {
+				lead, _, err := fx.svc.createRunAtomic(fx.env.ctx, fx.userID, h(HarnessCodex), fx.insertAt(nil))
+				if err != nil {
+					fx.t.Fatalf("create codex lead: %v", err)
+				}
+				fx.selectClaude()
+				frozenLeadEnroll(fx.provFix, lead.ID, stage)
+				return lead
+			}, false},
 		} {
 			t.Run(stage+"/"+tc.name, func(t *testing.T) {
 				fx := newCLFix(t)
@@ -650,7 +820,7 @@ func TestCheckerLaneLockOrderLiveDB(t *testing.T) {
 				switch tc.name {
 				case "provider":
 					fx.wantProviderChild(cc, err)
-				case "vendor":
+				case "vendor", "vendor CP/XV":
 					fx.wantVendorChild(cc, err)
 				default:
 					fx.wantUnavailable(stage, cc, err, fx.runCount())
@@ -662,15 +832,15 @@ func TestCheckerLaneLockOrderLiveDB(t *testing.T) {
 
 // TestCheckerLaneSourceRaceLiveDB: the decision is final under the lock. A source writer started after
 // the decision read queues behind the create's shared lock (pg_locks) and commits only after it, so the
-// create keeps the decision it read: Refused stays refused (its writer then makes the owner eligible for
-// the NEXT creation), and a Provider decision commits a child frozen to the source it read even though
+// create keeps the decision it read: a Vendor decision stays vendor (its writer then makes the owner
+// eligible for the NEXT creation), and a Provider decision commits a child frozen to the source it read even though
 // the writer clears that source.
 func TestCheckerLaneSourceRaceLiveDB(t *testing.T) {
 	for _, stage := range []string{"plan", "code"} {
-		t.Run(stage+"/refused to eligible", func(t *testing.T) {
+		t.Run(stage+"/vendor to provider", func(t *testing.T) {
 			fx := newCLFix(t)
 			fx.selectClaude()
-			lead := fx.lead(stage, true) // a bound lead with no Codex source: Refused
+			lead := fx.lead(stage, true) // a bound lead with no Codex source: Vendor since #4762
 			w := fx.worker(clCaps(append(clProviderCaps, clCheckerCap)...))
 			codexProvider, codexKey := seedCodexProviderKeyFor(t, fx.env, fx.userID)
 			fx.codexProvider, fx.codexKey = codexProvider, codexKey
@@ -694,12 +864,12 @@ func TestCheckerLaneSourceRaceLiveDB(t *testing.T) {
 				}
 			}
 			t.Cleanup(func() { fx.svc.checkerDecidedHook = nil })
-			before := fx.runCount()
 			cc, err := fx.submit(w, lead.ID, stage)
 			if hookErr != nil {
 				t.Fatal(hookErr)
 			}
-			fx.wantUnavailable(stage, cc, err, before)
+			// The create keeps the Vendor decision it read: an unbound vendor child.
+			fx.wantVendorChild(cc, err)
 			select {
 			case e := <-writerDone:
 				if e != nil {
@@ -708,14 +878,12 @@ func TestCheckerLaneSourceRaceLiveDB(t *testing.T) {
 			case <-time.After(30 * time.Second):
 				t.Fatal("the writer never finished")
 			}
-			// The writer committed after the refusal: the plan stage's NEXT creation is eligible (Provider),
-			// the code stage's recorded failure is immutable.
+			// The writer committed after the create: the recorded child is returned unchanged on a retry
+			// (plan: the immutable attempt; code: the recorded child), never re-decided as Provider.
 			fx.svc.checkerDecidedHook = nil
-			cc, err = fx.submit(w, lead.ID, stage)
-			if stage == "plan" {
-				fx.wantProviderChild(cc, err)
-			} else if err != nil || cc.Outcome.String != "failed" || cc.CheckerRunID.Valid {
-				t.Fatalf("code retry: outcome=%q checker=%v err=%v, want the recorded failure", cc.Outcome.String, cc.CheckerRunID.Valid, err)
+			cc2, err := fx.submit(w, lead.ID, stage)
+			if err != nil || cc2.ID != cc.ID || cc2.CheckerRunID != cc.CheckerRunID {
+				t.Fatalf("retry: id=%s checker=%v err=%v, want the recorded child %s/%v unchanged", cc2.ID, cc2.CheckerRunID, err, cc.ID, cc.CheckerRunID)
 			}
 		})
 		t.Run(stage+"/eligible to refused", func(t *testing.T) {
@@ -771,8 +939,11 @@ func TestCheckerLaneNoTransactionArmsLiveDB(t *testing.T) {
 			fx.selectCodex()
 			fx.env.exec(`UPDATE user_secrets SET disabled_at = now() WHERE id = $1`, fx.codexKey)
 		}, HarnessCodex, false, errProviderCreateRequiresTx, 0},
-		{"refused: claude source", func(fx *clFix) { fx.selectClaude() }, HarnessCodex, false, ErrProviderLaneUnsupported, 0},
-		{"refused: bound lead", func(fx *clFix) {}, HarnessCodex, true, ErrProviderLaneUnsupported, 0},
+		// Lifted by #4762: a Codex checker is Vendor under a Claude source or a bound lead, so it takes the
+		// vendor Codex outcome (no transaction), not the lane refusal.
+		{"vendor codex checker, claude source", func(fx *clFix) { fx.selectClaude() }, HarnessCodex, false, errCodexCreateRequiresTx, 0},
+		{"vendor codex checker, bound lead", func(fx *clFix) {}, HarnessCodex, true, errCodexCreateRequiresTx, 0},
+		{"refused: bound lead, claude checker", func(fx *clFix) {}, HarnessClaude, true, ErrProviderLaneUnsupported, 0},
 		{"vendor claude checker", func(fx *clFix) {}, HarnessClaude, false, nil, 1},
 		{"vendor claude checker with only a codex source", func(fx *clFix) { fx.selectCodex() }, HarnessClaude, false, nil, 1},
 		{"vendor codex checker", func(fx *clFix) {}, HarnessCodex, false, errCodexCreateRequiresTx, 0},
@@ -818,41 +989,47 @@ func TestCheckerLaneFakeStoreSubmitSinksLiveDB(t *testing.T) {
 	}
 }
 
-// TestCheckerLaneHeldRowsUnderConcurrentSourceWriteLiveDB: the rows PRD #4574 M2 leaves held (CV/XV and
-// CP/XV) and the vendor row keep their outcomes when a source writer runs concurrently with the create,
-// because the create read its decision under the shared secret-mutation lock the writer queues behind
-// (pg_locks), and the writer commits only after the create does.
+// TestCheckerLaneHeldRowsUnderConcurrentSourceWriteLiveDB: the CV/XV and CP/XV rows (held by PRD #4574
+// M2, vendor since #4762) and the vendor row keep their Vendor outcome when a source writer runs
+// concurrently with the create, because the create read its decision under the shared secret-mutation
+// lock the writer queues behind (pg_locks), and the writer commits only after the create does. The
+// writer selects a Codex source concurrently, which would flip the decision to Provider if it were read
+// after the commit.
 func TestCheckerLaneHeldRowsUnderConcurrentSourceWriteLiveDB(t *testing.T) {
 	for _, stage := range []string{"plan", "code"} {
 		for _, tc := range []struct {
-			name    string
-			setup   func(fx *clFix) store.Run
-			write   string
-			refused bool
+			name  string
+			setup func(fx *clFix) store.Run
+			write string
 		}{
-			{"CV/XV held, writer clears the claude source", func(fx *clFix) store.Run {
+			{"CV/XV vendor, writer selects a codex source", func(fx *clFix) store.Run {
 				l := fx.lead(stage, false)
 				fx.selectClaude()
 				return l
-			}, `UPDATE users SET claude_provider_id=NULL, claude_provider_scope_id=NULL WHERE id=$1`, true},
-			{"CP/XV held, writer clears the claude source", func(fx *clFix) store.Run {
+			}, "codex"},
+			{"CP/XV vendor, writer selects a codex source", func(fx *clFix) store.Run {
 				fx.selectClaude()
 				return fx.lead(stage, true)
-			}, `UPDATE users SET claude_provider_id=NULL, claude_provider_scope_id=NULL WHERE id=$1`, true},
-			{"vendor/vendor, writer selects a claude source", func(fx *clFix) store.Run { return fx.lead(stage, false) }, "", false},
+			}, "codex"},
+			{"vendor/vendor, writer selects a claude source", func(fx *clFix) store.Run { return fx.lead(stage, false) }, "claude"},
 		} {
 			t.Run(stage+"/"+tc.name, func(t *testing.T) {
 				fx := newCLFix(t)
 				lead := tc.setup(fx)
 				w := fx.worker(clCaps(append(clProviderCaps, clCheckerCap)...))
-				write, args := tc.write, []any{fx.userID}
-				if write == "" {
+				var write string
+				var args []any
+				if tc.write == "codex" {
+					prov, _ := seedCodexProviderKeyFor(t, fx.env, fx.userID)
+					write, args = `UPDATE users SET codex_provider_id=$2, codex_provider_scope_id=$1 WHERE id=$1`, []any{fx.userID, prov}
+				} else {
 					prov, _ := seedProviderFor(t, fx.env, fx.userID, pvDefaultMap)
-					t.Cleanup(func() {
-						_, _ = fx.env.pool.Exec(context.Background(), `UPDATE users SET claude_provider_id=NULL,claude_provider_scope_id=NULL WHERE id=$1`, fx.userID)
-					})
 					write, args = `UPDATE users SET claude_provider_id=$2, claude_provider_scope_id=$1 WHERE id=$1`, []any{fx.userID, prov}
 				}
+				t.Cleanup(func() {
+					_, _ = fx.env.pool.Exec(context.Background(), `UPDATE users SET codex_provider_id=NULL,codex_provider_scope_id=NULL WHERE id=$1`, fx.userID)
+					_, _ = fx.env.pool.Exec(context.Background(), `UPDATE users SET claude_provider_id=NULL,claude_provider_scope_id=NULL WHERE id=$1`, fx.userID)
+				})
 				var hookErr error
 				writerDone := make(chan error, 1)
 				fx.svc.checkerDecidedHook = func(context.Context) {
@@ -862,16 +1039,11 @@ func TestCheckerLaneHeldRowsUnderConcurrentSourceWriteLiveDB(t *testing.T) {
 					}
 				}
 				t.Cleanup(func() { fx.svc.checkerDecidedHook = nil })
-				before := fx.runCount()
 				cc, err := fx.submit(w, lead.ID, stage)
 				if hookErr != nil {
 					t.Fatal(hookErr)
 				}
-				if tc.refused {
-					fx.wantUnavailable(stage, cc, err, before)
-				} else {
-					fx.wantVendorChild(cc, err)
-				}
+				fx.wantVendorChild(cc, err)
 				select {
 				case e := <-writerDone:
 					if e != nil {

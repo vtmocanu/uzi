@@ -704,26 +704,44 @@ func TestProviderChatCreateRefusesAnUnusableSourceLiveDB(t *testing.T) {
 // Lanes.
 // ---------------------------------------------------------------------------------------------
 
+// TestProviderLanesRefuseAProviderSourcedOwnerLiveDB: a Codex CHECKER lane under a selected Claude
+// source is no longer refused (#4762): it creates one unbound vendor Codex run, usable source or
+// retired. Every other lane keeps refusing a provider-sourced owner (the Claude checker lane, and the
+// Codex job lane, whose legacy refusal is refuseProviderLane).
 func TestProviderLanesRefuseAProviderSourcedOwnerLiveDB(t *testing.T) {
 	fx := newProvFix(t)
 	fx.anthropic()
 	fx.codexDefault()
-	lane := func() error {
-		_, _, err := fx.svc.createRunAtomic(fx.env.ctx, fx.userID, h(HarnessCodex), fx.insertAt(nil), harnessCreationOrigin{CheckerLane: true})
-		return err
+	lane := func() (store.Run, error) {
+		run, _, err := fx.svc.createRunAtomic(fx.env.ctx, fx.userID, h(HarnessCodex), fx.insertAt(nil), harnessCreationOrigin{CheckerLane: true})
+		return run, err
 	}
-	if err := lane(); err != nil {
-		t.Fatalf("a null-source owner's lane create: %v", err)
+	wantVendorInsert := func(what string) {
+		t.Helper()
+		before := fx.runCount()
+		run, err := lane()
+		if err != nil {
+			t.Fatalf("%s: err = %v, want a vendor Codex checker", what, err)
+		}
+		if fx.runCount() != before+1 {
+			t.Fatalf("%s: runs = %d, want %d (one insert)", what, fx.runCount(), before+1)
+		}
+		if got := mustRun(t, fx.env, run.ID); got.Harness != "codex" || bindingOfRun(got) != (bindingParams{}) || !got.CodexSecretID.Valid {
+			t.Fatalf("%s: harness %s binding %+v codex secret %v, want an unbound vendor Codex run", what, got.Harness, bindingOfRun(got), got.CodexSecretID.Valid)
+		}
 	}
+	wantVendorInsert("a null-source owner")
 	fx.addProvider(pvDefaultMap, true)
-	before := fx.runCount()
-	// Usable, then unusable: both are lane refusals, whatever harness the lane resolves to.
-	if err := lane(); !errors.Is(err, ErrProviderLaneUnsupported) {
-		t.Fatalf("usable source: err = %v, want provider_lane_unsupported", err)
-	}
+	wantVendorInsert("usable claude source")
 	fx.env.exec(`UPDATE model_providers SET retired_at = now() WHERE id = $1`, fx.provider)
-	if err := lane(); !errors.Is(err, ErrProviderLaneUnsupported) {
-		t.Fatalf("unusable source: err = %v, want provider_lane_unsupported", err)
+	wantVendorInsert("retired claude source")
+	// The Claude checker lane and the Codex job lane still refuse the same owner.
+	before := fx.runCount()
+	if _, _, err := fx.svc.createRunAtomic(fx.env.ctx, fx.userID, h(HarnessClaude), fx.insertAt(nil), harnessCreationOrigin{CheckerLane: true}); !errors.Is(err, ErrProviderLaneUnsupported) {
+		t.Fatalf("claude checker lane: err = %v, want provider_lane_unsupported", err)
+	}
+	if err := fx.svc.refuseProviderLane(fx.env.ctx, fx.env.q, fx.userID, HarnessCodex); !errors.Is(err, ErrProviderLaneUnsupported) {
+		t.Fatalf("codex job lane: err = %v, want provider_lane_unsupported", err)
 	}
 	if fx.runCount() != before {
 		t.Fatal("a refused lane left a run")
@@ -731,26 +749,13 @@ func TestProviderLanesRefuseAProviderSourcedOwnerLiveDB(t *testing.T) {
 }
 
 // TestProviderCrossCheckFailsClosedToTheHumanGateLiveDB: a required plan cross-check of a
-// provider-bound lead whose owner selected a Claude source and no Codex source cannot get a checker
-// (checkerLaneDecision: Refused; with a Codex source it would be Provider, see
-// TestCheckerLaneProviderFreezesTheCodexSourceLiveDB), and the lead's "checker
-// unavailable" report is the non-pass that forces the human gate: the run parks at
-// awaiting_approval with auto_approve cleared, never an auto-approval. The same report from a
-// vendor lead whose checker family is usable stays refused (the attestation is the provider rule's).
+// provider-bound lead whose owner selected a Claude source and no Codex source gets a vendor Codex
+// checker when the owner has a usable vendor Codex credential (#4762: checkerLaneDecision is Vendor, so
+// the lead's "checker unavailable" report is refused, ErrInvalidState). With no usable vendor Codex
+// credential no checker can be created and the same report is the non-pass that forces the human
+// gate: the run parks at awaiting_approval with auto_approve cleared, never an auto-approval.
 func TestProviderCrossCheckFailsClosedToTheHumanGateLiveDB(t *testing.T) {
-	fx := newProvFix(t)
-	fx.anthropic()
-	fx.codexDefault()
-	fx.addProvider(pvDefaultMap, true)
-	lead := mustRun(t, fx.env, mustCreate(t, fx).ID)
-	fx.wantBound(lead, 1, fx.keyRev())
-	// The checker is the lead's opposite family (codex), usable, yet the lane is refused.
-	_, _, err := fx.svc.createRunAtomic(fx.env.ctx, fx.userID, h(HarnessCodex), fx.insertAt(nil), harnessCreationOrigin{CheckerLane: true})
-	if !errors.Is(err, ErrProviderLaneUnsupported) {
-		t.Fatalf("checker creation err = %v, want provider_lane_unsupported", err)
-	}
-
-	report := func(runID uuid.UUID) (applied bool, got store.Run, err error) {
+	report := func(fx *provFix, runID uuid.UUID) (applied bool, got store.Run, err error) {
 		fx.env.exec(`UPDATE runs SET status='running', worker_id=$2, auto_approve=true, plan_source='agent',
 			plan_cross_check_required=true, claim_generation=1 WHERE id=$1`, runID, fx.workerID)
 		gen, reason := int64(1), "checker_unavailable"
@@ -761,25 +766,57 @@ func TestProviderCrossCheckFailsClosedToTheHumanGateLiveDB(t *testing.T) {
 		_, applied, err = fx.svc.SetState(fx.env.ctx, store.Worker{ID: fx.workerID, UserID: fx.userID}, runID, req)
 		return applied, mustRun(t, fx.env, runID), err
 	}
-	applied, got, err := report(lead.ID)
-	if err != nil || !applied || got.Status != "awaiting_approval" || got.AutoApprove ||
-		got.PlanCrossCheckGateReason.String != "checker_unavailable" {
-		t.Fatalf("provider lead report: applied=%v err=%v status=%s auto_approve=%v reason=%+v, want the human gate (awaiting_approval, auto_approve cleared)",
-			applied, err, got.Status, got.AutoApprove, got.PlanCrossCheckGateReason)
-	}
-
-	// A vendor lead of a null-source owner with a usable checker family: the report is refused.
-	fx.env.exec(`UPDATE users SET claude_provider_id = NULL, claude_provider_scope_id = NULL WHERE id = $1`, fx.userID)
-	vendor := mustRun(t, fx.env, mustCreate(t, fx).ID)
-	fx.wantVendor(vendor)
-	if applied, got, err = report(vendor.ID); applied || !errors.Is(err, ErrInvalidState) || got.Status != "running" {
-		t.Fatalf("vendor lead report: applied=%v err=%v status=%s, want ErrInvalidState and no change", applied, err, got.Status)
-	}
-	// A provider-sourced OWNER (lead not bound): also attested.
-	fx.selectSource()
-	if applied, got, err = report(vendor.ID); err != nil || !applied || got.AutoApprove {
-		t.Fatalf("provider-owner report: applied=%v err=%v auto_approve=%v, want the human gate", applied, err, got.AutoApprove)
-	}
+	t.Run("usable vendor codex: checker created, unavailable report refused", func(t *testing.T) {
+		fx := newProvFix(t)
+		fx.anthropic()
+		fx.codexDefault()
+		fx.addProvider(pvDefaultMap, true)
+		lead := mustRun(t, fx.env, mustCreate(t, fx).ID)
+		fx.wantBound(lead, 1, fx.keyRev())
+		child, _, err := fx.svc.createRunAtomic(fx.env.ctx, fx.userID, h(HarnessCodex), fx.insertAt(nil), harnessCreationOrigin{CheckerLane: true, LeadProviderBound: true})
+		if err != nil {
+			t.Fatalf("checker creation err = %v, want a vendor Codex checker", err)
+		}
+		if got := mustRun(t, fx.env, child.ID); got.Harness != "codex" || bindingOfRun(got) != (bindingParams{}) || !got.CodexSecretID.Valid {
+			t.Fatalf("checker harness %s binding %+v, want an unbound vendor Codex run", got.Harness, bindingOfRun(got))
+		}
+		if applied, got, err := report(fx, lead.ID); applied || !errors.Is(err, ErrInvalidState) || got.Status != "running" {
+			t.Fatalf("provider lead report: applied=%v err=%v status=%s, want ErrInvalidState and no change", applied, err, got.Status)
+		}
+		// A vendor lead of a null-source owner and a provider-sourced OWNER (lead not bound) are refused alike.
+		fx.env.exec(`UPDATE users SET claude_provider_id = NULL, claude_provider_scope_id = NULL WHERE id = $1`, fx.userID)
+		vendor := mustRun(t, fx.env, mustCreate(t, fx).ID)
+		fx.wantVendor(vendor)
+		if applied, got, err := report(fx, vendor.ID); applied || !errors.Is(err, ErrInvalidState) || got.Status != "running" {
+			t.Fatalf("vendor lead report: applied=%v err=%v status=%s, want ErrInvalidState and no change", applied, err, got.Status)
+		}
+		fx.selectSource()
+		if applied, got, err := report(fx, vendor.ID); applied || !errors.Is(err, ErrInvalidState) || got.Status != "running" {
+			t.Fatalf("provider-owner report: applied=%v err=%v status=%s, want ErrInvalidState and no change", applied, err, got.Status)
+		}
+	})
+	t.Run("no vendor codex credential: the report reaches the human gate", func(t *testing.T) {
+		fx := newProvFix(t)
+		fx.anthropic()
+		fx.codexDefault()
+		fx.addProvider(pvDefaultMap, true)
+		lead := mustRun(t, fx.env, mustCreate(t, fx).ID)
+		fx.wantBound(lead, 1, fx.keyRev())
+		fx.env.exec(`UPDATE user_secrets SET disabled_at = now() WHERE user_id = $1 AND kind IN ('codex_auth','openai_api_key')`, fx.userID)
+		before := fx.runCount()
+		if _, _, err := fx.svc.createRunAtomic(fx.env.ctx, fx.userID, h(HarnessCodex), fx.insertAt(nil), harnessCreationOrigin{CheckerLane: true, LeadProviderBound: true}); err == nil {
+			t.Fatal("checker creation succeeded with no vendor Codex credential")
+		}
+		if fx.runCount() != before {
+			t.Fatal("a failed checker creation left a run")
+		}
+		applied, got, err := report(fx, lead.ID)
+		if err != nil || !applied || got.Status != "awaiting_approval" || got.AutoApprove ||
+			got.PlanCrossCheckGateReason.String != "checker_unavailable" {
+			t.Fatalf("provider lead report: applied=%v err=%v status=%s auto_approve=%v reason=%+v, want the human gate (awaiting_approval, auto_approve cleared)",
+				applied, err, got.Status, got.AutoApprove, got.PlanCrossCheckGateReason)
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------------------------
