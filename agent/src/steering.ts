@@ -1963,7 +1963,9 @@ export class SteeringChannel {
   }
 
   /** Issue #3974: the predicate under which the api withholds every input row behind a switch
-   *  signal, so a queued owner cancel cannot reach this worker through GET inputs. */
+   *  signal, so a queued owner cancel cannot reach this worker through GET inputs. It applies to workers
+   *  whose /inputs do not drain under a pending switch. An in-place-negotiated Claude worker with input
+   *  receipts keeps draining (api inPlaceSwitchDrains); only its APPLIED/DISCARD receipts are fenced. */
   private withheldSwitchCancelEligible(generation: number | undefined): boolean {
     return generation === this.claimGeneration && this.pendingSwitch === undefined &&
       (this.holdActive() || this.switchDeferDepth > 0) && !this.cancelled && this.fence === undefined &&
@@ -2149,7 +2151,10 @@ export class SteeringChannel {
    *  (not tripped, not aborting) until the window closes. Used around a plan-REVISION planning turn
    *  so a switch releases the claim only after gatePlan has persisted the revised plan (a release
    *  before that is replayed since issue #1604, at the cost of a second revision turn).
-   *  Counted, so a defer window that itself nests one composes; balanced by endCredentialSwitchDefer. */
+   *  Counted, so a defer window that itself nests one composes; balanced by endCredentialSwitchDefer.
+   *  For a bound human revision (#4806) the window spans the revision turn, its ask_user sub-park and the
+   *  revised gate's checkpoint and publication, up to the applied awaiting_approval ACK. A trip that arrives
+   *  once the window closes lands at the gate's verdict wait. */
   beginCredentialSwitchDefer(): void {
     this.switchDeferDepth++;
   }
@@ -2157,7 +2162,9 @@ export class SteeringChannel {
   /** PRD #1247 M5b (MAJOR-6): close a defer window opened by beginCredentialSwitchDefer. The pending
    *  signal is NOT re-tripped here — it rides every poll, so the next poll after the window closes
    *  trips it, by which point the revised plan is persisted. When that poll lands before the gate
-   *  waiter is armed, the gate wait rejects at once (issue #1604), so the release is never lost. */
+   *  waiter is armed, the gate wait rejects at once (issue #1604), so the release is never lost.
+   *  For a bound human revision (#4806) the window closes only after the applied awaiting_approval ACK,
+   *  so a trip that arrives after the close lands at the gate's verdict wait. */
   endCredentialSwitchDefer(): void {
     if (this.switchDeferDepth > 0) this.switchDeferDepth--;
   }
@@ -2838,9 +2845,11 @@ export class SteeringChannel {
       return;
     }
     this.revokeStop("switch", new CredentialSwitchSignal());
-    // PRD #1247 M5b (MAJOR-6): inside a defer window (a plan-revision planning turn), DEFER — do NOT
-    // set pendingSwitch and do NOT abort. The signal rides every poll, so it trips at the
-    // next poll after the window closes (the gate wait), by which point the revised plan is persisted.
+    // PRD #1247 M5b (MAJOR-6): inside a defer window, DEFER — do NOT set pendingSwitch and do NOT abort.
+    // For a bound human revision (#4806) the window spans the revision turn, its ask_user sub-park and the
+    // revised gate's checkpoint and publication, up to the applied awaiting_approval ACK. The signal rides
+    // every poll, so a trip that arrives once the window closes lands at the gate's verdict wait, by which
+    // point the revised plan is persisted.
     if (this.switchDeferDepth > 0) return;
     if (this.pendingSwitch !== undefined) {
       // Already tripped once — idempotent. A NEWER op while one is pending replaces the pending op id

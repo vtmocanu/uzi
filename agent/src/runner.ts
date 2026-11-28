@@ -17950,8 +17950,9 @@ export class RunRunner {
       // today's behaviour.
       onCredentialSwitch: (cb) => steering.onCredentialSwitch(cb),
       // PRD #1247 M5b (MAJOR-6): run `fn` with credential-switch trips DEFERRED (the signal held,
-      // not tripped) — the executor wraps a plan-REVISION planning turn in this so a switch never
-      // releases before gatePlan has persisted the revised plan. Balanced begin/finally-end.
+      // not tripped) — the executor wraps an automatic plan-revision planning turn in this so a switch never
+      // releases before gatePlan has persisted the revised plan. Human revisions use openCredentialSwitchDefer
+      // instead. Balanced begin/finally-end.
       deferCredentialSwitch: async (fn) => {
         const defer = openSwitchDefer();
         try {
@@ -34114,8 +34115,8 @@ export class RunRunner {
     // Issue #4806: the revised gate is confirmed published and its revise settled; the defer window the executor
     // held across the revision closes here, before the verdict wait. A legacy lane (no revision recovery) settles
     // the revise through a plain APPLIED receipt, which must land first.
-    // It runs once: a re-join after the window closed (an applied switch, a retried wait) skips it, so it never
-    // waits on receipts again and a cancel during the verdict wait is not reported as a receipt-wait failure.
+    // The receipt wait runs once per gate: a re-join after the window closed (an applied switch, a retried
+    // wait) skips it, so it does not wait on receipts again.
     if (pendingSwitchDefer) {
       const release = pendingSwitchDefer;
       pendingSwitchDefer = undefined;
