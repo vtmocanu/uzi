@@ -84,6 +84,85 @@ test("eval clone pins the requested commit and captures pending binary work with
   assert.ok(!fs.readdirSync(path.join(clone.path, ".git")).some(name => name.startsWith("uzi-eval-index-")));
 });
 
+test("eval artifact captures Git clean bytes and leaves a CRLF checkout unchanged", async t => {
+  const fixture = makeFixture();
+  t.after(() => fixture.cleanup());
+  const repo = fixture.originPath;
+  const git = (args: string[]) => execFileSync("git", ["-C", repo, ...args], { env: gitEnv() }).toString();
+  fs.writeFileSync(path.join(repo, ".gitattributes"), "*.txt text eol=crlf\n");
+  const file = path.join(repo, "converted.txt");
+  fs.writeFileSync(file, "first\n");
+  git(["add", ".gitattributes", "converted.txt"]);
+  git(["commit", "-qm", "Track CRLF checkout"]);
+  fs.unlinkSync(file);
+  git(["checkout", "--", "converted.txt"]);
+  assert.equal(fs.readFileSync(file, "utf8"), "first\r\n");
+  const base = git(["rev-parse", "HEAD"]).trim();
+  const cache = new GitCache(fixture.dataDir, nullLogger());
+
+  const unchanged = await cache.captureEvalArtifact(repo, base, []);
+  assert.ok("patch" in unchanged);
+  assert.equal(unchanged.tree, git(["rev-parse", "HEAD^{tree}"]).trim());
+  assert.equal(unchanged.patch.length, 0);
+  fs.appendFileSync(file, "second\r\n");
+  const changed = await cache.captureEvalArtifact(repo, base, []);
+  assert.ok("patch" in changed);
+  assert.equal(git(["show", `${changed.tree}:converted.txt`]), "first\nsecond\n");
+  assert.equal(git(["diff", "--cached", "--name-only"]), "");
+
+  git(["config", "filter.fixture.clean", "false"]);
+  fs.appendFileSync(path.join(repo, ".gitattributes"), "*.txt filter=fixture\n");
+  await assert.rejects(cache.captureEvalArtifact(repo, base, []), /unsupported eval clean filter/);
+});
+
+test("eval artifact verifies an unchanged large tracked blob without charging staging input", async t => {
+  const fixture = makeFixture();
+  t.after(() => fixture.cleanup());
+  const repo = fixture.originPath;
+  const git = (args: string[]) => execFileSync("git", ["-C", repo, ...args], { env: gitEnv() }).toString().trim();
+  const large = path.join(repo, "large");
+  fs.closeSync(fs.openSync(large, "w"));
+  fs.truncateSync(large, 65 * 1024 * 1024);
+  git(["add", "large"]);
+  git(["commit", "-qm", "Track large blob"]);
+  const base = git(["rev-parse", "HEAD"]);
+  const cache = new GitCache(fixture.dataDir, nullLogger());
+  fs.writeFileSync(path.join(repo, "small"), "candidate change\n");
+  const artifact = await cache.captureEvalArtifact(repo, base, []);
+  assert.ok("patch" in artifact);
+  assert.match(artifact.patch.toString(), /candidate change/);
+  assert.doesNotMatch(artifact.patch.toString(), /a\/large/);
+
+  const fd = fs.openSync(large, "r+");
+  try { fs.writeSync(fd, Buffer.from("x"), 0, 1, 0); }
+  finally { fs.closeSync(fd); }
+  const objects = git(["count-objects"]);
+  await assert.rejects(cache.captureEvalArtifact(repo, base, []), /staging input budget/);
+  assert.equal(git(["count-objects"]), objects);
+});
+
+test("eval artifact rejects an oversized parent path set before opening a staging index", async t => {
+  const fixture = makeFixture();
+  t.after(() => fixture.cleanup());
+  const repo = fixture.originPath;
+  const git = (args: string[], input?: string) => execFileSync("git", ["-C", repo, ...args],
+    { env: gitEnv(), input }).toString().trim();
+  const blob = git(["hash-object", "-w", "--stdin"], "fixture\n");
+  const entries = Array.from({ length: 8193 }, (_, i) => `100644 blob ${blob}\tfile-${i}\n`).join("");
+  const tree = git(["mktree"], entries);
+  const base = git(["commit-tree", tree, "-m", "Oversized parent"]);
+  git(["update-ref", "HEAD", base]);
+  const commands: string[][] = [];
+  const logger = nullLogger();
+  logger.debug = (_message, fields) => {
+    if (Array.isArray(fields?.args)) commands.push(fields.args);
+  };
+  const cache = new GitCache(fixture.dataDir, logger);
+  await assert.rejects(cache.captureEvalArtifact(repo, base, []), /staging path budget/);
+  assert.ok(commands.some(args => args.includes("ls-tree")));
+  assert.ok(commands.every(args => !args.includes("read-tree")));
+});
+
 test("eval artifact upload retries identical bytes and sends size-only oversize", async () => {
   const calls: Request[] = [];
   const client = new WorkerClient("https://example.invalid/api", "join-fixture", "test", nullLogger(), {

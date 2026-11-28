@@ -10028,6 +10028,7 @@ export class GitCache {
   async captureEvalArtifact(clonePath: string, base: string, credentials: readonly string[]): Promise<EvalArtifact> {
     if (!SHA40_RE.test(base)) throw new Error("invalid eval base");
     const index = path.join(clonePath, ".git", `uzi-eval-index-${randomUUID()}`);
+    const conversionRepo = index + ".conversion";
     const identity = {
       GIT_AUTHOR_DATE: "@0 +0000",
       GIT_COMMITTER_DATE: "@0 +0000",
@@ -10050,8 +10051,7 @@ export class GitCache {
     });
     try {
       const parent = (await git(["rev-parse", "--verify", "HEAD^{commit}"])).trim();
-      await git(["read-tree", parent]);
-      const tree = await this.stageEvalTree(clonePath, env, sourceLimit, pathLimit, metadataLimit);
+      const tree = await this.stageEvalTree(clonePath, parent, base, conversionRepo, env, sourceLimit, pathLimit, metadataLimit);
       if (await git(["ls-tree", tree, "--", ".uzi/scratch"])) throw new Error("tracked eval scratch");
       // The binary diff and patch round trip can inflate both sides before emitting
       // any output. Size the exact changed blobs first, including deletions.
@@ -10128,17 +10128,19 @@ export class GitCache {
       }
       return { patch: patch.stdout, pack: pack.stdout, base, head, tree, neutral };
     } finally {
-      await Promise.all([fs.rm(index, { force: true }), fs.rm(index + ".lock", { force: true })]);
+      await Promise.all([fs.rm(index, { force: true }), fs.rm(index + ".lock", { force: true }),
+        fs.rm(conversionRepo, { recursive: true, force: true })]);
     }
   }
 
   private async stageEvalTree(
-    clonePath: string, env: NodeJS.ProcessEnv, sourceLimit: number, pathLimit: number, metadataLimit: number,
+    clonePath: string, parent: string, base: string, conversionRepo: string,
+    env: NodeJS.ProcessEnv, sourceLimit: number, pathLimit: number, metadataLimit: number,
   ): Promise<string> {
-    const read = async (args: string[], selectedEnv = env, input?: Buffer): Promise<Buffer> => {
+    const read = async (args: string[], selectedEnv = env, input?: Buffer, maxBuffer = metadataLimit): Promise<Buffer> => {
       const result = await this.runGitAsRunnerBytes(clonePath, [
         "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args,
-      ], { env: selectedEnv, input, maxBuffer: metadataLimit });
+      ], { env: selectedEnv, input, maxBuffer });
       if (result.exceeded || result.code !== 0) throw new Error("eval staging Git command failed");
       return result.stdout;
     };
@@ -10151,18 +10153,77 @@ export class GitCache {
     };
     const tracked = new Map<string, { mode: string; oid: string }>();
     const paths = new Set<string>();
-    for (const selectedEnv of [env, { ...env, GIT_INDEX_FILE: undefined }]) {
-      for (const row of rows(await read(["ls-files", "--stage", "-z"], selectedEnv))) {
-        const match = /^(100644|100755|120000) ([0-9a-f]{40}) 0\t(.+)$/s.exec(row);
+    const addPath = (names: Set<string>, name: string) => {
+      if (name.split("/").some(piece => !piece || piece === "." || piece === ".." || piece.toLowerCase() === ".git") ||
+          name === ".uzi/scratch" || name.startsWith(".uzi/scratch/")) throw new Error("unsupported eval path");
+      names.add(name);
+      if (names.size > pathLimit) throw new Error("eval staging path budget exceeded");
+    };
+    // Bound both trees before read-tree can materialize either index. Include
+    // directory records in the byte bound, even when the tree has no leaves.
+    for (const commit of new Set([parent, base])) {
+      const names = commit === parent ? paths : new Set<string>();
+      for (const row of rows(await read(["ls-tree", "-r", "-t", "-z", commit]))) {
+        if (/^040000 tree [0-9a-f]{40}\t/.test(row)) continue;
+        const match = /^(100644|100755|120000) blob ([0-9a-f]{40})\t(.+)$/s.exec(row);
         if (!match) throw new Error("unsupported eval index entry");
         const [, mode, oid, name] = match;
-        if (selectedEnv === env) tracked.set(name!, { mode: mode!, oid: oid! });
-        paths.add(name!);
+        addPath(names, name!);
+        if (commit === parent) tracked.set(name!, { mode: mode!, oid: oid! });
       }
     }
+    const worktreeEnv = { ...env, GIT_INDEX_FILE: undefined };
+    for (const row of rows(await read(["ls-files", "--stage", "-z"], worktreeEnv))) {
+      const match = /^(100644|100755|120000) [0-9a-f]{40} 0\t(.+)$/s.exec(row);
+      if (!match) throw new Error("unsupported eval index entry");
+      addPath(paths, match[2]!);
+    }
     for (const name of rows(await read(["ls-files", "-z", "--others", "--exclude-standard",
-      "--", ":(exclude,top).uzi/scratch"], { ...env, GIT_INDEX_FILE: undefined }))) paths.add(name);
-    if (paths.size > pathLimit) throw new Error("eval staging path budget exceeded");
+      "--", ":(exclude,top).uzi/scratch"], worktreeEnv))) addPath(paths, name);
+
+    await read(["read-tree", parent]);
+    const sizes = await this.wipBlobSizes(clonePath, [...tracked.values()].map(entry => entry.oid));
+    const config = [`--git-dir=${conversionRepo}`, `--work-tree=${clonePath}`, "-c", "core.attributesFile=/dev/null"];
+    const conversionEnv = { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_ATTR_NOSYSTEM: "1" };
+    const cleanEnv = { ...conversionEnv, GIT_OBJECT_DIRECTORY: path.join(clonePath, ".git/objects") };
+    const attrs = ["text", "crlf", "eol", "ident", "working-tree-encoding", "filter"];
+    const converted = new Set<string>();
+    const filtered = new Set<string>();
+    let autoCrlf = false;
+    if (paths.size > 0) {
+      // Use only built-in clean conversions. The capture runs after quiescence
+      // and this fresh repository has no candidate-supplied filter drivers.
+      await read(["init", "--bare", "--template=", "--object-format=sha1", conversionRepo], conversionEnv);
+      for (const [key, fallback] of [["core.autocrlf", "false"], ["core.eol", "native"], ["core.safecrlf", "false"],
+        ["core.checkRoundtripEncoding", "SHIFT-JIS"]] as const) {
+        const value = (await read(["config", "--default", fallback, "--get", key])).toString().trim();
+        if (key === "core.autocrlf") autoCrlf = !["", "false", "no", "off", "0"].includes(value.toLowerCase());
+        config.push("-c", `${key}=${value}`);
+      }
+      const infoDir = path.join(clonePath, ".git/info");
+      const attrFile = await fs.lstat(infoDir).then(async stat => {
+        if (!stat.isDirectory()) throw new Error("unsupported eval Git info directory");
+        return readSmallRegularFile(path.join(infoDir, "attributes"), metadataLimit);
+      }).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      });
+      if (attrFile) await fs.writeFile(path.join(conversionRepo, "info/attributes"), attrFile.bytes, { mode: 0o644 });
+      const values = rows(await read([...config, "check-attr", "-z", "--stdin", ...attrs], cleanEnv,
+        Buffer.from([...paths].join("\0") + "\0"), metadataLimit * attrs.length));
+      let offset = 0;
+      for (const name of paths) {
+        for (const attr of attrs) {
+          const [file, key, value] = values.slice(offset, offset + 3);
+          offset += 3;
+          if (file !== name || key !== attr || value === undefined) throw new Error("invalid eval attribute listing");
+          if (value === "unspecified" || value === "unset") continue;
+          if (attr === "filter") filtered.add(name);
+          else converted.add(name);
+        }
+      }
+      if (offset !== values.length) throw new Error("invalid eval attribute listing");
+    }
     let remaining = sourceLimit;
     const removals: string[] = [];
     const updates: string[] = [];
@@ -10182,8 +10243,6 @@ export class GitCache {
     };
     for (const name of paths) {
       this.checkCheckpointCooperation();
-      if (name.split("/").some(piece => !piece || piece === "." || piece === ".." || piece.toLowerCase() === ".git") ||
-          name === ".uzi/scratch" || name.startsWith(".uzi/scratch/")) throw new Error("unsupported eval path");
       const prior = tracked.get(name);
       const file = path.join(clonePath, name);
       const stat = await directoryExists(path.posix.dirname(name))
@@ -10194,6 +10253,7 @@ export class GitCache {
       }
       let data: Buffer;
       let mode: string;
+      const convert = stat.isFile() && (converted.has(name) || autoCrlf);
       if (stat.isSymbolicLink()) {
         data = await fs.readlink(file, { encoding: "buffer" });
         mode = "120000";
@@ -10201,7 +10261,33 @@ export class GitCache {
         const handle = await fs.open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
         try {
           const opened = await handle.stat();
-          if (!opened.isFile() || opened.size > remaining) throw new Error("eval staging input budget exceeded");
+          if (!opened.isFile()) throw new Error("unsupported eval staging file");
+          if (filtered.has(name)) throw new Error("unsupported eval clean filter");
+          mode = opened.mode & 0o100 ? "100755" : "100644";
+          if (!convert && opened.size > remaining) {
+            // Verify large unchanged blobs in fixed memory. Size alone or the
+            // candidate-controlled index stat cache cannot establish equality.
+            if (prior?.mode !== mode || sizes.get(prior.oid) !== opened.size) {
+              throw new Error("eval staging input budget exceeded");
+            }
+            const hash = createHash("sha1").update(`blob ${opened.size}\0`);
+            const chunk = Buffer.alloc(64 * 1024);
+            let offset = 0;
+            while (offset < opened.size) {
+              this.checkCheckpointCooperation();
+              const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, opened.size - offset), offset);
+              if (!bytesRead) throw new Error("eval staging input changed");
+              hash.update(chunk.subarray(0, bytesRead));
+              offset += bytesRead;
+            }
+            if ((await handle.read(chunk, 0, 1, offset)).bytesRead !== 0) throw new Error("eval staging input changed");
+            if (hash.digest("hex") === prior.oid) continue;
+            throw new Error("eval staging input budget exceeded");
+          }
+          // Checking equality after conversion is separate from staging. Bound
+          // that probe too, allowing room for an expanded CRLF checkout.
+          const verificationLimit = convert && prior?.mode === mode ? sourceLimit * 2 : remaining;
+          if (opened.size > verificationLimit) throw new Error("eval staging input budget exceeded");
           data = Buffer.alloc(opened.size + 1);
           let offset = 0;
           while (offset < data.length) {
@@ -10212,17 +10298,25 @@ export class GitCache {
           }
           if (offset !== opened.size) throw new Error("eval staging input changed");
           data = data.subarray(0, offset);
-          mode = opened.mode & 0o100 ? "100755" : "100644";
         } finally { await handle.close(); }
       }
+      const hashArgs = convert ? [...config, "hash-object", `--path=${name}`] : ["hash-object"];
+      const hashEnv = convert ? cleanEnv : env;
+      let oid: string;
+      if (convert) {
+        oid = (await read([...hashArgs, "--stdin"], hashEnv, data)).toString().trim();
+        if (!SHA40_RE.test(oid)) throw new Error("eval staged blob identity mismatch");
+      } else {
+        oid = createHash("sha1").update(`blob ${data.length}\0`).update(data).digest("hex");
+      }
+      if (prior?.oid === oid && prior.mode === mode) continue;
       remaining -= data.length;
       if (remaining < 0) throw new Error("eval staging input budget exceeded");
-      const oid = createHash("sha1").update(`blob ${data.length}\0`).update(data).digest("hex");
-      if (prior?.oid === oid && prior.mode === mode) continue;
-      // Hash literal bytes through stdin. Repo attributes and clean filters cannot
-      // expand the already-sized input or start a child while staging.
-      if (prior?.oid !== oid && (await read(["hash-object", "-w", "--stdin"], env, data)).toString().trim() !== oid) {
-        throw new Error("eval staged blob identity mismatch");
+      if (prior?.oid !== oid) {
+        const writeArgs = [...hashArgs, "-w", "--stdin"];
+        if ((await read(writeArgs, hashEnv, data)).toString().trim() !== oid) {
+          throw new Error("eval staged blob identity mismatch");
+        }
       }
       updates.push(`${mode} ${oid}\t${name}\0`);
     }
