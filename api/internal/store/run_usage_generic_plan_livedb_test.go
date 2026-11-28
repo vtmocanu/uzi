@@ -309,7 +309,7 @@ func newGenericPlanEnvWith(t *testing.T, withReliability bool) *genericPlanEnv {
 		if _, err := pool.Exec(cctx, `DELETE FROM users WHERE id = $1`, qualityOwnerID); err != nil {
 			t.Errorf("cleanup Quality owner %s: %v", qualityOwnerID, err)
 		}
-		// The repo delete's trigger (migration 00475) records a repo_removal_markers row for this
+		// The forge-connection delete's trigger (migration 00475) records a repo_removal_markers row for this
 		// owner; that table has no foreign keys, so remove it by the same exact owner id.
 		if _, err := pool.Exec(cctx, `DELETE FROM repo_removal_markers WHERE user_id = $1`, qualityOwnerID); err != nil {
 			t.Errorf("cleanup Quality owner %s removal marker: %v", qualityOwnerID, err)
