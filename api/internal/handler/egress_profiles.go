@@ -17,13 +17,13 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/egressprofile"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/pgerror"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -56,8 +56,12 @@ type egressProfileInvalidBody struct {
 const egressProfileInvalidReason = "invalid_egress_profile"
 
 // egressProfileRunsFK is the Postgres default name of runs.egress_profile_id's foreign key
-// (migration 00270).
+// (migration 00273).
 const egressProfileRunsFK = "runs_egress_profile_id_fkey"
+
+func isEgressProfileRestrict(err error) bool {
+	return pgerror.IsRestrictViolation(err, egressProfileRunsFK)
+}
 
 func egressProfileToDTO(p store.EgressProfile, warnings []egressprofile.Warning) apitypes.EgressProfileDTO {
 	dto := apitypes.EgressProfileDTO{
@@ -242,8 +246,7 @@ func (h *Handler) AdminDeleteEgressProfile(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	n, err := h.q.DeleteEgressProfileByName(r.Context(), name)
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == egressProfileRunsFK {
+	if isEgressProfileRestrict(err) {
 		// PRD #1906 M3: runs.egress_profile_id is ON DELETE RESTRICT, because unbinding a
 		// run would let it claim with the full tool set and a forge credential.
 		httpx.Error(w, http.StatusConflict, "egress profile is still referenced by runs")

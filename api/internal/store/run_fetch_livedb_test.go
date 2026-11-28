@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/vtmocanu/uzi/api/internal/pgerror"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -176,8 +177,8 @@ func TestRunEgressBindingSchemaLiveDB(t *testing.T) {
 	}
 
 	_, err = f.pool.Exec(f.ctx, `DELETE FROM egress_profiles WHERE id = $1`, f.profile)
-	if code, c := rfPGErr(err); code != "23503" || c != "runs_egress_profile_id_fkey" {
-		t.Errorf("delete a referenced profile: err=%v (code %s constraint %s), want the RESTRICT fk runs_egress_profile_id_fkey", err, code, c)
+	if !pgerror.IsRestrictViolation(err, "runs_egress_profile_id_fkey") {
+		t.Errorf("delete a referenced profile: err=%v, want the RESTRICT fk runs_egress_profile_id_fkey", err)
 	}
 }
 

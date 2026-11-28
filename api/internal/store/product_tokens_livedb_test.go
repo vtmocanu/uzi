@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/vtmocanu/uzi/api/internal/pgerror"
 	"github.com/vtmocanu/uzi/api/internal/producttoken"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -297,8 +298,8 @@ func TestProductTokenSchemaConstraintsLiveDB(t *testing.T) {
 
 	t.Run("hard product delete is restricted while tokens exist", func(t *testing.T) {
 		_, err := pool.Exec(ctx, `DELETE FROM products WHERE id = $1`, p.ID)
-		if pgCode(err) != "23503" {
-			t.Fatalf("hard delete of a product with tokens: want foreign_key_violation 23503, got %v", err)
+		if !pgerror.IsRestrictViolation(err, "product_tokens_product_id_fkey") {
+			t.Fatalf("hard delete of a product with tokens: want product_tokens_product_id_fkey RESTRICT violation, got %v", err)
 		}
 		// Positive control: a product with no tokens hard-deletes, so the RESTRICT, not
 		// something else, is what blocked the delete above.

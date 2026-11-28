@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
+	"github.com/vtmocanu/uzi/api/internal/pgerror"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -510,8 +511,9 @@ func TestRecoveryClosureFinalReleaseIdentityIsSchemaEnforcedLiveDB(t *testing.T)
 		t.Fatalf("genuine release not observed: %+v %v", got, err)
 	}
 	_, err = fx.pool.Exec(fx.ctx, "DELETE FROM recovery_prerequisite_closures WHERE id=$1", fx.closure().ID)
-	// 55000 is the closure table's own delete guard; 23503 is the foreign key's RESTRICT behind it.
-	if !errors.As(err, &pgErr) || (pgErr.Code != "23503" && pgErr.Code != "55000") {
+	// The closure table's delete guard raises 55000. Its final-receipt RESTRICT FK is the backstop.
+	guardRefused := errors.As(err, &pgErr) && pgErr.Code == "55000"
+	if !guardRefused && !pgerror.IsRestrictViolation(err, "recovery_custody_holds_final_closure_fkey") {
 		t.Fatalf("a named closure was deletable: %v", err)
 	}
 }
