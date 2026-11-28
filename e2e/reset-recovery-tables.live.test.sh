@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RESET="$ROOT/e2e/reset-recovery-tables.sh"
-IMAGE="${UZI_STORE_IT_PG_IMAGE:-postgres:17}"
+IMAGE="${UZI_STORE_IT_PG_IMAGE:-postgres:18}"
 MODE="${RESET_CLIENT_MODE:-docker}"
 case "$MODE" in
   native) command -v psql >/dev/null || { echo 'native mode requires psql; no fallback' >&2; exit 1; } ;;
@@ -66,7 +66,7 @@ start() {
     return 1
   fi
   docker run -d --name "$NAME" -e POSTGRES_PASSWORD=owned-test-password \
-    -p 127.0.0.1::5432 --mount "type=volume,source=$volume,target=/var/lib/postgresql/data" \
+    -p 127.0.0.1::5432 --mount "type=volume,source=$volume,target=/var/lib/postgresql" \
     "${mounts[@]}" "$IMAGE" > "$TMP/container-id"
   CONTAINER_CREATED=1
   # Bounded 90 probes; stop on failure rather than run tests against an unready DB.
@@ -161,7 +161,7 @@ volumes = db['volumes']
 marker = [v for v in volumes if v['target'] == '/docker-entrypoint-initdb.d/10-uzi-test-database-marker.sql']
 assert len(marker) == 1 and marker[0]['type'] == 'bind' and marker[0]['read_only']
 assert marker[0]['source'] == sys.argv[2] + '/e2e/test-database-marker.sql', marker
-assert any(v['type'] == 'volume' and v['source'] == 'pgdata' and v['target'] == '/var/lib/postgresql/data' for v in volumes), volumes
+assert any(v['type'] == 'volume' and v['source'] == 'pgdata' and v['target'] == '/var/lib/postgresql' for v in volumes), volumes
 PY
 echo 'PASS: compose marker mount, pgdata retained, no db published port'
 start "$VOLUME" yes

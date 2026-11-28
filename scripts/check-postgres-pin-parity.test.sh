@@ -24,49 +24,49 @@ B=2d2b8998d31037bf721cfdf764d76ba74171b4fab3431b7f72c27c56ddbdf9e3
 check() {
   printf 'services:\n  db:\n%s\n' "$3" > "$TMP/$1.compose.yml"
   printf 'jobs:\n  t:\n    env:\n%s\n    steps:\n      - run: ./scripts/docker-pull-fallback.sh %s\n' \
-    "$4" "${5:-postgres:17}" > "$TMP/$1.ci.yml"
-  printf 'PGIMAGE="${UZI_STORE_IT_PG_IMAGE:-%s}"\n' "${6:-postgres:17}" > "$TMP/$1.storeit.sh"
-  printf 'services:\n  db:\n    image: postgres:17@sha256:%s\n' "$A" > "$TMP/$1.deploy.yml"
-  printf 'unrelated:\n  tag: "ignore-me"\ndatabase:\n  mode: simple\n  simple:\n    image:\n      repository: postgres\n      tag: "17@sha256:%s"\n' "$A" > "$TMP/$1.chart.yml"
-  printf '  CDR_M3B_PG_IMAGE="${CDR_M3B_PG_IMAGE:-postgres:17@sha256:%s}"\n' "$A" > "$TMP/$1.server.sh"
-  printf 'PG_IMAGE="${CDR_M3B_PG_IMAGE:-postgres:17@sha256:%s}"\n' "$A" > "$TMP/$1.lifecycle.sh"
+    "$4" "${5:-postgres:18}" > "$TMP/$1.ci.yml"
+  printf 'PGIMAGE="${UZI_STORE_IT_PG_IMAGE:-%s}"\n' "${6:-postgres:18}" > "$TMP/$1.storeit.sh"
+  printf 'services:\n  db:\n    image: postgres:18@sha256:%s\n' "$A" > "$TMP/$1.deploy.yml"
+  printf 'unrelated:\n  tag: "ignore-me"\ndatabase:\n  mode: simple\n  simple:\n    image:\n      repository: postgres\n      tag: "18@sha256:%s"\n' "$A" > "$TMP/$1.chart.yml"
+  printf '  CDR_M3B_PG_IMAGE="${CDR_M3B_PG_IMAGE:-postgres:18@sha256:%s}"\n' "$A" > "$TMP/$1.server.sh"
+  printf 'PG_IMAGE="${CDR_M3B_PG_IMAGE:-postgres:18@sha256:%s}"\n' "$A" > "$TMP/$1.lifecycle.sh"
   rc=0
   "$SUT" "$TMP/$1.compose.yml" "$TMP/$1.ci.yml" "$TMP/$1.storeit.sh" \
     "$TMP/$1.deploy.yml" "$TMP/$1.chart.yml" "$TMP/$1.server.sh" "$TMP/$1.lifecycle.sh" > "$TMP/$1.out" 2>&1 || rc=$?
   [ "$rc" = "$2" ] || fail "$1: exit $rc, want $2 ($(cat "$TMP/$1.out"))"
 }
 
-check same    0 "    image: postgres:17@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:17@sha256:$A"
-check digest  1 "    image: postgres:17@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:17@sha256:$B"
-check tag     1 "    image: postgres:18@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:17@sha256:$A"
-check nodig   2 "    image: postgres:17"           "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:17@sha256:$A"
-check short   2 "    image: postgres:17@sha256:${A%?}" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:17@sha256:$A"
-check hubci   2 "    image: postgres:17@sha256:$A" "      UZI_CI_PG_IMAGE: postgres:17@sha256:$A"
-check twice   2 "    image: postgres:17@sha256:$A
-    image: postgres:17@sha256:$B" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:17@sha256:$A"
+check same    0 "    image: postgres:18@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18@sha256:$A"
+check digest  1 "    image: postgres:18@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18@sha256:$B"
+check tag     1 "    image: postgres:19@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18@sha256:$A"
+check nodig   2 "    image: postgres:18"           "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18@sha256:$A"
+check short   2 "    image: postgres:18@sha256:${A%?}" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18@sha256:$A"
+check hubci   2 "    image: postgres:18@sha256:$A" "      UZI_CI_PG_IMAGE: postgres:18@sha256:$A"
+check twice   2 "    image: postgres:18@sha256:$A
+    image: postgres:18@sha256:$B" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18@sha256:$A"
 
-check extrac  2 "    image: postgres:17@sha256:$A
-    image: postgres:18" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:17@sha256:$A"
-check extraci 2 "    image: postgres:17@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:17@sha256:$A
-      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:17@sha256:${A%?}"
-check floatci 1 "    image: postgres:17@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:17@sha256:$A" postgres:18
-check floatsi 1 "    image: postgres:17@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:17@sha256:$A" postgres:17 postgres:16
-check notname 0 "    image: postgres:17@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:17@sha256:$A" my-postgres:9
-check missing 2 "    image: postgres:17@sha256:$A" ""
-check cidig   2 "    image: postgres:17@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:17"
-check cishort 2 "    image: postgres:17@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:17@sha256:abc"
-check wrongdup 2 "    image: postgres:17@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:17@sha256:$A
-      UZI_CI_PG_IMAGE: postgres:17@sha256:$A"
+check extrac  2 "    image: postgres:18@sha256:$A
+    image: postgres:19" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18@sha256:$A"
+check extraci 2 "    image: postgres:18@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18@sha256:$A
+      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18@sha256:${A%?}"
+check floatci 1 "    image: postgres:18@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18@sha256:$A" postgres:19
+check floatsi 1 "    image: postgres:18@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18@sha256:$A" postgres:18 postgres:16
+check notname 0 "    image: postgres:18@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18@sha256:$A" my-postgres:9
+check missing 2 "    image: postgres:18@sha256:$A" ""
+check cidig   2 "    image: postgres:18@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18"
+check cishort 2 "    image: postgres:18@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18@sha256:abc"
+check wrongdup 2 "    image: postgres:18@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18@sha256:$A
+      UZI_CI_PG_IMAGE: postgres:18@sha256:$A"
 
 # Every newly covered site must reject drift, absence, duplication and malformed
 # extraction. Mutate one site at a time so a missing check cannot pass vacuously.
 for site in deploy.yml chart.yml server.sh lifecycle.sh; do
   for defect in drift tag missing duplicate malformed; do
-    check extra 0 "    image: postgres:17@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:17@sha256:$A"
+    check extra 0 "    image: postgres:18@sha256:$A" "      UZI_CI_PG_IMAGE: mirror.gcr.io/library/postgres:18@sha256:$A"
     cp "$TMP/extra.$site" "$TMP/original"
     case $defect in
       drift) awk -v old="$A" -v new="$B" '{ gsub(old,new); print }' "$TMP/original" > "$TMP/extra.$site"; want=1 ;;
-      tag) awk '{ gsub(/17@/,"18@"); print }' "$TMP/original" > "$TMP/extra.$site"; want=1 ;;
+      tag) awk '{ gsub(/18@/,"19@"); print }' "$TMP/original" > "$TMP/extra.$site"; want=1 ;;
       missing) : > "$TMP/extra.$site"; want=2 ;;
       duplicate) cat "$TMP/original" "$TMP/original" > "$TMP/extra.$site"; want=2 ;;
       malformed) awk -v old="$A" '{ gsub(old,"abc"); print }' "$TMP/original" > "$TMP/extra.$site"; want=2 ;;

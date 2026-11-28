@@ -3,7 +3,7 @@
 # through the mirror first and falling back to Docker Hub.
 #
 #   docker-pull-fallback.sh [--print-ref] <dockerhub-ref>
-#     e.g. postgres:17, moby/buildkit:buildx-stable-1
+#     e.g. postgres:18, moby/buildkit:buildx-stable-1
 #
 # CI pulls Docker Hub images through mirror.gcr.io (Google's public Docker Hub cache)
 # because GitHub-hosted runners share Docker Hub's anonymous per-IP pull quota

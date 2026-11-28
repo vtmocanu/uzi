@@ -9,7 +9,7 @@
 
 services:
   db:
-    image: postgres:17@sha256:846a7ddaa67a4b354ae1d21087b683901aa6113a4ed626d3787cfbf6c85e3e07
+    image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-uzi}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
@@ -17,7 +17,7 @@ services:
     # Not published to the host: the DB is reachable only over the compose
     # network (by the api service). Nothing on the laptop can reach it.
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-uzi} -d ${POSTGRES_DB:-uzi}"]
       interval: 5s
@@ -579,7 +579,7 @@ services:
       # worker-adjacent state it holds, in its own mount namespace. Decision 3: `dind` mounts
       # NONE of agentdata/`/data`, agentnix/`/nix`, or the worker_token secret, so a
       # container it launches can bind-mount nothing of the worker's. Sizing (PRD #42, → M4
-      # docs): ~5-20 GiB for uzi-e2e-in-dind (pulls postgres:17, builds api/web/agent);
+      # docs): ~5-20 GiB for uzi-e2e-in-dind (pulls postgres:18, builds api/web/agent);
       # budget the sidecar ~1-2 GiB / ~1 CPU on top of the agent. Needs a GC/retention story.
       - dinddata:/home/rootless/.local/share/docker
     # Daemon-readiness healthcheck (M2 follow-up): the daemon answers `docker info` over its

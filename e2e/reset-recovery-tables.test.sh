@@ -32,7 +32,7 @@ run() {
   rm -f "$TMP/argv" "$TMP/sql"
   local rc=0
   env -i PATH="$TMP/$mode" RECORD="$TMP" CLIENT_RC="${CLIENT_RC:-0}" \
-    DATABASE_URL="$dsn" UZI_TEST_DATABASE_URL="${TARGET:-}" UZI_STORE_IT_PG_IMAGE="${TEST_IMAGE:-postgres:17}" \
+    DATABASE_URL="$dsn" UZI_TEST_DATABASE_URL="${TARGET:-}" UZI_STORE_IT_PG_IMAGE="${TEST_IMAGE:-postgres:18}" \
     "$BASH_BIN" "$SCRIPT" "$@" > "$TMP/out" 2>&1 || rc=$?
   [ "$rc" -eq "$rc_expected" ] || { cat "$TMP/out"; echo "FAIL: exit $rc expected $rc_expected"; exit 1; }
 }
@@ -51,7 +51,7 @@ p = pathlib.Path(p)
 args = p.joinpath('argv').read_bytes().split(b'\0')[:-1]
 expected = ['-X', dsn, '-v', 'ON_ERROR_STOP=1', '-q']
 if mode == 'docker':
-    expected = ['run', '--rm', '-i', '--network', 'host', 'postgres:17', 'psql'] + expected
+    expected = ['run', '--rm', '-i', '--network', 'host', 'postgres:18', 'psql'] + expected
 assert args == [x.encode() for x in expected], args
 assert 'clearing complete' in p.joinpath('out').read_text()
 sql = p.joinpath('sql').read_bytes()
@@ -126,7 +126,7 @@ import json, sys
 print(json.dumps({'services': {'db': {'volumes': [
     {'type': 'bind', 'source': sys.argv[1] + '/e2e/test-database-marker.sql',
      'target': '/docker-entrypoint-initdb.d/10-uzi-test-database-marker.sql', 'read_only': True},
-    {'type': 'volume', 'source': 'pgdata', 'target': '/var/lib/postgresql/data'}]}}}))
+    {'type': 'volume', 'source': 'pgdata', 'target': '/var/lib/postgresql'}]}}}))
 PYCONFIG
     ;;
   run:*) [ "$OWNERSHIP_CASE" != run-fail ] || exit 125; echo owned-container-id ;;

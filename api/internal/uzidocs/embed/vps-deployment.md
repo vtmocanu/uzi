@@ -417,6 +417,111 @@ docker compose exec -T db pg_dump -U uzi -Fc uzi > "uzi-$(date +%F).dump"
 
 See the [backup recipes](https://nfrastack.com/db-backup/recipes/backup) for the options of the backup container.
 
+## Upgrade an existing database to PostgreSQL 18
+
+Existing PostgreSQL 17 data needs a major upgrade before uzi can use it on
+PostgreSQL 18. Rehearse on a copy and schedule downtime. Keep the old
+configuration, storage and a tested backup for rollback. Keep the existing
+`UZI_SECRET_KEY`, database credentials and other deployment secrets. The key is
+needed to decrypt the credentials already in the database.
+
+### Docker Compose
+
+These steps apply to both Compose files. Use the existing project name and
+configuration throughout so cutover preserves the rest of the stack.
+The new Compose file preserves the logical volume name. When its default mount
+exposes an unmigrated PostgreSQL 17 volume, the image refuses to start.
+
+1. Stop the uzi API and workers, and any other database writers. Keep the old
+   `db` service on PostgreSQL 17 long enough to take the final dump. Run from the
+   old Compose project with the same files and environment used to start it.
+
+   ```sh
+   umask 077
+   docker compose exec -T db sh -c 'exec pg_dumpall -U "$POSTGRES_USER"' > uzi-pg17.sql
+   ```
+
+   Check the command succeeded and store the dump securely. It includes global
+   roles and password hashes as well as the databases. Stop the old `db`
+   service and retain its volume.
+
+2. Initialize a standalone PostgreSQL 18 container on a **new** named volume,
+   mounted at `/var/lib/postgresql`. Its default data directory is
+   `/var/lib/postgresql/18/docker`. Use the PostgreSQL 18 image from the new
+   Compose file and a temporary bootstrap superuser name absent from the source
+   cluster. Leave `POSTGRES_DB` set to `postgres` so the uzi database can be
+   created by the dump. Keep this container off public ports.
+
+3. Restore as the temporary superuser with error stopping enabled and check the
+   exit status. In this example the new container is `uzi-pg18-restore` and the
+   temporary role is `uzi_migration_admin`.
+
+   ```sh
+   docker exec -i uzi-pg18-restore psql -X -v ON_ERROR_STOP=1 \
+     -U uzi_migration_admin -d postgres < uzi-pg17.sql
+   ```
+
+   Compare representative row counts and the Goose migration history with the
+   source. Verify that the restored uzi role can authenticate with the
+   existing credentials, then disable login for the temporary superuser from
+   a session using the restored superuser. Stop the restore container before
+   attaching its volume to the Compose service.
+
+4. Use the new Compose configuration and point its `pgdata` volume at the
+   restored volume. The final Compose override below uses `uzi_pgdata18`.
+   Substitute the exact name of your restored volume.
+
+   ```yaml
+   volumes:
+     pgdata:
+       external: true
+       name: uzi_pgdata18
+   ```
+
+   Keep the override in the project's Compose file list for future starts.
+   Inspect the rendered volumes before starting. Bring up the database and API,
+   confirm the API is healthy and existing data and credentials work, then
+   resume workers and other writers. Retain the old PostgreSQL 17 volume until
+   rollback is no longer needed. Reverting to it after new writes have landed
+   requires reconciling those writes first.
+
+### Helm simple mode
+
+The simple StatefulSet keeps its existing mount and explicit
+`PGDATA=/var/lib/postgresql/data/pgdata`. PostgreSQL 18 refuses to start on the
+old 17 files there. Pause writers, take a logical backup, and restore into a
+separate PostgreSQL 18 instance on a **new** PVC. Preserve the existing role
+and password, or arrange for the API's database Secret to use the restored
+credentials. Verify the restored database before switching the API. You can
+cut over to a separately managed PostgreSQL StatefulSet by using
+`database.mode: external` and pointing `api.database.secretName` and
+`api.database.secretKey` at its DSN in the API namespace. Preserve the released
+chart's old PVC and database Secret during the cutover.
+
+Old and new checksum settings can differ for logical dump and restore.
+Physical `pg_upgrade` requires matching settings. PostgreSQL 18 enables
+checksums by default when it initializes new storage.
+
+### CloudNativePG
+
+Use a CNPG operator that supports PostgreSQL 18 and major upgrades. For an
+in-place upgrade, select a target operand image based on the same Linux
+distribution as the source and verify extensions, storage, checksums and backup
+tooling. Rehearse first, pause writers, and take a full backup with a tested
+restore. Update `postgres.cluster.imageName` and
+`postgres.version.postgresql` together. The operator shuts down the cluster and
+runs `pg_upgrade`; plan for database downtime. If WAL archiving is enabled,
+follow the operator's instructions for a separate archive namespace for the
+new major. Take a fresh base backup and run `ANALYZE` after the upgrade, then
+verify the API and resume writers. See the
+[CloudNativePG major-upgrade guide](https://cloudnative-pg.io/docs/1.30/postgres_upgrades/#major-version-upgrades).
+
+### External PostgreSQL
+
+Have the database operator handle the major upgrade and the backup and restore
+plan. Pause uzi writers for the cutover, update the database DSN if it changed,
+then verify the target before resuming traffic.
+
 ## Reference
 
 The evidence below is from the current branch. Compare it with your release: a later change may not be in its files or images.
