@@ -149,6 +149,66 @@ func checkAnalyticsPrecomputeSchedulerAST(t *testing.T) {
 		t.Errorf("%s is assigned %d times in main.go, want only by the wireAnalyticsPrecompute call", x, assigns)
 	}
 
+	// The handle name must be declared exactly once in the file (the `var` before the wire call). An
+	// inner-scope redeclaration (var, :=, a parameter or result, a range variable) would make a later
+	// Stop (for example the final shutdown one, or the deferred literal's) call a different, nil
+	// variable while the assignment-count check above still passes.
+	var decls []token.Pos
+	declare := func(id *ast.Ident) {
+		if id != nil && id.Name == x {
+			decls = append(decls, id.Pos())
+		}
+	}
+	declareFields := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, f := range fl.List {
+			for _, nm := range f.Names {
+				declare(nm)
+			}
+		}
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch d := n.(type) {
+		case *ast.ValueSpec:
+			for _, nm := range d.Names {
+				declare(nm)
+			}
+		case *ast.AssignStmt:
+			if d.Tok == token.DEFINE {
+				for _, l := range d.Lhs {
+					if id, ok := l.(*ast.Ident); ok {
+						declare(id)
+					}
+				}
+			}
+		case *ast.FuncDecl:
+			declareFields(d.Type.Params)
+			declareFields(d.Type.Results)
+		case *ast.FuncLit:
+			declareFields(d.Type.Params)
+			declareFields(d.Type.Results)
+		case *ast.RangeStmt:
+			if d.Tok == token.DEFINE {
+				if id, ok := d.Key.(*ast.Ident); ok {
+					declare(id)
+				}
+				if id, ok := d.Value.(*ast.Ident); ok {
+					declare(id)
+				}
+			}
+		}
+		return true
+	})
+	if len(decls) != 1 {
+		var at []string
+		for _, p := range decls {
+			at = append(at, fset.Position(p).String())
+		}
+		t.Errorf("%s is declared %d times in main.go (%s), want exactly 1: a shadowing declaration would make a Stop call a different variable", x, len(decls), strings.Join(at, ", "))
+	}
+
 	isStop := func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if !ok {

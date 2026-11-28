@@ -944,7 +944,8 @@ func TestAnalyticsPrecomputeTryLockAndEarlyExitsLiveDB(t *testing.T) {
 		defer func() {
 			cancel()
 			if !join() {
-				t.Error("the build did not return within 10s of cancellation")
+				t.Error("build goroutine did not finish; skipping Close to avoid concurrent use of the session")
+				return
 			}
 			_, _ = s.Close(e.ctx)
 			e.closeOK(t, e.acquire(t, 5*time.Second))
@@ -955,7 +956,9 @@ func TestAnalyticsPrecomputeTryLockAndEarlyExitsLiveDB(t *testing.T) {
 		deadline := time.Now().Add(10 * time.Second)
 		for {
 			var state, query string
-			err := e.pool.QueryRow(e.ctx, `SELECT coalesce(state, ''), coalesce(query, '') FROM pg_stat_activity WHERE pid = $1`, pid).Scan(&state, &query)
+			pollCtx, pollCancel := context.WithTimeout(e.ctx, 2*time.Second)
+			err := e.pool.QueryRow(pollCtx, `SELECT coalesce(state, ''), coalesce(query, '') FROM pg_stat_activity WHERE pid = $1`, pid).Scan(&state, &query)
+			pollCancel()
 			if err == nil && state == "active" && strings.Contains(query, "pg_sleep") {
 				break
 			}
@@ -969,6 +972,7 @@ func TestAnalyticsPrecomputeTryLockAndEarlyExitsLiveDB(t *testing.T) {
 			t.Fatal("RunBuild did not return within 10s of cancellation")
 		}
 		t.Logf("observed RunBuild error after cancellation: %v", buildErr)
+		// Relies on pgx's default DeadlineContextWatcherHandler (socket deadline, surfacing context.Canceled); a CancelRequest handler would surface SQLSTATE 57014 and change RunBuild's error contract.
 		if !errors.Is(buildErr, context.Canceled) {
 			t.Fatalf("RunBuild error = %v, want context.Canceled", buildErr)
 		}

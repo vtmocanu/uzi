@@ -141,7 +141,7 @@ func TestMainWiresUsageFolderPassAndWait(t *testing.T) {
 		t.Errorf("%s.Wait is never called in main.go: in-flight usage-fold kicks would not be drained at shutdown", folderVar)
 	}
 	if passVar != "" {
-		checkSweepPassesFlow(t, file, passVar)
+		checkSweepPassesFlow(t, fset, file, passVar)
 	}
 }
 
@@ -151,7 +151,7 @@ func TestMainWiresUsageFolderPassAndWait(t *testing.T) {
 // reference between the literal and sweeper.New (an alias, a slice or index expression, an append, a
 // swap, a helper argument) could reorder or truncate the passes and fails. It then replays the
 // literal's elements through the real wireAnalyticsPrecompute and asserts the complete output.
-func checkSweepPassesFlow(t *testing.T, file *ast.File, passVar string) {
+func checkSweepPassesFlow(t *testing.T, fset *token.FileSet, file *ast.File, passVar string) {
 	t.Helper()
 	isSweepPasses := func(e ast.Expr) (*ast.Ident, bool) {
 		id, ok := e.(*ast.Ident)
@@ -225,13 +225,16 @@ func checkSweepPassesFlow(t *testing.T, file *ast.File, passVar string) {
 		t.Fatalf("wireAnalyticsPrecompute must be called as `sweepPasses, x = wireAnalyticsPrecompute(..., sweepPasses)` and sweeper.New must spread sweepPasses (first result ident=%v, fourth arg ident=%v, spread ident=%v)", ok1, ok2, ok3)
 	}
 	allowed := map[*ast.Ident]bool{lhs0: true, arg3: true, spread: true}
+	// Every reference after the literal to the end of the function, not just up to sweeper.New:
+	// sweeper.New keeps the caller's slice without copying, so a swap or reslice placed right after
+	// the call would still reorder the passes the sweeper runs.
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		id, ok := n.(*ast.Ident)
-		if !ok || id.Name != "sweepPasses" || id.Pos() <= lit.Pos() || id.Pos() >= newCall.End() {
+		if !ok || id.Name != "sweepPasses" || id.Pos() <= lit.Pos() {
 			return true
 		}
 		if !allowed[id] {
-			t.Errorf("sweepPasses is referenced at an unexpected place between its literal and sweeper.New (offset %d)", id.Pos())
+			t.Errorf("sweepPasses is referenced at an unexpected place after its literal (%s)", fset.Position(id.Pos()))
 		}
 		return true
 	})
