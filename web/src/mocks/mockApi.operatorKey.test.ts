@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
 //
-// PRD #4540 M3 mock fidelity: organization-funded (operator_key) definitions live in a store of
-// their own. The demo user's provider list never shows them, the owner routes answer 404 for
-// them, and only the admin routes see and manage them, as on the server.
+// PRD #4540 mock fidelity: organization-funded (operator_key) definitions live in a store of their
+// own. The owner routes answer 404 for them and only the admin routes manage them, as on the server.
+// Recipient side (M2, R7): the demo user's list carries only the definitions they are granted
+// (all users or a named grant), projecting the organization key; the user key and Test routes
+// answer 409 provider_key_managed_by_organization when granted and 404 otherwise; and a revoked
+// selection stays stored but leaves the list.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -41,7 +44,7 @@ afterEach(() => {
 });
 
 describe("mock organization-funded definitions", () => {
-  it("keeps operator rows out of the user list and answers 404 on every owner route", async () => {
+  it("keeps ungranted operator rows out of the user list and answers 404 on every owner route", async () => {
     const api = await load();
     const mine = (await api.listProviders()).providers.map((p) => p.id);
     expect(mine).not.toContain(OP);
@@ -209,5 +212,79 @@ describe("mock recipient grants", () => {
     await expect(api.adminRevokeProviderRecipients(OP)).resolves.toEqual({ named_grants_removed: named });
     await expect(api.adminListProviderGrants(OP)).resolves.toEqual({ operator_all_users: false, named_grant_count: 0, grants: [], next_cursor: null });
     await expect(api.adminRevokeProviderRecipients(OP)).resolves.toEqual({ named_grants_removed: 0 });
+  });
+});
+
+// PRD #4540 M2 R7 mock fidelity, recipient side. The demo session is the admin (u-admin); the seeded
+// definition is granted to u-mira only, so the demo user starts as a non-recipient.
+describe("mock recipient view", () => {
+  const ME = "u-admin";
+  const KEY_ROUTES = (api: Awaited<ReturnType<typeof load>>) => [
+    () => api.putProviderKey(OP, "k".repeat(24)),
+    () => api.deleteProviderKey(OP),
+    () => api.setProviderKeyEnabled(OP, false),
+    () => api.testProvider(OP),
+  ];
+  const mine = async (api: Awaited<ReturnType<typeof load>>) => (await api.listProviders()).providers.find((p) => p.id === OP);
+
+  it("answers the unknown-id 404 on the key, Test and select routes while ungranted", async () => {
+    const api = await load();
+    expect(await mine(api)).toBeUndefined();
+    for (const call of KEY_ROUTES(api)) {
+      const err = await call().catch((e) => e);
+      expect(err).toMatchObject({ status: 404 });
+      expect(err.body.reason).toBeUndefined();
+    }
+    await expect(api.setClaudeProviderSource(OP)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it.each([
+    ["a named grant", (api: Awaited<ReturnType<typeof load>>) => api.adminPutProviderGrant(OP, ME)],
+    ["all users", (api: Awaited<ReturnType<typeof load>>) => api.adminSetProviderAllUsers(OP, true)],
+  ])("lists the definition for %s, projecting the organization key, and refuses the key and Test routes with 409", async (_n, grant) => {
+    const api = await load();
+    await grant(api);
+    const row = await mine(api);
+    expect(row).toMatchObject({ credential_mode: "operator_key", engine: "claude", has_key: true, key_enabled: true, probe: null });
+    expect(JSON.stringify(row)).not.toMatch(/"key"|key_rev|operator_key":\{/);
+    for (const call of KEY_ROUTES(api)) {
+      await expect(call()).rejects.toMatchObject({ status: 409, body: { reason: "provider_key_managed_by_organization" } });
+    }
+    // Still not the caller's own provider: the owner routes stay 404.
+    await expect(api.patchProvider(OP, { name: "x" })).rejects.toMatchObject({ status: 404 });
+    await expect(api.deleteProvider(OP)).rejects.toMatchObject({ status: 404 });
+    // Operator mode is Claude only.
+    await expect(api.setCodexProviderSource(OP)).rejects.toMatchObject({ status: 404 });
+    await expect(api.setClaudeProviderSource(OP)).resolves.toEqual({ claude_provider_id: OP });
+    expect((await api.adminListSharedProviders()).providers.find((p) => p.id === OP)!.selected_user_count).toBe(1);
+  });
+
+  it("keeps a keyless, disabled or retired definition visible but refuses to select it", async () => {
+    const api = await load();
+    await api.adminPutProviderGrant(OP, ME);
+    await api.adminSetOperatorKeyEnabled(OP, false);
+    expect(await mine(api)).toMatchObject({ has_key: true, key_enabled: false });
+    await expect(api.setClaudeProviderSource(OP)).rejects.toMatchObject({ status: 409, body: { reason: "provider_source_unusable" } });
+    await api.adminDeleteOperatorKey(OP);
+    expect(await mine(api)).toMatchObject({ has_key: false, key_enabled: false });
+    await expect(api.setClaudeProviderSource(OP)).rejects.toMatchObject({ status: 409, body: { reason: "provider_source_unusable" } });
+    await api.adminPutOperatorKey(OP, "k".repeat(24));
+    await api.adminRetireSharedProvider(OP);
+    expect(await mine(api)).toMatchObject({ retired: true, has_key: true, key_enabled: true });
+    await expect(api.setClaudeProviderSource(OP)).rejects.toMatchObject({ status: 409, body: { reason: "provider_source_unusable" } });
+  });
+
+  it("keeps a revoked selection stored but drops it from the list, then clears it", async () => {
+    const api = await load();
+    await api.adminPutProviderGrant(OP, ME);
+    await api.setClaudeProviderSource(OP);
+    await api.adminDeleteProviderGrant(OP, ME);
+    expect(await mine(api)).toBeUndefined();
+    expect((await api.getMySettings()).settings.claude_provider_id).toBe(OP);
+    for (const call of KEY_ROUTES(api)) await expect(call()).rejects.toMatchObject({ status: 404 });
+    // The stored selection still blocks the admin delete, revoked users included.
+    await expect(api.adminDeleteSharedProvider(OP)).rejects.toMatchObject({ status: 409, body: { reason: "provider_in_use_as_source" } });
+    await expect(api.setClaudeProviderSource(null)).resolves.toEqual({ claude_provider_id: null });
+    await expect(api.adminDeleteSharedProvider(OP)).resolves.toEqual({ deleted: true, deleted_key_count: 0 });
   });
 });

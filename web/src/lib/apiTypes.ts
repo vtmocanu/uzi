@@ -172,8 +172,10 @@ export interface ProviderDTO {
   auth_style: ProviderAuthStyle;
   model_map: ProviderModelMap;
   /** null for a personal provider; "per_user_key" for an admin-shared definition (PRD #4324),
-   *  whose has_key, key_enabled and probe then describe the caller's own key only. */
-  credential_mode: "per_user_key" | null;
+   *  whose has_key, key_enabled and probe then describe the caller's own key only; "operator_key"
+   *  for an organization-funded definition the caller is granted (PRD #4540 R7), whose has_key and
+   *  key_enabled project the ORGANIZATION key (present, enabled) and whose probe is always null. */
+  credential_mode: "per_user_key" | "operator_key" | null;
   has_key: boolean;
   key_enabled: boolean;
   probe: ProviderProbe | null;
@@ -378,7 +380,9 @@ type EffectiveRefusal =
   | "model_incompatible_with_harness" | "provider_source_unusable"
   | "provider_lane_unsupported" | "provider_model_unmapped" | "provider_binding_stale"
   | "provider_destination_not_allowed" | "credential_override_provider_source";
-type EffectiveRefusalDetail = "credential_disabled" | "codex_pool_unavailable";
+/** PRD #4540 R7: `not_granted` comes with `provider_source_unusable` when the selected
+ *  organization-funded provider is no longer shared with the caller. */
+type EffectiveRefusalDetail = "credential_disabled" | "codex_pool_unavailable" | "not_granted";
 type EffectiveModelSetting = "worker_model" | "planning_model" | "judge_model" | "summary_model" | "task_review_model" | "cross_check_plan" | "cross_check_code";
 type EffectiveEffortSetting = "worker_effort" | "planning_effort" | "task_review_effort" | "cross_check_plan" | "cross_check_code";
 
