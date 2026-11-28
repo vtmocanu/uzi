@@ -50,6 +50,9 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
 		return View{}, err
 	}
+	if err := store.LockSecretMutationShared(ctx, tx, ownerID); err != nil {
+		return View{}, err
+	}
 	q := s.q.WithTx(tx)
 	if err := q.LockEvalOwner(ctx, ownerID); err != nil {
 		return View{}, err
@@ -63,9 +66,6 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	}
 	if nonterminal >= 2 {
 		return View{}, fmt.Errorf("%w: owner already has two non-terminal evals", ErrInvalidRequest)
-	}
-	if err := store.LockSecretMutationShared(ctx, tx, ownerID); err != nil {
-		return View{}, err
 	}
 	if _, err := getOwnedRepo(ctx, q, ownerID, repo.ID); err != nil {
 		return View{}, err
