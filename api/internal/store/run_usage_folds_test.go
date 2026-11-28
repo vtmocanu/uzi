@@ -40,8 +40,7 @@ import (
 // as a string literal, which is lexed as code; ALTER TABLE ... USING, DROP TABLE, DML through views
 // or rules, and triggers at or below migration 00549; a function or DO body given as a
 // single-quoted string (AS 'DELETE FROM run_usage'); a catalog-qualified db.schema.run_usage (only
-// one qualifier is matched); a
-// plpgsql #variable_conflict use_variable directive with a variable named run_id; the refold check
+// one qualifier is matched); a plpgsql #variable_conflict use_variable directive with a variable named run_id; the refold check
 // does not verify that the lock and the delete run on the transaction-bound queries (qtx, not q);
 // and the shutdown-wiring check is a presence check that does not reject an extra Wait added before
 // the drain. A cast in the DELETE scope conjunct (run_id = $1::uuid) fails closed (rejected).
@@ -180,8 +179,8 @@ func splitWithClause(mask string) (cteStart, mainStart int, ok bool) {
 }
 
 // isUsageWordByte reports whether b continues a PostgreSQL identifier: letters, digits, "_", "$"
-// and any non-ASCII byte. "$" and non-ASCII must count, or flag$case / xéor would be read as a
-// keyword CASE / OR inside an identifier.
+// and any non-ASCII byte. "$" and non-ASCII must count, or flag$case / xécase would be read as a
+// keyword CASE inside an identifier.
 func isUsageWordByte(b byte) bool {
 	return b == '_' || b == '$' || b >= 0x80 || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
 }
@@ -547,9 +546,9 @@ func TestRunUsageWriterClassifier(t *testing.T) {
 		{lk1 + "DELETE FROM run_usage WHERE run_id = $1 RETURNING (SELECT 1 FROM lk)", "lacks an EXISTS"},
 		{lk1 + "DELETE FROM run_usage WHERE run_id = $1 AND x OR true AND" + lkOK, "top-level OR"},
 		{lk1 + "DELETE FROM run_usage WHERE run_id = $1 AND" + lkOK + " OR true", "top-level OR"},
-		// "$" and non-ASCII bytes continue an identifier: flag$case / xéor are not CASE / OR.
+		// "$" and non-ASCII bytes continue an identifier: flag$case / xécase are not CASE.
 		{lk1 + "DELETE FROM run_usage USING t WHERE run_id = $1 AND" + lkOK + " AND flag$case OR true", "top-level OR"},
-		{lk1 + "DELETE FROM run_usage USING t WHERE run_id = $1 AND" + lkOK + " AND xéend OR true", "top-level OR"},
+		{lk1 + "DELETE FROM run_usage USING t WHERE run_id = $1 AND" + lkOK + " AND xécase OR true", "top-level OR"},
 		{lk1 + "DELETE FROM run_usage WHERE x BETWEEN y AND run_id = $1 AND" + lkOK, "lacks a run_id"},
 		{lk1 + "DELETE FROM run_usage WHERE CASE WHEN a THEN b AND run_id = $1 AND c END AND" + lkOK, "lacks a run_id"},
 		{lk1 + "DELETE FROM run_usage WHERE" + lkOK + " RETURNING a AND run_id = $1", "lacks a run_id"},

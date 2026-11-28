@@ -207,13 +207,13 @@ func (f *UsageFolder) materialize(ctx context.Context, ids []uuid.UUID, site bud
 	return n, full, err
 }
 
-// materializerBusyError means ctx ended while the call was still waiting for the folder-wide
-// semaphore (a kick held it), or was already done on entry: the run itself was never attempted,
-// so it must not be skipped.
+// materializerBusyError means ctx ended before the call could run: while it was still waiting
+// for the folder-wide semaphore (a kick held it), on entry, or just as it won the slot. The run
+// itself was never attempted, so it must not be skipped.
 type materializerBusyError struct{ err error }
 
 func (e *materializerBusyError) Error() string {
-	return "waiting for the materializer: " + e.err.Error()
+	return "materializer not reached: " + e.err.Error()
 }
 func (e *materializerBusyError) Unwrap() error { return e.err }
 

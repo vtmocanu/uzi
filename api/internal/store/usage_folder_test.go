@@ -2,7 +2,9 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -192,5 +194,56 @@ func TestUsageFolderWaitStopsNewKicksAndIsBoundedByCtx(t *testing.T) {
 	defer mu.Unlock()
 	if calls != 1 {
 		t.Fatalf("materialize calls = %d, want 1 (no kick after Wait)", calls)
+	}
+}
+
+// cancelAfterFirstErrCtx is a context that is live for its first Err() call and cancelled after
+// it, with a far deadline. It drives materialize down the path where the semaphore is acquired
+// while ctx is already cancelled (the blocking select can pick the slot when it frees as ctx
+// ends): materialize's entry check sees a live ctx, the post-acquire check a cancelled one.
+type cancelAfterFirstErrCtx struct {
+	context.Context
+	calls atomic.Int32
+	dl    time.Time
+}
+
+func (c *cancelAfterFirstErrCtx) Deadline() (time.Time, bool) { return c.dl, true }
+func (c *cancelAfterFirstErrCtx) Done() <-chan struct{}       { return nil }
+func (c *cancelAfterFirstErrCtx) Err() error {
+	if c.calls.Add(1) == 1 {
+		return nil
+	}
+	return context.Canceled
+}
+
+// A materializer call that wins the semaphore with ctx already cancelled never attempts the run:
+// it is classed busy, so the run stays queued instead of being skipped for the TTL (a cancel
+// leaves the far deadline in place, so a budget read would wrongly report a full budget).
+func TestUsageFolderCancelledAfterAcquireStaysQueued(t *testing.T) {
+	var calls atomic.Int32
+	f := store.NewUsageFolder(nil, store.UsageFolderOptions{
+		LaneTimeout: 30 * time.Second,
+		Materialize: func(ctx context.Context, _ []uuid.UUID) (int64, error) {
+			calls.Add(1)
+			return 0, ctx.Err()
+		},
+	})
+	id := uuid.New()
+	ctx := &cancelAfterFirstErrCtx{Context: context.Background(), dl: time.Now().Add(time.Hour)}
+	pending, err := f.RetryPendingForTest(ctx, []uuid.UUID{id})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("retryPending err = %v, want context.Canceled", err)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("Materialize called %d times on a cancelled ctx, want 0", n)
+	}
+	if len(pending) != 1 || pending[0] != id {
+		t.Fatalf("pending after the cancelled acquire = %v, want [%s] still queued", pending, id)
+	}
+	if s := f.SkippedForTest(); len(s) != 0 {
+		t.Fatalf("skipped = %v, want none: the run was never attempted", s)
+	}
+	if n := f.MaterializerSlotsHeldForTest(); n != 0 {
+		t.Fatalf("%d materializer slots still held, want 0", n)
 	}
 }

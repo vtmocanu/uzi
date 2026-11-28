@@ -147,8 +147,8 @@ failure or power loss.
     finds nothing.
 - A batch that hit a lane deadline is retried run by run on the next pass; a run that fails
   alone is skipped for 10 minutes. A single run cut short by the deadline is skipped only when
-  at least half a lane budget remained after it acquired the semaphore; one that never acquired
-  it (ctx ended while it waited behind a kick) or acquired it with less than half a lane budget
+  at least half a lane budget remained after it acquired the semaphore; one whose ctx ended before
+  its materializer call ran (while it waited behind a kick, or as it won the slot) or acquired it with less than half a lane budget
   left is retried on the next tick. One semaphore serialises every materializer call, because
   two concurrent calls on the same new run fail a whole batch with `55P03`. `UsageFolder.Wait` starts after
   the HTTP drain and runs alongside the generated-output and prerequisite drain

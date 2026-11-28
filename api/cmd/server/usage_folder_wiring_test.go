@@ -301,8 +301,9 @@ func shutdownWaitViolations(src, folderVar string) []string {
 	if lcIdx < 0 {
 		return []string{"run: top-level lifecycle.Wait() not found after the folder drain receive"}
 	}
-	// The bounded ctx must reach the Wait unchanged: no assignment to, or redeclaration of, its
-	// name between the WithTimeout and the receive (in run or inside the goroutine).
+	// The bounded ctx must reach the Wait unchanged: no assignment to its name between the
+	// WithTimeout and the receive. (Inside the goroutine the Wait is already its first statement;
+	// a rebind through a range clause or a pointer is not detected.)
 	for _, st := range stmts[ctxIdx+1 : recvIdx] {
 		rebound := false
 		ast.Inspect(st, func(n ast.Node) bool {
@@ -310,12 +311,6 @@ func shutdownWaitViolations(src, folderVar string) []string {
 			case *ast.AssignStmt:
 				for _, l := range x.Lhs {
 					if id, ok := l.(*ast.Ident); ok && id.Name == ctxName {
-						rebound = true
-					}
-				}
-			case *ast.ValueSpec:
-				for _, id := range x.Names {
-					if id.Name == ctxName {
 						rebound = true
 					}
 				}

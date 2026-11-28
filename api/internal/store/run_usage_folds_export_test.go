@@ -24,6 +24,16 @@ func SetWaitHookForTest(f *UsageFolder, fn func(ids []uuid.UUID)) { f.waitHook =
 // SkippedForTest returns the unexpired TTL-skipped run ids.
 func (f *UsageFolder) SkippedForTest() []uuid.UUID { return f.skipList() }
 
+// RetryPendingForTest runs one retryPending over ids with ctx and returns what stays pending.
+func (f *UsageFolder) RetryPendingForTest(ctx context.Context, ids []uuid.UUID) ([]uuid.UUID, error) {
+	pending := append([]uuid.UUID(nil), ids...)
+	_, _, err := f.retryPending(ctx, &pending, len(ids))
+	return pending, err
+}
+
+// MaterializerSlotsHeldForTest is how many materializer semaphore slots are held right now.
+func (f *UsageFolder) MaterializerSlotsHeldForTest() int { return len(f.mat) }
+
 // RetryMissingForTest returns a copy of the missing lane's retry queue.
 func (f *UsageFolder) RetryMissingForTest() []uuid.UUID {
 	f.passMu.Lock()
