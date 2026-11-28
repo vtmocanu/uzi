@@ -69,14 +69,14 @@ func (q *Queries) CountCodexInFlightByAccount(ctx context.Context, userID uuid.U
 const evalCodexPoolWithinBudget = `-- name: EvalCodexPoolWithinBudget :one
 SELECT NOT EXISTS (
     SELECT 1 FROM user_secrets us
-    WHERE us.user_id = $1 AND us.kind = 'codex_auth'
+    WHERE us.user_id = $1
     OFFSET 1024 LIMIT 1
 )::boolean
 `
 
-// The scorer reads linked subscription aliases outside the consent pool as
-// well. Bound the owner's full subscription inventory under the shared
-// secret-mutation lock, before either pool read.
+// Scoring reads linked subscription aliases, and weekly reserve also
+// reads vendor API-key aliases and Claude tokens. Bound the full owner
+// inventory under the shared secret-mutation lock before those reads.
 func (q *Queries) EvalCodexPoolWithinBudget(ctx context.Context, userID uuid.UUID) (pgtype.Bool, error) {
 	row := q.db.QueryRow(ctx, evalCodexPoolWithinBudget, userID)
 	var column_1 pgtype.Bool

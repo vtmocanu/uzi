@@ -30,12 +30,12 @@ WHERE us.user_id = @user_id AND us.kind = 'codex_auth' AND us.auto_eligible
 ORDER BY us.id;
 
 -- name: EvalCodexPoolWithinBudget :one
--- The scorer reads linked subscription aliases outside the consent pool as
--- well. Bound the owner's full subscription inventory under the shared
--- secret-mutation lock, before either pool read.
+-- Scoring reads linked subscription aliases, and weekly reserve also
+-- reads vendor API-key aliases and Claude tokens. Bound the full owner
+-- inventory under the shared secret-mutation lock before those reads.
 SELECT NOT EXISTS (
     SELECT 1 FROM user_secrets us
-    WHERE us.user_id = @user_id AND us.kind = 'codex_auth'
+    WHERE us.user_id = @user_id
     OFFSET 1024 LIMIT 1
 )::boolean;
 

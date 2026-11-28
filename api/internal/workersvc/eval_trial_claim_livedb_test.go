@@ -140,7 +140,9 @@ func TestEvalVendorCodexPoolBudgetLiveDB(t *testing.T) {
 	pf.env.exec("UPDATE users SET codex_account_mode = 'auto' WHERE id = $1", pf.userID)
 	pf.env.exec(`INSERT INTO user_secrets (user_id, kind, label, ciphertext, sealed_with, auto_eligible)
 		SELECT $1, 'codex_auth', 'pool-fixture-' || i, decode('01','hex'), 'master', true
-		FROM generate_series(1, 1025) i`, pf.userID)
+		FROM generate_series(1, 1024 - (SELECT count(*) FROM user_secrets WHERE user_id=$1)) i`, pf.userID)
+	pf.env.exec(`INSERT INTO user_secrets (user_id, kind, label, ciphertext, sealed_with)
+		VALUES ($1, 'anthropic_token', 'scoring-fixture', decode('01','hex'), 'master')`, pf.userID)
 	withinBudget, err := pf.env.q.EvalCodexPoolWithinBudget(ctx, pf.userID)
 	if err != nil || !withinBudget.Valid || withinBudget.Bool {
 		t.Fatalf("oversize pool budget=%v err=%v", withinBudget, err)
@@ -148,11 +150,7 @@ func TestEvalVendorCodexPoolBudgetLiveDB(t *testing.T) {
 	if _, err := pf.svc.ResolveEvalVendorCredential(ctx, pf.env.q, pf.userID, HarnessCodex); !errors.Is(err, ErrNoCredentialForHarness) {
 		t.Fatalf("oversize pool credential resolution: %v", err)
 	}
-	pf.env.exec("UPDATE user_secrets SET auto_eligible = false WHERE user_id = $1 AND label = 'pool-fixture-1025'", pf.userID)
-	if withinBudget, err := pf.env.q.EvalCodexPoolWithinBudget(ctx, pf.userID); err != nil || !withinBudget.Valid || withinBudget.Bool {
-		t.Fatalf("non-pooled alias also counts towards scoring budget: %v, %v", withinBudget, err)
-	}
-	pf.env.exec("DELETE FROM user_secrets WHERE user_id = $1 AND label = 'pool-fixture-1025'", pf.userID)
+	pf.env.exec("DELETE FROM user_secrets WHERE user_id = $1 AND label = 'scoring-fixture'", pf.userID)
 	if withinBudget, err := pf.env.q.EvalCodexPoolWithinBudget(ctx, pf.userID); err != nil || !withinBudget.Valid || !withinBudget.Bool {
 		t.Fatalf("boundary pool budget=%v err=%v", withinBudget, err)
 	}
