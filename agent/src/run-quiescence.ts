@@ -430,6 +430,12 @@ class HelperWork {
 }
 const helperWork = new AsyncLocalStorage<HelperWork>();
 
+const PROCESS_PROOF_DEADLINE = "process proof deadline";
+
+class ProcessProofDeadlineError extends Error {
+  constructor() { super(PROCESS_PROOF_DEADLINE); }
+}
+
 /** A procfs-shaped table rooted at `root`: `<root>/<pid>/{status,environ,cwd,stat}`. */
 export function procfsTableAt(root: string, budget?: { signal?: AbortSignal; deadline: number }): ProcTable {
   const work = helperWork.getStore();
@@ -439,7 +445,7 @@ export function procfsTableAt(root: string, budget?: { signal?: AbortSignal; dea
       work?.check();
       MaintenanceResources.checkIfActive();
       budget?.signal?.throwIfAborted();
-      if (budget && Date.now() >= budget.deadline) throw new Error("process proof deadline");
+      if (budget && Date.now() >= budget.deadline) throw new ProcessProofDeadlineError();
     };
     const read = (pid: number | "self", name: string, cap: number, encoding: BufferEncoding) => {
       check();
@@ -1544,8 +1550,8 @@ export async function reapProcesses(req: ScanRequest, deps: ReapDeps = {}): Prom
       ambient?.check();
       MaintenanceResources.checkIfActive();
       reportBudget?.signal?.throwIfAborted();
-      if (reportBudget && Date.now() >= reportBudget.deadline) throw new Error("process proof deadline");
-      if (gateDeadline !== undefined && (deps.now ?? Date.now)() >= gateDeadline) throw new Error("process proof deadline");
+      if (reportBudget && Date.now() >= reportBudget.deadline) throw new ProcessProofDeadlineError();
+      if (gateDeadline !== undefined && (deps.now ?? Date.now)() >= gateDeadline) throw new ProcessProofDeadlineError();
       const result = read();
       if (typeof result === "string") {
         const work = helperWork.getStore();
@@ -1610,12 +1616,16 @@ export async function reapProcesses(req: ScanRequest, deps: ReapDeps = {}): Prom
     MaintenanceResources.checkIfActive();
     // issue #3980: a scan is admitted only before the gate deadline.
     if (gateDeadline !== undefined && now() >= gateDeadline) {
-      return { state: "unverified", processes: [], killed, detail: "process proof deadline" };
+      return { state: "unverified", processes: [], killed, detail: PROCESS_PROOF_DEADLINE };
     }
     last = scanOnce(scanRequest, table, selfPid, deps.excludeAllDescendants ?? false);
     if (last.tableError || tableFailure || helperWork.getStore()?.failed || (ambient && (ambient.signal.aborted || ambient.remainingMs() <= 0)) || (reportBudget && Date.now() >= reportBudget.deadline) ||
         (gateDeadline !== undefined && now() >= gateDeadline)) {
-      return { state: "unverified", processes: [], killed, detail: last.tableError ?? String(tableFailure ?? (helperWork.getStore()?.failed ? "helper work exhausted" : "process proof deadline")) };
+      // A deadline at listPids also has a tableError wrapper. Use the original throw to identify it.
+      const detail = tableFailure instanceof ProcessProofDeadlineError
+        ? PROCESS_PROOF_DEADLINE
+        : last.tableError ?? String(tableFailure ?? (helperWork.getStore()?.failed ? "helper work exhausted" : PROCESS_PROOF_DEADLINE));
+      return { state: "unverified", processes: [], killed, detail };
     }
     if (exclusiveScans !== undefined) {
       if (last.kill.length > 0) return { state: "unverified", processes: [], killed, detail: "exclusive idle scan proposed a signal" };
