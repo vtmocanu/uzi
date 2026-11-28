@@ -35,7 +35,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NAME="uzi-store-it-$$"
 PORT="$(( 20000 + (RANDOM % 20000) ))"
 PGPASS="$(openssl rand -hex 16)"
-PGIMAGE="${UZI_STORE_IT_PG_IMAGE:-postgres:17}"
+PGIMAGE="${UZI_STORE_IT_PG_IMAGE:-postgres:18}"
 # How long to wait for the throwaway Postgres to accept connections. Widened from
 # a hard-coded 30 (issue #171): on a daemon busy with mutation containers, 30s
 # timed out and produced a RUN=0 PASS=0 FAIL=0 log that reads exactly like the
