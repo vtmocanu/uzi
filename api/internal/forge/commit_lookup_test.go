@@ -106,9 +106,9 @@ func TestLookupCommit(t *testing.T) {
 						}
 						if !tc.repoResponse {
 							wantPaths = append(wantPaths, commitPath)
-								if d.repoPath != "" && (tc.want != "" || tc.reassigned) {
-									wantPaths = append(wantPaths, slugPath)
-								}
+							if d.repoPath != "" && (tc.want != "" || tc.reassigned) {
+								wantPaths = append(wantPaths, slugPath)
+							}
 						}
 					}
 					if gotPaths := rec.list(); !slices.Equal(gotPaths, wantPaths) {
