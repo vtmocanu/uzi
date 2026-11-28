@@ -567,8 +567,9 @@ export interface RunContext {
     semanticSubmission?: import("./semantic-plan.js").SemanticSubmission,
     /**
      * Issue #4806: release of the credential-switch defer window the executor opened for a human revision
-     * (openCredentialSwitchDefer). The runner calls it, once, as soon as the revised gate is confirmed
-     * published and its revise settled, before the verdict wait. Idempotent; the executor also releases it
+     * (openCredentialSwitchDefer). The runner calls it on each presentation, as soon as the revised gate is
+     * confirmed published and its revise settled, before the verdict wait. It is idempotent and releases the
+     * window only once; the executor also releases it
      * in a finally, so a gate exit that never reaches the wait cannot leak the window.
      */
     releaseSwitchDefer?: () => void,

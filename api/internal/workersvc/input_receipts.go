@@ -50,9 +50,12 @@ type InputReceiptResult struct {
 // completion or a requeue must not mark a late cancel or verdict delivered. A pending credential
 // switch makes the claim inactive (ReceiptSwitchPending), except for the ACK of an in-place worker
 // (inPlaceSwitchDrains): it keeps its claim and drains /inputs normally, so the ACK of what it drained
-// must land. APPLIED and DISCARD stay refused under the stamp: an APPLIED row leaves the replay list, so
-// it must wait until the switch has settled in place, or an answer buffered in memory would be lost
-// when the switch ends in a hold, a pause or a crash instead.
+// must land. Under switch_pending APPLIED is refused too, except for a batch made entirely of this
+// claim's own revise_plan rows (applyUnderSwitch, plus the per-row ownReceipt check in the applied case):
+// an APPLIED row leaves the replay list, so any other row must wait until the switch has settled in place,
+// or an answer buffered in memory would be lost when the switch ends in a hold, a pause or a crash instead.
+// A DISCARD of the claim's own approve_plan rows is accepted under switch_pending: in the discard branch the
+// only inactive conflict is !active && reason != ReceiptSwitchPending.
 func receiptInactiveReason(run store.LockRunForInputReceiptRow, wkr store.Worker, generation int64, mode receiptMode) string {
 	switch {
 	case !run.WorkerID.Valid || uuid.UUID(run.WorkerID.Bytes) != wkr.ID || run.ClaimGeneration != generation,
