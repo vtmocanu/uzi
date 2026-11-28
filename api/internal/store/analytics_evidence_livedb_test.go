@@ -357,6 +357,9 @@ type evHarness struct {
 	// Reliability phase; the Spend phase keeps the server default so its figures stay comparable.
 	// The Quality workloads switch jit off per workload (evWorkload.jitOff), whatever this says.
 	jitOff bool
+	// qualitySeededThisRun is set by seed() when this run generated the Quality extension, so the
+	// oversized-findings guard asserts only on fixtures this revision produced (#4747 F1).
+	qualitySeededThisRun bool
 	// Optional observers (nil for the Spend harness): onPlan sees every EXPLAIN measure takes,
 	// onTiming every timing it records.
 	onPlan   func(w evWorkload, mode string, st evStmt, p *evPlan)
@@ -617,9 +620,19 @@ func (h *evHarness) seed(withQuality, qualitySelected bool) {
 	}
 	h.logf("%s", line)
 	if knob == "0" && (anyQuality || qualitySelected) {
-		h.t.Fatalf("UZI_EVIDENCE_QUALITY_SEED=0 but the seed carries Quality rows (any population non-empty: %v) or Quality workloads are selected (%v); Quality measurement needs the extension",
-			anyQuality, qualitySelected)
+		var populated []string
+		for _, p := range []struct {
+			name string
+			n    int64
+		}{{"mr_rework runs", nRework}, {"plan cross_checks", nPlan}, {"code cross_checks", nCode}, {"run_reviews", nReviews}, {"judge_skips", nSkips}} {
+			if p.n > 0 {
+				populated = append(populated, fmt.Sprintf("%s=%d", p.name, p.n))
+			}
+		}
+		h.t.Fatalf("UZI_EVIDENCE_QUALITY_SEED=0 but the seed carries Quality populations %v or Quality workloads are selected (%v); Quality measurement needs the extension (reseed)",
+			populated, qualitySelected)
 	}
+	h.qualitySeededThisRun = withQuality && decision == "extension seeded this run"
 	var nRuns, nUsage, nRepos, nUsers, nRunRepos int64
 	h.scalar(`SELECT (SELECT count(*) FROM runs), (SELECT count(*) FROM run_usage), (SELECT count(*) FROM repos),
 	                 (SELECT count(*) FROM users WHERE email LIKE 'evid-%'), (SELECT count(DISTINCT repo_id) FROM runs)`,
@@ -713,14 +726,15 @@ func (h *evHarness) qualityShape() {
 	    || ', older leads ' || count(*) FILTER (WHERE l.created_at < `+win+`)
 	    FROM cross_checks cc JOIN runs l ON l.id = cc.lead_run_id WHERE cc.decided_at >= `+win+` AND cc.decided_at < `+upper+``))
 	// #4747 F1 guard: the oversized code-findings fixture must exist (it was unreachable before).
-	// About 1.5% of the completed code attempts with findings are oversized, so a seed with at least
-	// 1000 such attempts and none oversized means the selector is dead again.
+	// About 1.5% of the completed code attempts with findings are oversized, so a seed this revision
+	// generated with at least 1000 such attempts and none oversized means the selector is dead again.
+	// On a retained seed (RESEED=0) the count is informational: an older revision may have made it.
 	var oversized, withFindings int64
 	h.scalar(`SELECT count(*) FILTER (WHERE octet_length(findings::text) > 65536),
 	                 count(*) FILTER (WHERE CASE WHEN jsonb_typeof(findings) = 'array' THEN jsonb_array_length(findings) > 0 ELSE false END)
 	          FROM cross_checks WHERE stage = 'code'`, &oversized, &withFindings)
 	h.logf("  code cross_checks with findings over 64 KB of text: %d of %d with findings", oversized, withFindings)
-	if oversized == 0 && withFindings >= 1000 {
+	if h.qualitySeededThisRun && oversized == 0 && withFindings >= 1000 {
 		h.t.Errorf("no code cross_check carries findings over 64 KB of text among %d with findings; the oversized fixture is unreachable", withFindings)
 	}
 	h.logf("%s", h.shape(`SELECT 'pending attempts (plan / code)', count(*) FILTER (WHERE stage = 'plan' AND verdict = 'pending') || ' / ' || count(*) FILTER (WHERE stage = 'code' AND outcome = 'pending') FROM cross_checks`))
