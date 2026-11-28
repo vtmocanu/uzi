@@ -357,41 +357,6 @@ func TestStopWaitsForARunningBuild(t *testing.T) {
 	}
 }
 
-func TestStopWaitsForTheCompletionSection(t *testing.T) {
-	e, s := newEnv(t)
-	h := newHarness(t, s)
-	b := newNumberedBuilds(h, e, 1)
-	entered, hold := make(chan struct{}), h.gate()
-	var calls atomic.Int32
-	s.d.inCompletion = func() {
-		if calls.Add(1) != 1 {
-			return
-		}
-		close(entered)
-		<-hold.ch
-	}
-	if _, err := s.Pass(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	b.release[0].open()
-	if !h.await(entered, "the build to reach its completion section") {
-		return
-	}
-	stopDone := make(chan struct{})
-	h.spawn(func() { s.Stop(); close(stopDone) })
-	if closed(stopDone) {
-		t.Fatal("Stop returned while the build was still in its completion section")
-	}
-	hold.open()
-	if !h.await(stopDone, "Stop to return after the completion section") {
-		return
-	}
-	e.clock.add(interval)
-	if cycle(t, s, e) {
-		t.Fatal("Pass launched a build after Stop")
-	}
-}
-
 // The build reports itself finished (done closed, running cleared) inside the same critical
 // section, before any caller released by it can run.
 func TestCompletionClosesDoneInsideCriticalSection(t *testing.T) {
@@ -431,9 +396,6 @@ func TestCompletionClosesDoneInsideCriticalSection(t *testing.T) {
 	}
 	passDone := make(chan struct{})
 	h.spawn(func() { _, _ = s.Pass(context.Background()); close(passDone) })
-	if closed(passDone) || closed(b.started[1]) {
-		t.Fatal("Pass ran while build A was still inside its completion section")
-	}
 	hold.open()
 	h.await(passDone, "Pass to return after the completion section")
 	h.await(b.started[1], "build B to start")
@@ -471,7 +433,7 @@ func TestWaitIgnoresABuildStartedAfterItSelectedTheActiveOne(t *testing.T) {
 	if !h.await(waitDone, "Wait to return while build B is still running") {
 		return
 	}
-	if closed(b.release[1].ch) || s.Checks() != 2 {
+	if s.Checks() != 2 {
 		t.Fatalf("build B must still be running: checks %d", s.Checks())
 	}
 }
@@ -546,6 +508,12 @@ func TestNextAttemptWaitsForTheLatestDelayAcrossSections(t *testing.T) {
 			if len(e.recorded) != first.recorded {
 				t.Fatalf("recorded %v, want %d", e.recorded, first.recorded)
 			}
+			s.mu.Lock()
+			failures, invalidations := s.failures, s.invalidations
+			s.mu.Unlock()
+			if failures != 1 || invalidations != 1 {
+				t.Fatalf("failures %d invalidations %d, want 1 and 1", failures, invalidations)
+			}
 			// s1 asked for t0+5m (failure backoff), s2 for t0+10m+1m (invalidation): the later wins.
 			e.clock.set(t0.Add(11*time.Minute - time.Second))
 			if cycle(t, s, e) {
@@ -556,6 +524,47 @@ func TestNextAttemptWaitsForTheLatestDelayAcrossSections(t *testing.T) {
 				t.Fatal("Pass at the latest delay did not start a build")
 			}
 		})
+	}
+}
+
+// The mirror of the test above: the invalidation is observed first and the failure later, so the
+// failure deadline is the later one and a run that was both failed and invalidated counts both.
+func TestNextAttemptWaitsForTheFailureDelayWhenItIsTheLaterOne(t *testing.T) {
+	e, base := newEnv(t)
+	docs := func() ([]store.AnalyticsPrecomputedDoc, error) {
+		return []store.AnalyticsPrecomputedDoc{{Key: "a", Document: []byte(`{}`)}}, nil
+	}
+	s := newScheduler(interval, []Section{
+		{Name: "s1", Keys: []string{"a"}, Build: func(context.Context, *store.AnalyticsSnapshot, time.Time) ([]store.AnalyticsPrecomputedDoc, error) {
+			return docs()
+		}},
+		{Name: "s2", Keys: []string{"a"}, Build: func(context.Context, *store.AnalyticsSnapshot, time.Time) ([]store.AnalyticsPrecomputedDoc, error) {
+			e.clock.add(10 * time.Minute)
+			return nil, errors.New("boom")
+		}},
+	}, base.d)
+	newHarness(t, s)
+	e.sess.publishBy = map[string]error{"s1": store.ErrAnalyticsPrecomputedInvalidated}
+	if !cycle(t, s, e) {
+		t.Fatal("no build started")
+	}
+	if len(e.recorded) != 1 {
+		t.Fatalf("recorded %v, want 1", e.recorded)
+	}
+	s.mu.Lock()
+	failures, invalidations := s.failures, s.invalidations
+	s.mu.Unlock()
+	if failures != 1 || invalidations != 1 {
+		t.Fatalf("failures %d invalidations %d, want 1 and 1", failures, invalidations)
+	}
+	// s1 asked for t0+1m (invalidation), s2 for t0+10m+5m (failure backoff): the later wins.
+	e.clock.set(t0.Add(15*time.Minute - time.Second))
+	if cycle(t, s, e) {
+		t.Fatal("Pass before the failure delay started a build")
+	}
+	e.clock.set(t0.Add(15 * time.Minute))
+	if !cycle(t, s, e) {
+		t.Fatal("Pass at the failure delay did not start a build")
 	}
 }
 

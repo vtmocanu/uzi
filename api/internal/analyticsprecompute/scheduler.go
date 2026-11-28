@@ -90,7 +90,7 @@ type Scheduler struct {
 	invalidations int
 	checks        int64
 	stopped       bool
-	done          chan struct{} // closed when the build started by the latest Pass has finished; nil before the first
+	done          chan struct{} // closed when the build started by the latest Pass that launched one has finished; nil before the first
 }
 
 // Checks returns how many background checks Pass has started. It is an observability counter:

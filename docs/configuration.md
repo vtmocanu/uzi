@@ -1542,7 +1542,7 @@ The detached-session holders (the non-test `Hijack()` call sites):
 - **Checkpoint retention** (`api/internal/workersvc/checkpoint_retention.go`) is the odd one
   out. It holds a normal, counted pool lease for its locked section and returns it to the
   pool after a false try-lock or a proven unlock. It hijacks and closes the connection only
-  when the lock state is uncertain (a failed try-lock or unlock), so its backend leaves the
+  when the lock state is uncertain (a failed try-lock, or an unlock that errors or reports the lock was not held), so its backend leaves the
   accounting only during that teardown. Concurrent retention operations are bounded in the
   application by a per-service semaphore of 2 (`retentionSem` in
   `api/internal/workersvc/service.go`), held through cleanup.
@@ -1556,10 +1556,12 @@ Three limits are different things and should not be read as one:
   the backend. It ends when the server observes the disconnect, so a backend can briefly
   outlive the api's own bookkeeping.
 
-Budget headroom in PostgreSQL `max_connections` for each backend that can be detached at the
-same time, on top of **api replicas × `DB_MAX_CONNS`**. No fixed multiplier is given:
-checkpoint retention teardowns are bounded only by the semaphore above, not across operations
-or replicas.
+Budget, per api replica, up to 4 backends beyond `DB_MAX_CONNS` that the api can hold detached
+at once (1 snapshot build, 1 sweeper pass, 2 checkpoint-retention teardowns), so roughly
+**api replicas × (`DB_MAX_CONNS` + 4)** against PostgreSQL `max_connections`, plus a small
+margin for backends PostgreSQL has not yet retired after the api closed them (see
+server-side backend lifetime above). The snapshot build counts only while
+`UZI_ANALYTICS_SNAPSHOT_INTERVAL` is not 0.
 
 Isolation: session settings and session advisory locks never return to the pool. The three
 detach-first holders (snapshot build, history retention, worker capacity sample) close their
