@@ -141,13 +141,13 @@ ez_cleanup() {
         || errs+=("could not restore the displaced journal in $g")
       rm -f "$g/e2e-ref-updates.log.e2e78-displaced"
     fi
-    if canaries="$(ez_git "$g" for-each-ref --format='%(refname)' refs/e2e-canary 2>&1)"; then
+    if canaries="$(ez_git "$g" for-each-ref --format='%(refname)' refs/e2e-canary 2>"$EZ_DIR/cleanup-refs.err")"; then
       while read -r n; do
         [ -n "$n" ] || continue
         ez_git "$g" update-ref -d --no-deref "$n" 2>/dev/null || errs+=("could not remove canary ref $n in $g")
       done <<<"$canaries"
     else
-      errs+=("could not list canary refs in $g: $(printf '%s' "$canaries" | head -c 200)")
+      errs+=("could not list canary refs in $g: $(head -c 200 "$EZ_DIR/cleanup-refs.err" 2>/dev/null)")
     fi
     rmdir "$g/refs/e2e-canary" 2>/dev/null
   done
@@ -163,7 +163,7 @@ ez_cleanup() {
         errs+=("hooks/reference-transaction in $g is not this phase's hook; left in place")
       fi
     fi
-    rm -f "$g/e2e-ref-updates.log" "$g/hooks/.reference-transaction.e2e78-tmp" || errs+=("could not remove the journal in $g")
+    rm -f "$g/e2e-ref-updates.log" "$g/hooks/.reference-transaction.e2e78-tmp" || errs+=("could not remove the journal or the hook staging file in $g")
   done
   for g in "${EZ_BACKED_UP[@]+"${EZ_BACKED_UP[@]}"}"; do
     if [ -e "$g/hooks/reference-transaction" ] || [ -L "$g/hooks/reference-transaction" ]; then
@@ -557,7 +557,8 @@ ez_snapshot "$EZ_DIR/n3"
 ez_git "$REPO_BARE" symbolic-ref refs/e2e-canary/s refs/e2e-canary/y || fail "control: could not retarget the symbolic ref"
 ez_snapshot "$EZ_DIR/n4"
 [ "$(ez_differ "$EZ_DIR/n3/b" "$EZ_DIR/n4/b")" = differ ] || fail "control (symbolic ref): leg (b) did not report the retarget of refs/e2e-canary/s"
-diff -r "$EZ_DIR/n3/b" "$EZ_DIR/n4/b" | grep -qE '^[<>] [0-9a-f]{40} refs/e2e-canary/s refs/e2e-canary/[xy]$' \
+SYM_DIFF="$(diff -r "$EZ_DIR/n3/b" "$EZ_DIR/n4/b" || true)"
+printf '%s\n' "$SYM_DIFF" | grep -qE '^[<>] [0-9a-f]{40} refs/e2e-canary/s refs/e2e-canary/[xy]$' \
   || fail "control (symbolic ref): leg (b)'s difference does not name refs/e2e-canary/s and its target"
 ez_git "$REPO_BARE" update-ref -d --no-deref refs/e2e-canary/s || fail "control: could not delete the symbolic ref"
 ez_git "$REPO_BARE" update-ref -d refs/e2e-canary/x || fail "control: could not delete canary x"
@@ -582,7 +583,7 @@ J0="$(ez_journal_count "$REPO_BARE")" || fail "could not read the journal of rep
 ez_git "$REPO_BARE" update-ref refs/e2e-canary/f "$MAINSHA" || fail "control (journal fail-closed): the repeat after restoring the journal failed"
 ez_journal_saw "$REPO_BARE" "$J0" refs/e2e-canary/f create "$MAINSHA" || fail "control (journal fail-closed): the repeat did not journal the create of refs/e2e-canary/f"
 ez_git "$REPO_BARE" update-ref -d refs/e2e-canary/f || fail "control: could not delete the fail-closed canary"
-pass "control: an unwritable journal aborts the ref update (stderr names the hook); restored, the same update succeeds and is journaled"
+pass "control: an unwritable journal aborts the ref update (stderr carries the hook's append-failure marker); restored, the same update succeeds and is journaled"
 
 # label-catalog POST: seen by leg (d) as `label created`.
 FAKE_PID="$(fake_state | jq -r '.project.id')" || fail "control: could not read the fake project id"

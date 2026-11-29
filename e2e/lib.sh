@@ -2022,7 +2022,8 @@ fake_state() { retry_read curl -fsSk "$FAKE_BASE/_e2e/state"; }
 # WRITE: the GitLab-dialect handled-write log lines (issue labels/state/note/create, MR create/
 # update/state/discussion note, the label-catalog create, the /_e2e mutators, pipeline set), the
 # fj/gh issue labels/note/create twins (not their PR, description or actions lines: the only
-# consumer, phase 78, is gitlab-lane) and any unserved NON-GET request (`unhandled <method>
+# consumer, phase 78, is gitlab-lane) and any unserved NON-GET request (HEAD and OPTIONS included, so a
+# HEAD probe of forge-fake inside phase 78's window would fail it) (`unhandled <method>
 # <path>`, `unhandled /api/v3 <method> <path>`). `unhandled GET` lines (including the window
 # markers of the eval zero-forge-writes phase) are reads and never print. Prints nothing and
 # exits 0 when there is no write line, so the caller tests for non-empty output.
