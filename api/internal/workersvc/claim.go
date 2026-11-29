@@ -25,6 +25,7 @@ import (
 // structured templates (PRD #3 provides several subagents that map to
 // programmatic SDK AgentDefinitions), not a single `template`.
 type ClaimPayload struct {
+	EvalTrial *ClaimEvalTrial `json:"eval_trial,omitempty"`
 	// PublicationResume (issue #1324) is the active write-ahead publication intent, sent only to
 	// a publication_resume_v1 worker while an enrollment is active. Claim assembly is otherwise
 	// unchanged, including credentials.
@@ -498,6 +499,9 @@ type ClaimPayload struct {
 	// neither the wire nor any outbox. finishRunClaimTx recomputes both lists under the owner's
 	// users-row lock and compares them with this snapshot.
 	runEnv *runEnvSnapshot
+
+	// evalSettings is checked again under the eval lock before handing off a claim.
+	evalSettings *EvalTrialSettings
 	// redactEpoch is the vault epoch a cross-check child's RunEnvRedact versions were opened at
 	// (valid only when redactEpochSet). Unexported like runEnv; the finish compares it with the
 	// epoch read under the users-row lock and requeues on a mismatch.
@@ -561,14 +565,22 @@ type ClaimRepo struct {
 	ClaudemdEnabled bool `json:"claudemd_enabled"`
 }
 
+// ClaimEvalTrial pins the private checkout and the wall clock for a trial.
+type ClaimEvalTrial struct {
+	BaseSHA        string    `json:"base_sha"`
+	WallDeadlineAt time.Time `json:"wall_deadline_at"`
+}
+
 // ClaimSecrets are the decrypted secrets for this run only. The worker holds the
 // PAT (the agent subprocess never sees it) and uses the Anthropic token as the
 // SDK's OAuth credential. Never logged; never persisted on the worker beyond the
 // run. ForgeUsername is the bot login (not sensitive; travels with the PAT for
 // git identity / MR authorship).
 type ClaimSecrets struct {
-	ForgeUsername       string `json:"forge_username"`
-	ForgePAT            string `json:"forge_pat"`
+	ForgeUsername string `json:"forge_username"`
+	ForgePAT      string `json:"forge_pat"`
+	// ForgeFetchPAT is held by the worker for eval checkout and fetches only.
+	ForgeFetchPAT       string `json:"forge_fetch_pat,omitempty"`
 	AnthropicOAuthToken string `json:"anthropic_oauth_token"`
 	// Codex is the Codex credential this claim spends, present ONLY for a Codex-bound
 	// run whose frozen binding can be opened (PRD #1147 M2, activated by PRD #1429). omitempty is

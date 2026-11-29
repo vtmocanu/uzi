@@ -46,6 +46,7 @@ export function classifyTerminalOutput(facts: TerminalOutputFacts): TerminalOutp
   if (kind === "judge") return "judge_trace";
   if (kind === "chat" || kind === "job") return "chat_job_workspace";
   if (kind === "cross_check") return "code_checker_snapshot";
+  if (kind === "eval_trial") return "other_code_kind";
   if (facts.repoLess === true) return "repo_less";
   if (facts.adoptedSource !== true) return "no_source";
   if (BRANCH_SOURCE_KINDS.has(kind) && facts.egressBound !== true) return "branch_source";

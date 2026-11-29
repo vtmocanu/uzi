@@ -22469,6 +22469,28 @@ describe("CodexExecutor: transient provider retry (issue #2099)", () => {
     };
   }
 
+  it("retries an eval usage limit in the same Codex thread", async () => {
+    const resetSeconds = Math.floor(Date.now() / 1000) + 3600;
+    const rig = makeRig({ responder: failingThenDone(1, "usageLimitExceeded", () => {
+      rig.transport.push({
+        kind: "rate_limits_updated", method: "account/rateLimits/updated", params: {},
+        rateLimits: { limitId: "codex", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: resetSeconds } },
+      });
+    }) });
+    const resets: Array<number | undefined> = [];
+    const { ctx } = makeCtx({
+      waitForEvalLimit: async error => {
+        assert.equal(rig.transport.turnStartCount, 1);
+        resets.push(error.resetsAtMs);
+      },
+    });
+    await withTimeout(makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx), 3000, "eval limit retry");
+    assert.deepEqual(resets, [resetSeconds * 1000]);
+    assert.equal(rig.transport.turnStartCount, 2);
+    assert.equal(rig.transport.threadStartCount, 1);
+    assert.equal(rig.providerLaunches(), 1);
+  });
+
   for (const replace of [false, true]) it(`M2 human revision retries the answered provider turn; replacement=${replace}`, async () => {
     const rig = makeRig({ responder: (c) => {
       if (c.method === "thread/start" || c.method === "thread/resume") return { thread: { id: "th-1" }, model: rec(c.params).model };

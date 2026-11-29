@@ -442,6 +442,7 @@ func newRootCmd(env Env) *cobra.Command {
 		newSettingsCmd(env, gf),
 		newAgentTemplateCmd(env, gf),
 		newRunCmd(env, gf),
+		newEvalCmd(env, gf),
 		newPRCmd(env, gf),
 		newCICmd(env, gf),
 		newScheduleCmd(env, gf),

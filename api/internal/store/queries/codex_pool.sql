@@ -29,6 +29,16 @@ LEFT JOIN codex_account_admission_throttle t
 WHERE us.user_id = @user_id AND us.kind = 'codex_auth' AND us.auto_eligible
 ORDER BY us.id;
 
+-- name: EvalCodexPoolWithinBudget :one
+-- Scoring reads linked subscription aliases, and weekly reserve also
+-- reads vendor API-key aliases and Claude tokens. Bound the full owner
+-- inventory under the shared secret-mutation lock before those reads.
+SELECT NOT EXISTS (
+    SELECT 1 FROM user_secrets us
+    WHERE us.user_id = @user_id
+    OFFSET 1024 LIMIT 1
+)::boolean;
+
 -- name: LockCodexPoolAliasForSelection :one
 -- The consent and link fence of the selection path: a FOR SHARE lock on the chosen alias
 -- row (the LockSecretForPromotion lock mode) that returns what the fence must re-validate

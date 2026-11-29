@@ -497,7 +497,7 @@ export interface AnswerBody {
  *
  *  RUN_KINDS is mirrored from the DB `runs_kind_check` constraint (in DB CHECK
  *  order); agent/test/run-kind-db-parity.test.ts keeps the two in sync. */
-export const RUN_KINDS = ["issue", "ci_fix", "chat", "judge", "self_improve", "prompt", "task", "mr_rework", "job", "cross_check"] as const;
+export const RUN_KINDS = ["issue", "ci_fix", "chat", "judge", "self_improve", "prompt", "task", "mr_rework", "job", "cross_check", "eval_trial"] as const;
 export type RunKind = (typeof RUN_KINDS)[number];
 
 /** How a run's plan_md was produced (PRD #209 D4). "agent": the worker's own Phase-1
@@ -1178,6 +1178,8 @@ export interface CodexRefreshResponse {
  */
 export interface ClaimSecrets {
   forge_pat: string;
+  /** Worker-owned HTTPS Git fetch credential, exclusive to eval trials. */
+  forge_fetch_pat?: string;
   // The Anthropic subscription OAuth token (M3 sets it as
   // CLAUDE_CODE_OAUTH_TOKEN). Unused in M2; captured so the shape is stable.
   anthropic_oauth_token?: string;
@@ -1945,6 +1947,7 @@ export interface ClaimResponse extends ClaimMemoryState {
    *  approved skills of the product that started the job (PRD #1909 D9; none for a uzc_ job).
    *  The prompt and input contents are UNTRUSTED caller text. */
   job?: ClaimJob;
+  eval_trial?: { base_sha: string; wall_deadline_at: string };
   /** PRD #1908: the job's wall-clock budget in seconds; the job runner aborts and reports
    *  failed at this bound. Present only on a job claim. */
   budget_wall_seconds?: number;

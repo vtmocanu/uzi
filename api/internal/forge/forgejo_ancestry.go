@@ -81,7 +81,11 @@ func (f *forgejo) BranchHead(ctx context.Context, projectID int64, branch string
 	if err != nil {
 		return "", err
 	}
-	path := fmt.Sprintf("/repos/%s/%s/branches/%s", url.PathEscape(slug.owner), url.PathEscape(slug.repo), escapePathSegments(branch))
+	return f.branchHeadAt(ctx, fmt.Sprintf("/repos/%s/%s", url.PathEscape(slug.owner), url.PathEscape(slug.repo)), branch)
+}
+
+func (f *forgejo) branchHeadAt(ctx context.Context, repoPath, branch string) (string, error) {
+	path := repoPath + "/branches/" + escapePathSegments(branch)
 	status, body, err := f.forgejoGetBounded(ctx, "branch head", path, ancestryBodyLimit)
 	if err != nil {
 		if status == http.StatusNotFound {

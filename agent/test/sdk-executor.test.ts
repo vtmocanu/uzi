@@ -7479,6 +7479,28 @@ describe("SdkExecutor empty-turn limit routing (PRD #1349 M3)", () => {
     );
   });
 
+  it("retries an eval limit in the session that hit it without repeating planning", async () => {
+    const session = "eval-limit-session";
+    const { queryFn, turns } = fakeTurns([
+      [rateLimitEvent("rejected", { resetsAt: IN_5H, rateLimitType: "five_hour" }), resultEmpty(session)],
+      [submitPlan("trial plan", session), resultSuccess(session)],
+      [signalDone(session), resultSuccess(session)],
+    ]);
+    const seen: LimitReachedError[] = [];
+    const probe = makeCtx({
+      waitForEvalLimit: async error => {
+        assert.equal(turns.length, 1);
+        seen.push(error);
+      },
+    });
+    await new SdkExecutor(nullLogger(), homeDir, recovery(queryFn)).run(probe.ctx);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]?.resetsAtMs, IN_5H);
+    assert.equal(turns.length, 3);
+    assert.equal(turns[1]?.options.resume, session);
+    assert.deepEqual(probe.gated, ["trial plan"]);
+  });
+
   for (const [label, resetsAt] of [
     ["a PAST reset", AN_HOUR_AGO],
     ["a MISSING reset", undefined],

@@ -107,10 +107,15 @@ func (s *Service) SubmitInputWithCapabilityOverride(ctx context.Context, userID,
 	return s.submitInput(ctx, userID, runID, kind, body, sel, SubmitInputOptions{OverrideCapabilities: true})
 }
 
+var ErrEvalInputNotAllowed = errors.New("eval trials are controlled through their eval")
+
 func (s *Service) submitInput(ctx context.Context, userID, runID uuid.UUID, kind, body string, sel *AgentSelection, opts SubmitInputOptions) (SubmitInputResult, error) {
 	run, err := s.GetRun(ctx, userID, runID)
 	if err != nil {
 		return SubmitInputResult{}, err
+	}
+	if run.Kind == runkind.EvalTrial {
+		return SubmitInputResult{}, ErrEvalInputNotAllowed
 	}
 	if opts.Reconciliation != nil {
 		if kind != "approve_plan" {

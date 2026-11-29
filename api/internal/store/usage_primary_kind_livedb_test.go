@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
@@ -74,6 +75,8 @@ func (f *primaryKindFixture) seed(r pkRun) uuid.UUID {
 		repo, iid, jobType = nil, nil, "research"
 	case "task":
 		iid, branch = nil, fmt.Sprintf("uzi/task/%d", f.n)
+	case runkind.EvalTrial:
+		iid, reportOnly = nil, true
 	case "prompt", "ci_fix", "mr_rework":
 		iid = nil
 	}
@@ -154,7 +157,7 @@ func usagePrimaryRegistryKinds(t *testing.T) []string {
 	if err := json.Unmarshal(raw, &reg); err != nil {
 		t.Fatal(err)
 	}
-	if len(reg.Kinds) != 10 {
+	if len(reg.Kinds) != len(runkind.All()) {
 		t.Fatalf("registry kinds = %v", reg.Kinds)
 	}
 	return reg.Kinds
