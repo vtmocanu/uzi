@@ -409,6 +409,14 @@ func (s *Scheduler) runSection(passCtx, base context.Context, sec Section, earli
 			capture(ph, err, false)
 		}
 	}
+	// Classify ordinary session failures before the deferred Close releases the build lock,
+	// when the session still holds it. Consume the failure so the outer defer handles only
+	// pre-open failures and panics.
+	classifySessionFailure := func() sectionOutcome {
+		failure := *pf
+		pf = nil
+		return s.classify(base, sec, failure, earlierBuilt)
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			pf = &phaseFailure{phase: phase, err: fmt.Errorf("panic: %v", r), cause: context.Cause(passCtx), at: s.d.clock(), panicked: true}
@@ -449,7 +457,7 @@ func (s *Scheduler) runSection(passCtx, base context.Context, sec Section, earli
 	st, err = sess.Status(passCtx, sec.Name, sec.Keys)
 	if err != nil {
 		capture(phaseRecheck, err, false)
-		return
+		return classifySessionFailure()
 	}
 	if skip, o := s.skip(st, sec); skip {
 		return o
@@ -476,7 +484,7 @@ func (s *Scheduler) runSection(passCtx, base context.Context, sec Section, earli
 		} else if err != pf.err {
 			pf.returned = err
 		}
-		return
+		return classifySessionFailure()
 	}
 
 	phase = phasePublish
@@ -491,7 +499,7 @@ func (s *Scheduler) runSection(passCtx, base context.Context, sec Section, earli
 	} else if err != pf.err {
 		pf.returned = err
 	}
-	return
+	return classifySessionFailure()
 }
 
 // classify turns a captured phase failure into an outcome. The order matters: an unresolved or

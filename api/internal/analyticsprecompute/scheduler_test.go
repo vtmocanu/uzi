@@ -125,6 +125,7 @@ func (s *fakeSession) Status(context.Context, string, []string) (store.Analytics
 func (s *fakeSession) Close(ctx context.Context) (bool, error) {
 	s.closes++
 	s.closeErr = ctx.Err()
+	s.env.addLog("close:" + s.env.cur)
 	return true, nil
 }
 
@@ -146,7 +147,7 @@ type env struct {
 	buildsBy map[string]int
 	buildBy  map[string]func(ctx context.Context) error
 	cur      string   // the section the pass is working (set by the status read that starts it)
-	log      []string // "status:X", "open:X", "build:X", "publish:X", "record:X" in call order
+	log      []string // "status:X", "open:X", "build:X", "publish:X", "record:X", "close:X" in call order
 	recorded []time.Time
 	recordBy []string
 	recErr   error
@@ -1164,6 +1165,30 @@ func TestCloseRunsOnEveryExitAfterAcquisition(t *testing.T) {
 	}
 }
 
+func TestSessionFailureIsRecordedBeforeClose(t *testing.T) {
+	boom := errors.New("boom")
+	for _, tc := range []struct {
+		phase string
+		fail  func(*env)
+	}{
+		{"recheck", func(e *env) { e.sess.statusErr = boom }},
+		{"build", func(e *env) { e.build = func(context.Context) error { return boom } }},
+		{"publish", func(e *env) { e.sess.publish = boom }},
+	} {
+		t.Run(tc.phase, func(t *testing.T) {
+			e, s := newEnv(t)
+			tc.fail(e)
+			if !cycle(t, s, e) {
+				t.Fatal("no pass started")
+			}
+			record, closed := slices.Index(e.log, "record:spend"), slices.Index(e.log, "close:spend")
+			if e.count("record:spend") != 1 || e.count("close:spend") != 1 || record >= closed {
+				t.Fatalf("calls = %v, want exactly one failure record before Close", e.log)
+			}
+		})
+	}
+}
+
 func TestPanicIsRecoveredAndRecorded(t *testing.T) {
 	e, s := newEnv(t)
 	logs := captureLogs(t)
@@ -1171,6 +1196,9 @@ func TestPanicIsRecoveredAndRecorded(t *testing.T) {
 	cycle(t, s, e)
 	if len(e.recorded) != 1 || e.sess.publishes != 0 {
 		t.Fatalf("recorded %v publishes %d", e.recorded, e.sess.publishes)
+	}
+	if closed, record := slices.Index(e.log, "close:spend"), slices.Index(e.log, "record:spend"); closed < 0 || closed >= record {
+		t.Fatalf("panic calls = %v, want Close before the recovered panic is recorded", e.log)
 	}
 	if !strings.Contains(logs.String(), "phase=build") || !strings.Contains(logs.String(), "panic=true") || strings.Contains(logs.String(), "phase=panic") {
 		t.Fatalf("panic must log the phase it happened in plus panic=true: %s", logs)
