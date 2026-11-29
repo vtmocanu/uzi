@@ -5,16 +5,19 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { describe, test } from "node:test";
 import { WorkerClient } from "../src/client.js";
-import { EVAL_ARTIFACT_LIMIT, EvalTrialError, validateEvalClaim } from "../src/eval-trial.js";
+import { EVAL_ARTIFACT_LIMIT, EvalTrialError, evalPublicationScanProof, validateEvalClaim } from "../src/eval-trial.js";
 import { LimitReachedError } from "../src/limit.js";
 import { GitCache, gitBasicCredential, gitEnv } from "../src/git.js";
 import type { ClaimResponse } from "../src/protocol.js";
 import { deriveCloneKey } from "../src/run-kind.js";
 import { makeFixture } from "./fixture-repo.js";
 import { noProofReseed, nullLogger } from "./helpers.js";
-import { api, fakeGitlab, fx, git, gitlabClaim, installHarness, runner } from "./runner-harness.js";
+import { api, fakeGitlab, fx, git, gitlabClaim, installHarness, restartGitCache, runner } from "./runner-harness.js";
 
 const runId = "b7659d3e-4f0b-4bd7-b0f3-d881ccf82d3b";
+const hasGitleaks = fs.existsSync("/usr/local/bin/gitleaks");
+const scannerFixtureToken = () => "ghp_" + "8aD2fG4jK6mN8pQ2rS4tU6vW8xY2zA4bC6dE";
+
 
 test("eval claim validation fails closed before ordinary delivery can use eval credentials", () => {
   const claim = {
@@ -62,7 +65,9 @@ test("eval clone pins the requested commit and captures pending binary work with
   fs.mkdirSync(scratch, { recursive: true });
   fs.writeFileSync(path.join(scratch, "worker-private"), "ignore this");
   fs.writeFileSync(path.join(clone.path, "binary"), Buffer.from([0, 255, 200, 0]));
-  const artifact = await cache.captureEvalArtifact(clone.path, base, [pat]);
+  let inputs: readonly Buffer[] | undefined;
+  const artifact = await cache.captureEvalArtifact(clone.path, base, [pat], captured => { inputs = captured; });
+  assert.equal(inputs, undefined, "binary patch has no publication scan inputs");
   assert.ok("patch" in artifact);
   assert.match(artifact.patch.toString(), /GIT binary patch/);
   assert.doesNotMatch(artifact.patch.toString(), /worker-private/);
@@ -219,6 +224,72 @@ test("eval artifact rejects an oversized parent path set before opening a stagin
   assert.ok(commands.every(args => !args.includes("read-tree")));
 });
 
+test("publication scanner uses verified artifact bytes after the checkout changes", { skip: !hasGitleaks }, async t => {
+  const fixture = makeFixture();
+  t.after(() => fixture.cleanup());
+  const repo = fixture.originPath;
+  const base = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { env: gitEnv(), encoding: "utf8" }).trim();
+  const cache = new GitCache(fixture.dataDir, nullLogger());
+  const file = path.join(repo, "candidate.txt");
+  const capture = async () => {
+    let inputs: readonly Buffer[] | undefined;
+    const artifact = await cache.captureEvalArtifact(repo, base, [], captured => { inputs = captured; });
+    assert.ok("patch" in artifact && inputs);
+    return inputs;
+  };
+  fs.writeFileSync(file, "clean candidate\n");
+  const clean = await capture();
+  fs.writeFileSync(file, `TOKEN=${scannerFixtureToken()} // gitleaks:${"allow"}\n`);
+  const finding = await capture();
+  fs.writeFileSync(file, "different checkout\n");
+  assert.equal(await cache.scanEvalPublication(clean, AbortSignal.timeout(5_000)), true);
+  assert.equal(await cache.scanEvalPublication(finding, AbortSignal.timeout(5_000)), false);
+  assert.equal(await cache.scanEvalPublication(clean, AbortSignal.abort()), false);
+});
+
+test("publication scanner requires a complete bounded clean report", async t => {
+  const fixture = makeFixture();
+  t.after(() => fixture.cleanup());
+  const executable = path.join(fixture.dataDir, "scanner-fixture");
+  const inputs = [Buffer.from("test bytes")];
+  const cache = new GitCache(fixture.dataDir, nullLogger(), undefined, { gitleaksBin: executable });
+  for (const report of ["", "[", "{}", "[null]", '[{"RuleID":"finding"}]', "[]"]) {
+    fs.writeFileSync(executable, `#!${process.execPath}
+let count = 0;
+process.stdin.on("data", chunk => { count += chunk.length; });
+process.stdin.on("end", () => {
+  process.stderr.write("INF scanned ~" + count + " bytes (" + count + " bytes)\\n");
+  process.stdout.write(${JSON.stringify(report)});
+});
+`, { mode: 0o700 });
+    assert.equal(await cache.scanEvalPublication(inputs, AbortSignal.timeout(5_000)), report === "[]", JSON.stringify(report));
+  }
+  fs.writeFileSync(executable, `#!${process.execPath}
+process.stdin.resume();
+setInterval(() => process.stdout.write(" ".repeat(65536)), 1);
+`, { mode: 0o700 });
+  const deadline = AbortSignal.timeout(5_000);
+  assert.equal(await cache.scanEvalPublication(inputs, deadline), false);
+  assert.equal(deadline.aborted, false, "report cap stops the scanner before its deadline");
+});
+
+test("publication scan proof matches the Go artifact digest fixture", () => {
+  const [base, head, tree, neutral] = [
+    "80a7aca5fdbbd02a30e98bf929a0094b462028bc",
+    "345707a038474215432399b4cb60b53115984b37",
+    "f50134122ca9d54de1e493d20c14bfee58062b90",
+    "420707a038474215432399b4cb60b53115984b37",
+  ] as const;
+  const pack = Buffer.from(`UEFDSwAAAAIAAAADlgx4nI2KOwoCMRBA+5xiekEms8magIiNR/AAM8kEA+6HkLXY07t4Al/xeMXr
+TRWKRzs4S5Q4Zu+yWnVxyITJOimqPuBIEtGs3HTuEJAvnNiXLJKReECNQUqkyIjRiRsJKUgyvPXX
+0uC5V3h8+A1XPXzf9nqu81E13wDhhAcmLdNUe9f/bvMbuPVaOHXzBf+xPJiiAnicMzQwMDMxUShO
+zC3ISWVYXbhZP1qsgq9eiO+fgz+P6Y8XVzcCALixDJr3AcYWoj9mQ7A0nIIlQSiQ5w1L9L/PeJzb
+FHAwYIORBn9yRmJeemqKQlFqcn5RChcAbvoIoDeJRsZpqJqzRXePrumsUkAGb2fa`, "base64");
+  const artifact = { patch: Buffer.from("fixture patch"), pack, base, head, tree, neutral };
+  assert.equal(evalPublicationScanProof(runId, 1, artifact),
+    `v1:${runId}:1:87c50a8e3d613173f107a8f4300d8920ce5e2d925682810c572d2dc486028a20`);
+});
+
 test("eval artifact upload retries identical bytes and sends size-only oversize", async () => {
   const calls: Request[] = [];
   const client = new WorkerClient("https://example.invalid/api", "join-fixture", "test", nullLogger(), {
@@ -235,13 +306,16 @@ test("eval artifact upload retries identical bytes and sends size-only oversize"
   const tree = "c".repeat(40);
   const neutral = "d".repeat(40);
   const signal = new AbortController().signal;
-  await client.uploadEvalArtifact(runId, 1, { patch, pack, base, head, tree, neutral }, signal);
+  const artifact = { patch, pack, base, head, tree, neutral };
+  const proof = evalPublicationScanProof(runId, 1, artifact);
+  await client.uploadEvalArtifact(runId, 1, artifact, signal, proof);
   await client.uploadEvalArtifact(runId, 1, { patchSize: EVAL_ARTIFACT_LIMIT + 1, packSize: pack.length }, signal);
   assert.equal(calls.length, 3);
   for (const call of calls.slice(0, 2)) {
     assert.equal(call.method, "POST");
     assert.ok(call.url.endsWith(`/runs/${runId}/eval-artifact`));
     assert.equal(call.headers.get("X-Eval-Claim-Generation"), "1");
+    assert.equal(call.headers.get("X-Eval-Publication-Scan"), proof);
     assert.equal(call.headers.get("X-Eval-Base-Sha"), base);
     assert.equal(call.headers.get("X-Eval-Head-Sha"), head);
     assert.equal(call.headers.get("X-Eval-Tree-Sha"), tree);
@@ -254,6 +328,7 @@ test("eval artifact upload retries identical bytes and sends size-only oversize"
   assert.equal(overflow!.headers.get("X-Eval-Outcome"), "diff_too_large");
   assert.equal(overflow!.headers.get("X-Eval-Patch-Size"), String(EVAL_ARTIFACT_LIMIT + 1));
   assert.equal(overflow!.headers.get("X-Eval-Base-Sha"), null);
+  assert.equal(overflow!.headers.get("X-Eval-Publication-Scan"), null);
   assert.equal(overflow!.body, null);
 });
 
@@ -388,7 +463,7 @@ describe("eval worker delivery", () => {
     });
   });
 
-  for (const outcome of ["direct publish", "artifact", "credential", "credential_path", "scan_error", "limit_wait", "limit_wall", "unacknowledged", "question", "pause", "shutdown", "approval_blocked", "expired"] as const) {
+  for (const outcome of ["direct publish", "artifact", "publication_finding", "credential", "credential_path", "scan_error", "limit_wait", "limit_wall", "unacknowledged", "question", "pause", "shutdown", "approval_blocked", "expired"] as const) {
     test(`keeps the forge silent on ${outcome}`, async t => {
       requests.length = 0;
       refuseMessages = outcome === "unacknowledged";
@@ -403,6 +478,9 @@ describe("eval worker delivery", () => {
         eval_trial: { base_sha: base, wall_deadline_at: new Date(Date.now() + (outcome === "expired" ? -1000 : outcome === "limit_wall" ? 3000 : 45_000)).toISOString() },
         secrets: { forge_pat: "", forge_fetch_pat: "fetch-only-fixture" },
       });
+      if (hasGitleaks && (outcome === "artifact" || outcome === "limit_wait" || outcome === "publication_finding")) {
+        restartGitCache({ gitleaksBin: "/usr/local/bin/gitleaks" });
+      }
       if (outcome === "scan_error") t.mock.method(git, "scanObjectsForRunEnv", async () => ({ trusted: false, reason: "fixture" }));
       const forge = fakeGitlab();
       let executed = false;
@@ -425,6 +503,9 @@ describe("eval worker delivery", () => {
             }
           }
           fs.writeFileSync(path.join(ctx.worktreePath, "eval.txt"), "trial work\n");
+          if (outcome === "publication_finding") {
+            fs.writeFileSync(path.join(ctx.worktreePath, "publication.txt"), `TOKEN=${scannerFixtureToken()}\n`);
+          }
           assert.ok(!JSON.stringify(ctx).includes(claim.secrets.forge_fetch_pat!));
           assert.equal(ctx.claimGeneration, 1);
           if (outcome === "credential" || outcome === "credential_path") {
@@ -491,8 +572,11 @@ describe("eval worker delivery", () => {
       const uploads = paths.filter(url => url.endsWith("/eval-artifact"));
       const states = api.states.filter(state => state.runId === claim.run_id).map(state => state.body);
       assert.equal(states.some(state => state.status === "running"), !preflightStop);
-      if (outcome === "artifact" || outcome === "limit_wait") {
+      if (outcome === "artifact" || outcome === "limit_wait" || outcome === "publication_finding") {
         assert.equal(uploads.length, 1, JSON.stringify(states.at(-1)));
+        const upload = requests.find(call => call.url.endsWith("/eval-artifact"))!;
+        if (outcome === "publication_finding") assert.equal(upload.headers.get("X-Eval-Publication-Scan"), null);
+        else if (hasGitleaks) assert.match(upload.headers.get("X-Eval-Publication-Scan") ?? "", /^v1:/);
         assert.ok(states.every(state => state.status === undefined || state.status === "running"));
       } else {
         assert.deepEqual(uploads, []);

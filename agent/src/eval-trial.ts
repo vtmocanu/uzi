@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { ClaimResponse } from "./protocol.js";
 
 export const EVAL_ARTIFACT_LIMIT = 2 * 1024 * 1024;
@@ -5,6 +6,17 @@ export const EVAL_ARTIFACT_LIMIT = 2 * 1024 * 1024;
 export type EvalArtifact =
   | { patch: Buffer; pack: Buffer; base: string; head: string; tree: string; neutral: string }
   | { patchSize: number; packSize: number };
+
+// Keep the JSON field order and hash byte arrays aligned with ArtifactUpload.validate.
+export function evalPublicationScanProof(runId: string, generation: number, artifact: Extract<EvalArtifact, { patch: Buffer }>): string {
+  const digest = createHash("sha256").update(JSON.stringify({
+    SHAs: [artifact.base, artifact.head, artifact.tree, artifact.neutral],
+    Outcome: "",
+    Sizes: [artifact.patch.length, artifact.pack.length],
+    Contents: [artifact.patch, artifact.pack].map(bytes => [...createHash("sha256").update(bytes).digest()]),
+  })).digest("hex");
+  return `v1:${runId}:${generation}:${digest}`;
+}
 
 export class EvalTrialError extends Error {
   constructor(reason: "wall_exceeded" | "needs_human: question" | "needs_human: approval_blocked" |

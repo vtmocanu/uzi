@@ -213,6 +213,7 @@ export function assertCaptureLaunch(spec: Launch): void {
 }
 
 const execFileAsync = promisify(execFile);
+const EVAL_PUBLICATION_SCAN_MAX_BYTES = 8 * 1024 * 1024;
 
 // Use an absolute end assertion: JavaScript's $ also accepts a trailing newline.
 const codePattern = (pattern: RegExp): { test(value: unknown): boolean } => ({
@@ -10051,7 +10052,10 @@ export class GitCache {
     return true;
   }
 
-  async captureEvalArtifact(clonePath: string, base: string, credentials: readonly string[]): Promise<EvalArtifact> {
+  async captureEvalArtifact(
+    clonePath: string, base: string, credentials: readonly string[],
+    onScanInputs?: (inputs: readonly Buffer[]) => void,
+  ): Promise<EvalArtifact> {
     if (!SHA40_RE.test(base)) throw new Error("invalid eval base");
     const index = path.join(clonePath, ".git", `uzi-eval-index-${randomUUID()}`);
     const conversionRepo = index + ".conversion";
@@ -10086,11 +10090,10 @@ export class GitCache {
           "diff-tree", "-r", "--raw", "-z", "--no-abbrev", "--no-renames", from, to, "--",
         ], { env, maxBuffer: metadataLimit });
         if (raw.exceeded || raw.code !== 0) throw new Error("eval diff metadata unavailable");
-        return this.parseRawDiffZ(raw.stdout.toString("latin1")).map(entry => entry.oid);
+        return this.parseRawDiffZ(raw.stdout.toString("latin1"));
       };
-      const sizes = await this.wipBlobSizes(clonePath, [
-        ...await diffBlobs(base, tree), ...await diffBlobs(tree, base),
-      ]);
+      const changed = [...await diffBlobs(base, tree), ...await diffBlobs(tree, base)];
+      const sizes = await this.wipBlobSizes(clonePath, changed.map(entry => entry.oid));
       let changedBytes = 0;
       for (const size of sizes.values()) {
         changedBytes += size;
@@ -10112,6 +10115,14 @@ export class GitCache {
       }
 
       if (patchSize > EVAL_ARTIFACT_LIMIT) return { patchSize, packSize: 0 };
+      const names = [...new Set(changed.map(entry => entry.path))];
+      // Bound optional scan custody independently of the existing exact credential check.
+      const scanBytes = changedBytes + patchSize + sizes.size + 1 +
+        names.reduce((total, name) => total + name.length + 1, 0);
+      const scanInputs = onScanInputs && scanBytes <= EVAL_PUBLICATION_SCAN_MAX_BYTES &&
+        !patch.stdout.includes("\nGIT binary patch\n")
+        ? [patch.stdout, ...names.map(name => Buffer.from(name, "latin1"))]
+        : undefined;
       const containsCredential = (bytes: Buffer) =>
         credentials.some(value => value.length > 0 && bytes.includes(value));
       if (sizes.size > 0) {
@@ -10132,6 +10143,7 @@ export class GitCache {
           if (!objects.stdout.subarray(offset, start).equals(header) || objects.stdout[end] !== 10 ||
               createHash("sha1").update(`blob ${size}\0`).update(body).digest("hex") !== oid ||
               containsCredential(body)) throw new Error("eval changed blob scan refused");
+          scanInputs?.push(body);
           offset = end + 1;
         }
         if (offset !== objects.stdout.length) throw new Error("eval changed blob scan refused");
@@ -10152,10 +10164,54 @@ export class GitCache {
       if (containsCredential(pack.stdout)) {
         throw new Error("eval artifact credential scan refused");
       }
+      if (scanInputs) onScanInputs?.(scanInputs);
       return { patch: patch.stdout, pack: pack.stdout, base, head, tree, neutral };
     } finally {
       await Promise.all([fs.rm(index, { force: true }), fs.rm(index + ".lock", { force: true }),
         fs.rm(conversionRepo, { recursive: true, force: true })]);
+    }
+  }
+
+  // Consume only worker-owned bytes from captureEvalArtifact, outside the Codex permit.
+  async scanEvalPublication(inputs: readonly Buffer[], signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted || this.boundaryProcesses.getStore()) return false;
+    try {
+      const size = inputs.reduce((total, bytes) => total + bytes.length + 1, 0);
+      if (size === 0 || size > EVAL_PUBLICATION_SCAN_MAX_BYTES) return false;
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      const newline = Buffer.from("\n");
+      const parts: Buffer[] = [];
+      for (const bytes of inputs) {
+        // Stdin mode covers text. A binary blob or non-UTF-8 path keeps the artifact local.
+        // eslint-disable-next-line no-control-regex -- control bytes indicate unsupported binary content.
+        if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/u.test(decoder.decode(bytes))) return false;
+        parts.push(bytes, newline);
+      }
+      const input = Buffer.concat(parts, size);
+      if (signal.aborted) return false;
+      const pending = execFileAsync(resolveBoundaryExecutable(this.gitleaksBin), [
+        "stdin", "--ignore-gitleaks-allow", "--gitleaks-ignore-path", "/dev/null",
+        "--no-banner", "--no-color", "--redact", "--report-format", "json", "--report-path", "-",
+      ], {
+        cwd: "/", env: { GITLEAKS_CONFIG_TOML: "[extend]\nuseDefault = true\n" },
+        signal, killSignal: "SIGKILL", maxBuffer: SECRET_SCAN_REPORT_MAX_BYTES,
+      });
+      const closed = new Promise<void>(resolve => pending.child.once("close", () => resolve()));
+      let inputFailed = !pending.child.stdin;
+      pending.child.stdin?.on("error", () => { inputFailed = true; });
+      pending.child.stdin?.end(input);
+      try {
+        const { stdout, stderr } = await pending;
+        const report: unknown = JSON.parse(stdout);
+        const scannedBytes = stderr.match(/\bscanned ~[^\n]* \((\d+) bytes\)/);
+        return !inputFailed && !signal.aborted && Number(scannedBytes?.[1]) === size &&
+          !/\b(err|error|fatal|wrn|warn)\b/i.test(stderr) &&
+          (report === null || (Array.isArray(report) && report.length === 0));
+      } finally {
+        await closed;
+      }
+    } catch {
+      return false;
     }
   }
 

@@ -1,4 +1,4 @@
-import { EvalTrialError, validateEvalClaim } from "./eval-trial.js";
+import { EvalTrialError, evalPublicationScanProof, validateEvalClaim, type EvalArtifact } from "./eval-trial.js";
 import { RUN_ENV_FORM_CHARS_MAX, RUN_ENV_FORMS_OVER_BUDGET, multiLineSecretVariables, runEnvClaimForms, type RunEnvClaimForms, type ScanNeedle } from "./run-env-forms.js";
 import { redactPorcelainLine, hitVariableNames, resolveScanNeedles, scanCoversCandidate, scanRunEnvRange, FORMS_OVER_BUDGET, patchScanVerdict, type NeedleResolution, type RunEnvScanVerdict } from "./run-env-scan.js";
 import { runEnvContextField } from "./run-env-lane.js";
@@ -11100,21 +11100,36 @@ export class RunRunner {
     try {
       const remaining = () => Math.max(0, deadline - Date.now());
       if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
+      let artifact: EvalArtifact | undefined;
+      let scanInputs: readonly Buffer[] | undefined;
       await this.withCodexBoundaryOnly(executor, { boundary: "finalize", deadlineMs: remaining() }, async permit => {
         const boundSignal = permit ? AbortSignal.any([signal, permit.signal]) : signal;
-        const artifact = await this.git.withRecoveryOperation(boundSignal, deadline, async () => {
+        artifact = await this.git.withRecoveryOperation(boundSignal, deadline, async () => {
           await this.quiesceOrBlockSink(flight, executor, "eval_artifact", { deadlineAt: deadline, stop: { signal: boundSignal } });
-          const artifact = await this.git.captureEvalArtifact(worktreePath, base, credentials);
-          await this.quiesceOrBlockSink(flight, executor, "eval_artifact", {
-            processOnly: true, deadlineAt: deadline, stop: { signal: boundSignal },
-          });
-          return artifact;
+          return this.git.captureEvalArtifact(worktreePath, base, credentials, inputs => { scanInputs = inputs; });
         });
-        if (!await flight.batcher.flushOwnedMessages(AbortSignal.any([boundSignal, AbortSignal.timeout(remaining())]))) {
+      });
+      if (!artifact) throw new EvalTrialError("artifact_capture");
+      const captured: EvalArtifact = artifact;
+      // Leave time to recheck the claim boundary, flush usage and attempt the upload.
+      const scanBudget = Math.min(10_000, remaining() - 15_000);
+      const scanProof = "patch" in captured && scanInputs && scanBudget > 0 &&
+        await this.git.scanEvalPublication(scanInputs, AbortSignal.any([signal, AbortSignal.timeout(scanBudget)]))
+        ? evalPublicationScanProof(flight.runId, flight.claimGeneration, captured)
+        : undefined;
+      if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
+      signal.throwIfAborted();
+      await this.withCodexBoundaryOnly(executor, { boundary: "finalize", deadlineMs: remaining() }, async permit => {
+        const boundSignal = AbortSignal.any([signal, AbortSignal.timeout(remaining()), ...(permit ? [permit.signal] : [])]);
+        if (!await flight.batcher.flushOwnedMessages(boundSignal)) {
           throw new EvalTrialError(remaining() === 0 ? "wall_exceeded" : "eval_usage_unacknowledged");
         }
+        await this.quiesceOrBlockSink(flight, executor, "eval_artifact", {
+          processOnly: true, deadlineAt: deadline, stop: { signal: boundSignal },
+        });
         if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
-        await this.client.uploadEvalArtifact(flight.runId, flight.claimGeneration, artifact, boundSignal);
+        boundSignal.throwIfAborted();
+        await this.client.uploadEvalArtifact(flight.runId, flight.claimGeneration, captured, boundSignal, scanProof);
       });
     } catch (error) {
       if (error instanceof EvalTrialError) throw error;
