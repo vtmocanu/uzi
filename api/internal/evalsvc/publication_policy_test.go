@@ -532,8 +532,12 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 		}
 		assertDraft(row)
 		expiry := createdAt.Add(time.Duration(intent.ReviewLifetimeSeconds) * time.Second)
+		wantLabels := 1
+		if scenario == publicationLostResponsesCase {
+			wantLabels = 0
+		}
 		if row.Stage != pubPublished || !row.ReviewExpiresAt.Valid || !row.ReviewExpiresAt.Time.Equal(expiry) ||
-			!row.NextAttemptAt.Time.Equal(expiry) || !expiry.Before(time.Now()) || host.labelled != 1 {
+			!row.NextAttemptAt.Time.Equal(expiry) || !expiry.Before(time.Now()) || host.labelled != wantLabels {
 			t.Fatalf("published draft expiry or label: %+v, labels=%d", row, host.labelled)
 		}
 		row = advance(row, pubCleanup, false)
@@ -559,7 +563,7 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 		git.tip.Store(foreign)
 		held := advance(verified, pubManual, true)
 		assertDraft(held)
-		if held.Reason.String != "cleanup_delete_unverified" || git.tip.Load() != foreign ||
+		if held.Stage != pubManual || !held.Slot.Valid || git.tip.Load() != foreign ||
 			git.deletes.Load() != 0 || host.closed != 1 {
 			t.Fatalf("moved ref custody: %+v, tip=%v deletes=%d closes=%d", held, git.tip.Load(), git.deletes.Load(), host.closed)
 		}

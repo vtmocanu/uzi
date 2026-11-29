@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -422,5 +423,34 @@ func TestGitHubEvaluationCreateRejectsUnconsentedPath(t *testing.T) {
 	repo := DraftRepository{ID: 7, Visibility: RepositoryPrivate, Path: "acme/old", TargetRef: "refs/heads/main"}
 	if _, err := g.CreateDraftMergeRequest(t.Context(), repo, draftTestInput()); !errors.Is(err, ErrDraftEvidence) {
 		t.Fatalf("create at changed path = %v", err)
+	}
+}
+
+func TestGitHubEvaluationGitURLRequiresWritePermission(t *testing.T) {
+	for _, allowed := range []bool{false, true} {
+		t.Run(strconv.FormatBool(allowed), func(t *testing.T) {
+			g, err := newGitHub("", "fixture", time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			g.ancClient = &http.Client{Transport: ciRoundTripper(func(req *http.Request) (*http.Response, error) {
+				count++
+				doc := strings.TrimSuffix(draftTestRepoJSON(7, "private"), "}") +
+					fmt.Sprintf(`,"permissions":{"pull":true,"push":%t},"html_url":"https://github.com/acme/renamed"}`, allowed)
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(doc)), Request: req}, nil
+			})}
+			got, err := g.ResolveEvalGitURL(t.Context(), DraftRepository{ID: 7, Visibility: RepositoryPrivate}, "https://api.github.com")
+			if count != 2 {
+				t.Fatalf("got %d evidence reads", count)
+			}
+			if allowed {
+				if err != nil || got != "https://github.com/acme/renamed.git" {
+					t.Fatalf("write credential rejected: %q, %v", got, err)
+				}
+			} else if got != "" || !errors.Is(err, ErrDraftEvidence) {
+				t.Fatalf("read-only credential accepted: %q, %v", got, err)
+			}
+		})
 	}
 }
