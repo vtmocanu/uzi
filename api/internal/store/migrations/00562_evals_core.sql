@@ -164,10 +164,10 @@ LOCK TABLE runs, evals, eval_candidates, eval_trials IN ACCESS EXCLUSIVE MODE;
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM runs WHERE kind = 'eval_trial') THEN
-        RAISE EXCEPTION 'refusing to roll back 00561: eval trial runs still exist';
+        RAISE EXCEPTION 'refusing to roll back 00562: eval trial runs still exist';
     END IF;
     IF EXISTS (SELECT 1 FROM evals) THEN
-        RAISE EXCEPTION 'refusing to roll back 00561: eval records still exist';
+        RAISE EXCEPTION 'refusing to roll back 00562: eval records still exist';
     END IF;
 END;
 $$;
