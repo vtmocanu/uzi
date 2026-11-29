@@ -406,10 +406,6 @@ export class MessageBatcher {
   /** Issue #4842: consecutive failures of POSTs that carried only optional frames. Drives backoff
    *  only (see nextDelayMs); never the breaker or the spill clock. */
   private optionalFailures = 0;
-  /** Issue #4842: count of required emissions, and the count the single latched immediate retry
-   *  was last spent on (one immediate retry per required emission). */
-  private requiredEmits = 0;
-  private retryLatchedAt = -1;
   /** Issue #4842: highest seq such that every seq up to it was acknowledged over the network. Starts
    *  at the claim's last_seq; advances only on a successful network post that is contiguous with it. */
   private delivered: number;
@@ -517,6 +513,20 @@ export class MessageBatcher {
           agent: msg.agent,
           bytes: wireBytes,
           optional_max_bytes: OPTIONAL_MAX_BYTES,
+        });
+        return;
+      }
+      // At most one optional item is ever outstanding (buffered or in flight), and none while the
+      // batcher is spilled or tripped: a dropped optional consumes no seq, so the stream stays gapless
+      // and the optional class cannot grow the buffer past the spill cap during an outage. Not
+      // gated on reservation/switchHold: held frames lose the optional flag and travel as required.
+      if (this.tripped || this.spilled || this.optionalOutstanding()) {
+        this.log.warn("optional run message dropped without a seq; another optional is outstanding or the batcher cannot take it", {
+          run_id: this.runId,
+          kind: msg.kind,
+          agent: msg.agent,
+          tripped: this.tripped,
+          spilled: this.spilled,
         });
         return;
       }
@@ -647,10 +657,9 @@ export class MessageBatcher {
     }
     this.buffer.push(item);
     if (item.optional !== true) {
-      // Issue #4842: a required emission re-arms the one latched immediate retry, ends the optional
-      // backoff, and replaces an armed optional-only backoff timer with the normal cadence (a required
-      // frame must not wait out a checkpoint's backoff). A required backoff (consecutiveFailures) stays.
-      this.requiredEmits += 1;
+      // Issue #4842: a required emission ends the optional backoff and replaces an armed
+      // optional-only backoff timer with the normal cadence (a required frame must not wait out a
+      // checkpoint's backoff). A required backoff (consecutiveFailures) stays.
       if (this.optionalFailures > 0 && this.consecutiveFailures === 0 && this.timer) {
         clearTimeout(this.timer);
         this.timer = undefined;
@@ -658,6 +667,12 @@ export class MessageBatcher {
       this.optionalFailures = 0;
     }
     this.scheduleFlush();
+  }
+
+  /** Issue #4842: whether an optional item is still undelivered, buffered or in the POST in flight. */
+  private optionalOutstanding(): boolean {
+    return this.buffer.some((b) => b.optional === true) ||
+      (this.postingBatch?.some((b) => b.optional === true) ?? false);
   }
 
   /** Issue #4842: the wire size of an optional frame, measured the way emit() builds it but with a
@@ -921,6 +936,7 @@ export class MessageBatcher {
         try {
           await this.client.postMessages(this.runId, batch.map((b) => b.msg), this.generation, expiry);
           r.replay = undefined;
+          this.noteDelivered(batch.map((b) => b.msg));
         } catch (err) {
           r.replay = batch;
           this.buffer = batch.concat(this.buffer);
@@ -1383,13 +1399,16 @@ export class MessageBatcher {
           return { remaining: batch.slice(lo), progressed };
         }
         // Issue #4842: a half that carried only optional frames says nothing about the required
-        // ones. Any verdict abandons the search with the window handed back untouched (the
-        // transient-abandon shape): never a trip, a tombstone or a narrowed poison window. The
-        // exception is a 413 on a half led by the optional item: it is replaced in place by the
-        // same-seq marker (required traffic) before the requeue, so the required stream behind it
-        // can drain, and that replacement counts as progress like an isolated poison.
+        // ones. A transient or fatal verdict abandons the search with the window handed back
+        // untouched: never a trip, a tombstone or a narrowed poison window. A 413 or permanent
+        // verdict replaces the optional item in place with the same-seq marker (required traffic)
+        // before the requeue, so the required stream behind it can drain, and that replacement
+        // counts as progress like an isolated poison.
         if (half.every((b) => b.optional === true)) {
-          if (verdict === "oversize") {
+          // A 413 or a permanent (400/422) verdict on the optional-only half: the checkpoint itself is
+          // what the api refuses, so it is replaced in place by its same-seq marker, which lets the
+          // required frames behind it drain. Transient and fatal keep the abandon shape.
+          if (verdict === "oversize" || verdict === "permanent") {
             const replaced = this.replaceOptionalInPlace(batch, lo, mid);
             return { remaining: batch.slice(lo), progressed: progressed || replaced };
           }
@@ -1484,8 +1503,8 @@ export class MessageBatcher {
       const item = batch[i]!;
       if (item.optional !== true) continue;
       this.recordOptionalTombstone(item.msg.seq);
-      batch[i] = tombstone(item, "message_dropped", "usage checkpoint replaced after the api rejected its batch as too large", this.redactText);
-      this.log.warn("replaced an optional message with a marker after the api rejected its batch as too large", {
+      batch[i] = tombstone(item, "message_dropped", "usage checkpoint replaced after the api rejected it", this.redactText);
+      this.log.warn("replaced an optional message with a marker after the api rejected its batch", {
         run_id: this.runId,
         seq: item.msg.seq,
         kind: item.msg.kind,
@@ -1553,13 +1572,14 @@ export class MessageBatcher {
   }
 
   /** Issue #4842: whether a just-failed optional-only batch of `n` items (already re-buffered at the
-   *  head) may be retried at once: a required frame sits right behind it, the companion rule will
-   *  carry both, and this required emission has not already spent its one immediate retry. */
+   *  head) may be retried at once: a required frame sits right behind it and the companion rule will
+   *  carry both. At most one immediate retry per required emission holds structurally: the retry is
+   *  always a mixed [optional, required...] POST, so its failure is classified as a mixed batch and
+   *  never re-enters the optional-only arm that grants the retry. */
   private canRetryOptionalWithRequired(n: number): boolean {
     const next = this.buffer[n];
     return next !== undefined && next.optional !== true &&
-      (this.splitLimit === undefined || this.splitLimit >= 2) &&
-      this.retryLatchedAt !== this.requiredEmits;
+      (this.splitLimit === undefined || this.splitLimit >= 2);
   }
 
   /**
@@ -1586,8 +1606,7 @@ export class MessageBatcher {
       this.buffer = batch.concat(this.buffer);
       if (this.canRetryOptionalWithRequired(batch.length)) {
         // A required frame arrived behind the held checkpoint: one immediate retry, as one
-        // [checkpoint, required...] POST (companion rule), latched to once per required emission.
-        this.retryLatchedAt = this.requiredEmits;
+        // [checkpoint, required...] POST (companion rule).
         this.log.warn("optional message post failed; retrying at once with the required frame behind it", {
           run_id: this.runId,
           error: errMessage(err),
