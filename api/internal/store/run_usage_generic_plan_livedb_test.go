@@ -183,7 +183,9 @@ func newGenericPlanEnvWith(t *testing.T, withReliability bool) *genericPlanEnv {
 
 	// One fresh user with a repo, the shape of a real Runs page owner. The base seed's named
 	// users are chosen before anything is inserted, so their cleanup can be registered first:
-	// a setup failure after any of the inserts below still removes what was inserted.
+	// a setup failure after any of the inserts below still removes what was inserted, provided
+	// the test reaches its cleanup phase and each cleanup statement succeeds (see
+	// registerGenericPlanBaseCleanup for the failure model).
 	userID, connID, repoID := uuid.New(), uuid.New(), uuid.New()
 	otherUserID, spendOwnerID := uuid.New(), uuid.New()
 	seededUsers := []uuid.UUID{userID, otherUserID, spendOwnerID}
@@ -1398,9 +1400,12 @@ func seedGenericPlanReliability(ctx context.Context, t *testing.T, pool *pgxpool
 // usage, judge review, repos and connections, and the repo_removal_markers rows that the repo
 // and forge-connection deletes write for those users (migration 00475's triggers; that table
 // has no foreign keys). newGenericPlanEnvWith calls it before its first insert, so a setup that
-// fails part way still removes what it inserted. Cleanups run last-in, first-out, so this one
-// runs after the snapshot ROLLBACK, conn.Release and the other seeds' cleanups, and just before
-// pool.Close. A killed process runs no cleanups and leaves its rows behind.
+// fails part way still removes what it inserted, provided the test reaches its cleanup phase and
+// each statement succeeds: a failed DELETE is reported with t.Errorf and the loop continues, so
+// the rows it covers can remain. A process killed before or during teardown (SIGKILL, a timeout
+// panic) leaves every row not yet deleted. Cleanups run last-in, first-out, so this one runs
+// after the snapshot ROLLBACK, conn.Release and the other seeds' cleanups, and just before
+// pool.Close.
 func registerGenericPlanBaseCleanup(t *testing.T, pool *pgxpool.Pool, seeded []uuid.UUID, tag uuid.UUID) {
 	t.Helper()
 	t.Cleanup(func() {
