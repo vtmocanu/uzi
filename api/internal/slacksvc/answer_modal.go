@@ -53,7 +53,7 @@ func answerModalView(p runquestion.Payload, privateMetadata string) slack.ModalV
 		if prompt == "" {
 			prompt = noQuestionText
 		}
-		if h := inlineModelText(it.Header, maxOptionLabelRunes); h != "" {
+		if h := inlineModelText(it.Header); h != "" {
 			prompt = h + "\n" + prompt
 			prompt = boundRunes(prompt, maxModalPromptRunes)
 		}
@@ -72,12 +72,12 @@ func answerModalView(p runquestion.Payload, privateMetadata string) slack.ModalV
 				if l == "" {
 					continue
 				}
-				text := inlineModelText(l, maxOptionLabelRunes)
+				text := inlineModelText(l)
 				if text == "" {
 					text = fmt.Sprintf("Option %d", k+1)
 				}
 				var desc *slack.TextBlockObject
-				if d := inlineModelText(o.Description, maxOptionDescRunes); d != "" {
+				if d := inlineModelText(o.Description); d != "" {
 					desc = plainText(d)
 				}
 				opts = append(opts, slack.NewOptionBlockObject(strconv.Itoa(k), plainText(text), desc))
@@ -96,7 +96,7 @@ func answerModalView(p runquestion.Payload, privateMetadata string) slack.ModalV
 			var b strings.Builder
 			b.WriteString("Suggested answers:")
 			for _, o := range it.Options {
-				if l := inlineModelText(o.Label, maxOptionLabelRunes); l != "" {
+				if l := inlineModelText(o.Label); l != "" {
 					b.WriteString("\n• " + l)
 				}
 			}

@@ -17,9 +17,9 @@ import (
 // section. The option description is bounded at 75 as well, which is Slack's own limit for
 // an option's description (a longer one makes views.open fail).
 const (
-	maxButtonRunes       = 75
-	maxOptionLabelRunes  = 75
-	maxOptionDescRunes   = 75
+	// maxInlineRunes bounds every single-line model field: button text, option text and
+	// option description share Slack's 75-character limit.
+	maxInlineRunes       = 75
 	maxModalPromptRunes  = 2000
 	maxQuestionsInModal  = 10
 	maxModalOptions      = 10
@@ -56,12 +56,12 @@ func boundRunes(s string, n int) string {
 }
 
 // inlineModelText renders one model field as a single plain line for a button, an option or a
-// receipt label: normalize, collapse whitespace, scrub, then bound. The order matters: the
-// scrub runs on the whole normalized text and the bound last, so a bound never splits a
-// credential into a fragment the scrubber would miss.
-func inlineModelText(s string, n int) string {
+// receipt label: normalize, collapse whitespace, scrub, then bound to maxInlineRunes. The
+// order matters: the scrub runs on the whole normalized text and the bound last, so a bound
+// never splits a credential into a fragment the scrubber would miss.
+func inlineModelText(s string) string {
 	s = strings.Join(strings.Fields(normalizeModelText(s)), " ")
-	return strings.TrimSpace(boundRunes(ScrubSecrets(s), n))
+	return strings.TrimSpace(boundRunes(ScrubSecrets(s), maxInlineRunes))
 }
 
 // blockModelText is inlineModelText for multi-line prose (a modal prompt): newlines survive.
@@ -169,7 +169,7 @@ func questionBody(p runquestion.Payload) string {
 func questionActionsBlockFor(runID uuid.UUID, p runquestion.Payload) *slack.ActionBlock {
 	var elems []slack.BlockElement
 	for i, label := range oneClickLabels(p) {
-		text := inlineModelText(label, maxButtonRunes)
+		text := inlineModelText(label)
 		if text == "" {
 			text = fmt.Sprintf("Option %d", i+1)
 		}
@@ -239,7 +239,7 @@ func questionStateBlocks(closed bool, label string) ([]slack.Block, string) {
 	text := questionClosedText
 	if !closed {
 		text = questionSubmittedText
-		if l := inlineModelText(label, maxButtonRunes); l != "" {
+		if l := inlineModelText(label); l != "" {
 			text += " · " + EscapeMrkdwn(l)
 		}
 	}
