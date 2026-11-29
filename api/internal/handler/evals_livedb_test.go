@@ -167,6 +167,66 @@ func TestEvalRetentionCapOnCancelLiveDB(t *testing.T) {
 		Scan(&bytes, &evicted); err != nil || bytes != 200*1024*1024 || !evicted {
 		t.Fatalf("retention cap = %d bytes, oldest evicted=%t, err=%v", bytes, evicted, err)
 	}
+
+	// A contended owner at the front of the expiry page must not prevent
+	// another owner's artifact from expiring during the same sweep.
+	other := cliSeedUser(t, pool, false)
+	otherRepo := cliSeedOwnedRepo(t, pool, other)
+	otherEval := uuid.New()
+	cliMustExec(t, pool, `INSERT INTO evals(id,owner_user_id,repo_id,idempotency_key,issue_iid,issue_title,issue_body,
+		issue_digest,base_sha,max_trials,admission_summary,status,finished_at)
+		VALUES($1,$2,$3,'other-expired',42,'issue','',repeat('a',64),repeat('b',40),1,'{}','completed',now()-interval '31 days')`,
+		otherEval, other, otherRepo)
+	cliMustExec(t, pool, `WITH candidate AS (
+		INSERT INTO eval_candidates(eval_id,label,harness,model,effort,trials)
+		VALUES($1,'a','claude','sonnet','',1) RETURNING id)
+		INSERT INTO eval_trials(eval_id,candidate_id,ordinal,base_sha,status,finished_at,patch,patch_sha256,patch_size)
+		SELECT $1,id,1,repeat('b',40),'completed',now()-interval '31 days','x'::bytea,repeat('c',64),1 FROM candidate`, otherEval)
+	cliMustExec(t, pool, `UPDATE evals SET finished_at=now()-interval '32 days'
+		WHERE owner_user_id=$1 AND idempotency_key='retained-50'`, owner)
+	ctx := t.Context()
+	locker, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = locker.Rollback(ctx) }()
+	if err := fixture.q.WithTx(locker).LockEvalOwner(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.evalSvc.Maintain(ctx); err == nil {
+		t.Fatal("contended owner did not reach the bounded lock timeout")
+	}
+	var otherPurged bool
+	if err := pool.QueryRow(ctx, "SELECT patch IS NULL FROM eval_trials WHERE eval_id=$1", otherEval).Scan(&otherPurged); err != nil || !otherPurged {
+		t.Fatalf("second owner starved behind locked owner: purged=%t err=%v", otherPurged, err)
+	}
+	if err := locker.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	cliMustExec(t, pool, "UPDATE evals SET finished_at=now()-interval '32 days' WHERE owner_user_id=$1", owner)
+	remaining := func() int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM eval_trials t JOIN evals e ON e.id=t.eval_id
+			WHERE e.owner_user_id=$1 AND t.patch IS NOT NULL`, owner).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if err := h.evalSvc.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := remaining(); n == 0 || n >= 50 {
+		t.Fatalf("first expiry page removed the wrong number of artifacts: remaining=%d", n)
+	}
+	if err := h.evalSvc.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := remaining(); n != 0 {
+		t.Fatalf("second expiry page left %d artifacts", n)
+	}
+
 }
 
 func TestEvalSnapshotReadQuotasLiveDB(t *testing.T) {

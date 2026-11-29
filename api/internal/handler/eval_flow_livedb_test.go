@@ -70,7 +70,16 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 	})
 	forges := forgesvc.NewWithForgeBuilder(fixture.q, fixture.box, time.Second, nil,
 		func(forge.Type, string, string, time.Duration) (forge.Forge, error) { return forgeCalls, nil })
-	fixture.wsvc.SetTxBeginner(pool)
+	newWorkerService := func(iterations, revisions int) *workersvc.Service {
+		svc := workersvc.New(fixture.q, fixture.box, workersvc.Params{
+			CustodyHoldLimit: defaultCustodyLimit(), RunMaxIterations: iterations, PlanMaxRevisions: revisions,
+			SkillMaxBytes: 65536, SkillsMaxPerRun: 20,
+		})
+		svc.SetVault(fixture.vault)
+		svc.SetTxBeginner(pool)
+		return svc
+	}
+	fixture.wsvc = newWorkerService(10, 2)
 	h := New(pool, fixture.q, fixture.cfg, fixture.box, forges, fixture.wsvc, nil, fixture.hub, fixture.settings)
 	lim := mw.NewLimiter(100, time.Minute, nil)
 	router := h.Routes(lim, lim, lim, lim, lim, lim, lim, lim, lim, lim, lim)
@@ -83,6 +92,11 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 	cliMustExec(t, pool, `INSERT INTO agent_templates (id,name,description,prompt_body,scope,user_id,tools)
 		VALUES ($1,'eval-frozen-helper','fixture','frozen prompt','user',$2,'["Read"]')`, templateID, owner)
 	cliMustExec(t, pool, `INSERT INTO agent_template_allocations (template_id,user_id,enabled) VALUES ($1,$2,true)`, templateID, owner)
+	skillID := uuid.New()
+	cliMustExec(t, pool, `INSERT INTO skills(id,name,description,body,scope,user_id)
+		VALUES($1,'eval-frozen-skill','fixture','frozen skill body','user',$2)`, skillID, owner)
+	cliMustExec(t, pool, `INSERT INTO agent_skill_allocations(template_id,skill_id,user_id)
+		VALUES($1,$2,$3)`, templateID, skillID, owner)
 
 	pat, err := forges.EncryptToken("eval-forge-fixture")
 	if err != nil {
@@ -285,6 +299,15 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 		return
 	}
 	cliMustExec(t, pool, `UPDATE repos SET repo_devbox_opt_in=NOT repo_devbox_opt_in WHERE id=$1`, repo)
+	cliMustExec(t, pool, "UPDATE skills SET body='live skill body' WHERE id=$1", skillID)
+	cliMustExec(t, pool, `INSERT INTO repo_tool_profiles(user_id,repo_id,packages)
+		VALUES($1,$2,'["live-fixture-package"]')`, owner, repo)
+	cliMustExec(t, pool, `INSERT INTO run_env_vars(var_id,user_id,repo_id,name,secret,ciphertext,sealed_with,value_bytes,rev)
+		VALUES($1,$2,$3,'EVAL_LATE_VAR',true,$4,'master_aad',1,1)`, uuid.New(), owner, repo, []byte{1})
+	restartedWorker := newWorkerService(80, 9)
+	h = New(pool, fixture.q, fixture.cfg, fixture.box, forges, restartedWorker, nil, fixture.hub, fixture.settings)
+	router = h.Routes(lim, lim, lim, lim, lim, lim, lim, lim, lim, lim, lim)
+
 	var next workersvc.ClaimPayload
 	rec = workerPost("/runs/claim", "", http.StatusOK)
 	if err := json.Unmarshal(rec.Body.Bytes(), &next); err != nil {
@@ -302,6 +325,13 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 		return agent.Name == "eval-frozen-helper" && agent.PromptBody == "frozen prompt" && slices.Contains(agent.Tools, "Read")
 	}) {
 		t.Fatal("later trial lost its frozen template inputs")
+	}
+	if next.Config.MaxIterations != 10 || next.Config.PlanMaxRevisions != 2 ||
+		len(next.Config.ToolPackages) != 0 || strings.Contains(rec.Body.String(), "EVAL_LATE_VAR") ||
+		!slices.ContainsFunc(next.Skills, func(skill workersvc.ClaimSkill) bool {
+			return skill.Name == "eval-frozen-skill" && skill.Body == "frozen skill body"
+		}) {
+		t.Fatal("fresh service did not preserve budgets, tools, skills and repo variable isolation")
 	}
 	nextPath := "/runs/" + next.RunID
 	workerPost(nextPath+"/state", `{"status":"running","claim_generation":1}`, http.StatusOK)
