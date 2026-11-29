@@ -202,14 +202,31 @@ func TestEvalSnapshotReadQuotasLiveDB(t *testing.T) {
 			cliMustExec(t, pool, "DELETE FROM skills WHERE user_id=$1", owner)
 		})
 	}
-	cliMustExec(t, pool, `WITH made AS (
-		INSERT INTO agent_templates(name,description,prompt_body,scope,user_id)
-		SELECT 'template-quota-'||n,'description','body','user',$1 FROM generate_series(1,65) n
-		RETURNING id)
-		INSERT INTO agent_template_allocations(template_id,user_id,enabled)
-		SELECT id,$1,true FROM made`, owner)
-	snapshot, err := fixture.q.GetEvalTemplateSnapshot(t.Context(), ownerID)
-	if err != nil || snapshot.WithinLimit || string(snapshot.Payload) != "[]" {
-		t.Fatalf("oversized template snapshot: within=%t bytes=%d err=%v", snapshot.WithinLimit, len(snapshot.Payload), err)
+	for _, tc := range []struct {
+		name        string
+		rows, bytes int
+	}{
+		{"template_count", 65, 1},
+		{"template_bytes", 32, 65536},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cliMustExec(t, pool, "DELETE FROM agent_templates WHERE user_id=$1", owner)
+			cliMustExec(t, pool, `WITH made AS (
+				INSERT INTO agent_templates(name,description,prompt_body,scope,user_id)
+				SELECT 'template-quota-'||n,'description',repeat('x',$3),'user',$1 FROM generate_series(1,$2::int) n
+				RETURNING id)
+				INSERT INTO agent_template_allocations(template_id,user_id,enabled)
+				SELECT id,$1,true FROM made`, owner, tc.rows, tc.bytes)
+			if tc.name == "template_bytes" {
+				visible, err := fixture.q.ListClaimAgentTemplates(t.Context(), ownerID)
+				if err != nil || len(visible) > 64 {
+					t.Fatalf("template byte fixture would trip row quota: rows=%d err=%v", len(visible), err)
+				}
+			}
+			snapshot, err := fixture.q.GetEvalTemplateSnapshot(t.Context(), ownerID)
+			if err != nil || snapshot.WithinLimit || string(snapshot.Payload) != "[]" {
+				t.Fatalf("oversized template snapshot: within=%t bytes=%d err=%v", snapshot.WithinLimit, len(snapshot.Payload), err)
+			}
+		})
 	}
 }
