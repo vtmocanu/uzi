@@ -41,6 +41,41 @@ func (f *UsageFolder) RetryMissingForTest() []uuid.UUID {
 	return append([]uuid.UUID(nil), f.retryMissing...)
 }
 
+// RetryStaleForTest returns a copy of the stale lane's retry queue.
+func (f *UsageFolder) RetryStaleForTest() []uuid.UUID {
+	f.passMu.Lock()
+	defer f.passMu.Unlock()
+	return append([]uuid.UUID(nil), f.retryStale...)
+}
+
+// MissingBackoffForTest is the instant the missing lane's query backoff ends (zero: none yet).
+func (f *UsageFolder) MissingBackoffForTest() time.Time {
+	f.passMu.Lock()
+	defer f.passMu.Unlock()
+	return f.missingBackoff
+}
+
+// MissingCursorForTest is the missing lane's keyset cursor (created_at, id); a year-9999
+// created_at means the traversal starts from the newest run again.
+func (f *UsageFolder) MissingCursorForTest() (time.Time, uuid.UUID) {
+	f.passMu.Lock()
+	defer f.passMu.Unlock()
+	return f.missingC, f.missingCID
+}
+
+// StaleCursorForTest is the stale lane's run_id cursor (uuid.Nil: start of the traversal).
+func (f *UsageFolder) StaleCursorForTest() uuid.UUID {
+	f.passMu.Lock()
+	defer f.passMu.Unlock()
+	return f.staleCursor
+}
+
+// SetSelectedHookForTest installs a hook called with the lane name and the ids a lane's fresh
+// query returned, after every successful query. Must be called before any Notify or Pass on f.
+func SetSelectedHookForTest(f *UsageFolder, fn func(lane string, ids []uuid.UUID)) {
+	f.selectedHook = fn
+}
+
 // Test-only seams for the run_usage fold tests (issue #4700): the generated statement texts
 // the plan-property test EXPLAINs verbatim, and the materializer's step hook.
 var (

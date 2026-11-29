@@ -557,15 +557,17 @@ func TestUsageFolderNotifyFoldsRealRunLiveDB(t *testing.T) {
 func TestUsageFolderDeadlineBatchRetriedRunByRunLiveDB(t *testing.T) {
 	e := newFolderEnv(t)
 	var slow uuid.UUID
-	var slowCalls, slowAlone atomic.Int32
+	var slowCalls, slowAlone, callsAtAlone atomic.Int32
 	f := store.NewUsageFolder(e.pool, store.UsageFolderOptions{
 		ParentTimeout: 10 * time.Second,
 		LaneTimeout:   600 * time.Millisecond,
 		Materialize: func(ctx context.Context, ids []uuid.UUID) (int64, error) {
 			if containsID(ids, slow) {
-				slowCalls.Add(1)
+				calls := slowCalls.Add(1)
 				if len(ids) == 1 {
-					slowAlone.Add(1)
+					if slowAlone.Add(1) == 1 {
+						callsAtAlone.Store(calls) // the slow run's calls so far, this first solo attempt included
+					}
 				}
 				<-ctx.Done()
 				return 0, ctx.Err()
@@ -577,7 +579,28 @@ func TestUsageFolderDeadlineBatchRetriedRunByRunLiveDB(t *testing.T) {
 	slow = e.missingRun(t)
 	n2, n3 := e.missingRun(t), e.missingRun(t)
 
-	passUntil(t, f, 6, func() bool { return e.isFresh(t, n1) && e.isFresh(t, n2) && e.isFresh(t, n3) })
+	// A hand-written loop (not passUntil) so the pass holding the slow run's first solo attempt can
+	// be checked on its own: that attempt is its last (the run is skipped for the TTL straight away,
+	// not attempted again later in the same pass) and the run is in the skip list by the pass's end.
+	checked := false
+	allFresh := func() bool { return e.isFresh(t, n1) && e.isFresh(t, n2) && e.isFresh(t, n3) }
+	for pass := 1; pass <= 6 && (!checked || !allFresh()); pass++ {
+		if _, err := f.Pass(context.Background()); err != nil {
+			t.Fatalf("Pass %d: %v", pass, err)
+		}
+		if at := callsAtAlone.Load(); at != 0 && !checked {
+			checked = true
+			if got := slowCalls.Load(); got != at {
+				t.Fatalf("slow run called %d times by the end of the pass of its first solo attempt, want %d: it was attempted again", got, at)
+			}
+			if !slices.Contains(f.SkippedForTest(), slow) {
+				t.Fatalf("slow run not skipped after its first solo attempt: skipped = %v", f.SkippedForTest())
+			}
+		}
+	}
+	if !checked || !allFresh() {
+		t.Fatalf("after 6 passes: solo attempt seen = %t, neighbours fresh = %t", checked, allFresh())
+	}
 	if e.isFresh(t, slow) {
 		t.Fatal("the slow run was folded")
 	}
@@ -849,55 +872,45 @@ func TestUsageFolderLaneQueryErrorBacksOffMissingLaneLiveDB(t *testing.T) {
 	passUntil(t, f, 6, func() bool { return e.isFresh(t, r) })
 }
 
-// A missing-lane query that fails after the run-by-run retry of a remembered deadline batch has
-// consumed more than half of the lane budget says nothing about the query (the retry ate its
-// time), so it must NOT start the MissingBackoff: the next Pass queries again at once. The
-// budget is injected through the folder's budget seam, so no wall-clock time decides anything.
+// An UNCAPPED missing-lane query (nothing pending, so the lane runs its query on the whole lane
+// budget) that fails with less than half a lane budget left at the lane's start says nothing
+// about the query, so it must NOT start the MissingBackoff: the next Pass queries again at once.
+// (A capped query never backs off either, see TestUsageFolderContendedRetryStillSelectsLiveDB.)
+// The budget is injected through the folder's budget seam, so no wall-clock time decides anything.
 func TestUsageFolderLaneQueryErrorAfterRetryDoesNotBackOffLiveDB(t *testing.T) {
 	e := newFolderEnv(t)
 	const laneTimeout = 30 * time.Second
 	db := &recordingDB{UsageFolderDB: e.pool}
 	var phase, missingReads atomic.Int32
-	ids := e.pinnedMissingRuns(t, 2)
-	a, b := ids[0], ids[1]
-	pass1, cancelPass1 := context.WithCancel(context.Background())
-	defer cancelPass1()
+	a := e.pinnedMissingRuns(t, 1)[0]
 	f := store.NewUsageFolder(db, store.UsageFolderOptions{
 		ParentTimeout: 60 * time.Second,
 		LaneTimeout:   laneTimeout,
-		// 3, with only two missing runs: the retried batch of two leaves one attempt of the
-		// per-tick allowance, so the lane still reaches its query after the retries.
-		LaneLimit: 3,
-		Now:       func() time.Time { return time.Unix(1_700_000_000, 0) }, // frozen: never passes the backoff
-		OnLane:    db.OnLane,
-		Materialize: func(ctx context.Context, ids []uuid.UUID) (int64, error) {
-			if phase.Load() == 1 && len(ids) > 1 && (containsID(ids, a) || containsID(ids, b)) {
-				cancelPass1() // the batch is interrupted: both runs are remembered for a retry
-				return 0, ctx.Err()
-			}
-			return e.realMaterialize(ctx, ids)
-		},
+		Now:           func() time.Time { return time.Unix(1_700_000_000, 0) }, // frozen: never passes the backoff
+		OnLane:        db.OnLane,
+		Materialize:   e.realMaterialize,
 	})
 	store.SetBudgetHookForTest(f, func(_ context.Context, site string) time.Duration {
 		if phase.Load() == 2 && site == "missingQuery" {
 			missingReads.Add(1)
-			return laneTimeout/2 - time.Millisecond // just under half a lane: the retries "ate" the budget
+			return laneTimeout/2 - time.Millisecond // just under half a lane at the lane's start
 		}
 		return laneTimeout
 	})
 
-	// Pass 1: the batch of the two newest missing runs is cancelled and both are remembered.
+	// Pass 1: healthy. The missing lane finds and folds run a, so a whole traversal found something
+	// and no backoff starts; nothing is left pending.
 	phase.Store(1)
-	if _, err := f.Pass(pass1); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Pass 1: got %v, want context cancellation", err)
+	if _, err := f.Pass(context.Background()); err != nil {
+		t.Fatalf("Pass 1: %v", err)
 	}
-	retry := f.RetryMissingForTest()
-	if len(retry) != 2 || !containsID(retry, a) || !containsID(retry, b) {
-		t.Fatalf("retry queue after Pass 1 = %v, want exactly {%s, %s}", retry, a, b)
+	e.wantFresh(t, "run a folded in Pass 1", a)
+	if r := f.RetryMissingForTest(); len(r) != 0 {
+		t.Fatalf("retry queue after Pass 1 = %v, want empty", r)
 	}
 
-	// Pass 2: the missing lane runs first (lanes alternate); the real run-by-run retries fold both
-	// runs, then the lane query fails with just under half a lane budget left.
+	// Pass 2: the missing lane runs first (lanes alternate) with nothing pending, so its query is
+	// uncapped; it fails with just under half a lane budget read at its start.
 	phase.Store(2)
 	db.failTx.Store(true)
 	mark := db.beginCount()
@@ -907,9 +920,7 @@ func TestUsageFolderLaneQueryErrorAfterRetryDoesNotBackOffLiveDB(t *testing.T) {
 	if got := missingReads.Load(); got != 1 {
 		t.Fatalf("missing-query budget reads in Pass 2 = %d, want exactly 1", got)
 	}
-	e.wantFresh(t, "run a retried in Pass 2", a)
-	e.wantFresh(t, "run b retried in Pass 2", b)
-	// Non-vacuity: the missing lane reached its (failing) query after the retries, then the stale lane.
+	// Non-vacuity: the missing lane reached its (failing) query, then the stale lane.
 	wantLanes(t, "Pass 2", db.lanesSince(mark), "missing", "stale")
 
 	// Pass 3, same frozen clock: no backoff was started, so both lanes query again.
@@ -918,7 +929,7 @@ func TestUsageFolderLaneQueryErrorAfterRetryDoesNotBackOffLiveDB(t *testing.T) {
 	if _, err := f.Pass(context.Background()); err == nil {
 		t.Fatal("Pass 3 with failing lane queries returned nil")
 	}
-	wantLanes(t, "Pass 3 (a query failure after the retries ate the budget must not back off)", db.lanesSince(mark), "stale", "missing")
+	wantLanes(t, "Pass 3 (a failure of an uncapped query that began with under half a lane budget must not back off)", db.lanesSince(mark), "stale", "missing")
 }
 
 // What this proves: with sequential scans disabled and the generic plan forced, the missing-lane
@@ -990,6 +1001,7 @@ type kickFixture struct {
 	f       *store.UsageFolder
 	release func()
 	done    chan struct{}
+	frozen  time.Time // the folder's frozen clock
 }
 
 // startKick builds a folder (LaneTimeout 30s, ParentTimeout 60s, LaneLimit 1, frozen clock),
@@ -997,17 +1009,36 @@ type kickFixture struct {
 // semaphore. inner handles every materializer call that is not the kick.
 func (e *foldEnv) startKick(t *testing.T, inner func(ctx context.Context, ids []uuid.UUID) (int64, error), setup func(f *store.UsageFolder, releaseKick func())) *kickFixture {
 	t.Helper()
+	return e.startKickWith(t, kickOpts{parent: 60 * time.Second, lane: 30 * time.Second, limit: 1}, inner, setup)
+}
+
+// kickOpts configures startKickWith: the folder's ParentTimeout, LaneTimeout and LaneLimit, an
+// optional db to run the folder over (default: the pool) and an optional OnLane hook.
+type kickOpts struct {
+	parent, lane time.Duration
+	limit        int32
+	db           store.UsageFolderDB
+	onLane       func(lane string)
+}
+
+func (e *foldEnv) startKickWith(t *testing.T, o kickOpts, inner func(ctx context.Context, ids []uuid.UUID) (int64, error), setup func(f *store.UsageFolder, releaseKick func())) *kickFixture {
+	t.Helper()
 	k := uuid.New()
 	entered := make(chan struct{})
 	kickRelease := make(chan struct{})
 	var once sync.Once
 	releaseKick := func() { once.Do(func() { close(kickRelease) }) }
-	kf := &kickFixture{release: releaseKick, done: make(chan struct{})}
 	frozen := time.Now()
-	kf.f = store.NewUsageFolder(e.pool, store.UsageFolderOptions{
-		ParentTimeout: 60 * time.Second,
-		LaneTimeout:   30 * time.Second,
-		LaneLimit:     1,
+	kf := &kickFixture{release: releaseKick, done: make(chan struct{}), frozen: frozen}
+	var db store.UsageFolderDB = e.pool
+	if o.db != nil {
+		db = o.db
+	}
+	kf.f = store.NewUsageFolder(db, store.UsageFolderOptions{
+		ParentTimeout: o.parent,
+		LaneTimeout:   o.lane,
+		LaneLimit:     o.limit,
+		OnLane:        o.onLane,
 		Now:           func() time.Time { return frozen },
 		Materialize: func(ctx context.Context, ids []uuid.UUID) (int64, error) {
 			if len(ids) == 1 && ids[0] == k {
@@ -1277,4 +1308,619 @@ func TestUsageFolderCancelledBeforeAcquireQueuesNotSkipsLiveDB(t *testing.T) {
 		t.Fatalf("Pass 2: %v", err)
 	}
 	e.wantFresh(t, "retried run", x)
+}
+
+// Issue #4778: a retry a busy or slow materializer keeps cutting short must not stop the lane
+// from selecting fresh work. Each lane runs its fresh query first, then its pending retries, then
+// folds the fresh ids (see UsageFolder.Pass), and every subtest below asserts, through the
+// selected hook, that the lane's query returned the intended run IN the tick it is asserted for.
+
+// selectedLog records the id lists each lane's fresh query returned (SetSelectedHookForTest).
+type selectedLog struct {
+	mu sync.Mutex
+	ev []selectedEvent
+}
+
+type selectedEvent struct {
+	lane string
+	ids  []uuid.UUID
+}
+
+func (s *selectedLog) hook(lane string, ids []uuid.UUID) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ev = append(s.ev, selectedEvent{lane, ids})
+}
+
+// take returns what lane's queries returned since the last take (one list per query) and clears
+// the log of every lane.
+func (s *selectedLog) take(lane string) [][]uuid.UUID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out [][]uuid.UUID
+	for _, ev := range s.ev {
+		if ev.lane == lane {
+			out = append(out, ev.ids)
+		}
+	}
+	s.ev = nil
+	return out
+}
+
+// laneCalls records the materializer calls (other than the kick's) by the lane that made them.
+type laneCalls struct {
+	mu    sync.Mutex
+	lane  string
+	calls []laneCall
+}
+
+type laneCall struct {
+	lane string
+	ids  []uuid.UUID
+}
+
+func (c *laneCalls) onLane(l string) {
+	c.mu.Lock()
+	c.lane = l
+	c.mu.Unlock()
+}
+
+func (c *laneCalls) record(ids []uuid.UUID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, laneCall{c.lane, slices.Clone(ids)})
+}
+
+// take returns lane's calls since the last take and clears the log of every lane.
+func (c *laneCalls) take(lane string) [][]uuid.UUID {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out [][]uuid.UUID
+	for _, call := range c.calls {
+		if call.lane == lane {
+			out = append(out, call.ids)
+		}
+	}
+	c.calls = nil
+	return out
+}
+
+// contendedFix is a kick fixture whose folder also records the fresh queries (sel), the
+// materializer calls per lane (calls) and the lane of every transaction (db).
+type contendedFix struct {
+	*kickFixture
+	db    *recordingDB
+	sel   *selectedLog
+	calls *laneCalls
+}
+
+// startContended builds the fixture of these tests: ParentTimeout 10s, LaneTimeout lane,
+// LaneLimit limit, the semaphore held by a kick. inner (default: the real materializer) handles
+// every call but the kick's; setup installs more hooks before the kick starts.
+func (e *foldEnv) startContended(t *testing.T, limit int32, lane time.Duration, inner func(ctx context.Context, ids []uuid.UUID) (int64, error), setup func(f *store.UsageFolder, releaseKick func())) *contendedFix {
+	t.Helper()
+	c := &contendedFix{db: &recordingDB{UsageFolderDB: e.pool}, sel: &selectedLog{}, calls: &laneCalls{}}
+	if inner == nil {
+		inner = e.realMaterialize
+	}
+	c.kickFixture = e.startKickWith(t, kickOpts{
+		parent: 10 * time.Second, lane: lane, limit: limit, db: c.db,
+		onLane: func(l string) { c.db.OnLane(l); c.calls.onLane(l) },
+	}, func(ctx context.Context, ids []uuid.UUID) (int64, error) {
+		c.calls.record(ids)
+		return inner(ctx, ids)
+	}, func(f *store.UsageFolder, releaseKick func()) {
+		store.SetSelectedHookForTest(f, c.sel.hook)
+		if setup != nil {
+			setup(f, releaseKick)
+		}
+	})
+	return c
+}
+
+// staleRunWithID is a stale run (terminal, usage written) with the given id.
+func (e *foldEnv) staleRunWithID(t *testing.T, id uuid.UUID) {
+	t.Helper()
+	mustExec(e.ctx, t, e.pool,
+		`INSERT INTO runs (id, user_id, repo_id, issue_iid, issue_title, issue_description, status, usage_refolded)
+		 VALUES ($1, $2, $3, $4, 't', 'd', 'completed', true)`, id, e.userID, e.repoID, e.nextIID())
+	if err := e.upsert(t, e.q, id, "s1", "m1", 0, 1000); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e.wantState(t, "staleRunWithID", id, true, true)
+}
+
+// newMissingRun creates a missing run on the eligible side of f's missing-lane cursor: the query
+// takes runs strictly before (created_at, id) of the cursor, so when the cursor sits on the oldest
+// run a full tick took, the new run is 500ms older than it; when the traversal restarted (the
+// window was short), pinnedMissingRuns is newer than every eligible run.
+func (e *foldEnv) newMissingRun(t *testing.T, f *store.UsageFolder) uuid.UUID {
+	t.Helper()
+	c, _ := f.MissingCursorForTest()
+	if c.Year() == 9999 {
+		return e.pinnedMissingRuns(t, 1)[0]
+	}
+	r := e.missingRun(t)
+	mustExec(e.ctx, t, e.pool, `UPDATE runs SET created_at = $1::timestamptz - interval '500 milliseconds' WHERE id = $2`, c, r)
+	return r
+}
+
+// laneKit gives the subtests one retained run and one later run in a lane, whichever the lane.
+type laneKit struct {
+	e    *foldEnv
+	name string // "stale" or "missing"
+	r    uuid.UUID
+}
+
+// retained creates the run that the first tick will leave pending. A stale one gets a random
+// zero-prefixed id (so a stale cursor from the start meets it first) whose last byte is not 0xff,
+// so that newRun can derive the next id.
+func (k *laneKit) retained(t *testing.T) uuid.UUID {
+	t.Helper()
+	if k.name == "stale" {
+		for {
+			if k.r = lowRunID(); k.r[15] != 0xff {
+				break
+			}
+		}
+		k.e.staleRunWithID(t, k.r)
+	} else {
+		k.r = k.e.pinnedMissingRuns(t, 1)[0]
+	}
+	return k.r
+}
+
+// newRun creates a run the lane's query meets after the retained one: a stale lane's next run_id
+// (retained + 1 in the last byte, above a cursor that sits on the retained run), a missing lane's
+// run on the eligible side of the cursor.
+func (k *laneKit) newRun(t *testing.T, f *store.UsageFolder) uuid.UUID {
+	t.Helper()
+	if k.name == "stale" {
+		n := k.r
+		n[15]++
+		k.e.staleRunWithID(t, n)
+		return n
+	}
+	return k.e.newMissingRun(t, f)
+}
+
+func (k *laneKit) pending(f *store.UsageFolder) []uuid.UUID {
+	if k.name == "stale" {
+		return f.RetryStaleForTest()
+	}
+	return f.RetryMissingForTest()
+}
+
+func passNoErr(t *testing.T, f *store.UsageFolder, label string) {
+	t.Helper()
+	if _, err := f.Pass(context.Background()); err != nil {
+		t.Fatalf("%s: Pass: %v", label, err)
+	}
+}
+
+func wantIDs(t *testing.T, label string, got []uuid.UUID, want ...uuid.UUID) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Fatalf("%s = %v, want exactly %v", label, got, want)
+	}
+}
+
+// wantSelected checks that a lane's queries since the last take were exactly one, returning want.
+func wantSelected(t *testing.T, label string, got [][]uuid.UUID, want ...uuid.UUID) {
+	t.Helper()
+	if len(got) != 1 || !slices.Equal(got[0], want) {
+		t.Fatalf("%s: the lane's fresh queries returned %v, want exactly one returning %v", label, got, want)
+	}
+}
+
+func wantNoSkips(t *testing.T, label string, f *store.UsageFolder) {
+	t.Helper()
+	if s := f.SkippedForTest(); len(s) != 0 {
+		t.Fatalf("%s: skipped = %v, want none", label, s)
+	}
+}
+
+// slowQueryDB makes the read transaction of target's lane slow once armed: its query blocks until
+// its ctx is done, and its rollback sleeps up to 1.5s unless the ctx given to Rollback ends first
+// (the real rollback then runs on a fresh ctx, so the pooled connection is never left in a
+// transaction). It records the deadline of the Rollback ctx and when the lane started.
+type slowQueryDB struct {
+	store.UsageFolderDB
+	target string
+	armed  atomic.Bool
+
+	mu         sync.Mutex
+	lane       string
+	laneStart  time.Time // when the target lane's OnLane fired last
+	rollbacks  int
+	rollbackDL time.Time // deadline of the ctx passed to the slow transaction's Rollback (zero: none)
+}
+
+func (d *slowQueryDB) OnLane(lane string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.lane = lane
+	if lane == d.target {
+		d.laneStart = time.Now()
+	}
+}
+
+func (d *slowQueryDB) BeginTx(ctx context.Context, o pgx.TxOptions) (pgx.Tx, error) {
+	tx, err := d.UsageFolderDB.BeginTx(ctx, o)
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	slow := d.armed.Load() && d.lane == d.target
+	d.mu.Unlock()
+	if !slow {
+		return tx, nil
+	}
+	return &slowQueryTx{Tx: tx, db: d}, nil
+}
+
+type slowQueryTx struct {
+	pgx.Tx
+	db *slowQueryDB
+}
+
+func (t *slowQueryTx) Query(ctx context.Context, _ string, _ ...any) (pgx.Rows, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (t *slowQueryTx) Rollback(ctx context.Context) error {
+	dl, _ := ctx.Deadline()
+	t.db.mu.Lock()
+	t.db.rollbacks++
+	t.db.rollbackDL = dl
+	t.db.mu.Unlock()
+	select {
+	case <-time.After(1500 * time.Millisecond):
+	case <-ctx.Done():
+	}
+	bg, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return t.Tx.Rollback(bg)
+}
+
+func TestUsageFolderContendedRetryStillSelectsLiveDB(t *testing.T) {
+	const lane = time.Second
+
+	// A kick holds the materializer for the whole of two ticks: the retained run's retry is busy
+	// in tick 2, and the lane must still select (and queue) the run that appeared after tick 1.
+	for _, name := range []string{"stale", "missing"} {
+		t.Run(name, func(t *testing.T) {
+			e := newFolderEnv(t)
+			k := &laneKit{e: e, name: name}
+			c := e.startContended(t, 3, lane, nil, nil)
+			r := k.retained(t)
+
+			passNoErr(t, c.f, "tick 1")
+			wantSelected(t, "tick 1", c.sel.take(name), r)
+			wantIDs(t, "pending after tick 1", k.pending(c.f), r)
+			wantNoSkips(t, "tick 1", c.f)
+
+			n := k.newRun(t, c.f)
+			passNoErr(t, c.f, "tick 2")
+			wantSelected(t, "tick 2", c.sel.take(name), n)
+			if p := k.pending(c.f); len(p) != 2 || !containsID(p, r) || !containsID(p, n) {
+				t.Fatalf("pending after tick 2 = %v, want both the retained %s and the new %s", p, r, n)
+			}
+			wantNoSkips(t, "tick 2", c.f)
+
+			c.release()
+			c.waitKickDone(t)
+			c.calls.take(name)
+			passUntil(t, c.f, e.passBound(t), func() bool { return e.isFresh(t, r) && e.isFresh(t, n) })
+			// Retries go first: the lane's first materializer call is the run that has waited longest.
+			calls := c.calls.take(name)
+			if len(calls) == 0 || !slices.Equal(calls[0], []uuid.UUID{r}) {
+				t.Fatalf("the %s lane's materializer calls = %v, want the retained run %s first", name, calls, r)
+			}
+		})
+	}
+
+	// The retry acquires the materializer with less than half a lane left and runs out of time:
+	// not its own fault, so it stays queued, and it goes BEHIND the run selected in the same tick,
+	// which then gets the lane's first materializer call on the next one.
+	t.Run("late-acquire", func(t *testing.T) {
+		e := newFolderEnv(t)
+		k := &laneKit{e: e, name: "missing"}
+		r := k.retained(t)
+		var phase atomic.Int32
+		var waitObserved atomic.Bool
+		phase.Store(1)
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+		c := e.startContended(t, 3, lane, func(ctx context.Context, ids []uuid.UUID) (int64, error) {
+			if len(ids) == 1 && ids[0] == r {
+				switch phase.Load() {
+				case 1:
+					cancel1()
+					return 0, ctx.Err()
+				case 2:
+					<-ctx.Done()
+					return 0, ctx.Err()
+				}
+			}
+			return e.realMaterialize(ctx, ids)
+		}, func(f *store.UsageFolder, releaseKick func()) {
+			store.SetBudgetHookForTest(f, func(_ context.Context, site string) time.Duration {
+				if (site == "retry" && phase.Load() == 2) || (site == "fold" && waitObserved.Load() && phase.Load() == 1) {
+					return lane/2 - time.Millisecond
+				}
+				return lane
+			})
+			store.SetWaitHookForTest(f, func(ids []uuid.UUID) {
+				if len(ids) == 1 && ids[0] == r && phase.Load() == 1 {
+					waitObserved.Store(true)
+					releaseKick()
+				}
+			})
+		})
+
+		// Tick 1: the retained run is cut short by a cancel just after it got the materializer.
+		if _, err := c.f.Pass(ctx1); !errors.Is(err, context.Canceled) {
+			t.Fatalf("tick 1: got %v, want context cancellation", err)
+		}
+		wantSelected(t, "tick 1", c.sel.take("missing"), r)
+		wantIDs(t, "pending after tick 1", c.f.RetryMissingForTest(), r)
+		wantNoSkips(t, "tick 1", c.f)
+		c.waitKickDone(t)
+
+		n := k.newRun(t, c.f)
+		phase.Store(2)
+		passNoErr(t, c.f, "tick 2")
+		wantSelected(t, "tick 2", c.sel.take("missing"), n)
+		wantIDs(t, "pending after tick 2", c.f.RetryMissingForTest(), n, r)
+		wantNoSkips(t, "tick 2", c.f)
+
+		phase.Store(3)
+		c.calls.take("missing")
+		passNoErr(t, c.f, "tick 3")
+		calls := c.calls.take("missing")
+		if len(calls) < 2 || !slices.Equal(calls[0], []uuid.UUID{n}) || !slices.Equal(calls[1], []uuid.UUID{r}) {
+			t.Fatalf("tick 3 materializer calls = %v, want %s then %s", calls, n, r)
+		}
+		e.wantFresh(t, "new run", n)
+		e.wantFresh(t, "retained run", r)
+	})
+
+	// The retry acquires the materializer with a full budget, still runs out of time (it takes the
+	// whole lane): it IS the run's own fault, so it is skipped, and the run selected in the same
+	// tick is queued, unattempted, for the next one.
+	t.Run("acquire-runs-long", func(t *testing.T) {
+		e := newFolderEnv(t)
+		k := &laneKit{e: e, name: "missing"}
+		r := k.retained(t)
+		var phase atomic.Int32
+		phase.Store(1)
+		c := e.startContended(t, 3, lane, func(ctx context.Context, ids []uuid.UUID) (int64, error) {
+			if len(ids) == 1 && ids[0] == r && phase.Load() == 2 {
+				<-ctx.Done()
+				time.Sleep(300 * time.Millisecond)
+				return 0, ctx.Err()
+			}
+			return e.realMaterialize(ctx, ids)
+		}, func(f *store.UsageFolder, releaseKick func()) {
+			store.SetBudgetHookForTest(f, func(context.Context, string) time.Duration { return lane })
+			store.SetWaitHookForTest(f, func(ids []uuid.UUID) {
+				if len(ids) == 1 && ids[0] == r && phase.Load() == 2 {
+					releaseKick()
+				}
+			})
+		})
+
+		passNoErr(t, c.f, "tick 1")
+		wantSelected(t, "tick 1", c.sel.take("missing"), r)
+		wantIDs(t, "pending after tick 1", c.f.RetryMissingForTest(), r)
+
+		n := k.newRun(t, c.f)
+		phase.Store(2)
+		passNoErr(t, c.f, "tick 2")
+		wantSelected(t, "tick 2", c.sel.take("missing"), n)
+		if !slices.Contains(c.f.SkippedForTest(), r) {
+			t.Fatalf("the retained run %s was not skipped: skipped = %v", r, c.f.SkippedForTest())
+		}
+		wantIDs(t, "pending after tick 2", c.f.RetryMissingForTest(), n)
+		passUntil(t, c.f, e.passBound(t), func() bool { return e.isFresh(t, n) })
+	})
+
+	// The lane's query is slow (it blocks until its context is done) and so is its rollback: the
+	// query phase and its cleanup are bounded by a quarter of the lane, so the pending retries
+	// still start with a live lane context.
+	t.Run("slow-query-leaves-retry-time", func(t *testing.T) {
+		e := newFolderEnv(t)
+		const slowLane = 2 * time.Second
+		ids := e.pinnedMissingRuns(t, 2)
+		db := &slowQueryDB{UsageFolderDB: e.pool, target: "missing"}
+		pass1, cancelPass1 := context.WithCancel(context.Background())
+		defer cancelPass1()
+		var phase atomic.Int32
+		phase.Store(1)
+		type entry struct {
+			ids  []uuid.UUID
+			live bool
+			at   time.Time
+		}
+		var mu sync.Mutex
+		var entries []entry
+		f := store.NewUsageFolder(db, store.UsageFolderOptions{
+			ParentTimeout: 20 * time.Second,
+			LaneTimeout:   slowLane,
+			LaneLimit:     3,
+			Now:           func() time.Time { return time.Unix(1_700_000_000, 0) },
+			OnLane:        db.OnLane,
+			Materialize: func(ctx context.Context, batch []uuid.UUID) (int64, error) {
+				switch phase.Load() {
+				case 1:
+					if len(batch) > 1 {
+						cancelPass1() // the batch is interrupted: both runs are remembered for a retry
+						return 0, ctx.Err()
+					}
+				case 2:
+					mu.Lock()
+					entries = append(entries, entry{slices.Clone(batch), ctx.Err() == nil, time.Now()})
+					mu.Unlock()
+				}
+				return e.realMaterialize(ctx, batch)
+			},
+		})
+		if _, err := f.Pass(pass1); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Pass 1: got %v, want context cancellation", err)
+		}
+		if p := f.RetryMissingForTest(); len(p) != 2 || !containsID(p, ids...) {
+			t.Fatalf("retry queue after Pass 1 = %v, want both of %v", p, ids)
+		}
+
+		// Pass 2 (the missing lane runs first): its query blocks, its rollback would sleep 1.5s.
+		phase.Store(2)
+		db.armed.Store(true)
+		if _, err := f.Pass(context.Background()); err != nil {
+			t.Fatalf("Pass 2: %v", err)
+		}
+		db.mu.Lock()
+		rollbacks, rollbackDL, laneStart := db.rollbacks, db.rollbackDL, db.laneStart
+		db.mu.Unlock()
+		if rollbacks != 1 {
+			t.Fatalf("slow transactions rolled back = %d, want 1: the query never ran slow", rollbacks)
+		}
+		// The rollback ctx ends with the query phase, a quarter of the lane after it started (the
+		// slack covers the gap between the OnLane hook and the lane's context, not the lane).
+		if rollbackDL.IsZero() || rollbackDL.After(laneStart.Add(slowLane/4+250*time.Millisecond)) {
+			t.Fatalf("rollback ctx deadline = %v (lane started %v): not bounded by the quarter of the lane kept for the query phase", rollbackDL, laneStart)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(entries) == 0 {
+			t.Fatal("Materialize was never entered in Pass 2: the retries never started")
+		}
+		for _, en := range entries {
+			if !en.live {
+				t.Fatalf("Materialize entered for %v with a dead lane context", en.ids)
+			}
+		}
+		t.Logf("lane start to the first retry's Materialize entry: %v (diagnostic only)", entries[0].at.Sub(laneStart))
+		for _, r := range ids {
+			e.wantFresh(t, "retained run", r)
+		}
+	})
+
+	// An EMPTY capped traversal still starts the missing lane's backoff, and a backed-off lane
+	// still retries what is pending: the gate stops only its query.
+	t.Run("missing-no-new-run", func(t *testing.T) {
+		e := newFolderEnv(t)
+		k := &laneKit{e: e, name: "missing"}
+		c := e.startContended(t, 3, lane, nil, nil)
+		r := k.retained(t)
+
+		passNoErr(t, c.f, "tick 1")
+		wantSelected(t, "tick 1", c.sel.take("missing"), r)
+		wantIDs(t, "pending after tick 1", c.f.RetryMissingForTest(), r)
+
+		passNoErr(t, c.f, "tick 2")
+		wantSelected(t, "tick 2 (nothing new: the capped query is empty)", c.sel.take("missing"))
+		backoff := c.f.MissingBackoffForTest()
+		if !backoff.After(c.frozen) {
+			t.Fatalf("missing backoff = %v, want it after the frozen clock %v: an empty capped traversal backs off", backoff, c.frozen)
+		}
+		wantIDs(t, "pending after tick 2", c.f.RetryMissingForTest(), r)
+
+		c.release()
+		c.waitKickDone(t)
+		mark := c.db.beginCount()
+		passNoErr(t, c.f, "tick 3")
+		wantLanes(t, "tick 3 (the backed-off missing lane begins no transaction)", c.db.lanesSince(mark), "stale")
+		e.wantFresh(t, "retained run", r)
+		if got := c.f.MissingBackoffForTest(); !got.Equal(backoff) {
+			t.Fatalf("missing backoff changed from %v to %v", backoff, got)
+		}
+	})
+
+	// A failed uncapped query with a full budget starts the backoff, but the retry that was
+	// pending is not held back by it.
+	t.Run("missing-backoff-still-retries", func(t *testing.T) {
+		e := newFolderEnv(t)
+		k := &laneKit{e: e, name: "missing"}
+		var phase atomic.Int32
+		phase.Store(1)
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+		c := e.startContended(t, 1, lane, nil, func(f *store.UsageFolder, _ func()) {
+			store.SetBudgetHookForTest(f, func(context.Context, string) time.Duration { return lane })
+			store.SetWaitHookForTest(f, func(ids []uuid.UUID) {
+				if phase.Load() == 1 && len(ids) == 1 {
+					cancel1()
+				}
+			})
+		})
+		x := k.retained(t)
+
+		// Tick 1: x is selected, finds the materializer busy and stays pending.
+		if _, err := c.f.Pass(ctx1); !errors.Is(err, context.Canceled) {
+			t.Fatalf("tick 1: got %v, want context cancellation", err)
+		}
+		phase.Store(2)
+		wantSelected(t, "tick 1", c.sel.take("missing"), x)
+		wantIDs(t, "pending after tick 1", c.f.RetryMissingForTest(), x)
+
+		// Tick 2 is the missing lane's retry tick (LaneLimit 1: no query); the kick still holds the
+		// materializer, so x stays pending.
+		mark := c.db.beginCount()
+		passNoErr(t, c.f, "tick 2")
+		wantLanes(t, "tick 2 (a retry tick: only the stale lane queries)", c.db.lanesSince(mark), "stale")
+		wantIDs(t, "pending after tick 2", c.f.RetryMissingForTest(), x)
+
+		// Tick 3 is its fresh tick: the query fails with a full budget, which starts the backoff.
+		c.db.failTx.Store(true)
+		mark = c.db.beginCount()
+		if _, err := c.f.Pass(context.Background()); err == nil {
+			t.Fatal("tick 3 with failing lane queries returned nil")
+		}
+		wantLanes(t, "tick 3 (a fresh tick: both lanes query)", c.db.lanesSince(mark), "stale", "missing")
+		if !c.f.MissingBackoffForTest().After(c.frozen) {
+			t.Fatalf("missing backoff = %v, want it after the frozen clock: a failed uncapped query with a full budget backs off", c.f.MissingBackoffForTest())
+		}
+		wantIDs(t, "pending after tick 3", c.f.RetryMissingForTest(), x)
+
+		// Tick 4: the backoff stops the query, not the retry.
+		c.db.failTx.Store(false)
+		c.release()
+		c.waitKickDone(t)
+		mark = c.db.beginCount()
+		passNoErr(t, c.f, "tick 4")
+		wantLanes(t, "tick 4 (backed off: no missing transaction)", c.db.lanesSince(mark), "stale")
+		e.wantFresh(t, "retained run", x)
+		wantIDs(t, "pending after tick 4", c.f.RetryMissingForTest())
+	})
+
+	// LaneLimit 1: a lane with a pending retry alternates a retry tick (no query) and a fresh tick
+	// (a query for one run, no retry), so neither starves the other.
+	for _, name := range []string{"stale", "missing"} {
+		t.Run("lane-limit-1-"+name, func(t *testing.T) {
+			e := newFolderEnv(t)
+			k := &laneKit{e: e, name: name}
+			c := e.startContended(t, 1, lane, nil, nil)
+			r := k.retained(t)
+
+			passNoErr(t, c.f, "tick 1")
+			wantSelected(t, "tick 1", c.sel.take(name), r)
+			wantIDs(t, "pending after tick 1", k.pending(c.f), r)
+
+			n := k.newRun(t, c.f)
+			passNoErr(t, c.f, "tick 2 (retry tick)")
+			if got := c.sel.take(name); len(got) != 0 {
+				t.Fatalf("tick 2 (retry tick): the lane queried (%v), want no query", got)
+			}
+			passNoErr(t, c.f, "tick 3 (fresh tick)")
+			wantSelected(t, "tick 3 (fresh tick)", c.sel.take(name), n)
+
+			// At a cap of 1 the new run may have been dropped from the full queue on tick 3; it stays
+			// stale or missing in the database and is found again after the cursor wraps.
+			c.release()
+			c.waitKickDone(t)
+			passUntil(t, c.f, e.passBound(t), func() bool { return e.isFresh(t, r) && e.isFresh(t, n) })
+		})
+	}
 }

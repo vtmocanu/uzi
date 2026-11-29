@@ -1,4 +1,4 @@
 ### Fixed
 
-- **Usage folds retry a run cut short by a busy materializer (#4778).**
-  A single run whose fold never got the materializer (it was still waiting behind a kick when its lane ended), or got it with less than half its lane budget left and then ran out of time, is retried on the next sweeper tick instead of being dropped or skipped for ten minutes. A run that had at least half its budget and still timed out is skipped as before.
+- **Usage folds retry a run cut short by a busy materializer, and keep selecting new runs meanwhile (#4778).**
+  A single run whose fold never got the materializer (it was still waiting behind a kick when its lane ended), or got it with less than half its lane budget left and then ran out of time, is retried on the next sweeper tick instead of being dropped or skipped for ten minutes. A run that had at least half its budget and still timed out is skipped as before. Each lane now runs its query for new runs first, then its pending retries, so a retry that keeps being cut short no longer stops the lane from selecting new runs; when both are due the query gets a quarter of the lane and the retries keep the rest. Runs a lane had no time left to attempt come back as single-run retries on the next tick.

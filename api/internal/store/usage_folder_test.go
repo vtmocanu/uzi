@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -245,5 +246,45 @@ func TestUsageFolderCancelledAfterAcquireStaysQueued(t *testing.T) {
 	}
 	if n := f.MaterializerSlotsHeldForTest(); n != 0 {
 		t.Fatalf("%d materializer slots still held, want 0", n)
+	}
+}
+
+// A retry that reached the materializer but ran out of time with less than half a lane left is
+// kept (it is not its own fault), and the error names the lane deadline, not the materializer's
+// own error: a materializer error that does not wrap the ctx error must not hide it.
+func TestUsageFolderRetryDeadlineKeepsRunAndNamesLaneDeadline(t *testing.T) {
+	errSentinel := errors.New("materializer sentinel")
+	const lane = time.Second
+	f := store.NewUsageFolder(nil, store.UsageFolderOptions{
+		LaneTimeout: lane,
+		Materialize: func(ctx context.Context, _ []uuid.UUID) (int64, error) {
+			<-ctx.Done()
+			return 0, errSentinel
+		},
+	})
+	store.SetBudgetHookForTest(f, func(_ context.Context, site string) time.Duration {
+		if site == "retry" {
+			return lane/2 - time.Millisecond // just under half a lane once the slot was acquired
+		}
+		return lane
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	id := uuid.New()
+	pending, err := f.RetryPendingForTest(ctx, []uuid.UUID{id})
+	if len(pending) != 1 || pending[0] != id {
+		t.Fatalf("pending = %v, want [%s] kept", pending, id)
+	}
+	if s := f.SkippedForTest(); len(s) != 0 {
+		t.Fatalf("skipped = %v, want none: it had under half a lane budget", s)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want it to wrap the lane's context.DeadlineExceeded", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "materializer sentinel") {
+		t.Fatalf("err = %v, want it to mention the materializer's own error", err)
+	}
+	if errors.Is(err, errSentinel) {
+		t.Fatalf("err = %v wraps the materializer's error: only the ctx cause may be the %%w target", err)
 	}
 }
