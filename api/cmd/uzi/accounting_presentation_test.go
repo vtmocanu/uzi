@@ -284,6 +284,9 @@ func TestAccountingPredicateThroughPresentation(t *testing.T) {
 		{"nonstring", "status", `{"event":true}`, false},
 		{"missing", "status", `{"text":"codex_response_usage"}`, false},
 		{"malformed", "status", `{"event":"codex_response_usage"`, false},
+		{"usage checkpoint", "status", `{"event":"codex_usage_checkpoint","subtype":"cross_check","modelUsage":{}}`, true},
+		{"usage checkpoint wrong kind", "text", `{"event":"codex_usage_checkpoint"}`, false},
+		{"usage checkpoint prefix", "status", `{"event":"codex_usage_checkpoint_extra"}`, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

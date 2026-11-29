@@ -1672,6 +1672,17 @@ describe("summary_usage exclusion (issue #2686)", () => {
   });
 });
 
+describe("codex_usage_checkpoint exclusion", () => {
+  it.each(["agent", "timeline"])("shows no row or count for a usage checkpoint in %s", (view) => {
+    if (view === "timeline") selectTimelineView();
+    const messages = [m(1, "text", { text: "real one" }), m(2, "status", { event: "codex_usage_checkpoint", subtype: "cross_check", modelUsage: {} }, "cross-checker")];
+    const r = renderFeed(messages, { status: "completed" });
+    expect(r.getAllByText("real one").length).toBeGreaterThan(0);
+    expect(r.queryByText(/unrenderable/i)).toBeNull();
+    expect(r.getByText("1 messages")).toBeTruthy();
+  });
+});
+
 describe("m2 cap accounting exclusion", () => {
   it.each(["agent", "timeline"])("computes the real cap and hidden count in %s without mutating replay source", (view) => {
     if (view === "timeline") selectTimelineView();

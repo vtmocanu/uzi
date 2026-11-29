@@ -359,7 +359,18 @@ export interface CrossCheckModelDeps {
  launchFileop?: typeof launchCodexEffectRoot;
  prepareHome?: typeof prepareCodexRunHome;
  wireFileop?: typeof wireFileopHelper;
+ /** Usage-checkpoint pacing (issue #4842); test seams. Defaults: 10 s, 100 offers per claim, the real clock and timers. */
+ usageCheckpointIntervalMs?: number;
+ usageCheckpointCap?: number;
+ now?: () => number;
+ setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+ clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
 }
+
+/** The status-frame event of a running-usage checkpoint; the cross-check runner recognises it by this name. */
+export const CODEX_USAGE_CHECKPOINT_EVENT = "codex_usage_checkpoint";
+const USAGE_CHECKPOINT_INTERVAL_MS = 10_000;
+const USAGE_CHECKPOINT_CAP = 100;
 
 export class CodexCrossCheck {
  constructor(private readonly client: Pick<WorkerClient, "releaseCodex" | "refreshCodex"> & Partial<Pick<WorkerClient, "codexAdmissionReporter" | "hasFeature" | "codexOperationNegotiation" | "checkCodexOperationAdmission" | "retainCodexOperationFlight">>, private readonly log: Logger, private readonly deps: CrossCheckModelDeps = {}) {}
@@ -415,6 +426,42 @@ export class CodexCrossCheck {
   let fileopHandle: ReturnType<typeof wireFileopHelper> | undefined;
   const accountant = new CodexUsageAccountant();
   let usageInit = false;
+  // Issue #4842: best-effort running-usage checkpoints, so a cancelled or crashed check still
+  // reports what it used. First offer immediate, then at most one per interval (a single trailing
+  // timer carries the latest aggregate), capped per claim. An offer can never change the outcome.
+  const cpIntervalMs = this.deps.usageCheckpointIntervalMs ?? USAGE_CHECKPOINT_INTERVAL_MS;
+  const cpCap = this.deps.usageCheckpointCap ?? USAGE_CHECKPOINT_CAP;
+  const cpNow = this.deps.now ?? Date.now;
+  const cpSet = this.deps.setTimer ?? setTimeout;
+  const cpClear = this.deps.clearTimer ?? clearTimeout;
+  let cpOffered = 0;
+  let cpLastAt: number | undefined;
+  let cpTimer: ReturnType<typeof setTimeout> | undefined;
+  let cpDirty = false;
+  let cpClosed = false;
+  const offerCheckpoint = (): void => {
+   cpDirty = false;
+   if (cpClosed || cpOffered >= cpCap) return;
+   try {
+    const modelUsage = accountant.aggregateByModel(binding ? { authMode: binding.authMode, now: new Date(cpNow()) } : undefined);
+    if (modelUsage === undefined) return;
+    cpOffered++;
+    cpLastAt = cpNow();
+    void Promise.resolve(postUsage({ event: CODEX_USAGE_CHECKPOINT_EVENT, subtype: "cross_check", modelUsage }))
+     .catch((error: unknown) => this.log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) }));
+   } catch (error) {
+    this.log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) });
+   }
+  };
+  const noteUsageAdopted = (): void => {
+   if (!usageInit || cpClosed || cpOffered >= cpCap) return;
+   const wait = cpLastAt === undefined ? 0 : cpLastAt + cpIntervalMs - cpNow();
+   if (wait <= 0 && cpTimer === undefined) { offerCheckpoint(); return; }
+   cpDirty = true;
+   if (cpTimer === undefined) {
+    cpTimer = cpSet(() => { cpTimer = undefined; if (cpDirty) offerCheckpoint(); }, Math.max(0, wait));
+   }
+  };
   let cleanupOK = true;
   let succeeded = false;
   let completedText: string | undefined;
@@ -624,7 +671,7 @@ export class CodexCrossCheck {
     if (bound && note.method?.startsWith("item/")) modelActivity = true;
     if (note.kind === "token_usage_updated" && note.threadId === threadId && note.turnId === turnId) {
      if (hasOutput(note.usage)) modelActivity = true;
-     accountant.record(threadId, note.usage);
+     if (accountant.record(threadId, note.usage)) noteUsageAdopted();
     } else if (note.method === "item/tool/call" && note.kind === "activity" && note.requestId !== undefined) {
      if (++calls > 200) throw crossCheckExecutionError("tool_budget_exceeded");
      if (!bound || typeof params?.callId !== "string") throw new Error("cross-check foreign tool callback");
@@ -715,6 +762,11 @@ export class CodexCrossCheck {
   } catch (error) {
    failure = { error };
   } finally {
+   // The last coalesced checkpoint goes out first, synchronously, and the path then closes so the
+   // final result is always the last usage frame.
+   if (cpDirty) offerCheckpoint();
+   cpClosed = true;
+   if (cpTimer !== undefined) { cpClear(cpTimer); cpTimer = undefined; }
    operation?.close();
    signal.removeEventListener("abort", stopAdmission);
    auth?.closeAdmissionAndCancel();
