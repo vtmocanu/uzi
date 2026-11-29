@@ -111,33 +111,29 @@ func TestCardTerminalGoldensM4(t *testing.T) {
 		name string
 		rc   func(*store.GetSlackRunContextRow)
 		dto  func(*apitypes.RunDTO)
-		pp   *publicationPark
 	}{
 		{"completed_partial", func(rc *store.GetSlackRunContextRow) {
 			rc.Status, rc.StatusSince = "completed", ts(finished)
 			rc.StopKind = pgtype.Text{String: "scope_capped", Valid: true}
 			mr(rc)
-		}, done(3, "M1", "M2", "M3"), nil},
+		}, done(3, "M1", "M2", "M3")},
 		{"cancelled_with_pr", func(rc *store.GetSlackRunContextRow) {
 			rc.Status, rc.StatusSince = "cancelled", ts(finished)
 			mr(rc)
-		}, done(2, "M1", "M2"), nil},
-		{"publication_held", func(rc *store.GetSlackRunContextRow) {
-			rc.Status, rc.StatusSince = "failed", ts(finished)
-		}, done(4, "M1", "M2", "M3", "M4"), &publicationPark{hold: true, reason: "publication_source_unavailable"}},
+		}, done(2, "M1", "M2")},
 		{"needs_landing", func(rc *store.GetSlackRunContextRow) {
 			rc.Status, rc.StatusSince = "failed", ts(finished)
 			rc.FailOrigin = pgtype.Text{String: "workflow_scope_missing", Valid: true}
 			rc.HasPreservedPatch = true
 			rc.FailureReason = pgtype.Text{String: "Push rejected: the branch touches .github/workflows.", Valid: true}
-		}, done(4, "M1", "M2", "M3", "M4"), nil},
+		}, done(4, "M1", "M2", "M3", "M4")},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			rc, dto := cardRCUsage(cardRC()), cardDTO()
 			c.rc(&rc)
 			c.dto(&dto)
-			cardGolden(t, c.name, rc, dto, c.pp)
+			cardGolden(t, c.name, rc, dto, nil)
 		})
 	}
 }
@@ -226,37 +222,19 @@ func TestCardPostTerminalChangesReRenderTheFinalCard(t *testing.T) {
 				e.rc().MrWebUrl, e.rc().MrIid = txt("https://github.com/acme/api/pull/9"), text8(9)
 			},
 			""},
-		{"publication hold", "recovery_wait",
-			func(e *cardEnv) {
-				e.rc().RecoveryWaitCause = txt(forgeUnreachableCause)
-				e.cl.crossCheckRun.RecoveryWaitPhase = txt(publicationPhaseWire)
-			},
-			func(e *cardEnv) {},
-			"publishing held"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			e := newCardEnv(t, "running")
 			e.steady("running")
-			if c.status == "recovery_wait" {
-				// A hold shows on a card that is already final: the run row moves to the park.
-				e.publish("failed")
-				e.settle()
-				c.first(e)
-				e.rc().Status = "recovery_wait"
-				e.cl.pubSide = &store.RunPublicationResume{HoldReason: txt("publication_source_unavailable")}
-			} else {
-				c.first(e)
-				e.publish(c.status)
-				e.settle()
-			}
+			c.first(e)
+			e.publish(c.status)
+			e.settle()
 			if !e.final() {
 				t.Fatalf("the card must be final before the change: %+v", e.row())
 			}
 			before := e.rootEdits()
-			if c.status != "recovery_wait" {
-				c.change(e)
-			}
+			c.change(e)
 			e.n.PublishState(e.id, c.status)
 			e.settle()
 			if e.rootEdits() != before+1 {
@@ -272,6 +250,32 @@ func TestCardPostTerminalChangesReRenderTheFinalCard(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A publication hold is never terminal: a running, carded run moves to recovery_wait, the card is
+// edited once to say publishing is held, and it does not become the final card.
+func TestCardPublicationHoldEditsTheLiveCardAndIsNotFinal(t *testing.T) {
+	e := newCardEnv(t, "running")
+	e.steady("running")
+	if e.final() {
+		t.Fatal("a running card is not final")
+	}
+	before := e.rootEdits()
+	e.rc().Status = "recovery_wait"
+	e.rc().RecoveryWaitCause = txt(forgeUnreachableCause)
+	e.cl.crossCheckRun.RecoveryWaitPhase = txt(publicationPhaseWire)
+	e.cl.pubSide = &store.RunPublicationResume{HoldReason: txt("publication_source_unavailable")}
+	e.n.PublishState(e.id, "recovery_wait")
+	e.settle()
+	if e.rootEdits() != before+1 {
+		t.Fatalf("the hold must edit the card once: %d -> %d", before, e.rootEdits())
+	}
+	if !strings.Contains(e.lastRootEditFallback(), "publishing held") {
+		t.Fatalf("the card must say publishing is held: %q", e.lastRootEditFallback())
+	}
+	if e.final() {
+		t.Fatalf("a publication hold must not record the final card: %+v", e.row())
 	}
 }
 
@@ -446,6 +450,37 @@ func TestCardSweepRePostsAFailedDecisionPost(t *testing.T) {
 	}
 }
 
+// A row with both card and thread work must still get its reconcile when the card edit is refused:
+// writeCard returns before cardThreadWork then, so the gate would starve every sweep.
+func TestCardSweepRePostsAMissingGateWhenTheRootEditIsRefused(t *testing.T) {
+	e := newCardEnv(t, "awaiting_approval")
+	e.withPlan()
+	sw := e.withSweep()
+	gateFails := true
+	e.fp.blocksErr = func(c blockCall) error {
+		if gateFails && isGateCard(c) {
+			return errors.New("slack: boom")
+		}
+		return nil
+	}
+	e.steady("awaiting_approval")
+	if e.row().GateTs.Valid {
+		t.Fatal("the gate post failed")
+	}
+	gateFails = false
+	e.restart()
+	e.bumpNote("progress while the gate was missing")
+	e.rc().LastSeq += 3
+	e.fp.updErr = func(int, string, []slack.Block) error { return fmt.Errorf("edit: %w", ErrSlackBudgetDenied) }
+	e.clk.advance(time.Minute)
+	sw.queue(e.claimRow("awaiting_approval", true, true, false))
+	e.sweep()
+	e.settle()
+	if !e.row().GateTs.Valid {
+		t.Fatalf("the sweep's reconcile must re-post the gate although the root edit is refused: %+v", e.row())
+	}
+}
+
 func TestCardSweepFinalRowWithThreadWorkOnlyGetsAReconcile(t *testing.T) {
 	e := newCardEnv(t, "awaiting_approval")
 	e.withPlan()
@@ -525,11 +560,14 @@ func TestCardSweepTicksEveryMinuteAndPassesTheExcludedKinds(t *testing.T) {
 	e := newCardEnv(t, "running")
 	sw := e.withSweep()
 	w := e.n.cards
+	if cardSweepEvery != time.Minute {
+		t.Fatalf("the sweep period is one minute: %v", cardSweepEvery)
+	}
 	next := w.sweepIfDue(context.Background())
-	if sw.claims != 1 || !next.Equal(e.clk.now().Add(cardSweepEvery)) {
+	if sw.claims != 1 || !next.Equal(e.clk.now().Add(time.Minute)) {
 		t.Fatalf("the first sweep runs at once: claims=%d next=%v", sw.claims, next)
 	}
-	e.clk.advance(cardSweepEvery - time.Second)
+	e.clk.advance(time.Minute - time.Second)
 	w.sweepIfDue(context.Background())
 	if sw.claims != 1 {
 		t.Fatalf("no sweep before the minute is out: %d", sw.claims)
@@ -537,10 +575,10 @@ func TestCardSweepTicksEveryMinuteAndPassesTheExcludedKinds(t *testing.T) {
 	e.clk.advance(time.Second)
 	w.sweepIfDue(context.Background())
 	sw.err = errors.New("db down")
-	e.clk.advance(cardSweepEvery)
+	e.clk.advance(time.Minute)
 	w.sweepIfDue(context.Background())
 	sw.err = nil
-	e.clk.advance(cardSweepEvery)
+	e.clk.advance(time.Minute)
 	w.sweepIfDue(context.Background())
 	if sw.claims != 4 {
 		t.Fatalf("one claim per minute, a failed one included: %d", sw.claims)

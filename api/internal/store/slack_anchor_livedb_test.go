@@ -509,8 +509,14 @@ func swMsg(fx *wpFixture, id uuid.UUID, seq int, kind, payload string) {
 func swFixture(t *testing.T) *wpFixture {
 	t.Helper()
 	fx := newWPFixture(t)
-	swOwner(fx, `slack_notify = true, slack_resolved_id = 'U-sweep', slack_link_confirmed_at = now(), is_active = true`)
+	swOwner(fx, swDeliverable(fx))
 	return fx
+}
+
+// swDeliverable is the owner update that makes a run deliverable. The resolved Slack id is unique
+// on users, so it carries the fixture's own user id: a killed run leaves no id a rerun collides with.
+func swDeliverable(fx *wpFixture) string {
+	return `slack_notify = true, slack_resolved_id = 'U-sweep-` + fx.userID.String() + `', slack_link_confirmed_at = now(), is_active = true`
 }
 
 func swOwner(fx *wpFixture, set string) {
@@ -730,11 +736,11 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 			"no resolved id": `slack_resolved_id = NULL`,
 			"deactivated":    `is_active = false`,
 		} {
-			swOwner(fx, `slack_notify = true, slack_resolved_id = 'U-sweep', slack_link_confirmed_at = now(), is_active = true`)
+			swOwner(fx, swDeliverable(fx))
 			swOwner(fx, set)
 			swNot(t, swClaim(fx), name+" owner's row", id)
 		}
-		swOwner(fx, `slack_notify = true, slack_resolved_id = 'U-sweep', slack_link_confirmed_at = now(), is_active = true`)
+		swOwner(fx, swDeliverable(fx))
 		swWant(t, swClaim(fx), id, true, false, false)
 	})
 
@@ -764,7 +770,7 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 		}
 	})
 
-	t.Run("two concurrent claims never share a row", func(t *testing.T) {
+	t.Run("two concurrent claims never share a row while the first still holds its locks", func(t *testing.T) {
 		fx := swFixture(t)
 		var ids []uuid.UUID
 		for i := 0; i < 120; i++ {
@@ -844,10 +850,17 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 		openGateLive := quiet("running")
 		swSet(fx, openGateLive, "gate_ts = 'g'")
 
+		// A FINAL card never needs a card, whatever else drifted (the needs_card lateral's
+		// card_final_at IS NULL term), yet its open gate is thread work.
+		finalDrifted := swRun(fx, "completed", "issue")
+		swRunSet(fx, finalDrifted, "last_seq = 5")
+		swQuiet(fx, finalDrifted)
+		swSet(fx, finalDrifted, "card_final_at = now(), gate_ts = 'g', card_seq = 0, card_rendered_status = 'running|ok', card_checked_at = now() - interval '1 hour'")
+
 		got := swClaim(fx)
 		for name, id := range map[string]uuid.UUID{"plan newer than a NULL generation": gateNew, "plan newer than generation 1": gateNext,
 			"revision advanced": gateRev, "new question": qNew, "first question": qFirst,
-			"close pending (final card)": closePending, "open gate on a final card": openGate, "open gate while running": openGateLive} {
+			"close pending (final card)": closePending, "final card behind in seq and status with an open gate": finalDrifted, "open gate on a final card": openGate, "open gate while running": openGateLive} {
 			t.Run(name, func(t *testing.T) { swWant(t, got, id, false, true, false) })
 		}
 		for name, id := range map[string]uuid.UUID{"gate current": gateCurrent, "legacy NULL revision": gateLegacyRev,
@@ -951,7 +964,7 @@ type sweepPlanRows struct {
 // runs table. Over a runs table that is mostly terminal (tens of thousands of terminal runs, a few
 // hundred live ones, the rows interleaved in one INSERT so heap order carries no signal), the
 // EXPLAIN of the claim under a custom plan, a generic plan and the auto mode after six executions
-// (where the cache has switched to the generic plan) has no Seq Scan on runs or on
+// (the auto arm asserts only the plan shape, not that the cache switched to a generic plan) has no Seq Scan on runs or on
 // slack_run_messages: the claim drives from the anchors' partial work index and the live runs,
 // and fetches each run by primary key. About 15 percent of the terminal anchors are legacy
 // never-carded rows and some carry an open gate_ts, the skew that once inflated a candidate set.

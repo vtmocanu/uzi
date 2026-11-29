@@ -530,8 +530,14 @@ LIMIT 200;
 -- The card reconcile sweep's claim (PRD #4845 M4): atomically select up to 100 anchors that need
 -- the card writer or the notifier drain, stamp card_checked_at = now() on every one of them
 -- (fairness: the oldest-checked go first, NULLS FIRST, and a claimed row sorts last next tick
--- whether or not anything was done for it), and return what the caller needs to mark them. Two
--- sweepers (or a restart overlap) never claim the same row (FOR UPDATE SKIP LOCKED).
+-- whether or not anything was done for it), and return what the caller needs to mark them. While one
+-- claim still holds its row locks (FOR UPDATE SKIP LOCKED) a concurrent claim skips those rows. That
+-- is the only exclusion: under READ COMMITTED a claim whose snapshot predates another's commit, or
+-- one made later, can claim a row again when it is still eligible through the seq, status, thread or
+-- invalidated terms (the stamp falsifies only the staleness term). That is acceptable because the
+-- downstream is idempotent: the card writer renders the run's latest state (an equal fingerprint
+-- makes no edit) and thread reconcile is state-derived with fenced, compare-and-set writes, so a
+-- duplicate claim costs an extra read and mark, not a wrong result.
 --
 -- The claim drives from slack_run_messages (m2, one row per anchored run), never from a scan of
 -- runs: the work set is ONE array, the live runs (over runs_user_nonterminal_idx; the terminal set
@@ -552,6 +558,9 @@ LIMIT 200;
 -- claimed, so a perpetually eligible row of an unlinked owner cannot occupy claim slots. A
 -- never-carded terminal anchor (card_fingerprint NULL, not invalidated: a legacy anchor of a run
 -- that finished before the card existed) is untouched by every clause below.
+-- The NOT (terminal AND never carded AND not invalidated) conjunct in the WHERE is a deliberate
+-- belt: the work-set array already excludes those anchors, and the conjunct keeps that true if the
+-- array's anchor-side terms change.
 --   invalidated   the anchor's delivery was invalidated (replacement recovery), any status, final or not.
 --   needs_card    a card candidate: not final (card_final_at NULL), and any of: no card_seq yet or
 --                 run-message seq above it, the rendered `status|health` differs from the run's,

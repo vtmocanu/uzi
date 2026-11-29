@@ -52,7 +52,9 @@ const (
 	// its events.
 	cardQueueRetry = 5 * time.Second
 	// cardSweepEvery is the reconcile sweep period; each sweep claims at most 100 anchors
-	// (ClaimSlackCardSweep), so its reads stay inside cardReadsPerWindow.
+	// (ClaimSlackCardSweep). A full sweep can mark enough runs to use the whole
+	// cardReadsPerWindow (100 per minute), so urgent marks arriving meanwhile may wait for the
+	// next read window.
 	cardSweepEvery = time.Minute
 	// cardSweepTimeout bounds the one store call of a sweep.
 	cardSweepTimeout = 30 * time.Second
@@ -622,9 +624,10 @@ func (w *cardWriter) sweepIfDue(ctx context.Context) time.Time {
 // for the writer, at terminal priority when the run is terminal, at status priority when the
 // rendered status or health differs from the run's (or the anchor is invalidated), and at telemetry
 // priority otherwise, so telemetry-only drift keeps the writer's per-run floor; an
-// anchor with only thread work (a missing decision, a pending gate close) is handed to the drain
-// as a threadReconcile event, never a root edit. A failed claim is logged and the next tick tries
-// again, so the sweep never blocks and never retries in a loop.
+// anchor with thread work (a missing decision, a pending gate close) is also handed to the drain
+// as a threadReconcile event, whether or not it was card-marked, and that event never edits the
+// root. A failed claim is logged and the next tick tries again, so the sweep never blocks and
+// never retries in a loop.
 func (n *Notifier) sweepCards(ctx context.Context) {
 	ss, ok := n.store.(CardSweepStore)
 	if !ok {
@@ -640,14 +643,16 @@ func (n *Notifier) sweepCards(ctx context.Context) {
 		return
 	}
 	for _, r := range rows {
-		switch {
-		case r.NeedsCard || r.Invalidated:
+		if r.NeedsCard || r.Invalidated {
 			prio := cardEventPrio(r.Status)
 			if prio == PriorityStatus && !r.StatusChanged && !r.Invalidated {
 				prio = PriorityTelemetry
 			}
 			n.cards.mark(r.RunID, prio)
-		case r.NeedsThread:
+		}
+		if r.NeedsThread {
+			// Independent of the card mark: a refused root edit or a denied read permit makes
+			// writeCard return before cardThreadWork, which would starve a missing gate or question.
 			n.enqueueReconcile(r.RunID)
 		}
 	}
