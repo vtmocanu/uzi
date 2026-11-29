@@ -476,7 +476,7 @@ if ! diff -q "$EZ_DIR/base/c" "$EZ_DIR/final/c" >/dev/null 2>&1; then
 fi
 if ! EZ_OUT="$(diff -r "$EZ_DIR/base/b" "$EZ_DIR/final/b" 2>&1)"; then
   EZ_REFS="$(printf '%s\n' "$EZ_OUT" | grep -E '^[<>] [0-9a-f]{40} ' | head -10 | tr '\n' '|' || true)"
-  EZ_FAILS+=("leg (b): ref storage changed during the eval: ${EZ_REFS:-$(printf '%s\n' "$EZ_OUT" | head -8 | tr '\n' '|')}")
+  EZ_FAILS+=("leg (b): ref storage changed during the eval: ${EZ_REFS:-$(printf '%s\n' "$EZ_OUT" | head -8 | tr '\n' '|' || true)}")
 fi
 if ! cmp -s "$EZ_DIR/base/a.json" "$EZ_DIR/final/a.json"; then
   EZ_OUT="$(jq -nc --slurpfile x "$EZ_DIR/base/a.json" --slurpfile y "$EZ_DIR/final/a.json" '
