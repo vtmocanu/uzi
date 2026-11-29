@@ -181,6 +181,9 @@ func (f *fakeNotifStore) GetSlackDeliveryForUser(context.Context, uuid.UUID) (pg
 }
 func (f *fakeNotifStore) GetAnswerSubmissionReceipt(_ context.Context, arg store.GetAnswerSubmissionReceiptParams) (store.AnswerSubmissionReceipt, error) {
 	f.receiptAsked = append(f.receiptAsked, arg)
+	if f.receiptErr == nil && f.receipt.QuestionID == "" {
+		return store.AnswerSubmissionReceipt{}, pgx.ErrNoRows // no receipt staged: not submitted
+	}
 	return f.receipt, f.receiptErr
 }
 func (f *fakeNotifStore) GetSlackRunMessage(context.Context, uuid.UUID) (store.SlackRunMessage, error) {
@@ -2732,33 +2735,5 @@ func TestNotifierCrossCheckGateReasonDiffRefusal(t *testing.T) {
 				t.Fatalf("sub-code leaked: %q", section)
 			}
 		})
-	}
-}
-
-// PublishQuestionCard is non-blocking and its handler (module 2) only reads the receipt for the
-// anchored question: nothing is posted or edited.
-func TestNotifierPublishQuestionCardReadsReceiptOnly(t *testing.T) {
-	runID := uuid.New()
-	fs := &fakeNotifStore{
-		msg:     store.SlackRunMessage{RunID: runID, ChannelID: "D1", RootTs: "r", QuestionID: txt("q-1"), QuestionTs: txt("1.2")},
-		receipt: store.AnswerSubmissionReceipt{RunID: runID, QuestionID: "q-1"},
-	}
-	fp := &fakePoster{dmChannel: "D1"}
-	n := NewNotifier(fs, fp, fixedBase, nil)
-	n.PublishQuestionCard(runID)
-	select {
-	case id := <-n.qcardCh:
-		n.handleQuestionCardUpdate(context.Background(), id)
-	default:
-		t.Fatal("PublishQuestionCard must enqueue the run")
-	}
-	if len(fs.receiptAsked) != 1 || fs.receiptAsked[0].QuestionID != "q-1" || fs.receiptAsked[0].RunID != runID {
-		t.Fatalf("handler must read the receipt of the anchored question: %+v", fs.receiptAsked)
-	}
-	if len(fp.blocks) != 0 || len(fs.gateSetGen) != 0 {
-		t.Fatalf("module 2 must post nothing: blocks=%+v", fp.blocks)
-	}
-	for i := 0; i < notifierQueue+5; i++ {
-		n.PublishQuestionCard(runID) // a full queue drops; it must never block
 	}
 }

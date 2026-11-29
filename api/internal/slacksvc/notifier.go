@@ -163,6 +163,10 @@ type Notifier struct {
 	// qcardCh carries PublishQuestionCard requests (PRD #4847): a run's open question was
 	// just answered by a surface that is not the question card itself.
 	qcardCh chan uuid.UUID
+	// qcards remembers what each run's question card was last edited to, so a redundant state
+	// event edits nothing. Owned by the serial drain like rootRenders; entries are dropped on a
+	// terminal event, so it tracks only live runs. A miss (restart) costs one idempotent edit.
+	qcards map[uuid.UUID]qcardMemo
 	// chatConvos holds per-chat-run turn-coalescing state, OWNED BY the drain goroutine
 	// (single-threaded, no lock). A present-but-nil value is the "known non-chat / no
 	// anchor — skip" marker, set once so later frames for that run drop in O(1).

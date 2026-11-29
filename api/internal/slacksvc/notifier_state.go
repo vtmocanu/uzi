@@ -44,6 +44,7 @@ func (n *Notifier) handle(ctx context.Context, ev stateEvent) {
 	if isTerminalStatus(ev.status) {
 		defer n.evictChatConvo(ev.runID)
 		defer func() { delete(n.rootRenders, ev.runID) }()
+		defer func() { delete(n.qcards, ev.runID) }()
 	}
 	rc, err := n.store.GetSlackRunContext(ctx, ev.runID)
 	if err != nil {
@@ -407,22 +408,26 @@ func humanWait(d time.Duration) string {
 	}
 }
 
-// handleQuestion posts a clarification question into the run's DM thread when the run
-// parks at awaiting_input (PRD #88 M3). It is the question's counterpart to
-// handleGate, and deliberately much smaller: there is no button, no anchor state
-// machine and no compare-and-swap, because the distinct awaiting_input status is
-// itself the routing signal the replier reads (D5) — the plan gate needed gate_state
-// only because a revision keeps the run at awaiting_approval.
+// handleQuestion keeps the run's question card in step with the run (PRD #88 M3, PRD #4847).
+// The notifier is the single writer of the card: it posts it when the run parks at
+// awaiting_input, and edits it from the database (the anchor, the receipt, the run's state) to
+// "Answer submitted" or "Question closed". The status is still the routing signal for a
+// threaded reply; the card's buttons are bound to the question id and checked server-side.
 //
 // Dedupe is by question IDENTITY, not by a count and not by "is the run parked":
 // awaiting_input is re-broadcast for the SAME question after a worker death (the run
 // re-queues, the resumed worker re-parks re-using the question id), so a count-based
 // key would post the card a second time while an identity comparison is a no-op across
-// the requeue by construction. A genuinely new question carries a new id and posts.
+// the requeue by construction. A genuinely new question carries a new id: the old card is
+// edited to "Question closed" and the new one posts. A card posted again reads the receipt
+// for its (run, question) first and renders "Answer submitted" when one exists.
 //
 // All best-effort: a failure is logged (redacted) and never affects the run.
 func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunContextRow, anchor store.SlackRunMessage, base string) {
 	if rc.Status != "awaiting_input" {
+		// The run left awaiting_input: whatever settled the question (a cancel, a requeue, the
+		// deadline, another surface), the card no longer takes an answer. Nothing is attributed.
+		n.syncQuestionCard(ctx, rc.ID, anchor, rc.Status, "")
 		return
 	}
 	raw, err := n.store.GetLatestRunQuestion(ctx, rc.ID)
@@ -441,10 +446,24 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 		return
 	}
 	if anchor.QuestionID.Valid && anchor.QuestionID.String == q.QuestionID {
-		return // already on screen in this thread — a re-park, not a new question
+		// Already on screen in this thread: a re-park, not a new question. Bring the card up to
+		// date only if it was edited away from what the database now says.
+		n.syncQuestionCard(ctx, rc.ID, anchor, rc.Status, q.QuestionID)
+		return
 	}
-	ts, err := n.poster.PostBlocks(ctx, anchor.ChannelID, anchor.RootTs,
-		"The run needs your answer", questionThreadBlocks(rc.ID, q, base))
+	// A different question: the previous card (if any) is closed first.
+	n.syncQuestionCard(ctx, rc.ID, anchor, rc.Status, q.QuestionID)
+
+	blocks, fallback, state := questionThreadBlocks(rc.ID, q, base), "The run needs your answer", "open"
+	switch receipt, rerr := n.store.GetAnswerSubmissionReceipt(ctx, store.GetAnswerSubmissionReceiptParams{RunID: rc.ID, QuestionID: q.QuestionID}); {
+	case rerr == nil:
+		blocks, fallback = questionStateBlocks(false, receipt.AnswerLabel.String)
+		state = submittedState(receipt)
+	case !errors.Is(rerr, pgx.ErrNoRows):
+		n.logf("read question receipt", rerr)
+		return // do not post a card whose answer state is unknown; a later event retries
+	}
+	ts, err := n.poster.PostBlocks(ctx, anchor.ChannelID, anchor.RootTs, fallback, blocks)
 	if err != nil {
 		n.logf("post question in thread", err)
 		return // do not record it as posted; a later event retries
@@ -462,6 +481,7 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 	}); err != nil {
 		n.logf("record question", err)
 	}
+	n.rememberQuestionCard(rc.ID, ts, state)
 }
 
 // handleGate manages the approval-gate message's lifecycle on the notifier's
@@ -1435,9 +1455,93 @@ func iterationStateDetail(rc store.GetSlackRunContextRow) string {
 	return detail
 }
 
-// handleQuestionCardUpdate is PublishQuestionCard's drain-side handler. Module 2 only reads
-// the receipt for the anchored question and logs; the card re-render lands with module 3,
-// so nothing is posted or edited here.
+// qcardMemo is the last state a question card was edited to (or posted in).
+type qcardMemo struct{ ts, state string }
+
+func (n *Notifier) rememberQuestionCard(runID uuid.UUID, ts, state string) {
+	if n.qcards == nil {
+		n.qcards = make(map[uuid.UUID]qcardMemo)
+	}
+	n.qcards[runID] = qcardMemo{ts: ts, state: state}
+}
+
+func submittedState(r store.AnswerSubmissionReceipt) string {
+	return "submitted:" + r.AnswerLabel.String
+}
+
+// syncQuestionCard edits the run's recorded question card to what the database says, in
+// priority order: closed (the run is not awaiting input, or its open question is not the
+// card's), then submitted (a receipt exists for the card's question), else open. It reads the
+// anchor's card, never a caller's belief, and echoes only a receipt's option label, never free
+// text. openQID is the run's open question id ("" when unknown or not awaiting input).
+func (n *Notifier) syncQuestionCard(ctx context.Context, runID uuid.UUID, anchor store.SlackRunMessage, status, openQID string) {
+	ts := strings.TrimSpace(anchor.QuestionTs.String)
+	if !anchor.QuestionID.Valid || anchor.QuestionID.String == "" || ts == "" {
+		return
+	}
+	memo, known := n.qcards[runID]
+	known = known && memo.ts == ts
+
+	var (
+		state, fallback string
+		blocks          []slack.Block
+	)
+	if status != "awaiting_input" || openQID != anchor.QuestionID.String {
+		blocks, fallback = questionStateBlocks(true, "")
+		state = "closed"
+	} else {
+		receipt, err := n.store.GetAnswerSubmissionReceipt(ctx, store.GetAnswerSubmissionReceiptParams{RunID: runID, QuestionID: anchor.QuestionID.String})
+		switch {
+		case err == nil:
+			blocks, fallback = questionStateBlocks(false, receipt.AnswerLabel.String)
+			state = submittedState(receipt)
+		case errors.Is(err, pgx.ErrNoRows):
+			// Open and unanswered. The card is already in that state unless an earlier event
+			// closed it (a requeue, then a re-park on the same question): restore it.
+			if !known || memo.state == "open" {
+				return
+			}
+			var ok bool
+			if blocks, ok = n.openQuestionBlocks(ctx, runID, anchor.QuestionID.String); !ok {
+				return
+			}
+			fallback, state = "The run needs your answer", "open"
+		default:
+			n.logf("question card receipt", err)
+			return
+		}
+	}
+	if known && memo.state == state {
+		return
+	}
+	if err := n.poster.UpdateBlocks(ctx, anchor.ChannelID, ts, fallback, blocks); err != nil {
+		n.logf("edit question card", err)
+		return
+	}
+	n.rememberQuestionCard(runID, ts, state)
+}
+
+// openQuestionBlocks re-renders the open card for questionID from the stored payload.
+func (n *Notifier) openQuestionBlocks(ctx context.Context, runID uuid.UUID, questionID string) ([]slack.Block, bool) {
+	raw, err := n.store.GetLatestRunQuestion(ctx, runID)
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			n.logf("load question", err)
+		}
+		return nil, false
+	}
+	q, ok := runquestion.Parse(raw)
+	if !ok || q.QuestionID != questionID {
+		return nil, false
+	}
+	base, _ := n.baseURL(ctx)
+	return questionThreadBlocks(runID, q, base), true
+}
+
+// handleQuestionCardUpdate is PublishQuestionCard's drain-side handler: an answer was just
+// accepted by a surface that is not the card itself (a button, the modal or a thread reply), or
+// a press found the question already answered. It re-reads the run and the anchor and syncs the
+// card, so the card shows "Answer submitted" (and the option label of a button press).
 func (n *Notifier) handleQuestionCardUpdate(ctx context.Context, runID uuid.UUID) {
 	anchor, err := n.store.GetSlackRunMessage(ctx, runID)
 	if err != nil {
@@ -1446,17 +1550,10 @@ func (n *Notifier) handleQuestionCardUpdate(ctx context.Context, runID uuid.UUID
 		}
 		return
 	}
-	if !anchor.QuestionID.Valid || anchor.QuestionID.String == "" {
-		return
-	}
-	receipt, err := n.store.GetAnswerSubmissionReceipt(ctx, store.GetAnswerSubmissionReceiptParams{
-		RunID: runID, QuestionID: anchor.QuestionID.String,
-	})
+	run, err := n.store.GetRunByID(ctx, runID)
 	if err != nil {
-		if !errors.Is(err, pgx.ErrNoRows) {
-			n.logf("question card receipt", err)
-		}
+		n.logf("question card run", err)
 		return
 	}
-	n.logger.Debug("slack: question card refresh requested", "run", runID.String(), "question", receipt.QuestionID)
+	n.syncQuestionCard(ctx, runID, anchor, run.Status, run.OpenQuestionID.String)
 }

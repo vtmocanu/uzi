@@ -175,10 +175,33 @@ with the bot, so the sender is already `uzi`. Glyph legend:
 - **Answering a question**: an agent that hits a fork it shouldn't resolve
   alone can stop and ask you. The run parks, its status reads **needs your
   answer**, and the question is posted into the run thread with any suggested
-  answers listed. **Reply in the thread — that reply is the answer**, and the
-  run picks up where it left off. There are no buttons: free text is the whole
-  affordance on Slack, so you can answer a suggestion by naming it, or ignore
-  the suggestions entirely. A few things worth knowing:
+  answers listed. You can answer in three ways, and the question card tells
+  you which apply:
+  - **One click.** When the agent asks a single, single-choice question with
+    one to five suggested answers, each suggestion is a button. Pressing one
+    sends that suggestion as your answer. The card then reads **Answer
+    submitted · <the suggestion>** and loses its buttons.
+  - **Answer…** Every card has an **Answer…** button. It opens a form with each
+    question: radio buttons for a single choice, checkboxes when several can
+    apply (up to 10 suggestions per question), and a separate optional
+    free-text box (2,000 characters). A question with more than 10 suggestions
+    lists them as text and needs your own words. Leaving a question with neither
+    a choice nor text shows an error on that question and keeps the form open.
+    A card with more than 10 questions can't be answered in Slack; the button
+    points you to uzi. The card then reads **Answer submitted**.
+  - **Reply in the thread.** A reply under the question is still an answer and
+    the run picks up where it left off. You can answer a suggestion by naming
+    it, or ignore the suggestions entirely.
+
+  A button or the form answers **once**: a second press, or the same press
+  racing from two devices, gets **Already submitted** and sends nothing. A
+  thread reply is different: repeat replies are still accepted, as before,
+  but a reply also counts as the answer, so the buttons stop working
+  afterwards. When the run moves on from the question for any reason (it
+  was cancelled, requeued, timed out or answered from the web or CLI) the
+  card reads **Question closed**; that is all it says, because uzi can't tell
+  which surface settled it. Only a suggestion's label is ever shown back on the
+  card, never text you typed. A few things worth knowing:
   - **Your reply answers the question it comes after.** uzi orders your reply
     against the question message above it, so a reply that landed before the
     latest question is treated as answering an older one and is **refused**,

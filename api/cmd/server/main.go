@@ -533,9 +533,18 @@ func run() error {
 	// Inbound Block Kit actions fan out through an InboundMux to the linker (Confirm
 	// / Not-me) and the gatekeeper (gate buttons); message.im thread replies go to
 	// the replier.
+	// Question card buttons and the Answer modal (PRD #4847 module 2): a fourth InboundMux
+	// member for the slack_q_* actions and the uzi_answer view handler. The modal opener is
+	// the Interactive that routes to it, so it is wired after that is built.
+	slackQuestions := slacksvc.NewQuestionActions(q, gateSubmitter{wsvc, q}, slackPoster,
+		settingsCache.PublicBaseURL, slackLimiter, slog.Default())
+	slackInteractive := newSlackInbound(
+		slacksvc.InboundMux{slackLinker, slackGate, slackChatActions, slackQuestions},
+		slackLimiter, slacksvc.ViewRouter{slacksvc.CallbackAnswer: slackQuestions}, slackPoster)
+	slackQuestions.SetModalOpener(slackInteractive)
 	slackManager := slacksvc.NewManager(settingsCache, slacksvc.Config{
 		HTTPTimeout: cfg.SlackHTTPTimeout,
-		Inbound:     newSlackInbound(slacksvc.InboundMux{slackLinker, slackGate, slackChatActions}, slackLimiter, slackPoster),
+		Inbound:     slackInteractive,
 		Messages:    slackReplier,
 		OnConnected: slackLinker.AutoMatch,
 	})
@@ -745,6 +754,7 @@ func run() error {
 	)
 	// An accepted threaded answer asks the notifier to refresh the question card (PRD #4847).
 	slackReplier.SetQuestionCardPublisher(slackNotifier)
+	slackQuestions.SetQuestionCardPublisher(slackNotifier)
 	// Notifications write seam (PRD #46 M2): the one place that creates notification
 	// rows. It persists the row first, then delivers best-effort through slackNotifier
 	// (reusing its per-user opt-in gating + drain goroutine via a separate queue). The

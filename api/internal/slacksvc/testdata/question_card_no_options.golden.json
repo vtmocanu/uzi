@@ -1,0 +1,43 @@
+[
+  {
+    "type": "section",
+    "text": {
+      "type": "mrkdwn",
+      "text": "*The run needs your answer.* Press Answer…, or reply in this thread."
+    }
+  },
+  {
+    "type": "section",
+    "text": {
+      "type": "mrkdwn",
+      "text": "What should the table be called?"
+    }
+  },
+  {
+    "type": "actions",
+    "block_id": "slack_question_actions",
+    "elements": [
+      {
+        "type": "button",
+        "text": {
+          "type": "plain_text",
+          "text": "Answer…",
+          "emoji": false
+        },
+        "action_id": "slack_q_answer",
+        "value": "{\"run_id\":\"11111111-2222-4333-8444-555555555555\",\"question_id\":\"q-1\"}",
+        "style": "primary"
+      }
+    ]
+  },
+  {
+    "type": "context",
+    "block_id": "slack_question_link",
+    "elements": [
+      {
+        "type": "mrkdwn",
+        "text": "\u003chttps://uzi.example/runs/11111111-2222-4333-8444-555555555555|Answer in uzi instead\u003e"
+      }
+    ]
+  }
+]
