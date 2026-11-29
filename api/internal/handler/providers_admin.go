@@ -126,8 +126,7 @@ func writeSharedProviderError(w http.ResponseWriter, err error) bool {
 		httpx.ErrorReason(w, http.StatusConflict,
 			"shared provider limit reached (50 definitions, retired ones included)", reasonProviderLimit)
 	case errors.Is(err, errSharedProviderInUse),
-		isPGForeignKeyViolation(err, "users_claude_provider_fkey"),
-		isPGForeignKeyViolation(err, "users_codex_provider_fkey"):
+		isProviderSourceRestrict(err):
 		httpx.ErrorReason(w, http.StatusConflict,
 			"the provider is selected as a source by at least one user; they must choose another source before it can be deleted",
 			reasonProviderInUseAsSource)

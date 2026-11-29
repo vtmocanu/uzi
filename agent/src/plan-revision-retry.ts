@@ -33,7 +33,8 @@ class PlanRevisionWallSpentError extends Error {}
 
 interface Dependencies {
   generation: number;
-  steering: Pick<SteeringChannel, "takeRevisionRecoveryControl" | "takeRevisionRecoveryEvent" | "awaitRevisionRecoveryEvent" | "retirePersistedRevision" | "setGateRevision">;
+  steering: Pick<SteeringChannel, "takeRevisionRecoveryControl" | "takeRevisionRecoveryEvent" | "awaitRevisionRecoveryEvent" | "retirePersistedRevision" | "setGateRevision"> &
+    Partial<Pick<SteeringChannel, "isDeferredReceiptSignal">>;
   ownership: () => Promise<RunOwnershipResponse>;
   signal: () => AbortSignal;
   checkControl: () => void;
@@ -277,6 +278,9 @@ export class PlanRevisionRecovery {
       catch (err) {
         this.control(a);
         if (err instanceof PlanRevisionRecoveryStoppedError) throw err;
+        // Issue #4806: a switch signal a receipt refusal created inside the revision's defer window is a
+        // control outcome, not an unknown publication result: never swallow and replay it.
+        if (this.deps.steering.isDeferredReceiptSignal?.(err) === true) throw err;
         if (err instanceof RevisionSourceFenceUnavailableError)
           throw new PlanRevisionRecoveryStoppedError("plan revision source-fence support is unavailable");
         if (err instanceof RequestError && err.status >= 400 && err.status < 500 && err.status !== 429)

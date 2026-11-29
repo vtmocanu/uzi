@@ -107,7 +107,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 
 {{- /*
   uzi.validateDatabaseMode: fail fast on an invalid mode or a mode/postgres.enabled
-  mismatch, so the two knobs can never silently diverge (two DBs, or none).
+  mismatch. Require an explicit CNPG image and reject catalog paths so the
+  subchart cannot select the operand's major from a new chart default.
 */ -}}
 {{- define "uzi.validateDatabaseMode" -}}
 {{- $m := .Values.database.mode -}}
@@ -117,8 +118,19 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and (eq $m "simple") .Values.postgres.enabled -}}
 {{- fail "database.mode: simple bundles a plain Postgres, but postgres.enabled is true (that is the CNPG operator path). Set postgres.enabled: false, or use database.mode: cnpg." -}}
 {{- end -}}
-{{- if and (eq $m "cnpg") (not .Values.postgres.enabled) -}}
+{{- if eq $m "cnpg" -}}
+{{- if not .Values.postgres.enabled -}}
 {{- fail "database.mode: cnpg needs the CloudNativePG subchart. Set postgres.enabled: true." -}}
+{{- end -}}
+{{- $cluster := .Values.postgres.cluster -}}
+{{- $catalogRef := $cluster.imageCatalogRef | default dict -}}
+{{- $generatedCatalog := .Values.postgres.imageCatalog | default dict -}}
+{{- if or $catalogRef.name (and $generatedCatalog.create $generatedCatalog.images) -}}
+{{- fail "database.mode: cnpg: image catalogs are not supported in uzi's CNPG mode. Remove the catalog configuration and set postgres.cluster.imageName. See https://github.com/vtmocanu/uzi/blob/main/docs/vps-deployment.md#cloudnativepg." -}}
+{{- end -}}
+{{- if not (trim (default "" $cluster.imageName)) -}}
+{{- fail "database.mode: cnpg requires an explicit image: set postgres.cluster.imageName. For an existing cluster, pin its current image before upgrading the chart. See https://github.com/vtmocanu/uzi/blob/main/docs/vps-deployment.md#cloudnativepg." -}}
+{{- end -}}
 {{- end -}}
 {{- if and (eq $m "external") .Values.postgres.enabled -}}
 {{- fail "database.mode: external expects an out-of-chart DB via api.database.secretName. Set postgres.enabled: false." -}}

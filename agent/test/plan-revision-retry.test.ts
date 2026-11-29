@@ -18,6 +18,7 @@ function fixture(redrives = 0, hasPresentation = true, checkRecoverySupport?: ()
   const writes: StateRequest[] = [];
   const retired: { id: number; predecessors: readonly number[] }[] = [];
   const controllerAbort = new AbortController();
+  const tagged = new WeakSet<object>();
   const policy: PlanRevisionRetryPolicy = { redrives, random: () => 0, sleep: async (ms, signal) => {
     signal.throwIfAborted(); sleeps.push(ms); await onSleep?.(ms, signal);
   } };
@@ -33,6 +34,7 @@ function fixture(redrives = 0, hasPresentation = true, checkRecoverySupport?: ()
       awaitRevisionRecoveryEvent: (_source, after, signal) => { waits.push(after); return onEvent ? onEvent(signal) : Promise.resolve(event); },
       setGateRevision: (r) => assert.equal(r, 11),
       retirePersistedRevision: (id, predecessors) => { retired.push({ id, predecessors }); },
+      isDeferredReceiptSignal: (signal) => typeof signal === "object" && signal !== null && tagged.has(signal),
     },
     ownership: async () => { onOwner?.(); return structuredClone(owner); },
     signal: () => controllerAbort.signal,
@@ -53,6 +55,7 @@ function fixture(redrives = 0, hasPresentation = true, checkRecoverySupport?: ()
     onEvent: (fn: (signal?: AbortSignal) => Promise<PlanVerdict>) => { onEvent = fn; },
     cancel: () => { control = new Error("run cancelled"); },
     abort: () => { controllerAbort.abort(new Error("worker shutdown")); },
+    tag: (signal: object) => { tagged.add(signal); },
   };
 }
 
@@ -372,6 +375,29 @@ describe("live-flight plan revision recovery", () => {
       PlanRevisionRecoveryStoppedError);
     assert.deepEqual(f.sleeps, []);
     assert.deepEqual(f.retired, []);
+  });
+
+  it("issue #4806: a tagged deferred receipt signal from the source-fenced send is rethrown, never replayed", async () => {
+    const f = fixture();
+    const request = { ...f.source, ...f.recovery.fields(101) };
+    const signal = new Error("credential switch");
+    f.tag(signal);
+    let sends = 0;
+    await assert.rejects(f.recovery.publish(request, async () => { sends++; throw signal; }), error => error === signal);
+    assert.equal(sends, 1, "no replay after the tagged signal");
+    assert.deepEqual(f.sleeps, []);
+    assert.deepEqual(f.retired, []);
+  });
+
+  it("issue #4806 control: the same untagged failure is an unknown result and is replayed", async () => {
+    const f = fixture();
+    const request = { ...f.source, ...f.recovery.fields(101) };
+    let sends = 0;
+    await f.recovery.publish(request, async () => {
+      if (++sends === 1) throw new Error("credential switch");
+      return { applied: true, status: "awaiting_approval", gateRevision: 12, revisionInputId: 101, supersededRevisionInputIds: [] };
+    });
+    assert.equal(sends, 2, "the untagged failure was replayed");
   });
 
   it("holds an I-to-J-to-K chain pending and refuses duplicate driver acceptance", async () => {

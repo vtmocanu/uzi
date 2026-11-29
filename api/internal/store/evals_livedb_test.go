@@ -224,7 +224,7 @@ func createAdmittedEvalTrial(t *testing.T, fx *rollAffinityFixture) store.EvalTr
 	return trial
 }
 
-const evalsMigration = 560
+const evalsMigration = 561
 
 func evalMigrationDB(t *testing.T) (context.Context, string, *pgxpool.Pool) {
 	t.Helper()
@@ -269,6 +269,7 @@ func TestEvalsMigrationCatalogAndDownLiveDB(t *testing.T) {
 	mustExec(ctx, t, pool, `INSERT INTO repos (id, connection_id, forge_project_id, path_with_namespace, web_url, default_branch)
 		VALUES ($1, $2, 1, 'g/r', 'https://forge.example.test/g/r', 'main')`, fx.repoID, connID)
 	trial := createAdmittedEvalTrial(t, fx)
+	assertEvalSchemaChecks(t, ctx, pool, trial.EvalID)
 	if _, err := pool.Exec(ctx, `UPDATE runs SET issue_iid = 42 WHERE id = $1`, trial.RunID); !isCheckViolation(err) {
 		t.Fatalf("eval trial with live issue reference: %v", err)
 	}
@@ -297,17 +298,57 @@ func TestEvalsMigrationCatalogAndDownLiveDB(t *testing.T) {
 		t.Fatalf("Down with preserved run history: %v", err)
 	}
 	mustExec(ctx, t, pool, `DELETE FROM runs WHERE id = $1`, trial.RunID)
+	draft, err := fx.q.CreateEval(ctx, store.CreateEvalParams{
+		OwnerUserID: fx.userID, RepoID: pgU(fx.repoID), IdempotencyKey: "down-draft",
+		IssueIid: 42, IssueDigest: strings.Repeat("a", 64), BaseSha: strings.Repeat("b", 40),
+		MaxTrials: 1, TrialWallSeconds: 7200, AdmissionSummary: []byte("{}"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateDownTo(ctx, dsn, evalsMigration-1); err == nil || !strings.Contains(err.Error(), "eval records still exist") {
+		t.Fatalf("Down with draft-only data: %v", err)
+	}
+	mustExec(ctx, t, pool, `DELETE FROM evals WHERE id = $1`, draft.ID)
 	if err := store.MigrateDownTo(ctx, dsn, evalsMigration-1); err != nil {
 		t.Fatalf("Down after explicit deletion: %v", err)
 	}
 	var restored bool
 	if err := pool.QueryRow(ctx, `SELECT to_regclass('evals') IS NULL AND to_regclass('eval_candidates') IS NULL
 		AND to_regclass('eval_trials') IS NULL
-		AND NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass
-			AND conname IN ('runs_kind_check','runs_kind_shape') AND pg_get_constraintdef(oid) LIKE '%eval_trial%')`).
+		AND to_regprocedure('fn_eval_trial_immutable_deadline()') IS NULL
+		AND to_regclass('module_user_data') IS NOT NULL
+		AND 2 = (SELECT count(*) FROM pg_constraint WHERE conrelid = 'runs'::regclass
+			AND conname IN ('runs_kind_check','runs_kind_shape') AND pg_get_constraintdef(oid) NOT LIKE '%eval_trial%')`).
 		Scan(&restored); err != nil || !restored {
 		t.Fatalf("Down did not restore catalog: restored=%t err=%v", restored, err)
 	}
+}
+
+func assertEvalSchemaChecks(t *testing.T, ctx context.Context, pool *pgxpool.Pool, evalID uuid.UUID) {
+	t.Helper()
+	var legacy bool
+	if err := pool.QueryRow(ctx, `SELECT trial_settings IS NULL AND failure_reason IS NULL
+		FROM evals WHERE id = $1`, evalID).Scan(&legacy); err != nil || !legacy {
+		t.Fatalf("legacy eval defaults: got %t, err=%v", legacy, err)
+	}
+	for _, invalid := range []string{`null`, `[]`, `{}`, `{"version":null}`, `{"version":"1"}`, `{"version":2}`} {
+		_, err := pool.Exec(ctx, `UPDATE evals SET trial_settings = $2::jsonb WHERE id = $1`, evalID, invalid)
+		if !isCheckViolation(err) {
+			t.Fatalf("trial_settings %s: expected check violation, got %v", invalid, err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `UPDATE evals SET max_trials = 2 WHERE id = $1`, evalID); !isCheckViolation(err) {
+		t.Fatalf("repeated eval missing settings: %v", err)
+	}
+	mustExec(ctx, t, pool, `UPDATE evals SET trial_settings = '{"version":1}' WHERE id = $1`, evalID)
+	if _, err := pool.Exec(ctx, `UPDATE evals SET failure_reason = 'example' WHERE id = $1`, evalID); !isCheckViolation(err) {
+		t.Fatalf("non-failed eval with failure reason: %v", err)
+	}
+	mustExec(ctx, t, pool, `UPDATE evals SET status = 'failed', finished_at = now() WHERE id = $1`, evalID)
+	mustExec(ctx, t, pool, `UPDATE evals SET failure_reason = 'example' WHERE id = $1`, evalID)
+	mustExec(ctx, t, pool, `UPDATE evals SET status = 'running', finished_at = NULL,
+		failure_reason = NULL, trial_settings = NULL WHERE id = $1`, evalID)
 }
 
 func TestEvalsMigrationLockContentionLiveDB(t *testing.T) {

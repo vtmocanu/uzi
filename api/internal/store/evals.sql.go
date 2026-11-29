@@ -106,7 +106,7 @@ func (q *Queries) AdmitEvalTrial(ctx context.Context, arg AdmitEvalTrialParams) 
 const confirmEval = `-- name: ConfirmEval :one
 UPDATE evals SET status = 'running', confirmed_at = now()
 WHERE id = $1 AND owner_user_id = $2 AND revision = $3 AND status = 'draft'
-RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at
+RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at
 `
 
 type ConfirmEvalParams struct {
@@ -131,6 +131,8 @@ func (q *Queries) ConfirmEval(ctx context.Context, arg ConfirmEvalParams) (Eval,
 		&i.BaseSha,
 		&i.Status,
 		&i.MaxTrials,
+		&i.TrialSettings,
+		&i.FailureReason,
 		&i.TrialWallSeconds,
 		&i.SpendThresholdUsd,
 		&i.PublishMode,
@@ -166,7 +168,7 @@ SELECT $1, rp.id, $2, $3, $4, $5,
 FROM repos rp JOIN forge_connections fc ON fc.id = rp.connection_id
 WHERE rp.id = $12 AND fc.user_id = $1
 ON CONFLICT (owner_user_id, idempotency_key) DO NOTHING
-RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at
+RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at
 `
 
 type CreateEvalParams struct {
@@ -213,6 +215,8 @@ func (q *Queries) CreateEval(ctx context.Context, arg CreateEvalParams) (Eval, e
 		&i.BaseSha,
 		&i.Status,
 		&i.MaxTrials,
+		&i.TrialSettings,
+		&i.FailureReason,
 		&i.TrialWallSeconds,
 		&i.SpendThresholdUsd,
 		&i.PublishMode,
@@ -357,7 +361,7 @@ func (q *Queries) DeleteEvalForOwner(ctx context.Context, arg DeleteEvalForOwner
 }
 
 const getEvalByIdempotencyKey = `-- name: GetEvalByIdempotencyKey :one
-SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at FROM evals WHERE owner_user_id = $1 AND idempotency_key = $2
+SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at FROM evals WHERE owner_user_id = $1 AND idempotency_key = $2
 `
 
 type GetEvalByIdempotencyKeyParams struct {
@@ -381,6 +385,8 @@ func (q *Queries) GetEvalByIdempotencyKey(ctx context.Context, arg GetEvalByIdem
 		&i.BaseSha,
 		&i.Status,
 		&i.MaxTrials,
+		&i.TrialSettings,
+		&i.FailureReason,
 		&i.TrialWallSeconds,
 		&i.SpendThresholdUsd,
 		&i.PublishMode,
@@ -428,7 +434,7 @@ func (q *Queries) GetEvalCandidateByRunForOwner(ctx context.Context, arg GetEval
 }
 
 const getEvalForOwner = `-- name: GetEvalForOwner :one
-SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at FROM evals WHERE id = $1 AND owner_user_id = $2
+SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at FROM evals WHERE id = $1 AND owner_user_id = $2
 `
 
 type GetEvalForOwnerParams struct {
@@ -452,6 +458,8 @@ func (q *Queries) GetEvalForOwner(ctx context.Context, arg GetEvalForOwnerParams
 		&i.BaseSha,
 		&i.Status,
 		&i.MaxTrials,
+		&i.TrialSettings,
+		&i.FailureReason,
 		&i.TrialWallSeconds,
 		&i.SpendThresholdUsd,
 		&i.PublishMode,
@@ -545,7 +553,7 @@ func (q *Queries) ListEvalCandidates(ctx context.Context, evalID uuid.UUID) ([]E
 }
 
 const lockEvalForOwner = `-- name: LockEvalForOwner :one
-SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at FROM evals WHERE id = $1 AND owner_user_id = $2 FOR UPDATE
+SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at FROM evals WHERE id = $1 AND owner_user_id = $2 FOR UPDATE
 `
 
 type LockEvalForOwnerParams struct {
@@ -569,6 +577,8 @@ func (q *Queries) LockEvalForOwner(ctx context.Context, arg LockEvalForOwnerPara
 		&i.BaseSha,
 		&i.Status,
 		&i.MaxTrials,
+		&i.TrialSettings,
+		&i.FailureReason,
 		&i.TrialWallSeconds,
 		&i.SpendThresholdUsd,
 		&i.PublishMode,

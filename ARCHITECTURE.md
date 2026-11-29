@@ -27,7 +27,7 @@ exceptions are recorded in [ADR-4435](adr/4435-npm-audit-exceptions.md).
 │                         │                                    │
 │                         ▼                                    │
 │                 ┌───────────────┐                           │
-│                 │      db       │  postgres:17               │
+│                 │      db       │  postgres:18.7             │
 │                 │               │  named volume: pgdata      │
 │                 └───────────────┘                            │
 └──────────────────────────────────────────────────────────────┘
@@ -35,7 +35,7 @@ exceptions are recorded in [ADR-4435](adr/4435-npm-audit-exceptions.md).
 
 - **`web`** (`web/Dockerfile`) — a Vite/React SPA built at image build time and served by `nginxinc/nginx-unprivileged`. Its `nginx.conf` does two jobs: serve the built static assets, and reverse-proxy `/api/*` to `api:8080`. The SPA and API therefore share one origin (`http://127.0.0.1:8080`) — no CORS configuration exists anywhere in the stack.
 - **`api`** (`api/Dockerfile`) — a statically linked Go binary (`chi` router) on `gcr.io/distroless/static-debian12`, running as `nonroot`. Serves `/api/auth/*`, `/api/admin/*`, `/api/agent-templates/*`, `/api/me/secrets/*`, `/api/worker/*` (the worker protocol, PRD #4), `/api/ws`, `/api/health`, `/api/version` (unauthenticated build info — version, founding date, uptime, plus the source commit, build time and commit count on a release image; read by the SPA footer and by the `uzi` CLI, [PRD #175](prds/done/175-build-info-popover.md)), among others. Runs its own DB migrations and builtin-template reconciliation at startup before it starts accepting traffic (see below).
-- **`db`** — stock `postgres:17`, digest-pinned in `docker-compose.yml`. Data lives in the named volume `pgdata`; it is not a bind mount, so it survives container recreation but is bound to the Docker volume store on this host.
+- **`db`** — stock `postgres:18.7`, digest-pinned in `docker-compose.yml`. Data lives in the named volume `pgdata`; it is not a bind mount, so it survives container recreation but is bound to the Docker volume store on this host.
 - **`agent`** (`agent/templates/<name>/Dockerfile`, opt-in via `docker compose --profile agent up`) — one worker per user: a Node 26 + git + bash container (not distroless — the Claude Agent SDK's Bash tool needs a real shell) that connects *outbound only* and executes runs. The image is built from a curated **template** selected by `WORKER_TEMPLATE` (PRD #18: `base`, or heavy-dep variants like `jvm`). Its outbound reach is `api`, the forge (git clone/fetch/push over HTTPS, the PAT injected as a Basic-auth header, not a session), **plus**, when a run has tier-1 tool packages to provision, the **nix substituters** the devbox engine fetches from (`cache.nixos.org` and any configured extras) — provisioning runs before the SDK in a secret-scrubbed subprocess (PRD #18 M3, [docs/worker-setup.md](docs/worker-setup.md#tool-provisioning)). The substituters are the one NEW egress PRD #18 adds to that set; the nix store lives on its own `agentnix` volume (at `/nix`) so it is a first-run-only fetch. Every worker also ships the `docker` CLI on `PATH` (PRD #83: `docker-cli`/`-compose`/`-buildx` baked into every template; no `dockerd`, no host `docker.sock`, anywhere in the image) — inert until an optional **docker-capable** worker adds a rootless Docker-in-Docker sidecar: its own container (compose) or pod sidecar (k8s), sharing only the daemon socket. The sidecar mounts none of the worker's join token, `/data`, or `/nix`, so a container the agent launches (`docker run -v ...`) can bind-mount none of them — the universal separate-mount-namespace invariant that holds on every track. Standing the sidecar up opens one genuinely new outbound set, pulled container images from a registry, which this PRD does not filter — that is [PRD #50](prds/50-llm-egress-proxy.md)'s job. See [Agent runtime](#agent-runtime-workers-runs-live-view) below, [docs/worker-setup.md](docs/worker-setup.md) for the operator procedure, and [docs/worker-docker.md](docs/worker-docker.md) for the docker sidecar.
 
 All images are pulled/built by digest or pinned tag in `docker-compose.yml`, not floating `latest`.
@@ -606,11 +606,13 @@ whose engine is Codex runs on the owner's selected, usable Codex source (the Pro
 provider-boundness, the checker engine and the owner's lane sources, under the shared secret-mutation lock
 (the `CheckerLane` origin in `harness_overflow.go`); a Provider decision never resolves to vendor, and a
 selected but unusable source refuses (`provider_source_unusable`). Rows still refused (plan: human gate;
-code: `checker_unavailable`): a Claude checker under a provider-bound lead or a selected Claude source; a
-Codex checker with no Codex source when the lead is provider-bound or a Claude source is selected (CV/XV and
-CP/XV, lifted by a follow-up slice, #4762); and Codex-lead checks for owners with both sources until #4322 M2.
-A claim needs `codex_provider_checker_v1` (migration 00554), a custody of exactly one Codex
-credential source, and every provider-bound checker claim takes the lead lock first, so a provider refusal on
+code: `checker_unavailable`): a Claude checker under a provider-bound lead or a selected Claude source; and
+Codex-lead checks for owners with both sources until #4322 M2. A Codex checker with no Codex source is Vendor
+whatever the lead or a Claude source, so CV/XV and CP/XV run on the vendor Codex credential (#4762; the
+guard sees one provider side for CP/XV, host compared only when both sides are provider-bound; hosted
+acceptance pending). (AI-synced 2026-11-28, #4762)
+A Codex checker claim needs a custody of exactly one Codex credential source; a provider-bound one (not a
+vendor checker) also needs `codex_provider_checker_v1` (migration 00554), and every provider-bound checker claim takes the lead lock first, so a provider refusal on
 a checker child settles the check `checker_unavailable` and never parks the child. At code-stage creation the
 lead's worker must advertise the capability (the checker runs there), else the check fails fast; at the plan
 stage the child waits up to its deadline. A same-model guard (`cross_check_same_model.go`, identity functions
@@ -2732,7 +2734,7 @@ platform is deployed. The release/deploy runbook is [deploy/README.md](deploy/RE
 the design rationale (Decision Log, the compose→chart adaptations) is
 `prds/done/52-cicd-argocd-deploy.md` — this section is the map, not a duplicate of it.
 
-- **compose** (`docker-compose.yml`) — `web` + `api` + `db` (`postgres:17`) +
+- **compose** (`docker-compose.yml`) — `web` + `api` + `db` (`postgres:18.7`) +
   the opt-in `agent`, secrets from `./.env`, published to `127.0.0.1:8080` only.
   The path this whole document otherwise describes.
 - **k8s** (`deploy/chart/`, an umbrella chart) — `web` (Deployment/Service/
@@ -2809,7 +2811,7 @@ in-cluster alternative — see the next section.
 
 ### Runtime web modules (PRD #4686)
 
-Operators can add trusted UI modules to the web app without rebuilding the web image. The list is deployment configuration (chart `web.modules[]`, or the compose generator `scripts/web-modules-gen.py`), rendered into files the `web` nginx reads at start: `/modules.json` (the public list the SPA fetches) and one `location ^~ /modules/<id>/` proxy per module, resolved at request time. The SPA registers each module with the Module Federation runtime and loads its page on first visit; failures stay on that page. The `api` is not involved: there is no new endpoint, privilege or credential, and no trust boundary beyond the module itself, which runs with full page authority as the signed-in user and is the operator's trust decision (`/modules.json` and module files are unauthenticated). Module locations drop session headers and the upstream's cache, cookie and security headers, and the CSP stays `script-src 'self'`. Operator reference: [docs/web-modules.md](docs/web-modules.md); module authors: [docs/web-modules-dev.md](docs/web-modules-dev.md); rationale: [prds/done/4686-runtime-web-modules.md](prds/done/4686-runtime-web-modules.md).
+Operators can add trusted UI modules to the web app without rebuilding the web image. The list is deployment configuration (chart `web.modules[]`, or the compose generator `scripts/web-modules-gen.py`), rendered into files the `web` nginx reads at start: `/modules.json` (the public list the SPA fetches) and one `location ^~ /modules/<id>/` proxy per module, resolved at request time. The SPA registers each module with the Module Federation runtime and loads its page on first visit; failures stay on that page. Module discovery and asset serving do not involve the `api`. The api dedicated to modules is per-user storage (issue #4784; modules still hold the signed-in user's full authority over every other API): cookie-only `GET`/`PUT`/`DELETE /api/modules/{module_id}/user-data`, one revision-checked JSON document per module id per user, where the module id is a namespace in the user's own account, not a permission (see [docs/web-modules.md](docs/web-modules.md#per-user-storage)). There is no new privilege or credential, and no trust boundary beyond the module itself, which runs with full page authority as the signed-in user and is the operator's trust decision (`/modules.json` and module files are unauthenticated). Module locations drop session headers and the upstream's cache, cookie and security headers, and the CSP stays `script-src 'self'`. Operator reference: [docs/web-modules.md](docs/web-modules.md); module authors: [docs/web-modules-dev.md](docs/web-modules-dev.md); rationale: [prds/done/4686-runtime-web-modules.md](prds/done/4686-runtime-web-modules.md).
 
 ### Worker controller (k8s only)
 

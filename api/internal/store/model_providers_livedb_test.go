@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/vtmocanu/uzi/api/internal/pgerror"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -351,8 +352,8 @@ func TestModelProviderDeleteAndSourceLiveDB(t *testing.T) {
 
 	// Deleting a selected provider is refused by ON DELETE RESTRICT and removes nothing.
 	_, err := q.DeleteModelProvider(ctx, store.DeleteModelProviderParams{ID: p.ID, OwnerUserID: owner})
-	if code, c := pgCodeC(err); code != "23503" || c != "users_claude_provider_fkey" {
-		t.Fatalf("delete of a selected provider = %v (%s %s), want users_claude_provider_fkey", err, code, c)
+	if !pgerror.IsRestrictViolation(err, "users_claude_provider_fkey") {
+		t.Fatalf("delete of a selected provider = %v, want users_claude_provider_fkey RESTRICT violation", err)
 	}
 	var keys int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM user_secrets WHERE provider_id = $1`, p.ID).Scan(&keys); err != nil || keys != 1 {

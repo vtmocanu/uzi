@@ -127,7 +127,7 @@ postgres:
   enabled: true
   cluster:
     # PUBLIC upstream CNPG postgres image (no Harbor mirror / pull secret in KinD).
-    imageName: ghcr.io/cloudnative-pg/postgresql:16.4
+    imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie
     imagePullSecrets: []
     instances: 1
     storage:

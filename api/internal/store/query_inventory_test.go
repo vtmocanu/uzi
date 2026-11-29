@@ -108,7 +108,7 @@ import (
 // The method that settles it, and the one to use before adding or changing any row:
 //
 //	docker run -d --rm --name cdr-<yours>-pg -e POSTGRES_USER=uzi -e POSTGRES_DB=uzi \
-//	  -e POSTGRES_PASSWORD=... -p 127.0.0.1:<port>:5432 postgres:17 -c log_statement=all
+//	  -e POSTGRES_PASSWORD=... -p 127.0.0.1:<port>:5432 postgres:18.7 -c log_statement=all
 //	UZI_TEST_DATABASE_URL=... go test -count=1 -p 1 -run 'LiveDB$' ./internal/store/... ./internal/handler/...
 //	docker logs cdr-<yours>-pg > pg.log 2>&1        # ORDER MATTERS, see below
 //	grep -- '-- name: <QueryName> :' pg.log | grep -vc 'STATEMENT:'

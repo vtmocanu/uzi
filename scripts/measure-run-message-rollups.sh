@@ -31,7 +31,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NAME="cdr-rollup-m0-$$"
 PORT="$(( 20000 + (RANDOM % 20000) ))"
 PGPASS="$(openssl rand -hex 16)"
-PGIMAGE="${UZI_ROLLUP_M0_PG_IMAGE:-postgres:17}"
+PGIMAGE="${UZI_ROLLUP_M0_PG_IMAGE:-postgres:18.7}"
 PGWAIT="${UZI_ROLLUP_M0_PG_WAIT_SECS:-120}"
 # Pause between runs during the backfill. The live-reader bar (C5) is judged on a throttled
 # backfill, so the default is not zero; the value is recorded in results.json meta.

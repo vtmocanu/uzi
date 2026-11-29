@@ -42,18 +42,21 @@ func TestWorkerHibernationAutoMigrationLiveDB(t *testing.T) {
 			t.Fatalf("%s worker got a grace anchor: %d", name, n)
 		}
 	}
-	// The staged constraints exist, NOT VALID, and no cleanup-named constraint was added.
-	if n := scalarInt(ctx, t, pool, `SELECT count(*) FROM pg_constraint WHERE conrelid='workers'::regclass AND conname LIKE 'workers_hibernation_blocked_%' AND NOT convalidated`); n != 2 {
+	// The staged CHECKs exist, NOT VALID, and the cleanup CHECK count is unchanged.
+	if n := scalarInt(ctx, t, pool, `SELECT count(*) FROM pg_constraint
+		WHERE conrelid='workers'::regclass AND contype='c' AND conname LIKE 'workers_hibernation_blocked_%' AND NOT convalidated`); n != 2 {
 		t.Fatalf("%d staged constraints NOT VALID, want 2", n)
 	}
-	if n := scalarInt(ctx, t, pool, `SELECT count(*) FROM pg_constraint WHERE conrelid='workers'::regclass AND conname LIKE 'workers_%cleanup%'`); n != 10 {
-		t.Fatalf("%d cleanup constraints, want the 10 of the cleanup migration", n)
+	if n := scalarInt(ctx, t, pool, `SELECT count(*) FROM pg_constraint
+		WHERE conrelid='workers'::regclass AND contype='c' AND conname LIKE 'workers_%cleanup%'`); n != 10 {
+		t.Fatalf("%d cleanup CHECK constraints, want the 10 of the cleanup migration", n)
 	}
 
 	if err := store.MigrateTo(ctx, dsn, validateV); err != nil {
 		t.Fatal(err)
 	}
-	if n := scalarInt(ctx, t, pool, `SELECT count(*) FROM pg_constraint WHERE conrelid='workers'::regclass AND conname LIKE 'workers_hibernation_blocked_%' AND convalidated`); n != 2 {
+	if n := scalarInt(ctx, t, pool, `SELECT count(*) FROM pg_constraint
+		WHERE conrelid='workers'::regclass AND contype='c' AND conname LIKE 'workers_hibernation_blocked_%' AND convalidated`); n != 2 {
 		t.Fatalf("%d constraints validated, want 2", n)
 	}
 	// Enforcement: the three blocked columns are all set or all NULL, and the reason is 1..64 chars.

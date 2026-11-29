@@ -467,6 +467,8 @@ type Eval struct {
 	BaseSha           string             `json:"base_sha"`
 	Status            string             `json:"status"`
 	MaxTrials         int32              `json:"max_trials"`
+	TrialSettings     []byte             `json:"trial_settings"`
+	FailureReason     pgtype.Text        `json:"failure_reason"`
 	TrialWallSeconds  int32              `json:"trial_wall_seconds"`
 	SpendThresholdUsd pgtype.Numeric     `json:"spend_threshold_usd"`
 	PublishMode       string             `json:"publish_mode"`
@@ -910,6 +912,14 @@ type ModelProviderRevision struct {
 	ModelMap   []byte             `json:"model_map"`
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 	Engine     string             `json:"engine"`
+}
+
+type ModuleUserDatum struct {
+	UserID    uuid.UUID          `json:"user_id"`
+	ModuleID  string             `json:"module_id"`
+	Data      []byte             `json:"data"`
+	Revision  int64              `json:"revision"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
 }
 
 type MrReviewAuthorQueue struct {

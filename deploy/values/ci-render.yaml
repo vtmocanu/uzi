@@ -127,7 +127,7 @@ database:
 postgres:
   enabled: true
   cluster:
-    imageName: ghcr.io/cloudnative-pg/postgresql:16.4
+    imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie
     imagePullSecrets:
       - name: uzi-pull-secret
     instances: 3

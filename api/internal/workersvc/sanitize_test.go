@@ -208,6 +208,7 @@ func TestClassifyStoreError(t *testing.T) {
 		"40001", "40P01", "55P03", // serialization, deadlock, lock not available
 		"57014", "57P01", "57P02", "57P03", // cancelled, admin shutdown, crash, cannot connect now
 		"23503", // FK violation: the run was deleted mid-batch — permanent, but not a payload fault
+		"23001", // RESTRICT violation: also outside the payload-error allowlist
 		"22001", // the one adjacent 22* code deliberately left out: a length fault the rune caps should prevent
 	} {
 		err := classifyStoreError(&pgconn.PgError{Code: code, Message: "boom"})

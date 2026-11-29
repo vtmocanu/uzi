@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/vtmocanu/uzi/api/internal/pgerror"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -315,7 +316,7 @@ func TestRunSalvageChecksLiveDB(t *testing.T) {
 	}
 }
 
-// The RESTRICT live pointer: a live row blocks the run delete (23503 on the named FK); a
+// The RESTRICT live pointer: a live row blocks the run delete (RESTRICT on the named FK); a
 // settled row does not, and survives the run as provenance; an insert after the run was
 // deleted fails with 23503 and leaves no row.
 func TestRunSalvageRestrictLiveDB(t *testing.T) {
@@ -325,8 +326,8 @@ func TestRunSalvageRestrictLiveDB(t *testing.T) {
 	live := f.failedRun(repo)
 	f.mustInsert(live, repo, "pending")
 	_, err := f.pool.Exec(f.ctx, `DELETE FROM runs WHERE id = $1`, live)
-	if code, c := salvagePgErr(err); code != "23503" || c != "run_salvage_live_run_id_fkey" {
-		t.Fatalf("deleting a run with a live salvage row: %v, want 23503 on run_salvage_live_run_id_fkey", err)
+	if !pgerror.IsRestrictViolation(err, "run_salvage_live_run_id_fkey") {
+		t.Fatalf("deleting a run with a live salvage row: %v, want RESTRICT violation on run_salvage_live_run_id_fkey", err)
 	}
 
 	settled := f.failedRun(repo)

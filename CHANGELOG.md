@@ -450,6 +450,21 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Usage history copy timeouts are logged as outcome unknown ([#4755](https://github.com/vtmocanu/uzi/pull/4755), [#4756](https://github.com/vtmocanu/uzi/pull/4756)).**
   A timed-out copy may still have been committed, so its warning no longer claims the sample was not recorded.
 
+- **Module data write checks read only the revision ([#4800](https://github.com/vtmocanu/uzi/pull/4800), [#4820](https://github.com/vtmocanu/uzi/pull/4820)).**
+  PUT/DELETE conflict and create-existence checks no longer fetch the stored JSON document; the module-data live-DB test teardown is bounded so a leaked lock or connection fails the test instead of stalling it; the API doc notes a 409 revision may differ from the one checked.
+
+- **A human revise after an in-place credential switch at a plan gate no longer stops a memory-guarded Claude run ([#4806](https://github.com/vtmocanu/uzi/pull/4806), [#4821](https://github.com/vtmocanu/uzi/pull/4821)).**
+  The parked worker-memory context is renewed when the switch applies at the gate, and a receipt refusal inside the revision's switch window now fails closed with the work kept instead of attempting a release; a clarification answered during a deferred switch is still refused under the switch stamp and stays open.
+
+- **Report the same process proof deadline detail throughout a scan ([#4828](https://github.com/vtmocanu/uzi/pull/4828), [#4832](https://github.com/vtmocanu/uzi/pull/4832)).**
+  The worker reports a consistent reason when a process scan reaches its deadline.
+
+- **Preserve conflict responses on PostgreSQL 18 ([#4824](https://github.com/vtmocanu/uzi/pull/4824)).**
+  Deleting a referenced run, egress profile, or model provider keeps returning the existing conflict response on both old and new PostgreSQL versions.
+
+- **The history retention pass now keeps a recoverable backlog draining after statement timeouts instead of oscillating ([#4788](https://github.com/vtmocanu/uzi/pull/4788), [#4818](https://github.com/vtmocanu/uzi/pull/4818)).**
+  After a timeout a table remembers the batch size that timed out and keeps deleting just below it, so a table that times out at a larger batch but succeeds at a smaller one keeps draining. It logs a warning when it can only delete full batches below the maximum, which can mean the table is falling behind. A backlog the database cannot delete at any batch size is not drained by this change.
+
 ### Added
 
 - **A preview of the new Overview at /overview/next, decisions first ([#3878](https://github.com/vtmocanu/uzi/pull/3878), [#3952](https://github.com/vtmocanu/uzi/pull/3952)).**
@@ -749,6 +764,18 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Settings → Issue trackers, linking a repo to a YouTrack project and mapping its board to States now work in the web, with issue keys in the CLI and TUI ([#4173](https://github.com/vtmocanu/uzi/pull/4173), [#4757](https://github.com/vtmocanu/uzi/pull/4757)).**
   Two read-only CLI verbs, `uzi issue-tracker list` and `uzi repo issue-tracker-states`, show connections and State mapping; connecting and linking stay web-only because they take a token or change the repo's issue source, and docs/issue-trackers.md covers setup.
 
+- **Admin all-users all-time Spend is served from a scheduled snapshot ([#4771](https://github.com/vtmocanu/uzi/pull/4771), [#4799](https://github.com/vtmocanu/uzi/pull/4799)).**
+  `UZI_ANALYTICS_SNAPSHOT_INTERVAL` (default `4h`, `0` off, at least `1h` otherwise) sets how often the API rebuilds the stored 25 `split` x `breakdown` variants; requests read the stored document with a `snapshot` block and answer 503 until the first build, while filtered or non-UTC requests and the other sections keep a 400.
+
+- **Operators can opt in to age-based expiry of recorded history with `UZI_HISTORY_RETENTION` ([#4695](https://github.com/vtmocanu/uzi/pull/4695), [#4787](https://github.com/vtmocanu/uzi/pull/4787)).**
+  Off by default; a sweeper pass deletes ordinary PR history events and usage and capacity samples older than the set age (at least `24h`), never the PR heads or first-merge events, with the new btree indexes built at boot and the upgrade needing one migrating API process and possibly a longer startup probe.
+
+- **Runtime web modules can store per-user JSON documents ([#4784](https://github.com/vtmocanu/uzi/pull/4784), [#4790](https://github.com/vtmocanu/uzi/pull/4790)).**
+  Signed-in users get one small JSON document per module id, readable from any browser, with revision-checked writes.
+
+- **Owners see a banner when their forge token has expired, expires soon or could not be verified ([#4817](https://github.com/vtmocanu/uzi/pull/4817), [#4819](https://github.com/vtmocanu/uzi/pull/4819)).**
+  Built from your own connections' latest least-privilege check, it shows the most urgent state across connections; the expiring and unverified states can be dismissed for the browser session, the expired one cannot.
+
 ### Changed
 
 - **Routine dependency updates ([#4650](https://github.com/vtmocanu/uzi/pull/4650)).**
@@ -991,6 +1018,15 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Admin all-users Spend reads stored per-run usage totals ([#4700](https://github.com/vtmocanu/uzi/pull/4700), [#4763](https://github.com/vtmocanu/uzi/pull/4763)).**
   Admin all-users `7d`, `30d` and `90d` are about 36 to 43% faster on the evidence seed once the stored totals are backfilled; all-time (`window=all`) stays unavailable because the steady state still misses the 8 s budget.
 
+- **Analytics repo options list only repos with runs in the scope ([#4780](https://github.com/vtmocanu/uzi/pull/4780), [#4803](https://github.com/vtmocanu/uzi/pull/4803)).**
+  `/api/analytics/options` and `/api/admin/analytics/options` now list the repos that have at least one run in the scope (any time, any kind) instead of every repo on the connections, so an admin all-users list is no longer filled with repos nobody ran on. The `repo` filter of every analytics section still accepts any repo the scope can see.
+
+- **A Codex cross-check checker with no Codex source now runs on your vendor Codex credential, for a Claude-provider lead and for an owner with a Claude source ([#4762](https://github.com/vtmocanu/uzi/pull/4762), [#4822](https://github.com/vtmocanu/uzi/pull/4822)).**
+  Previously these two cases (a vendor Claude lead under a selected Claude source, and a lead bound to a Claude provider) were refused, sending the plan to the human gate or leaving the code check unavailable; a selected but unusable Codex source still refuses with no vendor fallback, and Claude checkers under a Claude source or provider-bound lead stay refused. This sends the lead's plan and diff to vendor OpenAI even when you selected a Claude provider source. An owner with a usable Claude source, no Codex source and a usable vendor Codex credential can now enable cross-check, and a lead reporting `checker_unavailable` for these rows is rejected while the vendor credential is usable, including a lead refused by the older API that reports it after the upgrade.
+
+- **Breaking change for existing Compose, simple Helm and CloudNativePG installs ([#4827](https://github.com/vtmocanu/uzi/pull/4827)).**
+  Bundled PostgreSQL moves to version 18. Existing PostgreSQL 17 data needs a backup and migration before switching images. CloudNativePG mode now fails to render without an explicit `postgres.cluster.imageName` and rejects image catalogs; pin the existing image for a chart-only upgrade. See [Upgrade an existing database to a new PostgreSQL major](https://github.com/vtmocanu/uzi/blob/main/docs/vps-deployment.md#upgrade-an-existing-database-to-a-new-postgresql-major).
+
 ### Security
 
 - **A run can no longer rewrite the repo agents its later claims use ([#3913](https://github.com/vtmocanu/uzi/pull/3913), [#3940](https://github.com/vtmocanu/uzi/pull/3940)).**
@@ -1019,6 +1055,12 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **The Claude CLI now reads its global config from a directory the agent cannot write ([#4416](https://github.com/vtmocanu/uzi/pull/4416), [#4594](https://github.com/vtmocanu/uzi/pull/4594)).**
   Every Claude CLI start runs with `CLAUDE_CONFIG_DIR=<HOME>/.uzi-claude-config`, a worker-owned directory holding fixed config bytes and links to the run's transcripts, so an `env` block an agent writes to `HOME/.claude.json` or `HOME/.claude/` is not applied; unexpected entries at that path are renamed aside and rebuilt, and the start is refused when that cannot be done or the layout cannot be trusted (a read-only data volume, a home directory failing the ownership and parent-mode checks, a repeated or transient failure preparing the transcript directories, or a directory that keeps changing). With a single uid the directory gives no protection (it is not an integrity boundary), so Claude run variables are delivered only on a two-uid worker: a single-uid worker does not report `run_env_v1`, and a run that carries variables waits for a two-uid worker, while launches without variables still start there. A real OAuth subscription session was not tested against an unsigned stored remote-settings file.
+
+- **Reserve five additional Claude CLI environment names ([#4802](https://github.com/vtmocanu/uzi/pull/4802)).**
+  Repository variables cannot override the harness settings for telemetry host metadata, sandbox paths, attachment delivery, or permission-mode transitions.
+
+- **Update the Go toolchain to 1.27.4 ([#4176](https://github.com/vtmocanu/uzi/pull/4176), [#4823](https://github.com/vtmocanu/uzi/pull/4823)).**
+  API, controller, and worker builds use the Go release that fixes GO-2026-6859 (CVE-2026-97054).
 
 ### Removed
 

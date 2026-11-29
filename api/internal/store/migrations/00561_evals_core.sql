@@ -34,6 +34,8 @@ CREATE TABLE evals (
     base_sha text NOT NULL CHECK (base_sha ~ '^[0-9a-f]{40}([0-9a-f]{24})?$'),
     status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'running', 'grading', 'completed', 'cancelled', 'failed')),
     max_trials integer NOT NULL CHECK (max_trials BETWEEN 1 AND 6),
+    trial_settings jsonb,
+    failure_reason text,
     trial_wall_seconds integer NOT NULL DEFAULT 7200 CHECK (trial_wall_seconds > 0),
     spend_threshold_usd numeric CHECK (spend_threshold_usd >= 0 AND spend_threshold_usd < 'Infinity'::numeric),
     publish_mode text NOT NULL DEFAULT 'local' CHECK (publish_mode = 'local'),
@@ -42,6 +44,14 @@ CREATE TABLE evals (
     confirmed_at timestamptz,
     finished_at timestamptz,
     UNIQUE (owner_user_id, idempotency_key),
+    CONSTRAINT evals_trial_settings_version_check CHECK (
+        (trial_settings IS NULL AND max_trials = 1) OR (
+            trial_settings IS NOT NULL
+            AND jsonb_typeof(trial_settings) = 'object'
+            AND (trial_settings -> 'version') IS NOT DISTINCT FROM '1'::jsonb
+        )
+    ),
+    CONSTRAINT evals_failure_reason_status_check CHECK (failure_reason IS NULL OR status = 'failed'),
     CHECK ((status IN ('completed', 'cancelled', 'failed')) = (finished_at IS NOT NULL))
 );
 CREATE INDEX evals_owner_created_idx ON evals (owner_user_id, created_at DESC, id DESC);
@@ -154,7 +164,10 @@ LOCK TABLE runs, evals, eval_candidates, eval_trials IN ACCESS EXCLUSIVE MODE;
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM runs WHERE kind = 'eval_trial') THEN
-        RAISE EXCEPTION 'refusing to roll back 00560: eval trial runs still exist';
+        RAISE EXCEPTION 'refusing to roll back 00561: eval trial runs still exist';
+    END IF;
+    IF EXISTS (SELECT 1 FROM evals) THEN
+        RAISE EXCEPTION 'refusing to roll back 00561: eval records still exist';
     END IF;
 END;
 $$;

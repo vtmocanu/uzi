@@ -186,7 +186,7 @@ func invariants(doc map[string]any) error {
 		{[]string{"services", "agent", "profiles"}, []any{"agent"}},
 		{[]string{"services", "agent", "cpus"}, "${AGENT_CPUS:-2}"},
 		{[]string{"services", "agent", "mem_limit"}, "${AGENT_MEM_LIMIT:-4g}"},
-		{[]string{"services", "db", "volumes"}, []any{"pgdata:/var/lib/postgresql/data"}},
+		{[]string{"services", "db", "volumes"}, []any{"pgdata:/var/lib/postgresql"}},
 		{[]string{"services", "agent", "volumes"}, []any{"agentdata:/data", "agentnix:/nix"}},
 		{[]string{"volumes"}, map[string]any{"pgdata": nil, "agentdata": nil, "agentnix": nil}},
 		{[]string{"services", "agent", "secrets"}, []any{"worker_token"}},
@@ -241,7 +241,7 @@ func TestParityControls(t *testing.T) {
 	}{
 		"required env":         {[]string{"services", "api", "environment"}, "NEW_REQUIRED", "${NEW_REQUIRED:?required}", false},
 		"default drift":        {[]string{"services", "api", "environment"}, "AUTH_TOKEN_TTL", "${AUTH_TOKEN_TTL:-1h}", false},
-		"digest drift":         {[]string{"services", "db"}, "image", "postgres:17@sha256:changed", false},
+		"digest drift":         {[]string{"services", "db"}, "image", "postgres:18.7@sha256:changed", false},
 		"missing mount":        {[]string{"services", "agent"}, "volumes", []any{"agentdata:/data"}, true},
 		"missing healthcheck":  {[]string{"services", "api"}, "healthcheck", nil, false},
 		"api port":             {[]string{"services", "api"}, "ports", []any{"8080:8080"}, true},

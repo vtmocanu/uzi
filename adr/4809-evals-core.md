@@ -117,9 +117,15 @@ bytes together, while preserving summary fields.
   pass means completion with a non-empty diff. Infrastructure failures are
   reported separately and excluded from pass denominators.
 
+### Eval settings and failure state
+
+`evals.trial_settings` accepts a JSON object with numeric version 1. SQL NULL
+preserves the legacy `max_trials` configuration and its one-to-six bound.
+`evals.failure_reason` is optional and can be set only when the eval is failed.
+
 ## Rollout and rollback
 
-The [core migration](../api/internal/store/migrations/00560_evals_core.sql)
+The [core migration](../api/internal/store/migrations/00561_evals_core.sql)
 widens both `runs_kind_check` and `runs_kind_shape` in one transactional
 `ALTER TABLE`. PostgreSQL `NOT VALID` skips the scan of existing rows while
 enforcing the replacement checks on new inserts and updates. The previous
