@@ -14,7 +14,16 @@ import { makeClaim, nullLogger, testGitCacheOptions } from "./helpers.js";
 
 // Issue #4842: a best-effort usage checkpoint whose only delivery evidence is the outbox journal
 // must not cost the code check its coverage evidence.
-const git = (dir: string, ...args: string[]): string => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
+// The fixture's git subprocesses run with every GIT_* variable stripped (a gate run from inside a git
+// hook or worktree exports GIT_DIR, GIT_INDEX_FILE and friends) and with no global/system config or hooks.
+const isolatedGitEnv = (): NodeJS.ProcessEnv => {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) if (!k.startsWith("GIT_")) env[k] = v;
+  return { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+};
+const git = (dir: string, ...args: string[]): string => execFileSync("git",
+  ["-c", "core.hooksPath=/dev/null", "-c", "user.name=test", "-c", "user.email=test@example.test", "-C", dir, ...args],
+  { encoding: "utf8", env: isolatedGitEnv() }).trim();
 
 it("a journal-only usage checkpoint keeps code coverage and the verdict", async () => {
  const fx = makeFixture({ "source.txt": "base\n" });
@@ -22,7 +31,7 @@ it("a journal-only usage checkpoint keeps code coverage and the verdict", async 
   const base = git(fx.originPath, "rev-parse", "HEAD");
   fs.writeFileSync(path.join(fx.originPath, "source.txt"), "checked\n");
   git(fx.originPath, "add", "source.txt");
-  git(fx.originPath, "-c", "user.name=test", "-c", "user.email=test@example.test", "commit", "-qm", "checked");
+  git(fx.originPath, "commit", "-qm", "checked");
   const head = git(fx.originPath, "rev-parse", "HEAD");
   const cache = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions());
   const bare = await cache.ensureClone(fx.originPath, "");

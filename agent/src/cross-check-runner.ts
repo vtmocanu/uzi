@@ -61,6 +61,8 @@ interface CrossCheckRunnerOptions {
   batchMs?: number;
   /** Test seam: the batcher's transient-failure trip window (default: the batcher's own). */
   transientTripMs?: number;
+  /** Test seam: how often a pending (not yet eligible) usage checkpoint is retried. Default 300. */
+  checkpointRetryMs?: number;
   /** Registry of live runs' batcher rearm() hooks, shared with the other runners. */
   rearm?: Map<string, () => void>;
   /** Validated private-CA bundle (config.codexExtraCa); reaches only a provider-bound Codex checker's launch. */
@@ -177,9 +179,18 @@ export class CrossCheckRunner {
     let stageName = "unknown";
     const usageSeqs: number[] = [];
     const checkpointSeqs = new Set<number>();
+    // Latest checkpoint offer not yet emitted, and the unref'd timer that retries it.
+    let pendingCheckpoint: Record<string, unknown> | undefined;
+    let retryTimer: NodeJS.Timeout | undefined;
+    const clearPending = (): void => {
+      pendingCheckpoint = undefined;
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = undefined;
+    };
     // Summary first (idempotent), then the one close: the terminal fence is batcher.currentSeq().
     let sessionEnded = false;
     const finishTelemetry = async (): Promise<void> => {
+      clearPending();
       // Capture is whole only when the checker reported crossing into the model
       // (CheckActivityRecorder.modelStarted) and its session then ended: a check that failed
       // before the model started reports incomplete, never "0 reads, complete".
@@ -339,21 +350,40 @@ export class CrossCheckRunner {
       modelInvoked = true;
       rec.attach(checkout, home);
       let initSeq: number | undefined;
-      const text = await checker!.run(claim, checkout, home, cancel.signal, async (payload) => {
-        if (payload.event === CODEX_USAGE_CHECKPOINT_EVENT) {
-          // Issue #4842: a checkpoint is best-effort. It is offered only on a healthy, idle channel
-          // once the init frame reached the run, and it never joins usageSeqs: its loss cannot fail
-          // the check. Anything else is dropped silently (the final result carries the totals).
-          if (initSeq === undefined) return;
-          const delivered = b.deliveredThroughSeq();
-          if (delivered < initSeq || b.tombstonedSeqs().seqs.has(initSeq) || b.optionalTombstonedSeqs().seqs.has(initSeq)
-            || b.journalOnlySeqs().seqs.has(initSeq)) return;
-          if (delivered !== b.currentSeq() || b.isTripped() || b.isSpilled() || b.undeliveredFromSeq() !== undefined) return;
-          b.emit({ kind: "status", agent: "cross-checker", payload, optional: true });
-          // emit() drops an over-size or second-outstanding optional frame without assigning a seq.
-          if (b.currentSeq() > delivered) checkpointSeqs.add(b.currentSeq());
+      const attemptPending = (): void => {
+        if (!pendingCheckpoint) return;
+        if (batcherClosed || b.isTripped() || b.hasEverSpilled()) { clearPending(); return; }
+        const delivered = b.deliveredThroughSeq();
+        if (initSeq !== undefined && (b.tombstonedSeqs().seqs.has(initSeq) || b.optionalTombstonedSeqs().seqs.has(initSeq)
+          || b.journalOnlySeqs().seqs.has(initSeq))) { clearPending(); return; }
+        const eligible = initSeq !== undefined && delivered >= initSeq && delivered === b.currentSeq()
+          && !b.isSpilled() && b.undeliveredFromSeq() === undefined;
+        if (!eligible) {
+          if (!retryTimer) {
+            retryTimer = setTimeout(() => { retryTimer = undefined; attemptPending(); }, this.opts.checkpointRetryMs ?? 300);
+            retryTimer.unref?.();
+          }
           return;
         }
+        const payload = pendingCheckpoint;
+        clearPending();
+        b.emit({ kind: "status", agent: "cross-checker", payload, optional: true });
+        // emit() drops an over-size or second-outstanding optional frame without assigning a seq.
+        if (b.currentSeq() > delivered) checkpointSeqs.add(b.currentSeq());
+      };
+      const text = await checker!.run(claim, checkout, home, cancel.signal, async (payload) => {
+        if (payload.event === CODEX_USAGE_CHECKPOINT_EVENT) {
+          // Issue #4842: a checkpoint is best-effort and cumulative, so the latest offer wins. An
+          // offer that is not yet eligible (init still in flight, channel busy) is kept pending and
+          // retried until it is emitted, superseded, or dropped for good; it never joins usageSeqs,
+          // so its loss cannot fail the check.
+          pendingCheckpoint = payload;
+          attemptPending();
+          return;
+        }
+        // The final result carries the totals: a still-pending checkpoint is stale and must not
+        // follow it.
+        if (payload.event === "result") clearPending();
         b.emit({ kind: "status", agent: "cross-checker", payload });
         usageSeqs.push(b.currentSeq());
         if (payload.event === "init") initSeq = b.currentSeq();
@@ -479,6 +509,7 @@ export class CrossCheckRunner {
       }
     } finally {
       if (timer) clearTimeout(timer);
+      clearPending();
       // A stale-claim return reports no terminal state; its batcher is still closed exactly once.
       await finishTelemetry();
       if (rearmFn && this.opts.rearm?.get(runId) === rearmFn) this.opts.rearm.delete(runId);

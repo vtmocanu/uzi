@@ -272,6 +272,31 @@ describe("optional frame: mixed-batch 413 replacement (R3)", () => {
     assert.deepStrictEqual(trips, []);
   });
 
+  for (const variant of ["direct 413 on the pair", "bisect 400 then 413 on the checkpoint half"] as const) {
+    it(`${variant}: a marker that shares no POST with the result, so a 400 on any multi-frame body never tombstones the result`, async () => {
+      const api = new FakeApi();
+      // Any body with more than one frame is refused 400, and the checkpoint is refused as too large.
+      // If the marker rode with the result (a [marker, result] body) the bisector would tombstone the
+      // required result without ever trying it alone.
+      api.rule = (msgs) => {
+        if (cpBody(msgs)) return variant === "direct 413 on the pair" ? 413 : msgs.length > 1 ? 400 : 413;
+        return msgs.length > 1 ? 400 : undefined;
+      };
+      const { batcher, trips } = make(api, { batchMs: 5 });
+      batcher.emit(checkpoint());
+      batcher.emit(result());
+      await until(() => batcher.deliveredThroughSeq() === 2, "result delivered");
+      assert.deepStrictEqual(api.posts.slice(-2).map((p) => [p.seqs, p.status]), [[[1], undefined], [[2], undefined]],
+        "the marker and the result are two separate accepted POSTs");
+      assert.strictEqual(eventOf(api.accepted[0]!), "message_dropped");
+      assert.deepStrictEqual(api.accepted[1]!.payload, result().payload, "the result was delivered intact, not tombstoned");
+      assert.strictEqual(batcher.tombstonedSeqs().seqs.size, 0, "no required message was tombstoned");
+      assert.strictEqual(batcher.isTripped(), false);
+      assert.deepStrictEqual(trips, []);
+      await batcher.close();
+    });
+  }
+
   it("R1: a marker the api rejects after the replacement trips (documented residual)", async () => {
     const api = new FakeApi();
     api.rule = (msgs) => {
@@ -666,6 +691,52 @@ describe("optional frame: bookkeeping", () => {
     await until(() => api.accepted.some((m) => m.seq === 3), "post-spill frame delivered over the network");
     assert.strictEqual(batcher.deliveredThroughSeq(), 0, "journaled seqs 1-2 are not network-acknowledged");
     assert.deepStrictEqual(batcher.journalOnlySeqs().seqs.size, 2);
+    await batcher.close();
+  });
+
+  it("hasEverSpilled is sticky: false before a spill, true after it, and still true after rearm and catch-up", async () => {
+    const outbox = await mkOutbox();
+    const api = new FakeApi();
+    api.rule = () => 503;
+    const { batcher } = make(api, { batchMs: 5, transientTripMs: 30, outbox });
+    assert.strictEqual(batcher.hasEverSpilled(), false);
+    batcher.emit(text("j1"));
+    await until(() => batcher.isSpilled(), "spilled");
+    assert.strictEqual(batcher.hasEverSpilled(), true);
+    api.rule = () => undefined;
+    batcher.rearm();
+    batcher.emit(text("n2"));
+    await until(() => api.accepted.some((m) => m.seq === 2), "caught up over the network");
+    assert.strictEqual(batcher.isSpilled(), false, "rearm cleared the spill");
+    assert.strictEqual(batcher.hasEverSpilled(), true, "but the flag is sticky");
+    await batcher.close();
+  });
+});
+
+describe("optional frame: optional-driven backoff bound", () => {
+  it("at saturation with maximum jitter the optional retry delay never exceeds MAX_BACKOFF_MS", async () => {
+    const api = new FakeApi();
+    api.rule = () => 503;
+    const delays: number[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const spy = mock.method(globalThis, "setTimeout", ((fn: () => void, ms?: number, ...rest: unknown[]) => {
+      if (ms !== undefined && ms >= 1000) delays.push(ms);
+      // Collapse the real wait so saturation (2^n * batchMs past the cap) is reached quickly.
+      return (realSetTimeout as unknown as (...a: unknown[]) => NodeJS.Timeout)(fn, ms !== undefined && ms >= 1000 ? 1 : ms, ...rest);
+    }) as unknown as typeof setTimeout);
+    const rnd = mock.method(Math, "random", () => 1); // +20% jitter
+    let batcher: MessageBatcher;
+    try {
+      ({ batcher } = make(api, { batchMs: 1000 }));
+      batcher.emit(checkpoint());
+      await until(() => delays.length >= 8, "saturated retries");
+    } finally {
+      spy.mock.restore();
+      rnd.mock.restore();
+    }
+    assert.ok(delays.some((d) => d === 30_000), "the cap itself was reached");
+    assert.ok(delays.every((d) => d <= 30_000), `every optional delay is within the cap: ${delays.join(",")}`);
+    api.rule = () => undefined;
     await batcher.close();
   });
 });

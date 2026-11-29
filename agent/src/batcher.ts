@@ -380,6 +380,8 @@ export class MessageBatcher {
    *  Entered after `transientTripMs` of unbroken transient failures (instead of
    *  tripping); left only by {@link rearm} once the outbox has drained. */
   private spilled = false;
+  /** Issue #4842: sticky; set when the batcher first spills, never cleared by rearm. */
+  private everSpilled = false;
   /** PRD #1391 M2: the [first,last] seq range of messages the spill buffer cap has
    *  dropped and not yet written as a range record. The next spill flush writes ONE
    *  durable range record covering it; {@link rearm} materialises any remainder as
@@ -1081,6 +1083,11 @@ export class MessageBatcher {
     return this.spilled;
   }
 
+  /** Issue #4842: whether the batcher has EVER spilled this flight (sticky across {@link rearm}). */
+  hasEverSpilled(): boolean {
+    return this.everSpilled;
+  }
+
   /** Buffered-item count. Observability for the drainer/tests (mirrors {@link isSpilled}). */
   bufferedCount(): number {
     return this.buffer.length;
@@ -1185,7 +1192,10 @@ export class MessageBatcher {
     if (failures === 0) return this.batchMs;
     const backoff = Math.min(this.batchMs * 2 ** failures, MAX_BACKOFF_MS);
     const jitter = backoff * BACKOFF_JITTER * (Math.random() * 2 - 1);
-    return Math.max(0, Math.round(backoff + jitter));
+    const delay = Math.max(0, Math.round(backoff + jitter));
+    // Issue #4842: an optional-driven backoff never exceeds the cap even with jitter; the required
+    // path keeps its existing (jittered past the cap) behaviour.
+    return this.optionalFailures > this.consecutiveFailures ? Math.min(delay, MAX_BACKOFF_MS) : delay;
   }
 
   private scheduleFlush(): void {
@@ -1512,6 +1522,10 @@ export class MessageBatcher {
       });
       replaced = true;
     }
+    // The marker is required traffic: post it alone so a required frame behind it can never share a
+    // POST with it (a 400 on that pair would otherwise tombstone the required frame unprobed). A
+    // successful post clears splitLimit in doFlush.
+    if (replaced) this.splitLimit = 1;
     return replaced;
   }
 
@@ -1649,8 +1663,8 @@ export class MessageBatcher {
         // Issue #4842: a mixed batch (an optional checkpoint plus required frames) is replaced FIRST:
         // the checkpoint becomes its same-seq marker (required traffic), so under splitLimit the
         // required stream drains in order and no optional item can pin the head.
-        this.replaceOptionalInPlace(batch, 0, batch.length);
-        this.splitLimit = Math.max(1, Math.floor(batch.length / 2));
+        const replacedOptional = this.replaceOptionalInPlace(batch, 0, batch.length);
+        this.splitLimit = replacedOptional ? 1 : Math.max(1, Math.floor(batch.length / 2));
         this.buffer = batch.concat(this.buffer);
         this.consecutiveFailures = 0;
         this.failingSince = undefined;
@@ -1776,6 +1790,7 @@ export class MessageBatcher {
       return;
     }
     this.spilled = true;
+    this.everSpilled = true;
     this.consecutiveFailures = 0;
     this.failingSince = undefined;
     this.log.warn("message batcher entered spill mode: flushing to the outbox instead of the network", {

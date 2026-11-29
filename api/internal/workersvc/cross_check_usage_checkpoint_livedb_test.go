@@ -252,6 +252,67 @@ func TestCrossCheckUsageCheckpointRollbackLiveDB(t *testing.T) {
 		f.mustAppend(1, ccCheckpoint(2, 10, 3))
 		f.wantUsage(ccRow10)
 	})
+
+	t.Run("failure at commit after every upsert succeeded rolls back the whole append", func(t *testing.T) {
+		f := newCCCheckpointFixture(t)
+		f.mustAppend(1, ccInit(1))
+		before := f.frameCount()
+		// A deferred constraint trigger runs only at COMMIT, so every frame insert and usage
+		// upsert of the batch has already succeeded when it raises.
+		fn := "cdr4843_fail_" + strings.ReplaceAll(f.childID.String(), "-", "")
+		drop := func() {
+			tx, err := f.env.pool.Begin(f.env.ctx)
+			if err != nil {
+				t.Errorf("drop begin: %v", err)
+				return
+			}
+			defer func() { _ = tx.Rollback(f.env.ctx) }()
+			for _, stmt := range []string{
+				`SET LOCAL lock_timeout = '5s'`,
+				fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON run_usage`, fn),
+				fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, fn),
+			} {
+				if _, err := tx.Exec(f.env.ctx, stmt); err != nil {
+					t.Errorf("drop %q: %v", stmt, err)
+					return
+				}
+			}
+			if err := tx.Commit(f.env.ctx); err != nil {
+				t.Errorf("drop commit: %v", err)
+			}
+		}
+		t.Cleanup(drop)
+		f.env.exec(fmt.Sprintf(`CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN RAISE EXCEPTION 'cdr4843 injected at commit' USING ERRCODE = 'P4843'; END $$`, fn))
+		f.env.exec(fmt.Sprintf(`CREATE CONSTRAINT TRIGGER %s AFTER INSERT OR UPDATE ON run_usage
+			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+			WHEN (NEW.run_id = '%s'::uuid AND NEW.input_tokens = 424243) EXECUTE FUNCTION %s()`, fn, f.childID, fn))
+		var deferrable, deferred bool
+		if err := f.env.pool.QueryRow(f.env.ctx,
+			`SELECT tgdeferrable, tginitdeferred FROM pg_trigger WHERE tgname = $1`, fn).Scan(&deferrable, &deferred); err != nil {
+			t.Fatal(err)
+		}
+		if !deferrable || !deferred {
+			t.Fatalf("trigger deferrable=%v initdeferred=%v, want both true (it must fire only at commit)", deferrable, deferred)
+		}
+
+		err := f.append(1, ccCheckpoint(2, 10, 3), ccCheckpoint(3, 424243, 1))
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "P4843" {
+			t.Fatalf("err = %v, want SQLSTATE P4843 from the commit-time trigger", err)
+		}
+		if got := f.frameCount(); got != before {
+			t.Fatalf("frames %d -> %d: both checkpoints must roll back", before, got)
+		}
+		f.wantUsage()
+
+		drop()
+		f.mustAppend(1, ccCheckpoint(2, 10, 3))
+		f.wantUsage(ccRow10)
+		if got := f.frameCount(); got != before+1 {
+			t.Fatalf("frames after retry = %d, want %d", got, before+1)
+		}
+	})
 }
 
 func TestCrossCheckUsageCheckpointSecondLegLiveDB(t *testing.T) {
