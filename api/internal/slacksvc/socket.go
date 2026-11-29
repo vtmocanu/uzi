@@ -110,7 +110,9 @@ func dialSocketMode(ctx context.Context, client *http.Client, botToken, appToken
 	// report to the supervisor.
 	shutdown := func(report error) error {
 		cancelRun()
-		<-runDone
+		if err := <-runDone; err != nil {
+			slog.Debug("slacksvc: socket mode run ended", "error", Redact(err.Error()))
+		}
 		return report
 	}
 

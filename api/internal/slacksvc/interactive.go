@@ -359,11 +359,25 @@ func (o *ackOnce) setStop(stop func() bool) {
 	o.mu.Unlock()
 }
 
+// maxAckBytes is just under the 20480-byte limit slack-go's SendCtx enforces on a
+// whole Socket Mode response; a larger one is refused and the envelope never ACKed.
+const maxAckBytes = 20000
+
 // send ACKs with resp (an empty response ACKs with no payload, which closes the
-// modal) and reports whether this call was the one that ACKed.
-func (o *ackOnce) send(resp ViewResponse) (won bool) {
+// modal). A response that would not fit the envelope limit, or an errors response
+// with no block to attach to, is replaced by an empty ACK so the envelope is always
+// ACKed.
+func (o *ackOnce) send(resp ViewResponse) {
 	o.once.Do(func() {
-		won = true
+		if !resp.isEmpty() {
+			if _, ok := resp.Errors[""]; ok {
+				slog.Warn("slacksvc: view response has no block id; ACKing empty")
+				resp = ViewResponse{}
+			} else if b, err := json.Marshal(socketmode.Response{EnvelopeID: o.req.EnvelopeID, Payload: resp}); err != nil || len(b) >= maxAckBytes {
+				slog.Warn("slacksvc: view response too large for an ACK; ACKing empty", "bytes", len(b))
+				resp = ViewResponse{}
+			}
+		}
 		if resp.isEmpty() {
 			ackReq(o.ack, o.req)
 		} else {
@@ -376,7 +390,6 @@ func (o *ackOnce) send(resp ViewResponse) (won bool) {
 	if stop != nil {
 		stop()
 	}
-	return won
 }
 
 // laneSet is the bounded set of per-Slack-user serial lanes. An entry exists in

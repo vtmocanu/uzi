@@ -239,6 +239,20 @@ func newDeps(t *testing.T, in InboundHandler) *interactiveDeps {
 	return d
 }
 
+// releaseOnCleanup closes release at test end if the test has not, so a failed
+// assertion before the explicit close cannot leave a lane worker blocked and hang
+// newDeps' stop. Register it AFTER newDeps: cleanups run last-in first-out.
+func releaseOnCleanup(t *testing.T, release chan struct{}) {
+	t.Helper()
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+}
+
 func answerAckErrors(t *testing.T, a ackRec) map[string]string {
 	t.Helper()
 	if len(a.payload) != 1 {
@@ -265,6 +279,7 @@ func TestHandleInteractiveSubmissionAckIsTheResponse(t *testing.T) {
 	})
 	i := &Interactive{Views: views}
 	d := newDeps(t, i)
+	releaseOnCleanup(t, release)
 	ack := &fakeAcker{}
 
 	handleInteractive(context.Background(), ack, d, req("e1"), submitCB("U1", callbackRevise, "feedback"))
@@ -463,6 +478,7 @@ func TestLaneRunsOneUsersPressesInOrderAndUsersInParallel(t *testing.T) {
 		order = append(order, a.SlackUserID+a.Value)
 		mu.Unlock()
 	}))
+	releaseOnCleanup(t, releaseA)
 	ack := &fakeAcker{}
 	for n := 0; n < 10; n++ {
 		handleInteractive(context.Background(), ack, d, req(fmt.Sprintf("a%d", n)), pressValueCB("UA", ActionGateApprove, fmt.Sprint(n)))
@@ -528,6 +544,7 @@ func TestFullLaneGetsBusyReply(t *testing.T) {
 		}
 	})}}
 	d := newDeps(t, i)
+	releaseOnCleanup(t, release)
 	ack := &fakeAcker{}
 	handleInteractive(context.Background(), ack, d, req("e0"), pressCB("U1", ActionGateApprove))
 	<-started
@@ -713,6 +730,7 @@ func TestBlockedSubmissionGuardAcksEmptyOnceAndWriteStillCompletes(t *testing.T)
 		Mux: InboundMux{funcInbound(func(context.Context, BlockAction) {})},
 	}
 	d := newDeps(t, i)
+	releaseOnCleanup(t, release)
 	ack := &fakeAcker{}
 	handleInteractive(context.Background(), ack, d, req("sub"), submitCB("U1", callbackRevise, "feedback"))
 	<-started
@@ -766,6 +784,7 @@ func TestLaneStopDropsQueuedAndLetsRunningFinish(t *testing.T) {
 			completed.Add(1)
 		}
 	}))
+	releaseOnCleanup(t, release)
 	ack := &fakeAcker{}
 	handleInteractive(ctx, ack, d, req("e0"), pressCB("U1", ActionGateApprove))
 	<-started
@@ -807,6 +826,7 @@ func TestQueuedPressWithExpiredTriggerOpensNoModal(t *testing.T) {
 		secondDone <- i.OpenModal(ctx, a, slack.ModalViewRequest{})
 	})}
 	d := newDeps(t, i)
+	releaseOnCleanup(t, release)
 	ack := &fakeAcker{}
 	handleInteractive(context.Background(), ack, d, req("e1"), pressCB("U1", ActionGateApprove))
 	<-started
@@ -1063,7 +1083,7 @@ func TestNewInteractiveTakesOpenerFromPoster(t *testing.T) {
 
 // The production poster satisfies ViewOpener (and the Poster interface is unchanged).
 func TestProductionPosterIsAViewOpener(t *testing.T) {
-	var p Poster = NewPoster(func(context.Context) (string, error) { return "", nil }, nil)
+	p := NewPoster(func(context.Context) (string, error) { return "", nil }, nil)
 	if _, ok := p.(ViewOpener); !ok {
 		t.Fatal("*slackPoster must implement ViewOpener")
 	}
@@ -1157,6 +1177,49 @@ func TestViewMetadataBounds(t *testing.T) {
 	} {
 		if _, err := DecodeViewMetadata(raw); !errors.Is(err, ErrViewMetadata) {
 			t.Errorf("%s: want ErrViewMetadata, got %v", name, err)
+		}
+	}
+}
+
+// A response too large for slack-go's 20 KB ACK limit is replaced by an empty ACK:
+// the envelope is ACKed exactly once and the modal closes.
+func TestOversizedViewResponseAcksEmptyOnce(t *testing.T) {
+	i := &Interactive{
+		Views: funcViews(func(context.Context, ViewSubmission) ViewResponse {
+			return ViewErrors("feedback", strings.Repeat("x", 21000))
+		}),
+	}
+	d := newDeps(t, i)
+	ack := &fakeAcker{}
+	handleInteractive(context.Background(), ack, d, req("big"), submitCB("U1", callbackRevise, "feedback"))
+	eventually(t, "the submission ACK", func() bool { return ack.count("big") >= 1 })
+	eventually(t, "lane retired", func() bool { return lanesIdle(d) })
+	acks := ack.snapshot()
+	if len(acks) != 1 || len(acks[0].payload) != 0 {
+		t.Fatalf("want exactly one empty ACK, got %+v", acks)
+	}
+}
+
+// A busy refusal with no block to attach to ACKs empty, never errors:{"": ...}.
+func TestBusyRefusalWithNoBlockIDAcksEmpty(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	i := &Interactive{
+		Views: funcViews(func(context.Context, ViewSubmission) ViewResponse { return ViewResponse{} }),
+		Mux:   InboundMux{funcInbound(func(context.Context, BlockAction) { started <- struct{}{}; <-release })},
+	}
+	d := newDeps(t, i)
+	releaseOnCleanup(t, release)
+	ack := &fakeAcker{}
+	handleInteractive(context.Background(), ack, d, req("p"), pressCB("U1", ActionGateApprove))
+	<-started
+	handleInteractive(context.Background(), ack, d, req("s"), submitCB("U1", "unknown_callback"))
+	if ack.count("s") != 1 {
+		t.Fatalf("want one ACK for the submission, got %+v", ack.snapshot())
+	}
+	for _, a := range ack.snapshot() {
+		if a.envelope == "s" && len(a.payload) != 0 {
+			t.Fatalf("want an empty ACK, got %#v", a.payload)
 		}
 	}
 }

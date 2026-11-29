@@ -60,8 +60,8 @@ type BlockAction struct {
 	// within the interactive budget (see openViewWithin).
 	TriggerID string
 	// ReceivedAt is stamped by the receive loop when the envelope arrives; the
-	// interactive budget (Deadline) counts from it. Zero for an action that did not
-	// come through handleInteractive.
+	// interactive budget (Deadline) counts from it. Zero for a non-laned action
+	// (only laned gate/question actions are stamped).
 	ReceivedAt time.Time
 }
 
