@@ -22,9 +22,10 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/uzicli"
 )
 
-func TestEvalCLIControlLiveDB(t *testing.T) {
-	binary := os.Getenv("UZI_EVAL_TEST_CLI")
-	if binary == "" {
+// The standalone binary proof is selected explicitly. The regular LiveDB
+// sweep requires every selected test to run and does not build the CLI.
+func TestEvalCLIControlWithLiveDBBinary(t *testing.T) {
+	if os.Getenv("UZI_EVAL_TEST_CLI") == "" {
 		t.Skip("set UZI_EVAL_TEST_CLI to the path of a prebuilt uzi CLI from this checkout")
 	}
 	testEvalWorkerFlow(t, "cli_control", "cancelled", "")
@@ -33,18 +34,6 @@ func TestEvalCLIControlLiveDB(t *testing.T) {
 func proveEvalCLIControl(t *testing.T, router http.Handler, ownerToken string, evalID uuid.UUID) {
 	t.Helper()
 	binary, err := filepath.Abs(os.Getenv("UZI_EVAL_TEST_CLI"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll("../../../.uzi/scratch", 0o700); err != nil {
-		t.Fatal(err)
-	}
-	configDir, err := os.MkdirTemp("../../../.uzi/scratch", "eval-cli.")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(configDir) })
-	absoluteConfigDir, err := filepath.Abs(configDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +49,7 @@ func proveEvalCLIControl(t *testing.T, router http.Handler, ownerToken string, e
 			args = append([]string{"--json"}, args...)
 		}
 		cmd := exec.CommandContext(ctx, binary, args...) //nolint:gosec // Explicit test CLI, fixed commands, fixture ID, no shell.
-		cmd.Env = []string{"UZI_URL=" + server.URL, "UZI_TOKEN=" + ownerToken, "XDG_CONFIG_HOME=" + absoluteConfigDir}
+		cmd.Env = []string{"UZI_URL=" + server.URL, "UZI_TOKEN=" + ownerToken}
 		output, err := cmd.CombinedOutput()
 		rendered := strings.ReplaceAll(string(output), ownerToken, "[redacted]")
 		code := 0
@@ -211,9 +200,14 @@ func proveEvalCancelDelete(t *testing.T, pool *pgxpool.Pool, router http.Handler
 	if cancelResult.Code == http.StatusOK {
 		var view evalsvc.View
 		if err := json.Unmarshal(cancelResult.Body.Bytes(), &view); err != nil || view.Status != "cancelled" ||
-			len(view.Trials) != 3 || view.Trials[0].Status != "cancelled" ||
-			view.Trials[1].RunID != nil || view.Trials[2].RunID != nil {
+			len(view.Trials) != 3 || view.Trials[0].Status != "cancelled" {
 			t.Fatalf("cancel response = %s, err=%v", cancelResult.Body.String(), err)
+		}
+		for _, trial := range view.Trials[1:] {
+			if trial.Status != "not_started" || trial.RunID != nil ||
+				trial.FailureReason == nil || *trial.FailureReason != "cancelled" {
+				t.Fatalf("cancel did not skip a pending trial: %+v", trial)
+			}
 		}
 	} else if deleteFirst || cancelResult.Code != http.StatusNotFound {
 		// Cancel reads its response after commit. A following delete can win

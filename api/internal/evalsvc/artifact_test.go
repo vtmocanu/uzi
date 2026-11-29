@@ -2,11 +2,13 @@ package evalsvc
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -199,8 +201,10 @@ func TestEvalArtifactReplayAfterRetentionLiveDB(t *testing.T) {
 					t.Fatalf("expired patch before pruning: %v", err)
 				}
 
-				// Hold the owner lock until both the retry and pruning have started.
-				lock, err := f.pool.Begin(ctx)
+				// Hold the owner lock until PostgreSQL sees both operations waiting.
+				raceCtx, stopRace := context.WithTimeout(ctx, 10*time.Second)
+				defer stopRace()
+				lock, err := f.pool.Begin(raceCtx)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -208,25 +212,34 @@ func TestEvalArtifactReplayAfterRetentionLiveDB(t *testing.T) {
 				if err := f.q.WithTx(lock).LockEvalOwner(ctx, owner); err != nil {
 					t.Fatal(err)
 				}
-				started := make(chan struct{}, 2)
 				replay := make(chan error, 1)
 				go func() {
-					started <- struct{}{}
-					got, err := f.svc.IngestArtifact(ctx, f.worker, f.runID, req)
+					got, err := f.svc.IngestArtifact(raceCtx, f.worker, f.runID, req)
 					if err == nil && got != first {
 						err = errors.New("concurrent replay changed the receipt")
 					}
 					replay <- err
 				}()
 				prune := make(chan error, 1)
-				go func() {
-					started <- struct{}{}
-					prune <- f.svc.Maintain(ctx)
-				}()
-				<-started
-				<-started
+				go func() { prune <- f.svc.expireArtifacts(raceCtx, owner, f.evalID) }()
+				ticker := time.NewTicker(10 * time.Millisecond)
+				defer ticker.Stop()
+				var waitErr error
+				for {
+					var waiters int
+					waitErr = f.pool.QueryRow(raceCtx, `SELECT count(*) FROM pg_locks
+						WHERE locktype='advisory' AND classid=1970955638 AND objsubid=2 AND NOT granted
+						AND objid::bigint=(hashtext($1::uuid::text)::bigint & 4294967295)`, owner).Scan(&waiters)
+					if waitErr != nil || waiters == 2 {
+						break
+					}
+					select {
+					case <-ticker.C:
+					case <-raceCtx.Done():
+					}
+				}
 				unlockErr := lock.Commit(ctx)
-				if err := errors.Join(unlockErr, <-replay, <-prune); err != nil {
+				if err := errors.Join(waitErr, unlockErr, <-replay, <-prune); err != nil {
 					t.Fatal(err)
 				}
 			} else {
