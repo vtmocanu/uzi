@@ -135,13 +135,19 @@ export function RunEnvPanel({
   const onLiveCountRef = useRef(onLiveCount);
   onLiveCountRef.current = onLiveCount;
 
+  // Only the newest list request may land, so a list read before a vault lock never
+  // overwrites the withheld one read after it.
+  const loadSeq = useRef(0);
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     try {
       const next = await ops.list();
+      if (seq !== loadSeq.current) return;
       setList(next);
       setLoadError("");
       onLiveCountRef.current?.(next.counts.total - next.counts.pending_deletion);
     } catch (err) {
+      if (seq !== loadSeq.current) return;
       setLoadError(errorMessage(err, "Failed to load the environment variables"));
     }
   }, [ops]);

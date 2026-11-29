@@ -173,7 +173,7 @@ func TestRunEnvUserScopeEquivalenceMatrixLiveDB(t *testing.T) {
 			}
 			for i, r := range redFull {
 				k := red[i]
-				if r.VarID != k.VarID || r.Rev != k.Rev || r.Name != k.Name || r.Scope != k.Scope {
+				if r.VarID != k.VarID || r.Rev != k.Rev || r.Name != k.Name || r.Scope != k.Scope || r.RowID.Valid != k.Present {
 					t.Errorf("redact row %d: full (%s rev %d %s %s) != key (%s rev %d %s %s)",
 						i, r.VarID, r.Rev, r.Name, r.Scope, k.VarID, k.Rev, k.Name, k.Scope)
 				}

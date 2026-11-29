@@ -181,6 +181,32 @@ describe("RunEnvPanel in the user scope", () => {
     expect(document.body.innerHTML).not.toContain("https://registry.example.com");
   });
 
+  it("never lets a list read before the lock land after the withheld one", async () => {
+    let resolveStale: (l: RunEnvList) => void = () => {};
+    let resolveLocked: (l: RunEnvList) => void = () => {};
+    mockApi.listMyEnv
+      .mockReturnValueOnce(new Promise<RunEnvList>((r) => (resolveStale = r)))
+      .mockReturnValueOnce(new Promise<RunEnvList>((r) => (resolveLocked = r)));
+    const view = render(
+      <MemoryRouter>
+        <RunEnvPanel scope={{ kind: "user" }} vaultUnlocked={true} />
+      </MemoryRouter>,
+    );
+    view.rerender(
+      <MemoryRouter>
+        <RunEnvPanel scope={{ kind: "user" }} vaultUnlocked={false} />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(mockApi.listMyEnv).toHaveBeenCalledTimes(2));
+    resolveLocked({ ...list([TOKEN, { ...REGISTRY, value: null, value_withheld: true }]), vault_locked: true });
+    await screen.findByText(/Your vault is locked: plain values are withheld/);
+    resolveStale(list([TOKEN, REGISTRY]));
+    // Let the stale answer settle, then check it was dropped.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(document.body.innerHTML).not.toContain("https://registry.example.com");
+    expect(screen.getByText(/Your vault is locked: plain values are withheld/)).toBeTruthy();
+  });
+
   it("does not reload when the vault state is unknown", async () => {
     const view = render(
       <MemoryRouter>

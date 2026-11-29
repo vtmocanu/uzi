@@ -891,8 +891,8 @@ Decisions:
 Rollout and residuals:
 
 - During the API rollout an old api pod claims without user variables. That is safe for masking: a
-  receipted user secret lands in `run_env_redact`. Runs with user variables wait until a worker
-  image with `run_env_v2` is deployed, and run health says so, once no old api pod claims.
+  receipted user secret lands in `run_env_redact`. Once no old api pod claims, runs with user
+  variables wait until a worker image with `run_env_v2` is deployed, and run health says so.
 - Accepted rollout window: an old api pod's claim gate matches repo rows only, so it can hand a
   run whose variables are all user-level to any worker, and the run starts without its
   user-level variables, plain or secret.
