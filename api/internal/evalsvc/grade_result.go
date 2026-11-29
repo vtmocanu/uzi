@@ -21,17 +21,30 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
-type GradeInput struct {
+type GradeArtifact struct {
 	BaseSHA string `json:"base_sha"`
 	TreeSHA string `json:"tree_sha"`
-	Prompt  string `json:"prompt"`
 	Patch   []byte `json:"patch"`
+}
+
+type GradeInput struct {
+	BaseSHA   string          `json:"base_sha,omitempty"`
+	TreeSHA   string          `json:"tree_sha,omitempty"`
+	Prompt    string          `json:"prompt"`
+	Patch     []byte          `json:"patch,omitempty"`
+	Mode      string          `json:"mode,omitempty"`
+	Artifacts []GradeArtifact `json:"artifacts,omitempty"`
+}
+
+type gradeClaim struct {
+	trialID uuid.UUID
+	mode    string
 }
 
 // withGradeClaim authorizes only the assigned registration and generation,
 // before returning any artifact data or accepting a grade effect.
 func (s *Service) withGradeClaim(ctx context.Context, presented store.Worker, runID uuid.UUID, generation int64,
-	work func(pgx.Tx, *store.Queries, store.Eval, store.Run, uuid.UUID) error) error {
+	work func(pgx.Tx, *store.Queries, store.Eval, store.Run, gradeClaim) error) error {
 	if generation != 1 {
 		return ErrStaleClaim
 	}
@@ -75,19 +88,19 @@ func (s *Service) withGradeClaim(ctx context.Context, presented store.Worker, ru
 		(eval.Status != "running" && eval.Status != "grading") {
 		return ErrStaleClaim
 	}
-	var trialID uuid.UUID
+	var grade gradeClaim
 	var authorized bool
-	err = tx.QueryRow(ctx, `SELECT trial_id,
+	err = tx.QueryRow(ctx, `SELECT trial_id, mode,
 	    COALESCE(claiming_registration_nonce=$3 AND deadline_at > clock_timestamp() AND finished_at IS NULL, false)
 		FROM eval_gradings WHERE run_id=$1 AND eval_id=$2 FOR UPDATE`,
-		runID, eval.ID, worker.SnapshotRegisterNonce).Scan(&trialID, &authorized)
+		runID, eval.ID, worker.SnapshotRegisterNonce).Scan(&grade.trialID, &grade.mode, &authorized)
 	if err != nil {
 		return mapNotFound(err)
 	}
 	if !authorized {
 		return ErrStaleClaim
 	}
-	if err := work(tx, q, eval, run, trialID); err != nil {
+	if err := work(tx, q, eval, run, grade); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -97,15 +110,20 @@ func (s *Service) ReadGradeInput(ctx context.Context, worker store.Worker, runID
 	var input GradeInput
 	err := workersvc.RetryEvalGradeProviderFence(ctx, func() error {
 		return s.withGradeClaim(ctx, worker, runID, generation,
-			func(tx pgx.Tx, q *store.Queries, eval store.Eval, run store.Run, trialID uuid.UUID) error {
+			func(tx pgx.Tx, q *store.Queries, eval store.Eval, run store.Run, grade gradeClaim) error {
 				if run.ModelProviderID.Valid {
 					if err := s.recheckGradeProviderInput(ctx, q, worker, run); err != nil {
 						return err
 					}
 				}
+				if grade.mode == "pairwise" {
+					var err error
+					input, err = readPairwiseInput(ctx, tx, eval, run.ID)
+					return err
+				}
 				err := tx.QueryRow(ctx, `SELECT base_sha, tree_sha, patch FROM eval_trials
 					WHERE id=$1 AND eval_id=$2 AND status='completed' AND usage_finalized_at IS NOT NULL`,
-					trialID, eval.ID).Scan(&input.BaseSHA, &input.TreeSHA, &input.Patch)
+					grade.trialID, eval.ID).Scan(&input.BaseSHA, &input.TreeSHA, &input.Patch)
 				if err != nil {
 					return mapNotFound(err)
 				}
@@ -129,9 +147,29 @@ func (s *Service) ReadGradeInput(ctx context.Context, worker store.Worker, runID
 	return input, nil
 }
 
+func readPairwiseInput(ctx context.Context, tx pgx.Tx, eval store.Eval, runID uuid.UUID) (GradeInput, error) {
+	artifacts := make([]GradeArtifact, 2)
+	err := tx.QueryRow(ctx, `SELECT x.base_sha, x.tree_sha, x.patch, y.base_sha, y.tree_sha, y.patch
+		FROM eval_preferences p JOIN eval_trials x ON x.id=p.x_trial_id AND x.eval_id=p.eval_id
+		JOIN eval_trials y ON y.id=p.y_trial_id AND y.eval_id=p.eval_id
+		WHERE p.run_id=$1 AND p.eval_id=$2 AND x.status='completed' AND y.status='completed'
+		  AND x.usage_finalized_at IS NOT NULL AND y.usage_finalized_at IS NOT NULL
+		  AND x.tree_sha IS NOT NULL AND y.tree_sha IS NOT NULL`, runID, eval.ID).Scan(
+		&artifacts[0].BaseSHA, &artifacts[0].TreeSHA, &artifacts[0].Patch,
+		&artifacts[1].BaseSHA, &artifacts[1].TreeSHA, &artifacts[1].Patch)
+	if err != nil {
+		return GradeInput{}, mapNotFound(err)
+	}
+	prompt, ok := evalgrade.PairwisePrompt(eval.IssueTitle, eval.IssueBody, artifacts[0].Patch, artifacts[1].Patch)
+	if !ok || len(artifacts[0].Patch) == 0 || len(artifacts[1].Patch) == 0 {
+		return GradeInput{}, ErrArtifactConflict
+	}
+	return GradeInput{Mode: "pairwise", Prompt: prompt, Artifacts: artifacts}, nil
+}
+
 func (s *Service) rejectGradeInput(ctx context.Context, worker store.Worker, runID uuid.UUID, generation int64) error {
 	return s.withGradeClaim(ctx, worker, runID, generation,
-		func(tx pgx.Tx, q *store.Queries, eval store.Eval, run store.Run, _ uuid.UUID) error {
+		func(tx pgx.Tx, q *store.Queries, eval store.Eval, run store.Run, _ gradeClaim) error {
 			grade, err := lockGradeLifecycle(ctx, tx, eval.ID, run.ID)
 			if err != nil {
 				return err
@@ -204,11 +242,8 @@ func (s *Service) recheckGradeProviderInput(ctx context.Context, q *store.Querie
 }
 
 func (s *Service) IngestGradeResult(ctx context.Context, worker store.Worker, runID uuid.UUID, generation int64, raw []byte) error {
-	return s.withGradeClaim(ctx, worker, runID, generation, func(tx pgx.Tx, q *store.Queries, eval store.Eval, run store.Run, _ uuid.UUID) error {
-		result, resolvedModel, err := decodeGradeSubmission(raw)
-		if err != nil {
-			result = evalgrade.Result{RubricVersion: evalgrade.RubricVersion, Verdict: "unknown", Reason: "malformed_result"}
-		}
+	return s.withGradeClaim(ctx, worker, runID, generation, func(tx pgx.Tx, q *store.Queries, eval store.Eval, run store.Run, grade gradeClaim) error {
+		result, resolvedModel := decodeGradeForMode(grade.mode, raw)
 		count, err := q.SetRunCompleted(ctx, store.SetRunCompletedParams{
 			ID: run.ID, WorkerID: run.WorkerID, ReportOnly: true,
 			CompletionGeneration: pgtype.Int8{Int64: generation, Valid: true},
@@ -231,9 +266,34 @@ func (s *Service) IngestGradeResult(ctx context.Context, worker store.Worker, ru
 
 var resolvedGradeModel = regexp.MustCompile(`^[a-zA-Z0-9._:/@-]{1,256}$`)
 
-// Older workers send the bare rubric result. New workers can attach observed
-// model identity outside the model-authored JSON.
+func decodeGradeForMode(mode string, raw []byte) (any, string) {
+	if mode == "pairwise" {
+		payload, model := unwrapGradeSubmission(raw)
+		result, err := evalgrade.DecodePairwiseResult(payload)
+		if err != nil {
+			return evalgrade.UnknownPreference("malformed_result"), ""
+		}
+		return result, observedGradeModel(model, result.Reason)
+	}
+	result, model, err := decodeGradeSubmission(raw)
+	if err != nil {
+		return evalgrade.Result{RubricVersion: evalgrade.RubricVersion, Verdict: "unknown", Reason: "malformed_result"}, ""
+	}
+	return result, model
+}
+
 func decodeGradeSubmission(raw []byte) (evalgrade.Result, string, error) {
+	payload, model := unwrapGradeSubmission(raw)
+	result, err := evalgrade.DecodeSingleResult(payload)
+	if err != nil {
+		return result, "", err
+	}
+	return result, observedGradeModel(model, result.Reason), nil
+}
+
+// Older workers send the bare result. Workers may attach observed model
+// identity outside the model-authored JSON.
+func unwrapGradeSubmission(raw []byte) ([]byte, string) {
 	var submission struct {
 		Result        json.RawMessage `json:"result"`
 		ResolvedModel string          `json:"resolved_model,omitempty"`
@@ -242,31 +302,33 @@ func decodeGradeSubmission(raw []byte) (evalgrade.Result, string, error) {
 		d := json.NewDecoder(bytes.NewReader(raw))
 		d.DisallowUnknownFields()
 		if d.Decode(&submission) == nil && len(submission.Result) > 0 && d.Decode(new(any)) == io.EOF {
-			result, err := evalgrade.DecodeSingleResult(submission.Result)
-			model := submission.ResolvedModel
-			if err != nil || result.Reason != "" || !resolvedGradeModel.MatchString(model) {
-				model = ""
-			}
-			switch model {
-			case "opus", "sonnet", "haiku", "fable", "inherit", "default":
-				model = ""
-			}
-			return result, model, err
+			return submission.Result, submission.ResolvedModel
 		}
 	}
-	result, err := evalgrade.DecodeSingleResult(raw)
-	return result, "", err
+	return raw, ""
+}
+
+func observedGradeModel(model, reason string) string {
+	if reason != "" || !resolvedGradeModel.MatchString(model) {
+		return ""
+	}
+	switch model {
+	case "opus", "sonnet", "haiku", "fable", "inherit", "default":
+		return ""
+	}
+	return model
 }
 
 type gradeLifecycle struct {
+	mode     string
 	nonce    pgtype.Text
 	finished pgtype.Timestamptz
 }
 
 func lockGradeLifecycle(ctx context.Context, tx pgx.Tx, evalID, runID uuid.UUID) (gradeLifecycle, error) {
 	var grade gradeLifecycle
-	err := tx.QueryRow(ctx, `SELECT claiming_registration_nonce, finished_at FROM eval_gradings
-		WHERE eval_id=$1 AND run_id=$2 FOR UPDATE`, evalID, runID).Scan(&grade.nonce, &grade.finished)
+	err := tx.QueryRow(ctx, `SELECT mode, claiming_registration_nonce, finished_at FROM eval_gradings
+		WHERE eval_id=$1 AND run_id=$2 FOR UPDATE`, evalID, runID).Scan(&grade.mode, &grade.nonce, &grade.finished)
 	return grade, mapNotFound(err)
 }
 
@@ -286,14 +348,16 @@ func closeGradeWithoutResult(ctx context.Context, tx pgx.Tx, q *store.Queries, r
 			return ErrStaleClaim
 		}
 	}
-	return settleGradeResult(ctx, tx, run, grade.nonce, evalgrade.Result{
-		RubricVersion: evalgrade.RubricVersion, Verdict: "unknown", Reason: reason,
-	}, "", transitioned)
+	var result any = evalgrade.Result{RubricVersion: evalgrade.RubricVersion, Verdict: "unknown", Reason: reason}
+	if grade.mode == "pairwise" {
+		result = evalgrade.UnknownPreference(reason)
+	}
+	return settleGradeResult(ctx, tx, run, grade.nonce, result, "", transitioned)
 }
 
 // Snapshot cost under the usage lock. A queued run has no claim to release.
 // For an unreleased claim, revoke the capability against the original registration.
-func settleGradeResult(ctx context.Context, tx pgx.Tx, run store.Run, nonce pgtype.Text, result evalgrade.Result, resolvedModel string, stampRun bool) error {
+func settleGradeResult(ctx context.Context, tx pgx.Tx, run store.Run, nonce pgtype.Text, result any, resolvedModel string, stampRun bool) error {
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		return err

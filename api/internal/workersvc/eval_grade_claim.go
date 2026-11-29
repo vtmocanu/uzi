@@ -153,7 +153,7 @@ func (s *Service) readGradePayload(ctx context.Context, worker store.Worker, run
 	}
 	payload := &ClaimPayload{
 		RunID: run.ID.String(), Kind: runkind.EvalGrade, Status: run.Status, ClaimGeneration: run.ClaimGeneration,
-		EvalGrade: &ClaimEvalGrade{Mode: "single", Harness: run.Harness, WallDeadlineAt: row.DeadlineAt.Time.UTC()},
+		EvalGrade: &ClaimEvalGrade{Mode: row.Mode, Harness: run.Harness, WallDeadlineAt: row.DeadlineAt.Time.UTC()},
 		Repo:      ClaimRepo{ID: uuid.UUID(run.RepoID.Bytes).String(), CloneURL: rc.RepoWebUrl + ".git"},
 		Secrets:   ClaimSecrets{ForgeFetchPAT: string(botPAT), ForgeUsername: rc.BotUsername},
 		Config:    ClaimConfig{DefaultModel: textPtr(run.Model), DefaultEffort: textPtr(run.Effort)},

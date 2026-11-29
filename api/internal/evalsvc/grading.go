@@ -33,6 +33,7 @@ type GradingConsent struct {
 	CrossProviderRevision *int32           `json:"cross_provider_revision,omitempty"`
 	RubricVersion         int              `json:"rubric_version"`
 	AdmissionNotice       string           `json:"admission_notice"`
+	MaxPairwiseRuns       int32            `json:"max_pairwise_runs,omitempty"`
 	MaxRuns               int32            `json:"max_runs"`
 }
 
@@ -65,6 +66,17 @@ func normalizeReviewer(reviewer ReviewerRequest, field string) (ReviewerRequest,
 	}
 	reviewer.Model, reviewer.Effort = model, effort
 	return reviewer, nil
+}
+
+func maxPairwiseRuns(req CreateRequest) int32 {
+	if len(req.Candidates) != 2 {
+		return 0
+	}
+	runs := 2 * min(req.Candidates[0].Trials, req.Candidates[1].Trials)
+	if req.CrossReviewer != nil {
+		runs *= 2
+	}
+	return runs
 }
 
 func (s *Service) freezeGrading(ctx context.Context, q *store.Queries, ownerID uuid.UUID, lead ReviewerRequest, cross *ReviewerRequest, maxRuns int32) (frozenGradeConfig, error) {
@@ -165,7 +177,7 @@ func (s *Service) validateFrozenReviewer(ctx context.Context, q *store.Queries, 
 	return err
 }
 
-func (s *Service) checkGradingConsent(ctx context.Context, q *store.Queries, row store.Eval, confirmGrading, confirmCrossGrading bool) error {
+func (s *Service) checkGradingConsent(ctx context.Context, q *store.Queries, row store.Eval, confirmGrading, confirmCrossGrading, confirmPairwise bool) error {
 	if len(row.GradeConfig) == 0 {
 		return nil
 	}
@@ -178,6 +190,9 @@ func (s *Service) checkGradingConsent(ctx context.Context, q *store.Queries, row
 	}
 	if config.CrossReviewer != nil && !confirmCrossGrading {
 		return fmt.Errorf("%w: confirm_cross_grading is required for this revision; use an updated CLI to review both destinations", ErrInvalidRequest)
+	}
+	if config.MaxPairwiseRuns > 0 && !confirmPairwise {
+		return fmt.Errorf("%w: confirm_pairwise_grading is required for this revision; use an updated CLI to review the pairwise run maximum", ErrInvalidRequest)
 	}
 	if row.Status != "draft" {
 		return nil

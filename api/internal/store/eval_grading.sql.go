@@ -13,30 +13,50 @@ import (
 )
 
 const admitLeadEvalGrade = `-- name: AdmitLeadEvalGrade :one
-WITH grade_run AS (
+WITH pair AS (
+    SELECT eval_id, ordinal, reviewer, comparison_order, x_trial_id, y_trial_id FROM eval_expected_preferences p
+    WHERE p.eval_id = $1 AND p.x_trial_id = $2::uuid
+      AND p.ordinal = $3::integer
+      AND p.comparison_order = $4::integer
+      AND p.reviewer = $5::text
+), grade_run AS (
     INSERT INTO runs (
         user_id, repo_id, kind, issue_title, issue_description, report_only, harness, model, effort, auto_approve, wait_on_limit,
         model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev
     )
-    SELECT e.owner_user_id, e.repo_id, 'eval_grade', 'Eval grade', '', true, $4, $5, $6, false, false,
-        $7::uuid, $8::int,
-        CASE WHEN $7::uuid IS NOT NULL THEN 'user_key' END,
-        $9::uuid, $10::bigint
+    SELECT e.owner_user_id, e.repo_id, 'eval_grade', 'Eval grade', '', true, $6, $7, $8, false, false,
+        $9::uuid, $10::int,
+        CASE WHEN $9::uuid IS NOT NULL THEN 'user_key' END,
+        $11::uuid, $12::bigint
     FROM evals e JOIN eval_trials t ON t.eval_id = e.id
-    WHERE e.id = $1 AND t.id = $2 AND e.status IN ('running', 'grading')
+    WHERE e.id = $1 AND t.id = $2::uuid AND e.status IN ('running', 'grading')
       AND e.confirmed_at IS NOT NULL AND t.status = 'completed' AND t.usage_finalized_at IS NOT NULL
-      AND ($3::text IS DISTINCT FROM 'cross' OR e.grade_config ? 'cross_reviewer')
+      AND ($5::text IS DISTINCT FROM 'cross' OR e.grade_config ? 'cross_reviewer')
+      AND ($4::integer IS NULL OR (e.status = 'grading' AND EXISTS (
+          SELECT 1 FROM pair JOIN eval_trials y ON y.id = pair.y_trial_id AND y.eval_id = e.id
+          WHERE y.status = 'completed' AND y.usage_finalized_at IS NOT NULL
+      )))
     RETURNING id
+), ledger AS (
+    INSERT INTO eval_gradings (eval_id, trial_id, reviewer, run_id, deadline_at, mode, comparison_order)
+    SELECT $1, $2::uuid, COALESCE($5::text, 'lead'), id, clock_timestamp() + interval '15 minutes',
+           CASE WHEN $4::integer IS NULL THEN 'single' ELSE 'pairwise' END,
+           COALESCE($4::integer, 0)
+    FROM grade_run
+    RETURNING run_id
+), preference AS (
+    INSERT INTO eval_preferences (eval_id, ordinal, reviewer, comparison_order, x_trial_id, y_trial_id, run_id)
+    SELECT pair.eval_id, pair.ordinal, pair.reviewer, pair.comparison_order, pair.x_trial_id, pair.y_trial_id, ledger.run_id
+    FROM pair CROSS JOIN ledger
 )
-INSERT INTO eval_gradings (eval_id, trial_id, reviewer, run_id, deadline_at)
-SELECT $1, $2, COALESCE($3::text, 'lead'), id, clock_timestamp() + interval '15 minutes'
-FROM grade_run
-RETURNING run_id
+SELECT run_id FROM ledger
 `
 
 type AdmitLeadEvalGradeParams struct {
 	EvalID              uuid.UUID   `json:"eval_id"`
 	TrialID             uuid.UUID   `json:"trial_id"`
+	PairOrdinal         pgtype.Int4 `json:"pair_ordinal"`
+	PairOrder           pgtype.Int4 `json:"pair_order"`
 	Reviewer            pgtype.Text `json:"reviewer"`
 	Harness             string      `json:"harness"`
 	Model               pgtype.Text `json:"model"`
@@ -54,6 +74,8 @@ func (q *Queries) AdmitLeadEvalGrade(ctx context.Context, arg AdmitLeadEvalGrade
 	row := q.db.QueryRow(ctx, admitLeadEvalGrade,
 		arg.EvalID,
 		arg.TrialID,
+		arg.PairOrdinal,
+		arg.PairOrder,
 		arg.Reviewer,
 		arg.Harness,
 		arg.Model,
@@ -73,13 +95,27 @@ UPDATE evals e
 SET status = 'completed', finished_at = clock_timestamp()
 WHERE e.id = $1 AND e.status = 'grading'
   AND NOT EXISTS (
+      SELECT 1 FROM eval_trials t WHERE t.eval_id = e.id
+        AND (t.status = 'running' OR (t.status = 'not_started' AND t.failure_reason IS NULL)
+             OR (t.run_id IS NOT NULL AND t.usage_finalized_at IS NULL))
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM eval_gradings g WHERE g.eval_id = e.id AND g.finished_at IS NULL
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM eval_expected_preferences expected
+      LEFT JOIN eval_preferences p USING (eval_id, ordinal, reviewer, comparison_order)
+      LEFT JOIN eval_gradings g ON g.run_id = p.run_id AND g.mode = 'pairwise'
+      WHERE expected.eval_id = e.id AND p.skip_reason IS NULL AND g.finished_at IS NULL
+  )
+  AND NOT EXISTS (
       SELECT 1 FROM eval_trials t
       CROSS JOIN (VALUES ('lead'::text), ('cross'::text)) AS expected(reviewer)
       WHERE t.eval_id = e.id AND t.status = 'completed' AND t.patch_size > 0
         AND (expected.reviewer = 'lead' OR e.grade_config ? 'cross_reviewer')
         AND NOT EXISTS (
             SELECT 1 FROM eval_gradings g
-            WHERE g.eval_id = e.id AND g.trial_id = t.id AND g.reviewer = expected.reviewer AND g.finished_at IS NOT NULL
+            WHERE g.eval_id = e.id AND g.mode = 'single' AND g.trial_id = t.id AND g.reviewer = expected.reviewer AND g.finished_at IS NOT NULL
         )
   )
 `
@@ -91,7 +127,7 @@ func (q *Queries) FinishEvalAfterGrades(ctx context.Context, evalID uuid.UUID) e
 
 const getClaimedEvalGrade = `-- name: GetClaimedEvalGrade :one
 SELECT (CASE WHEN g.reviewer = 'cross' THEN e.grade_config -> 'cross_binding'
-             ELSE e.grade_config END)::jsonb AS grade_config, g.deadline_at,
+             ELSE e.grade_config END)::jsonb AS grade_config, g.deadline_at, g.mode,
        COALESCE(CASE WHEN g.reviewer = 'cross' THEN e.grade_config ->> 'cross_endpoint'
                      ELSE e.grade_config ->> 'endpoint' END, '')::text AS endpoint
 FROM eval_gradings g
@@ -107,9 +143,9 @@ WHERE r.id = $1 AND r.kind = 'eval_grade' AND r.user_id = $2 AND e.owner_user_id
   AND r.pause_requested_at IS NULL AND r.credential_switch_requested_at IS NULL
   AND r.status IN ('claimed', 'running') AND e.status IN ('running', 'grading')
   AND g.finished_at IS NULL AND g.deadline_at > clock_timestamp()
+  AND fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
   AND (r.model_provider_id IS NULL OR (
-      fn_eval_grade_protocol_admits(w.protocol_capabilities, r.harness, true)
-      AND CASE WHEN g.reviewer = 'cross' THEN e.grade_config -> 'cross_reviewer' ->> 'provider'
+      CASE WHEN g.reviewer = 'cross' THEN e.grade_config -> 'cross_reviewer' ->> 'provider'
            ELSE e.grade_config -> 'lead_reviewer' ->> 'provider' END = r.model_provider_id::text
       AND CASE WHEN g.reviewer = 'cross' THEN e.grade_config ->> 'cross_provider_revision'
                ELSE e.grade_config ->> 'lead_provider_revision' END = r.model_provider_revision::text
@@ -127,6 +163,7 @@ type GetClaimedEvalGradeParams struct {
 type GetClaimedEvalGradeRow struct {
 	GradeConfig []byte             `json:"grade_config"`
 	DeadlineAt  pgtype.Timestamptz `json:"deadline_at"`
+	Mode        string             `json:"mode"`
 	Endpoint    string             `json:"endpoint"`
 }
 
@@ -139,7 +176,12 @@ func (q *Queries) GetClaimedEvalGrade(ctx context.Context, arg GetClaimedEvalGra
 		arg.WorkerTokenHash,
 	)
 	var i GetClaimedEvalGradeRow
-	err := row.Scan(&i.GradeConfig, &i.DeadlineAt, &i.Endpoint)
+	err := row.Scan(
+		&i.GradeConfig,
+		&i.DeadlineAt,
+		&i.Mode,
+		&i.Endpoint,
+	)
 	return i, err
 }
 
@@ -166,7 +208,7 @@ LEFT JOIN LATERAL (
 ) lc ON true
 LEFT JOIN model_provider_revisions tp ON tp.provider_id = tr.model_provider_id AND tp.revision = tr.model_provider_revision
 LEFT JOIN model_provider_revisions gp ON gp.provider_id = gr.model_provider_id AND gp.revision = gr.model_provider_revision
-WHERE e.id = $1 AND e.owner_user_id = $2
+WHERE e.id = $1 AND e.owner_user_id = $2 AND g.mode = 'single'
 `
 
 type ListEvalGradeIdentitiesParams struct {
@@ -230,7 +272,7 @@ func (q *Queries) ListEvalGradeIdentities(ctx context.Context, arg ListEvalGrade
 const listEvalGradings = `-- name: ListEvalGradings :many
 SELECT g.trial_id, g.reviewer, g.result, g.finished_at, g.cost_usd, g.usage_snapshot
 FROM eval_gradings g JOIN evals e ON e.id = g.eval_id
-WHERE g.eval_id = $1 AND e.owner_user_id = $2
+WHERE g.eval_id = $1 AND e.owner_user_id = $2 AND g.mode = 'single'
 ORDER BY g.trial_id, CASE g.reviewer WHEN 'lead' THEN 1 ELSE 2 END
 `
 
@@ -275,6 +317,69 @@ func (q *Queries) ListEvalGradings(ctx context.Context, arg ListEvalGradingsPara
 	return items, nil
 }
 
+const listEvalPreferences = `-- name: ListEvalPreferences :many
+SELECT p.ordinal::integer AS ordinal, p.reviewer, p.comparison_order, x.id AS x_trial_id, y.id AS y_trial_id, saved.run_id, saved.skip_reason,
+       g.result, g.cost_usd, g.usage_snapshot
+FROM eval_expected_preferences p
+JOIN evals e ON e.id = p.eval_id
+LEFT JOIN eval_preferences saved ON saved.eval_id = p.eval_id AND saved.ordinal = p.ordinal
+    AND saved.reviewer = p.reviewer AND saved.comparison_order = p.comparison_order
+LEFT JOIN eval_trials x ON x.id = p.x_trial_id
+LEFT JOIN eval_trials y ON y.id = p.y_trial_id
+LEFT JOIN eval_gradings g ON g.run_id = saved.run_id
+WHERE p.eval_id = $1 AND e.owner_user_id = $2
+ORDER BY p.ordinal, CASE p.reviewer WHEN 'lead' THEN 1 ELSE 2 END, p.comparison_order
+`
+
+type ListEvalPreferencesParams struct {
+	EvalID  uuid.UUID `json:"eval_id"`
+	OwnerID uuid.UUID `json:"owner_id"`
+}
+
+type ListEvalPreferencesRow struct {
+	Ordinal         int32          `json:"ordinal"`
+	Reviewer        string         `json:"reviewer"`
+	ComparisonOrder int32          `json:"comparison_order"`
+	XTrialID        pgtype.UUID    `json:"x_trial_id"`
+	YTrialID        pgtype.UUID    `json:"y_trial_id"`
+	RunID           pgtype.UUID    `json:"run_id"`
+	SkipReason      pgtype.Text    `json:"skip_reason"`
+	Result          []byte         `json:"result"`
+	CostUsd         pgtype.Numeric `json:"cost_usd"`
+	UsageSnapshot   []byte         `json:"usage_snapshot"`
+}
+
+func (q *Queries) ListEvalPreferences(ctx context.Context, arg ListEvalPreferencesParams) ([]ListEvalPreferencesRow, error) {
+	rows, err := q.db.Query(ctx, listEvalPreferences, arg.EvalID, arg.OwnerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListEvalPreferencesRow{}
+	for rows.Next() {
+		var i ListEvalPreferencesRow
+		if err := rows.Scan(
+			&i.Ordinal,
+			&i.Reviewer,
+			&i.ComparisonOrder,
+			&i.XTrialID,
+			&i.YTrialID,
+			&i.RunID,
+			&i.SkipReason,
+			&i.Result,
+			&i.CostUsd,
+			&i.UsageSnapshot,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const nextEvalGrade = `-- name: NextEvalGrade :one
 WITH expected AS (
     SELECT 'lead'::text AS reviewer, 1 AS priority
@@ -290,7 +395,7 @@ WHERE t.eval_id = $1 AND t.status = 'completed' AND t.usage_finalized_at IS NOT 
   AND (expected.reviewer = 'lead' OR e.grade_config ? 'cross_reviewer')
   AND NOT EXISTS (
       SELECT 1 FROM eval_gradings g WHERE g.eval_id = t.eval_id
-      AND (g.trial_id = t.id AND g.reviewer = expected.reviewer OR g.run_id IS NOT NULL AND g.finished_at IS NULL)
+      AND (g.mode = 'single' AND g.trial_id = t.id AND g.reviewer = expected.reviewer OR g.run_id IS NOT NULL AND g.finished_at IS NULL)
   )
 ORDER BY t.ordinal, c.label, expected.priority
 LIMIT 1
@@ -306,6 +411,78 @@ func (q *Queries) NextEvalGrade(ctx context.Context, evalID uuid.UUID) (NextEval
 	row := q.db.QueryRow(ctx, nextEvalGrade, evalID)
 	var i NextEvalGradeRow
 	err := row.Scan(&i.ID, &i.Patch, &i.Reviewer)
+	return i, err
+}
+
+const nextEvalPreference = `-- name: NextEvalPreference :one
+SELECT p.ordinal::integer AS ordinal, p.reviewer, p.comparison_order, x.id AS x_trial_id, x.patch AS x_patch, y.patch AS y_patch,
+       CASE
+           WHEN x.id IS NULL OR y.id IS NULL THEN 'missing_trial'
+           WHEN x.status <> 'completed' OR y.status <> 'completed'
+             OR COALESCE(x.patch_size, 0) = 0 OR COALESCE(y.patch_size, 0) = 0 THEN 'trial_failed'
+           WHEN EXISTS (
+               SELECT 1 FROM eval_gradings g WHERE g.eval_id = e.id AND g.mode = 'single'
+                 AND g.trial_id IN (x.id, y.id)
+                 AND COALESCE(g.result ->> 'verdict', '') NOT IN ('pass', 'fail')
+           ) THEN 'trial_ungraded'
+           WHEN prior.skip_reason = 'artifact_mismatch' OR prior_grade.result ->> 'reason' = 'artifact_mismatch'
+             OR x.patch IS NULL OR y.patch IS NULL OR x.tree_sha IS NULL OR y.tree_sha IS NULL THEN 'artifact_mismatch'
+           ELSE ''
+       END::text AS skip_reason
+FROM eval_expected_preferences p
+JOIN evals e ON e.id = p.eval_id
+LEFT JOIN eval_trials x ON x.id = p.x_trial_id
+LEFT JOIN eval_trials y ON y.id = p.y_trial_id
+LEFT JOIN eval_preferences saved ON saved.eval_id = p.eval_id AND saved.ordinal = p.ordinal
+    AND saved.reviewer = p.reviewer AND saved.comparison_order = p.comparison_order
+LEFT JOIN eval_preferences prior ON p.comparison_order = 2 AND prior.eval_id = p.eval_id
+    AND prior.ordinal = p.ordinal AND prior.reviewer = p.reviewer AND prior.comparison_order = 1
+LEFT JOIN eval_gradings prior_grade ON prior_grade.run_id = prior.run_id
+WHERE p.eval_id = $1 AND e.status = 'grading' AND saved.eval_id IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM eval_trials t WHERE t.eval_id = e.id
+        AND (t.status = 'running' OR (t.status = 'not_started' AND t.failure_reason IS NULL)
+             OR (t.run_id IS NOT NULL AND t.usage_finalized_at IS NULL))
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM eval_gradings g WHERE g.eval_id = e.id AND g.finished_at IS NULL
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM eval_trials t
+      CROSS JOIN (VALUES ('lead'::text), ('cross'::text)) AS expected(reviewer)
+      WHERE t.eval_id = e.id AND t.status = 'completed' AND t.patch_size > 0
+        AND (expected.reviewer = 'lead' OR e.grade_config ? 'cross_reviewer')
+        AND NOT EXISTS (
+            SELECT 1 FROM eval_gradings g WHERE g.eval_id = e.id AND g.trial_id = t.id
+              AND g.mode = 'single' AND g.reviewer = expected.reviewer AND g.finished_at IS NOT NULL
+        )
+  )
+ORDER BY p.ordinal, CASE p.reviewer WHEN 'lead' THEN 1 ELSE 2 END, p.comparison_order
+LIMIT 1
+`
+
+type NextEvalPreferenceRow struct {
+	Ordinal         int32       `json:"ordinal"`
+	Reviewer        string      `json:"reviewer"`
+	ComparisonOrder int32       `json:"comparison_order"`
+	XTrialID        pgtype.UUID `json:"x_trial_id"`
+	XPatch          []byte      `json:"x_patch"`
+	YPatch          []byte      `json:"y_patch"`
+	SkipReason      string      `json:"skip_reason"`
+}
+
+func (q *Queries) NextEvalPreference(ctx context.Context, evalID uuid.UUID) (NextEvalPreferenceRow, error) {
+	row := q.db.QueryRow(ctx, nextEvalPreference, evalID)
+	var i NextEvalPreferenceRow
+	err := row.Scan(
+		&i.Ordinal,
+		&i.Reviewer,
+		&i.ComparisonOrder,
+		&i.XTrialID,
+		&i.XPatch,
+		&i.YPatch,
+		&i.SkipReason,
+	)
 	return i, err
 }
 
@@ -327,6 +504,32 @@ func (q *Queries) RecordSkippedEvalGrade(ctx context.Context, arg RecordSkippedE
 		arg.TrialID,
 		arg.Reviewer,
 		arg.Result,
+	)
+	return err
+}
+
+const recordSkippedEvalPreference = `-- name: RecordSkippedEvalPreference :exec
+INSERT INTO eval_preferences (eval_id, ordinal, reviewer, comparison_order, x_trial_id, y_trial_id, skip_reason)
+SELECT p.eval_id, p.ordinal, p.reviewer, p.comparison_order, p.x_trial_id, p.y_trial_id, $1
+FROM eval_expected_preferences p
+WHERE p.eval_id = $2 AND p.ordinal = $3::integer AND p.reviewer = $4 AND p.comparison_order = $5
+`
+
+type RecordSkippedEvalPreferenceParams struct {
+	SkipReason      pgtype.Text `json:"skip_reason"`
+	EvalID          uuid.UUID   `json:"eval_id"`
+	Ordinal         int32       `json:"ordinal"`
+	Reviewer        string      `json:"reviewer"`
+	ComparisonOrder int32       `json:"comparison_order"`
+}
+
+func (q *Queries) RecordSkippedEvalPreference(ctx context.Context, arg RecordSkippedEvalPreferenceParams) error {
+	_, err := q.db.Exec(ctx, recordSkippedEvalPreference,
+		arg.SkipReason,
+		arg.EvalID,
+		arg.Ordinal,
+		arg.Reviewer,
+		arg.ComparisonOrder,
 	)
 	return err
 }

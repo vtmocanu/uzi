@@ -149,10 +149,12 @@ type CandidateReport struct {
 
 type Report struct {
 	View
-	Grades       []GradeReport     `json:"grades,omitempty"`
-	Counts       []CandidateReport `json:"candidate_counts"`
-	CostNotice   string            `json:"cost_notice"`
-	TimingNotice string            `json:"timing_notice"`
+	Preferences       []PreferenceReport `json:"preferences,omitempty"`
+	PreferenceTallies []PreferenceTally  `json:"preference_tallies,omitempty"`
+	Grades            []GradeReport      `json:"grades,omitempty"`
+	Counts            []CandidateReport  `json:"candidate_counts"`
+	CostNotice        string             `json:"cost_notice"`
+	TimingNotice      string             `json:"timing_notice"`
 }
 
 type GradeReport struct {
@@ -217,6 +219,11 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 				}
 				results[grade.TrialID] = pair
 			}
+		}
+	}
+	if grading && view.AdmissionSummary.Grading.MaxPairwiseRuns > 0 {
+		if err := s.reportPreferences(ctx, owner, &report); err != nil {
+			return Report{}, err
 		}
 	}
 	crossEnabled := grading && view.AdmissionSummary.Grading.CrossReviewer != nil

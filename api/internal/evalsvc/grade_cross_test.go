@@ -61,7 +61,7 @@ func TestEvalCrossGradesLiveDB(t *testing.T) {
 			}
 			consent := draft.AdmissionSummary.Grading
 			if consent == nil || consent.CrossReviewer == nil || consent.CrossReviewer.Harness != "codex" ||
-				consent.Endpoint != endpoint || consent.CrossEndpoint != endpoint || consent.MaxRuns != 4*repetitions ||
+				consent.Endpoint != endpoint || consent.CrossEndpoint != endpoint || consent.MaxRuns != 4*repetitions || consent.MaxPairwiseRuns != 4*repetitions ||
 				consent.LeadProviderRevision == nil || *consent.LeadProviderRevision != 1 ||
 				consent.CrossProviderRevision == nil || *consent.CrossProviderRevision != 1 {
 				t.Fatalf("grading consent = %+v", consent)
@@ -81,8 +81,9 @@ func TestEvalCrossGradesLiveDB(t *testing.T) {
 				t.Fatalf("replay with cross disabled: %v", err)
 			}
 
-			// Use the frozen draft config on the fixture's already settled trial.
-			gradeLifecycleExec(t, f, `UPDATE evals e SET grade_config=d.grade_config, admission_summary=d.admission_summary, trial_settings=d.trial_settings
+			// Keep the single-grading fixture on the M2 lifecycle while using the frozen reviewer bindings.
+			gradeLifecycleExec(t, f, `UPDATE evals e SET grade_config=d.grade_config-'max_pairwise_runs',
+				admission_summary=d.admission_summary #- '{grading,max_pairwise_runs}', trial_settings=d.trial_settings
 				FROM evals d WHERE e.id=$1 AND d.id=$2`, f.evalID, draft.ID)
 			recordTrialGradeTestIdentity(t, f)
 			expectedTrials := 1

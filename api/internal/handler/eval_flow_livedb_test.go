@@ -214,6 +214,10 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 	// Keep the existing #4809 fixture scenarios on the legacy trial-only lifecycle.
 	if !grading {
 		cliMustExec(t, pool, `UPDATE evals SET grade_config=NULL, admission_summary=admission_summary-'grading' WHERE id=$1`, draft.ID)
+	} else {
+		// These worker scenarios exercise the existing single-grade protocol.
+		cliMustExec(t, pool, `UPDATE evals SET grade_config=grade_config-'max_pairwise_runs',
+			admission_summary=admission_summary #- '{grading,max_pairwise_runs}' WHERE id=$1`, draft.ID)
 	}
 	evalPath := "/api/evals/" + draft.ID.String()
 	wantForgeCalls = append(wantForgeCalls, "GetIssue(1, 42)")

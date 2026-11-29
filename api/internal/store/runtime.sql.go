@@ -1608,7 +1608,7 @@ WITH checker_template_pins AS MATERIALIZED (
       -- This protocol fence is independent of the ordinary capability override.
       AND (r.kind <> 'eval_trial' OR (r.claim_generation = 0 AND 'eval_trial_v1' = ANY($29::text[])))
       AND (r.kind <> 'eval_grade' OR (
-          r.claim_generation = 0 AND fn_eval_grade_protocol_admits($29::text[], r.harness, r.model_provider_key_mode IS NOT NULL)
+          r.claim_generation = 0 AND fn_eval_grade_run_protocol_admits($29::text[], r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
           AND EXISTS (SELECT 1 FROM eval_gradings eg WHERE eg.run_id = r.id
                       AND eg.finished_at IS NULL AND eg.deadline_at > clock_timestamp())
       ))
@@ -1861,7 +1861,7 @@ WITH checker_template_pins AS MATERIALIZED (
       AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
            OR 'cross_check_codex_lead_v1' = ANY(p.protocol_capabilities))
       AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(p.protocol_capabilities))
-      AND (r.kind <> 'eval_grade' OR fn_eval_grade_protocol_admits(p.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL))
+      AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(p.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
       AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
            OR 'cross_check_semantic_plan_v1' = ANY(p.protocol_capabilities))
       AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -3292,7 +3292,7 @@ WHERE run.id = $1
       AND (NOT (run.plan_cross_check_required OR (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(w.protocol_capabilities))
       AND (run.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
-      AND (run.kind <> 'eval_grade' OR fn_eval_grade_protocol_admits(w.protocol_capabilities, run.harness, run.model_provider_key_mode IS NOT NULL))
+      AND (run.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, run.harness, run.model_provider_key_mode IS NOT NULL, run.id))
       AND (NOT (run.kind = 'cross_check' AND run.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
            OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
       AND (NOT (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = run.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
@@ -3873,7 +3873,7 @@ WHERE w.user_id = $1
   -- The lane half of ClaimRun's isolated-lane clause: these rungs only run for an UNBOUND run, and a
   -- lane worker never claims an unbound run, so it is never a satisfier here.
   AND NOT w.isolated_lane
-  AND ($2::text <> 'eval_grade' OR fn_eval_grade_protocol_admits(w.protocol_capabilities, $3::text, true))
+  AND ($2::text <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, $3::text, true, $4::uuid))
   AND (
     ($3::text = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND ($2::text <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND ($2::text <> 'job' OR 'claude_provider_job_v1' = ANY(w.protocol_capabilities)))
     OR ($3::text = 'codex'
@@ -3886,16 +3886,22 @@ WHERE w.user_id = $1
 `
 
 type CountOnlineWorkersSatisfyingProviderParams struct {
-	UserID uuid.UUID `json:"user_id"`
-	Kind   string    `json:"kind"`
-	Engine string    `json:"engine"`
+	UserID         uuid.UUID   `json:"user_id"`
+	Kind           string      `json:"kind"`
+	Engine         string      `json:"engine"`
+	EvalGradeRunID pgtype.UUID `json:"eval_grade_run_id"`
 }
 
 // Provider-bound queued health uses the frozen engine. Codex needs its provider,
 // harness and current runtime on the same worker; Claude retains its legacy rule.
 // Unknown engines fail closed. Keep the Codex-harness count's intake/lane filters.
 func (q *Queries) CountOnlineWorkersSatisfyingProvider(ctx context.Context, arg CountOnlineWorkersSatisfyingProviderParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countOnlineWorkersSatisfyingProvider, arg.UserID, arg.Kind, arg.Engine)
+	row := q.db.QueryRow(ctx, countOnlineWorkersSatisfyingProvider,
+		arg.UserID,
+		arg.Kind,
+		arg.Engine,
+		arg.EvalGradeRunID,
+	)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -13067,6 +13073,7 @@ SELECT id, runs.user_id, status, auto_approve,
        harness, codex_material_revision, codex_secret_id, worker_id, claim_generation, released_worker_id,
        egress_profile_id, job_protocol, ci_config_guard, repo_agent_source_commit, repo_agent_source_required, agent_source_requested,
        model_provider_key_mode,
+       EXISTS (SELECT 1 FROM eval_gradings eg WHERE runs.kind = 'eval_grade' AND eg.run_id = runs.id AND eg.mode = 'pairwise')::boolean AS eval_grade_pairwise,
        EXISTS (SELECT 1 FROM job_files af WHERE af.run_id = runs.id AND af.direction = 'input' AND af.state = 'attached')::boolean AS ci_artifacts_attached,
        -- PRD #4173: true when the run's repo is linked to an external issue tracker; gates the queued-reason issue_key rung so an unlinked run makes no extra query.
        EXISTS (SELECT 1 FROM repos lr WHERE lr.id = runs.repo_id AND lr.issue_tracker_connection_id IS NOT NULL)::boolean AS repo_linked,
@@ -13232,6 +13239,7 @@ type ListActiveRunsForHealthRow struct {
 	RepoAgentSourceRequired        bool               `json:"repo_agent_source_required"`
 	AgentSourceRequested           pgtype.Text        `json:"agent_source_requested"`
 	ModelProviderKeyMode           pgtype.Text        `json:"model_provider_key_mode"`
+	EvalGradePairwise              bool               `json:"eval_grade_pairwise"`
 	CiArtifactsAttached            bool               `json:"ci_artifacts_attached"`
 	RepoLinked                     bool               `json:"repo_linked"`
 	StaleRequeuePinnable           bool               `json:"stale_requeue_pinnable"`
@@ -13375,6 +13383,7 @@ func (q *Queries) ListActiveRunsForHealth(ctx context.Context, codexCuratedModel
 			&i.RepoAgentSourceRequired,
 			&i.AgentSourceRequested,
 			&i.ModelProviderKeyMode,
+			&i.EvalGradePairwise,
 			&i.CiArtifactsAttached,
 			&i.RepoLinked,
 			&i.StaleRequeuePinnable,
@@ -16508,7 +16517,7 @@ WHERE r.status = 'queued'
         AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
         AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
-        AND (r.kind <> 'eval_grade' OR fn_eval_grade_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL))
+        AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -16632,7 +16641,7 @@ WHERE r.status = 'queued'
         AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
         AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
-        AND (r.kind <> 'eval_grade' OR fn_eval_grade_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL))
+        AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -16945,7 +16954,7 @@ WHERE r.status = 'queued'
         AND NOT w.maintenance_fenced
         AND w.hibernation_state = 'none'
         AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
-        AND (r.kind <> 'eval_grade' OR fn_eval_grade_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL))
+        AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
         AND ((fn_worker_accepts_new_intake(w))
              OR (r.kind = 'cross_check' AND r.worker_id = w.id))
   )

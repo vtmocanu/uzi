@@ -1608,6 +1608,7 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 		} else if !slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
 			return w.Status == "online" && !w.IsolatedLane &&
 				slices.Contains(w.ProtocolCapabilities, protocol) &&
+				(!r.EvalGradePairwise || slices.Contains(w.ProtocolCapabilities, capability.EvalGradePairwiseV1)) &&
 				(r.Kind != runkind.EvalGrade || !r.ModelProviderKeyMode.Valid ||
 					workerSupportsProvider(store.Worker{ProtocolCapabilities: w.ProtocolCapabilities}, r.Harness, r.Kind))
 		}) {
@@ -1780,7 +1781,11 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 	// provider protocol intersection. Keep this ahead of the priority re-label.
 	// Read errors fall through, as with the other capability rungs.
 	if r.ModelProviderKeyMode.Valid {
-		c, cerr := s.q.CountOnlineWorkersSatisfyingProvider(ctx, store.CountOnlineWorkersSatisfyingProviderParams{UserID: r.UserID, Engine: r.Harness, Kind: r.Kind})
+		params := store.CountOnlineWorkersSatisfyingProviderParams{UserID: r.UserID, Engine: r.Harness, Kind: r.Kind}
+		if r.EvalGradePairwise {
+			params.EvalGradeRunID = pgconv.UUID(r.ID)
+		}
+		c, cerr := s.q.CountOnlineWorkersSatisfyingProvider(ctx, params)
 		if cerr != nil {
 			slog.Error("health: count online workers satisfying provider", "run_id", r.ID, "error", cerr)
 		} else if c == 0 {

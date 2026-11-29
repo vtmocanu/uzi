@@ -511,6 +511,15 @@ type EvalCandidate struct {
 	VendorEnablementRev pgtype.Int8 `json:"vendor_enablement_rev"`
 }
 
+type EvalExpectedPreference struct {
+	EvalID          uuid.UUID   `json:"eval_id"`
+	Ordinal         interface{} `json:"ordinal"`
+	Reviewer        string      `json:"reviewer"`
+	ComparisonOrder int32       `json:"comparison_order"`
+	XTrialID        interface{} `json:"x_trial_id"`
+	YTrialID        interface{} `json:"y_trial_id"`
+}
+
 type EvalGrading struct {
 	EvalID                    uuid.UUID          `json:"eval_id"`
 	TrialID                   uuid.UUID          `json:"trial_id"`
@@ -523,6 +532,19 @@ type EvalGrading struct {
 	CostUsd                   pgtype.Numeric     `json:"cost_usd"`
 	UsageSnapshot             []byte             `json:"usage_snapshot"`
 	ResolvedModel             pgtype.Text        `json:"resolved_model"`
+	Mode                      string             `json:"mode"`
+	ComparisonOrder           int32              `json:"comparison_order"`
+}
+
+type EvalPreference struct {
+	EvalID          uuid.UUID   `json:"eval_id"`
+	Ordinal         int32       `json:"ordinal"`
+	Reviewer        string      `json:"reviewer"`
+	ComparisonOrder int32       `json:"comparison_order"`
+	XTrialID        pgtype.UUID `json:"x_trial_id"`
+	YTrialID        pgtype.UUID `json:"y_trial_id"`
+	RunID           pgtype.UUID `json:"run_id"`
+	SkipReason      pgtype.Text `json:"skip_reason"`
 }
 
 type EvalTrial struct {

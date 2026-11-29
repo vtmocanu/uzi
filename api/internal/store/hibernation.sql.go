@@ -274,7 +274,7 @@ SELECT (COALESCE(fn_codex_claim_provenance_admits(r, $1::uuid), false)
             SELECT 1 FROM workers w WHERE w.id = $1 AND 'eval_trial_v1' = ANY(w.protocol_capabilities)
         ))
         AND (r.kind <> 'eval_grade' OR EXISTS (
-            SELECT 1 FROM workers w WHERE w.id = $1 AND fn_eval_grade_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL)
+            SELECT 1 FROM workers w WHERE w.id = $1 AND fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
         )))::boolean AS admitted
 FROM runs r WHERE r.id = $2
 `
@@ -322,7 +322,7 @@ SELECT EXISTS (
             $3::interval, false, $4::text[]) adm ON adm.worker_id = w.id
     WHERE hw.run_id = $5
       AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
-      AND (r.kind <> 'eval_grade' OR fn_eval_grade_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL))
+      AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
       AND hw.first_woken_at > now() - $6::interval
       -- The waking worker must accept intake as if awake (fn_worker_accepts_new_intake minus its
       -- hibernation clause) and be forge-origin eligible, exactly as the demand query requires of a
@@ -617,7 +617,7 @@ CROSS JOIN LATERAL (
            AND fn_worker_can_claim(COALESCE(w.docker_enabled, false), $6::uuid[], r.repo_id, r.kind, w.capabilities, r.required_capabilities, true)
            AND fn_forge_origin_eligible(w, r, now())
            AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
-           AND (r.kind <> 'eval_grade' OR fn_eval_grade_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL))
+           AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
            -- ClaimRun's job-runner clause.
            AND (r.kind <> 'job'
                 OR (NOT COALESCE(w.docker_enabled, false) AND 'job_runner_v1' = ANY(w.protocol_capabilities)
@@ -660,7 +660,7 @@ WHERE r.status = 'queued'
   AND NOT EXISTS (SELECT 1 FROM hibernation_wakes hw JOIN workers hww ON hww.id = hw.worker_id
                   WHERE hw.run_id = r.id AND hww.hibernation_state NOT IN ('hibernated', 'preparing')
                     AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(hww.protocol_capabilities))
-                    AND (r.kind <> 'eval_grade' OR fn_eval_grade_protocol_admits(hww.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL)))
+                    AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(hww.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)))
 ORDER BY fn_run_priority(r.kind, r.priority, r.created_at < $9) DESC, r.created_at ASC
 LIMIT $10
 `
@@ -755,7 +755,7 @@ JOIN workers w ON w.id = hw.worker_id
 WHERE r.status <> 'queued' OR w.hibernation_state IN ('hibernated', 'preparing')
    OR NOT fn_codex_claim_provenance_admits(r, hw.worker_id)
    OR (r.kind = 'eval_trial' AND ('eval_trial_v1' = ANY(w.protocol_capabilities)) IS NOT TRUE)
-   OR (r.kind = 'eval_grade' AND (fn_eval_grade_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL)) IS NOT TRUE)
+   OR (r.kind = 'eval_grade' AND (fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)) IS NOT TRUE)
    OR (r.model_provider_key_mode IS NOT NULL AND NOT CASE r.harness
        WHEN 'claude' THEN 'claude_provider_v1' = ANY(w.protocol_capabilities)
                         AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities))
@@ -1185,7 +1185,7 @@ SELECT EXISTS (
     JOIN runs r ON r.id = hw.run_id
     WHERE hw.run_id = $1
       AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
-      AND (r.kind <> 'eval_grade' OR fn_eval_grade_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL))
+      AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
       AND w.hibernation_state = 'waking'
       AND w.wake_error IS NULL
 )::boolean AS waking
@@ -1394,7 +1394,7 @@ SELECT EXISTS (
     JOIN workers w ON w.id = hw.worker_id
     WHERE hw.worker_id = $1 AND r.status = 'queued'
       AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
-      AND (r.kind <> 'eval_grade' OR fn_eval_grade_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL))
+      AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
       -- #4628: a wake naming a worker that ClaimRun now refuses (post-seed predecessor exclusion) is no demand.
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes t WHERE t.run_id = r.id AND t.state IN ('seeded', 'superseded')
             AND (t.predecessor_worker_id = $1

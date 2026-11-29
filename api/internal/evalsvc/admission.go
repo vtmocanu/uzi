@@ -25,8 +25,16 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if err != nil {
 		return View{}, err
 	}
+	pairwiseMax := maxPairwiseRuns(req)
+	pairwiseDigest, err := digestJSON(struct {
+		RequestDigest   string `json:"request_digest"`
+		MaxPairwiseRuns int32  `json:"max_pairwise_runs"`
+	}{requestDigest, pairwiseMax})
+	if err != nil {
+		return View{}, err
+	}
 	key := store.GetEvalByIdempotencyKeyParams{OwnerUserID: ownerID, IdempotencyKey: req.IdempotencyKey}
-	if view, err := replayCreate(ctx, s.db, s.q, key, requestDigest); !errors.Is(err, pgx.ErrNoRows) {
+	if view, err := replayCreate(ctx, s.db, s.q, key, requestDigest, pairwiseDigest); !errors.Is(err, pgx.ErrNoRows) {
 		return view, err
 	}
 	// An older request can replay even if the winning insert commits between
@@ -67,7 +75,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if err := q.LockEvalOwner(ctx, ownerID); err != nil {
 		return View{}, err
 	}
-	if view, err := replayCreate(ctx, tx, q, key, requestDigest); !errors.Is(err, pgx.ErrNoRows) {
+	if view, err := replayCreate(ctx, tx, q, key, requestDigest, pairwiseDigest); !errors.Is(err, pgx.ErrNoRows) {
 		return view, err
 	}
 	if req.LeadReviewer == nil {
@@ -141,12 +149,14 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if err != nil {
 		return View{}, err
 	}
+	grading.MaxPairwiseRuns = pairwiseMax
+	grading.AdmissionNotice += " Pairwise grading requires an M3-capable API and worker fleet. Keep older binaries out of service while pairwise drafts or evals are active."
 	summary.Grading = &grading.GradingConsent
 	rawGrading, err := json.Marshal(grading)
 	if err != nil {
 		return View{}, err
 	}
-	raw, err := json.Marshal(storedAdmission{AdmissionSummary: summary, RequestDigest: requestDigest})
+	raw, err := json.Marshal(storedAdmission{AdmissionSummary: summary, RequestDigest: pairwiseDigest})
 	if err != nil {
 		return View{}, err
 	}
@@ -212,7 +222,7 @@ func estimateSpend(ctx context.Context, q *store.Queries, ownerID, repoID uuid.U
 	return &total, nil
 }
 
-func replayCreate(ctx context.Context, db store.DBTX, q *store.Queries, key store.GetEvalByIdempotencyKeyParams, requestDigest string) (View, error) {
+func replayCreate(ctx context.Context, db store.DBTX, q *store.Queries, key store.GetEvalByIdempotencyKeyParams, requestDigest, pairwiseDigest string) (View, error) {
 	row, err := q.GetEvalByIdempotencyKey(ctx, key)
 	if err != nil {
 		return View{}, err
@@ -221,13 +231,16 @@ func replayCreate(ctx context.Context, db store.DBTX, q *store.Queries, key stor
 	if err := json.Unmarshal(row.AdmissionSummary, &summary); err != nil {
 		return View{}, err
 	}
+	if summary.Grading != nil && summary.Grading.MaxPairwiseRuns > 0 {
+		requestDigest = pairwiseDigest
+	}
 	if summary.RequestDigest != requestDigest {
 		return View{}, ErrIdempotencyConflict
 	}
 	return loadView(ctx, db, row)
 }
 
-func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision int32, confirmGrading, confirmCrossGrading bool) (View, error) {
+func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision int32, confirmGrading, confirmCrossGrading bool, confirmPairwise ...bool) (View, error) {
 	if revision <= 0 {
 		return View{}, ErrInvalidRequest
 	}
@@ -269,7 +282,7 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if row.Revision != revision {
 		return View{}, ErrRevisionConflict
 	}
-	if err := s.checkGradingConsent(ctx, q, row, confirmGrading, confirmCrossGrading); err != nil {
+	if err := s.checkGradingConsent(ctx, q, row, confirmGrading, confirmCrossGrading, len(confirmPairwise) > 0 && confirmPairwise[0]); err != nil {
 		return View{}, err
 	}
 	if row.Status != "draft" {
@@ -316,6 +329,12 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 			return View{}, err
 		}
 	}
+	if admission.Grading != nil && admission.Grading.MaxPairwiseRuns > 0 {
+		// The constraint on confirmed evals also fences pre-pairwise confirm queries.
+		if _, err := tx.Exec(ctx, `UPDATE evals SET grade_config = grade_config || '{"pairwise_confirmed":true}'::jsonb WHERE id=$1`, id); err != nil {
+			return View{}, err
+		}
+	}
 	row, err = q.ConfirmEval(ctx, store.ConfirmEvalParams{ID: id, OwnerUserID: ownerID, Revision: revision})
 	if err != nil {
 		return View{}, err
@@ -325,8 +344,17 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 			return View{}, err
 		}
 	}
-	if err := s.advanceLocked(ctx, q, row); err != nil {
-		return View{}, err
+	var stopped bool
+	if admission.Grading != nil && admission.Grading.MaxPairwiseRuns > 0 && row.SpendThresholdUsd.Valid {
+		stopped, err = s.stopGradedEvalAtSpendThreshold(ctx, tx, q, row)
+		if err != nil {
+			return View{}, err
+		}
+	}
+	if !stopped {
+		if err := s.advanceLocked(ctx, q, row); err != nil {
+			return View{}, err
+		}
 	}
 	view, err := s.getView(ctx, tx, q, ownerID, id)
 	if err != nil {

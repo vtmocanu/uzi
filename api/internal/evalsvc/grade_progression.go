@@ -32,7 +32,7 @@ func (s *Service) advanceGradeLocked(ctx context.Context, tx pgx.Tx, q *store.Qu
 	}
 	trial, err := q.NextEvalGrade(ctx, row.ID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return q.FinishEvalAfterGrades(ctx, row.ID)
+		return s.advancePairwiseLocked(ctx, tx, q, row, false)
 	}
 	if err != nil {
 		return err
@@ -44,22 +44,65 @@ func (s *Service) advanceGradeLocked(ctx context.Context, tx pgx.Tx, q *store.Qu
 		return skipGrade(ctx, q, row.ID, trial.ID, trial.Reviewer, "diff_exceeds_budget")
 	}
 
+	params := store.AdmitLeadEvalGradeParams{EvalID: row.ID, TrialID: trial.ID, Reviewer: pgconv.Text(trial.Reviewer)}
+	return s.admitGradeLocked(ctx, tx, q, row, params, func(reason string) error {
+		return skipGrade(ctx, q, row.ID, trial.ID, trial.Reviewer, reason)
+	})
+}
+
+func (s *Service) advancePairwiseLocked(ctx context.Context, tx pgx.Tx, q *store.Queries, row store.Eval, spendStopped bool) error {
+	if !s.gradeAdmissionEnabled {
+		return q.FinishEvalAfterGrades(ctx, row.ID)
+	}
+	pair, err := q.NextEvalPreference(ctx, row.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return q.FinishEvalAfterGrades(ctx, row.ID)
+	}
+	if err != nil {
+		return err
+	}
+	skip := func(reason string) error {
+		return q.RecordSkippedEvalPreference(ctx, store.RecordSkippedEvalPreferenceParams{
+			EvalID: row.ID, Ordinal: pair.Ordinal, Reviewer: pair.Reviewer,
+			ComparisonOrder: pair.ComparisonOrder, SkipReason: pgconv.Text(reason),
+		})
+	}
+	reason := pair.SkipReason
+	if reason == "" {
+		if spendStopped {
+			reason = spendThresholdReason
+		} else if _, ok := evalgrade.PairwisePrompt(row.IssueTitle, row.IssueBody, pair.XPatch, pair.YPatch); !ok {
+			reason = "diff_exceeds_budget"
+		}
+	}
+	if reason != "" {
+		if err := skip(reason); err != nil {
+			return err
+		}
+		return q.FinishEvalAfterGrades(ctx, row.ID)
+	}
+	return s.admitGradeLocked(ctx, tx, q, row, store.AdmitLeadEvalGradeParams{
+		EvalID: row.ID, TrialID: uuid.UUID(pair.XTrialID.Bytes), Reviewer: pgconv.Text(pair.Reviewer),
+		PairOrdinal: pgtype.Int4{Int32: pair.Ordinal, Valid: true},
+		PairOrder:   pgtype.Int4{Int32: pair.ComparisonOrder, Valid: true},
+	}, skip)
+}
+
+func (s *Service) admitGradeLocked(ctx context.Context, tx pgx.Tx, q *store.Queries, row store.Eval,
+	params store.AdmitLeadEvalGradeParams, skip func(string) error) error {
 	var frozen frozenGradeConfig
 	if err := json.Unmarshal(row.GradeConfig, &frozen); err != nil {
 		return err
 	}
-	reviewer, revision, pin, err := frozen.reviewer(trial.Reviewer)
+	reviewer, revision, pin, err := frozen.reviewer(params.Reviewer.String)
 	if err != nil {
 		return err
 	}
-	params := store.AdmitLeadEvalGradeParams{
-		EvalID: row.ID, TrialID: trial.ID, Reviewer: pgconv.Text(trial.Reviewer),
-		Harness: reviewer.Harness, Model: pgconv.Text(reviewer.Model), Effort: pgconv.Text(reviewer.Effort),
-	}
+	params.Harness, params.Model, params.Effort = reviewer.Harness, pgconv.Text(reviewer.Model), pgconv.Text(reviewer.Effort)
 	if reviewer.ProviderID != nil {
 		if err := s.validateFrozenReviewer(ctx, q, row.OwnerUserID, reviewer, revision, pin); err != nil {
 			if permanentAdmissionError(err) || errors.Is(err, ErrCredentialBinding) {
-				return skipGrade(ctx, q, row.ID, trial.ID, trial.Reviewer, "reviewer_unavailable")
+				return skip("reviewer_unavailable")
 			}
 			return err
 		}
@@ -92,7 +135,7 @@ func (s *Service) advanceGradeLocked(ctx context.Context, tx pgx.Tx, q *store.Qu
 		if err := attempt.Rollback(ctx); err != nil {
 			return err
 		}
-		return skipGrade(ctx, q, row.ID, trial.ID, trial.Reviewer, "reviewer_unavailable")
+		return skip("reviewer_unavailable")
 	}
 	return attempt.Commit(ctx)
 }
@@ -134,9 +177,9 @@ func (s *Service) stopGradedEvalAtSpendThreshold(ctx context.Context, tx pgx.Tx,
 			CROSS JOIN (VALUES ('lead'), ('cross')) AS expected(reviewer)
 			WHERE t.eval_id=$1 AND t.status='completed' AND t.usage_finalized_at IS NOT NULL AND t.patch_size>0
 			  AND (expected.reviewer='lead' OR e.grade_config ? 'cross_reviewer')
-			ON CONFLICT (eval_id,trial_id,reviewer) DO NOTHING`, row.ID, result); err != nil {
+			ON CONFLICT (eval_id,trial_id,reviewer,mode,comparison_order) DO NOTHING`, row.ID, result); err != nil {
 			return false, err
 		}
 	}
-	return true, q.FinishEvalAfterGrades(ctx, row.ID)
+	return true, s.advancePairwiseLocked(ctx, tx, q, row, true)
 }

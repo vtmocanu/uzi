@@ -45,9 +45,10 @@ type evalCreateRequest struct {
 }
 
 type evalConfirmRequest struct {
-	Revision            int32 `json:"revision"`
-	ConfirmGrading      bool  `json:"confirm_grading,omitempty"`
-	ConfirmCrossGrading bool  `json:"confirm_cross_grading,omitempty"`
+	Revision               int32 `json:"revision"`
+	ConfirmGrading         bool  `json:"confirm_grading,omitempty"`
+	ConfirmPairwiseGrading bool  `json:"confirm_pairwise_grading,omitempty"`
+	ConfirmCrossGrading    bool  `json:"confirm_cross_grading,omitempty"`
 }
 
 func newEvalCmd(env Env, gf *globalFlags) *cobra.Command {
@@ -253,7 +254,7 @@ func newEvalConfirmCmd(env Env, gf *globalFlags) *cobra.Command {
 				return uzicli.Exitf(uzicli.ExitUsage, "--revision must be a positive revision")
 			}
 			consent := req
-			if env.StdinTTY || req.ConfirmGrading {
+			if env.StdinTTY || req.ConfirmGrading || req.ConfirmPairwiseGrading {
 				proceed, preview, err := previewEvalGrading(cmd, env, gf, id, req)
 				if err != nil || !proceed {
 					return err
@@ -265,6 +266,7 @@ func newEvalConfirmCmd(env Env, gf *globalFlags) *cobra.Command {
 	}
 	cmd.Flags().Int32Var(&req.Revision, "revision", 0, "reviewed draft revision (required)")
 	cmd.Flags().BoolVar(&req.ConfirmGrading, "confirm-grading", false, "consent to the reviewed grading runs and sending trial diffs to the listed endpoint")
+	cmd.Flags().BoolVar(&req.ConfirmPairwiseGrading, "confirm-pairwise-grading", false, "consent to the previewed pairwise grading runs")
 	return cmd
 }
 
@@ -280,6 +282,7 @@ func previewEvalGrading(cmd *cobra.Command, env Env, gf *globalFlags, id string,
 			Grading *struct {
 				Endpoint        string `json:"endpoint"`
 				CrossEndpoint   string `json:"cross_endpoint"`
+				MaxPairwiseRuns int32  `json:"max_pairwise_runs"`
 				MaxRuns         int32  `json:"max_runs"`
 				AdmissionNotice string `json:"admission_notice"`
 			} `json:"grading"`
@@ -318,7 +321,26 @@ func previewEvalGrading(cmd *cobra.Command, env Env, gf *globalFlags, id string,
 		consent.ConfirmGrading = strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes")
 	}
 	consent.ConfirmCrossGrading = consent.ConfirmGrading && grading.CrossEndpoint != ""
-	return consent.ConfirmGrading, consent, nil
+	if !consent.ConfirmGrading || grading.MaxPairwiseRuns <= 0 {
+		consent.ConfirmPairwiseGrading = false
+		return consent.ConfirmGrading, consent, nil
+	}
+	if _, err := fmt.Fprintf(env.Stderr, "Revision %d also allows up to %d pairwise grading runs sending both paired diffs to %s.\n",
+		rev, grading.MaxPairwiseRuns, endpoints); err != nil {
+		return false, consent, err
+	}
+	if !consent.ConfirmPairwiseGrading {
+		if !env.StdinTTY {
+			return false, consent, uzicli.Exitf(uzicli.ExitUsage, "--confirm-pairwise-grading is required")
+		}
+		if _, err := fmt.Fprint(env.Stderr, "Allow pairwise grading? [y/N] "); err != nil {
+			return false, consent, err
+		}
+		var answer string
+		_, _ = fmt.Fscanln(env.Stdin, &answer)
+		consent.ConfirmPairwiseGrading = strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes")
+	}
+	return consent.ConfirmPairwiseGrading, consent, nil
 }
 
 func newEvalGetCmd(env Env, gf *globalFlags) *cobra.Command {
@@ -456,17 +478,19 @@ func requestEval(cmd *cobra.Command, env Env, gf *globalFlags, method, path stri
 
 func renderEval(p *uzicli.Printer, body []byte) error {
 	var eval struct {
-		ID            string          `json:"id"`
-		Status        string          `json:"status"`
-		Revision      int64           `json:"revision"`
-		Admission     json.RawMessage `json:"admission_summary"`
-		TrialID       string          `json:"trial_id"`
-		Trials        json.RawMessage `json:"trials"`
-		FailureReason string          `json:"failure_reason"`
-		Counts        json.RawMessage `json:"candidate_counts"`
-		Grades        json.RawMessage `json:"grades"`
-		CostNotice    string          `json:"cost_notice"`
-		TimingNotice  string          `json:"timing_notice"`
+		ID                string          `json:"id"`
+		Status            string          `json:"status"`
+		Revision          int64           `json:"revision"`
+		Admission         json.RawMessage `json:"admission_summary"`
+		TrialID           string          `json:"trial_id"`
+		Trials            json.RawMessage `json:"trials"`
+		FailureReason     string          `json:"failure_reason"`
+		Counts            json.RawMessage `json:"candidate_counts"`
+		Grades            json.RawMessage `json:"grades"`
+		Preferences       json.RawMessage `json:"preferences"`
+		PreferenceTallies json.RawMessage `json:"preference_tallies"`
+		CostNotice        string          `json:"cost_notice"`
+		TimingNotice      string          `json:"timing_notice"`
 	}
 	if json.Unmarshal(body, &eval) != nil || eval.ID == "" || eval.Status == "" || eval.Revision <= 0 {
 		return printEvalJSON(p, body)
@@ -509,6 +533,20 @@ func renderEval(p *uzicli.Printer, body []byte) error {
 		p.Println("Grades and reviewer spend")
 		if err := printEvalJSON(p, eval.Grades); err != nil {
 			return err
+		}
+	}
+	for _, section := range []struct {
+		label string
+		data  json.RawMessage
+	}{
+		{"Pairwise preference tallies", eval.PreferenceTallies},
+		{"Pairwise preferences and reviewer spend", eval.Preferences},
+	} {
+		if len(section.data) > 0 && string(section.data) != "null" {
+			p.Println(section.label)
+			if err := printEvalJSON(p, section.data); err != nil {
+				return err
+			}
 		}
 	}
 	for _, notice := range []string{eval.CostNotice, eval.TimingNotice} {

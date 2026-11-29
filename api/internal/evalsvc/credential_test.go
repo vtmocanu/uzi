@@ -142,11 +142,11 @@ func TestProviderDraftBindingLiveDB(t *testing.T) {
 				exec(`UPDATE users SET claude_provider_id=NULL, claude_provider_scope_id=NULL WHERE id=$1`, owner)
 			}
 			resolver.allowed = ""
-			if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true, false); !errors.Is(err, ErrCredentialUnavailable) {
+			if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true, false, true); !errors.Is(err, ErrCredentialUnavailable) {
 				t.Fatalf("confirm after destination removed: %v", err)
 			}
 			resolver.allowed = baseURL
-			confirmed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true, false)
+			confirmed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true, false, true)
 			if err != nil || len(confirmed.Trials) != 2 {
 				t.Fatalf("confirm frozen revision: trial=%v err=%v", confirmed.TrialID, err)
 			}
@@ -169,7 +169,7 @@ func TestProviderDraftBindingLiveDB(t *testing.T) {
 				t.Fatal(err)
 			}
 			exec(`UPDATE user_secrets SET enablement_rev=enablement_rev+1 WHERE id=$1`, key.ID)
-			if _, err := svc.Confirm(ctx, owner, stale.ID, stale.Revision, true, false); !errors.Is(err, ErrAdmissionChanged) {
+			if _, err := svc.Confirm(ctx, owner, stale.ID, stale.Revision, true, false, true); !errors.Is(err, ErrAdmissionChanged) {
 				t.Fatalf("confirm after key rotation: %v", err)
 			}
 			view, err := svc.Get(ctx, owner, stale.ID)
@@ -258,7 +258,7 @@ func TestVendorDraftBindingLiveDB(t *testing.T) {
 			}
 			exec(`UPDATE user_secrets SET is_default=false WHERE id=$1`, original)
 			exec(`UPDATE user_secrets SET is_default=true WHERE id=$1`, replacement)
-			confirmed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true, false)
+			confirmed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true, false, true)
 			if err != nil || len(confirmed.Trials) != 2 {
 				t.Fatalf("confirm after moving default: trial=%v err=%v", confirmed.TrialID, err)
 			}
@@ -276,7 +276,7 @@ func TestVendorDraftBindingLiveDB(t *testing.T) {
 			}
 			exec(`UPDATE user_secrets SET disabled_at=now(), enablement_rev=enablement_rev+1 WHERE id=$1`, original)
 			exec(`UPDATE user_secrets SET disabled_at=NULL, enablement_rev=enablement_rev+1 WHERE id=$1`, original)
-			if _, err := svc.Confirm(ctx, owner, stale.ID, stale.Revision, true, false); !errors.Is(err, ErrAdmissionChanged) {
+			if _, err := svc.Confirm(ctx, owner, stale.ID, stale.Revision, true, false, true); !errors.Is(err, ErrAdmissionChanged) {
 				t.Fatalf("confirm after disable and re-enable: %v", err)
 			}
 			view, err := svc.Get(ctx, owner, stale.ID)
