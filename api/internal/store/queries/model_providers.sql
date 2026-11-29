@@ -43,7 +43,7 @@ WHERE provider_id = $1 AND revision = $2;
 -- name: BumpModelProviderRevision :one
 -- Advancing current_revision takes the provider row's exclusive lock (RenameModelProvider takes it
 -- too, so in an edit the provider row is row-locked by one of them before the revision insert), so
--- it waits for any run-create that holds LockModelProviderForShare and blocks the next run-create
+-- it waits for any run-create that holds LockSelectedProviderForFreeze and blocks the next run-create
 -- until the edit commits. Edits run under the per-user secret-mutation lock; a run-create must take
 -- LockSecretMutationShared before FOR SHARE on the provider row, or the two lock orders cycle. The
 -- caller then inserts the revision this returns. Owner-scoped; a retired provider is not edited
@@ -79,10 +79,10 @@ WHERE rev.provider_id = @provider_id
                                                 'cross_provider_revision', rev.revision));
 
 -- name: LockModelProviderForShare :one
--- The freeze lock for run creation: a creator takes this share lock before it reads the current
--- revision, so a concurrent edit (BumpModelProviderRevision, BumpSharedModelProviderRevision) waits
--- until the creator's transaction ends and a run is never bound to a revision that is edited away
--- under it. owner_user_id is the CALLER: the provider must be visible to them, their own or a shared
+-- The key-attach lock (PRD #4540 R6, the first of the three definition-row locks; run creation now
+-- takes LockSelectedProviderForFreeze instead): key PUT takes this share lock, so a concurrent edit
+-- (BumpModelProviderRevision, BumpSharedModelProviderRevision) or retirement waits until the key
+-- write's transaction ends. owner_user_id is the CALLER: the provider must be visible to them, their own or a shared
 -- per-user-key definition.
 SELECT p.id, p.current_revision, p.retired_at FROM model_providers p
 WHERE p.id = @id
@@ -277,7 +277,7 @@ FOR KEY SHARE OF r;
 -- organization-funded columns. The per-user key join is always the caller's own (k.user_id = u.id), so a
 -- shared definition never resolves another user's key. A NULL setting returns a row whose provider columns
 -- are all NULL (no rows only for an unknown user). Plain read: the freeze takes LockSecretMutationShared
--- and then LockModelProviderForShare around its own re-read. Each arm also binds the selection's scope pair
+-- and then LockSelectedProviderForFreeze around its own re-read. Each arm also binds the selection's scope pair
 -- (p.scope_owner_id = u.<engine>_provider_scope_id): the users composite foreign keys make it always true on
 -- valid data, so it is an identity bind, not a behaviour change.
 SELECT u.claude_provider_id AS provider_id,
@@ -514,7 +514,7 @@ RETURNING id, owner_user_id, name, engine, current_revision, retired_at, created
 -- name: LockSharedModelProviderForEdit :one
 -- The edit transaction's first statement for a shared definition: FOR NO KEY UPDATE takes the same lock
 -- the bump and the rename would, so the order is fixed up front and a concurrent run-create share lock
--- (LockModelProviderForShare) waits for the edit. No per-user lock is involved. A retired definition is
+-- (LockSelectedProviderForFreeze) waits for the edit. No per-user lock is involved. A retired definition is
 -- returned so the handler can refuse it with the right error. operator_all_users is the previous value the
 -- grant writes report, read under this lock. Authorized callers: admin edit, key writes, grant writes.
 SELECT p.id, p.name, p.engine, p.current_revision, p.retired_at, p.credential_mode, p.operator_all_users FROM model_providers p
