@@ -488,9 +488,13 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		}
 	}
 	// PRD #4320 module 5 (D9): a PROVIDER-BOUND run's claim is re-checked here, under the run lock held
-	// above, against the frozen binding: the key row is locked FOR SHARE NOWAIT (55P03 rolls back for
-	// finishRunClaim's bounded retry, a missing row is stale) and the frozen URL must still be on the
-	// operator allowlist. A refusal (from assembly, or found now) delivers nothing and parks the run
+	// above, against the frozen binding, dispatched on the frozen key mode (lockedProviderRefusal). A
+	// per-user-key run locks its key row FOR SHARE NOWAIT (55P03 rolls back for finishRunClaim's bounded
+	// retry, a missing row is stale) and its frozen URL must still be on the operator allowlist. An
+	// organization-funded (operator_key) run takes the definition row FOR SHARE NOWAIT instead, then the
+	// revision FOR KEY SHARE NOWAIT, and re-reads the custody row, the grant and the destination
+	// (lockedOperatorRefusal); it never touches the per-user-key tables. A refusal (from assembly, or
+	// found now) delivers nothing and parks the run
 	// `paused` with hold_reason = the literal (a provider JUDGE is the exception: PRD #4322 D-G fails it
 	// terminally, credential_unavailable, below); it never falls back to a vendor credential. Revocation
 	// applies at this claim only: a claim already delivered is never re-checked.
@@ -626,7 +630,8 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	// a non-empty set on a worker without run_env_v1, returns the run to queued with nothing
 	// delivered; a receipted version that went missing parks it.
 	//
-	// The lock is FOR KEY SHARE NOWAIT (order worker -> run -> users), taken as late as possible
+	// The lock is FOR KEY SHARE NOWAIT (order worker -> run -> users; an organization-funded run
+	// has already taken worker -> run -> definition -> revision above, so users stays last), taken as late as possible
 	// so nothing else locks after it, and held to commit: every run_env_vars writer, the account
 	// reset and the user delete lock the users row FOR UPDATE (except the retired-version sweeper,
 	// which never deletes a version a non-terminal run holds, and the repo-delete cascade, which

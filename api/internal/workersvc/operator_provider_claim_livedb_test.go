@@ -5,8 +5,10 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -95,11 +97,13 @@ func (f *opClaim) afterAssembly(fn func()) {
 func wantOrgBinding(t *testing.T, b *ClaimProviderBinding, token string, d *opDef) {
 	t.Helper()
 	if b == nil || token != "" {
-		t.Fatalf("secrets = (%+v, token %q), want a provider binding and no Anthropic token", b, token)
+		t.Fatalf("secrets = (binding present %t, token present %t), want a provider binding and no Anthropic token", b != nil, token != "")
 	}
+	// Failure messages name only non-secret fields: the credential never reaches test output.
 	if b.ProviderID != d.op.String() || b.Revision != 1 || b.Engine != "claude" || b.Protocol != "anthropic_messages" ||
 		b.BaseURL != pvBase || b.AuthStyle != "bearer" || b.Credential != d.plain || b.ModelMap["haiku"].Model != "corp-haiku" {
-		t.Fatalf("binding = %+v, want the organization key %q for %s", b, "(hidden)", d.op)
+		t.Fatalf("binding = provider %s revision %d engine %q protocol %q base %q auth %q (credential matches %t), want the organization key of %s",
+			b.ProviderID, b.Revision, b.Engine, b.Protocol, b.BaseURL, b.AuthStyle, b.Credential == d.plain, d.op)
 	}
 }
 
@@ -113,7 +117,7 @@ func TestOperatorGrantedClaimDeliversOrgKeyLiveDB(t *testing.T) {
 		runID := f.issue(t)
 		payload, err := f.claim(t)
 		if err != nil || payload == nil || payload.RunID != runID.String() {
-			t.Fatalf("Claim = (%+v, %v), want the run", payload, err)
+			t.Fatalf("Claim = (delivered=%t, %v), want the run", payload != nil, err)
 		}
 		wantOrgBinding(t, payload.Secrets.Provider, payload.Secrets.AnthropicOAuthToken, f.d)
 		if n := sinkReads(f.trace); n != 1 {
@@ -153,7 +157,7 @@ func TestOperatorGrantedClaimDeliversOrgKeyLiveDB(t *testing.T) {
 		runID := f.chatRun(t)
 		payload, err := f.claimChat(t)
 		if err != nil || payload == nil || payload.RunID != runID.String() {
-			t.Fatalf("ClaimChat = (%+v, %v), want the chat", payload, err)
+			t.Fatalf("ClaimChat = (delivered=%t, %v), want the chat", payload != nil, err)
 		}
 		wantOrgBinding(t, payload.Secrets.Provider, payload.Secrets.AnthropicOAuthToken, f.d)
 		if n := sinkReads(f.trace); n != 1 {
@@ -168,7 +172,7 @@ func TestOperatorGrantedClaimDeliversOrgKeyLiveDB(t *testing.T) {
 		f.issue(t)
 		payload, err := f.claim(t)
 		if err != nil || payload == nil {
-			t.Fatalf("Claim = (%+v, %v)", payload, err)
+			t.Fatalf("Claim = (delivered=%t, %v)", payload != nil, err)
 		}
 		wantOrgBinding(t, payload.Secrets.Provider, payload.Secrets.AnthropicOAuthToken, f.d)
 	})
@@ -181,7 +185,7 @@ func TestOperatorGrantedClaimDeliversOrgKeyLiveDB(t *testing.T) {
 		trace := traceService(t, p.env, p.svc, false, nil)
 		payload, err := p.svc.Claim(p.env.ctx, p.worker(), nil)
 		if err != nil || payload == nil || payload.RunID != judge.ID.String() {
-			t.Fatalf("Claim = (%+v, %v), want the organization judge", payload, err)
+			t.Fatalf("Claim = (delivered=%t, %v), want the organization judge", payload != nil, err)
 		}
 		wantOrgBinding(t, payload.Secrets.Provider, payload.Secrets.AnthropicOAuthToken, d)
 		if n := sinkReads(trace); n != 1 {
@@ -199,7 +203,7 @@ func TestOperatorGrantedClaimDeliversOrgKeyLiveDB(t *testing.T) {
 		trace := traceService(t, p.env, p.svc, false, nil)
 		payload, err := p.claim(p.jobWorker(pjobWorkerCaps...))
 		if err != nil || payload == nil || payload.RunID != job.ID.String() || payload.Job == nil {
-			t.Fatalf("Claim = (%+v, %v), want the organization job", payload, err)
+			t.Fatalf("Claim = (delivered=%t, %v), want the organization job", payload != nil, err)
 		}
 		wantOrgBinding(t, payload.Secrets.Provider, payload.Secrets.AnthropicOAuthToken, d)
 		if n := sinkReads(trace); n != 1 {
@@ -275,15 +279,14 @@ func TestOperatorUngrantedClaimDeniedAtPreliminaryDecisionLiveDB(t *testing.T) {
 			t.Fatalf("Claim = (%v, %v)", p != nil, err)
 		}
 		f.wantParked(t, runID, "provider_not_granted")
-		// The promoter never releases it, even with a pass requested.
-		f.svc.RequestCredentialDisabledPromotion(f.userID)
-		f.wantParked(t, runID, "provider_not_granted")
-		// Granted again plus an owner resume: the next claim delivers.
+		// That the promoter never releases this park is a property of the worklist query, pinned in the store
+		// package (TestCredentialDisabledWorklistExcludesProviderParksLiveDB), not asserted through the
+		// background promotion pass here. Granted again plus an owner resume: the next claim delivers.
 		f.d.grant()
 		f.env.exec(`UPDATE runs SET status = 'queued', hold_reason = NULL WHERE id = $1`, runID)
 		payload, err := f.claim(t)
 		if err != nil || payload == nil || payload.Secrets.Provider == nil || payload.Secrets.Provider.Credential != f.d.plain {
-			t.Fatalf("Claim after the re-grant = (%+v, %v)", payload, err)
+			t.Fatalf("Claim after the re-grant = (delivered=%t, %v)", payload != nil, err)
 		}
 	})
 }
@@ -372,12 +375,49 @@ func TestOperatorChangeBetweenAssemblyAndFinalCheckLiveDB(t *testing.T) {
 	})
 }
 
-// TestOperatorSplitGrantReadMutantsLiveDB: the test hook runs immediately before the preliminary decision's
-// grant read, after its identity reads. A revoke committed there is seen by the grant read (one statement,
-// fresh snapshot): the claim denies with zero opens. An all-users switch-off combined with a revoke is read
-// together, never as a stale flag plus a fresh list.
+// TestOperatorSplitGrantReadMutantsLiveDB: operatorGrantCheckHook runs immediately before the preliminary
+// decision's grant read (GetOperatorBindingGrant, ONE statement over all-users and the named grant), after
+// its identity reads. Subtests 1 and 2 are denials the real read reaches (a named grant revoked, or
+// all-users switched off with no named grant): zero opens. Subtests 3 and 4 are CONTINUOUSLY AUTHORIZED
+// cases: one admin transaction (the definition row FOR NO KEY UPDATE first, as admin writers take it)
+// swaps one authority for the other, so the user is granted before and after it and the claim must
+// DELIVER. The mutation proof: a mutant that splits GetOperatorBindingGrant into two reads (all-users, then
+// the named grant, or the named grant, then all-users) with the hook moved between them makes subtest 3 (the
+// all-users read first sees "off", the named grant read then sees "deleted") or subtest 4 (the named grant
+// read first sees "none", the all-users read then sees "off") wrongly deny; the real single read cannot.
+// Subtest 5 is not a grant case: a key rotation at the hook is caught by the sealed-key read.
 func TestOperatorSplitGrantReadMutantsLiveDB(t *testing.T) {
-	t.Run("revoke at the hook", func(t *testing.T) {
+	// swapAccess is the admin transaction at the hook: one definition lock, one commit.
+	swapAccess := func(t *testing.T, f *opClaim, allUsers, namedGrant bool) {
+		t.Helper()
+		ctx := f.env.ctx
+		tx, err := f.env.pool.Begin(ctx)
+		if err != nil {
+			t.Errorf("begin the admin transaction: %v", err)
+			return
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := store.New(tx).LockSharedModelProviderForEdit(ctx, f.d.op); err != nil {
+			t.Errorf("lock the definition for edit: %v", err)
+			return
+		}
+		if _, err := tx.Exec(ctx, `UPDATE model_providers SET operator_all_users = $2 WHERE id = $1`, f.d.op, allUsers); err != nil {
+			t.Errorf("set all-users: %v", err)
+			return
+		}
+		grantSQL := `DELETE FROM model_provider_grants WHERE provider_id = $1 AND user_id = $2`
+		if namedGrant {
+			grantSQL = `INSERT INTO model_provider_grants (provider_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`
+		}
+		if _, err := tx.Exec(ctx, grantSQL, f.d.op, f.userID); err != nil {
+			t.Errorf("write the named grant: %v", err)
+			return
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Errorf("commit the admin transaction: %v", err)
+		}
+	}
+	t.Run("1 named grant revoked at the hook: denied", func(t *testing.T) {
 		f := newOpClaim(t)
 		f.d.grant()
 		runID := f.issue(t)
@@ -394,7 +434,7 @@ func TestOperatorSplitGrantReadMutantsLiveDB(t *testing.T) {
 			t.Fatalf("sealed-key reads = %d, want zero opens", n)
 		}
 	})
-	t.Run("all-users off and the named grant gone at the hook", func(t *testing.T) {
+	t.Run("2 all-users switched off at the hook with no named grant: denied", func(t *testing.T) {
 		f := newOpClaim(t)
 		f.d.setAllUsers(true)
 		runID := f.issue(t)
@@ -407,7 +447,43 @@ func TestOperatorSplitGrantReadMutantsLiveDB(t *testing.T) {
 			t.Fatalf("sealed-key reads = %d, want zero opens", n)
 		}
 	})
-	t.Run("a key change at the hook is stale at the final decision", func(t *testing.T) {
+	t.Run("3 all-users on and the named grant deleted in one transaction at the hook: delivered", func(t *testing.T) {
+		f := newOpClaim(t)
+		f.d.grant() // the user starts authorized by the named grant alone, all-users off
+		runID := f.issue(t)
+		ran := 0
+		f.svc.operatorGrantCheckHook = func(context.Context) { ran++; swapAccess(t, f, true, false) }
+		payload, err := f.claim(t)
+		if err != nil || payload == nil || payload.RunID != runID.String() {
+			t.Fatalf("Claim = (delivered=%t, %v), want delivery: the user was authorized before and after the swap", payload != nil, err)
+		}
+		if ran != 1 {
+			t.Fatalf("the grant-check hook ran %d times, want 1", ran)
+		}
+		wantOrgBinding(t, payload.Secrets.Provider, payload.Secrets.AnthropicOAuthToken, f.d)
+		if n := sinkReads(f.trace); n != 1 {
+			t.Fatalf("sealed-key reads = %d, want exactly one open", n)
+		}
+	})
+	t.Run("4 named grant added and all-users off in one transaction at the hook: delivered", func(t *testing.T) {
+		f := newOpClaim(t)
+		f.d.setAllUsers(true) // the user starts authorized by all-users alone, no named grant
+		runID := f.issue(t)
+		ran := 0
+		f.svc.operatorGrantCheckHook = func(context.Context) { ran++; swapAccess(t, f, false, true) }
+		payload, err := f.claim(t)
+		if err != nil || payload == nil || payload.RunID != runID.String() {
+			t.Fatalf("Claim = (delivered=%t, %v), want delivery: the user was authorized before and after the swap", payload != nil, err)
+		}
+		if ran != 1 {
+			t.Fatalf("the grant-check hook ran %d times, want 1", ran)
+		}
+		wantOrgBinding(t, payload.Secrets.Provider, payload.Secrets.AnthropicOAuthToken, f.d)
+		if n := sinkReads(f.trace); n != 1 {
+			t.Fatalf("sealed-key reads = %d, want exactly one open", n)
+		}
+	})
+	t.Run("5 key rotated at the hook: refused by the sealed-key read (stale, no open)", func(t *testing.T) {
 		f := newOpClaim(t)
 		f.d.grant()
 		runID := f.issue(t)
@@ -771,7 +847,7 @@ func TestOperatorFinalDecisionRetriesLockNotAvailableLiveDB(t *testing.T) {
 		f.trace = traceService(t, f.env, f.svc, false, hook)
 		payload, err := f.claim(t)
 		if err != nil || payload == nil || payload.RunID != runID.String() {
-			t.Fatalf("Claim = (%+v, %v), want the retry to deliver", payload, err)
+			t.Fatalf("Claim = (delivered=%t, %v), want the retry to deliver", payload != nil, err)
 		}
 		if n, failed := attempts(f.trace); n != 2 || failed != 1 {
 			t.Fatalf("fence attempts = %d (%d failed), want 2 with the first refused", n, failed)
@@ -804,7 +880,7 @@ func TestOperatorFinalDecisionRetriesLockNotAvailableLiveDB(t *testing.T) {
 		f.trace = traceService(t, f.env, f.svc, false, hook)
 		payload, err := f.claimChat(t)
 		if err != nil || payload == nil {
-			t.Fatalf("ClaimChat = (%+v, %v), want the retry to deliver", payload, err)
+			t.Fatalf("ClaimChat = (delivered=%t, %v), want the retry to deliver", payload != nil, err)
 		}
 		if n, failed := attempts(f.trace); n != 2 || failed != 1 {
 			t.Fatalf("fence attempts = %d (%d failed), want 2 with the first refused", n, failed)
@@ -894,23 +970,335 @@ func TestOperatorFreshResumeTransferRefusedWhenNotGrantedLiveDB(t *testing.T) {
 // source cannot take the definition-row fence, so it never delivers an organization key; a per-user-key chat
 // keeps today's no-transaction behavior.
 func TestOperatorClaimFinishWithoutTransactionRefusesChatLiveDB(t *testing.T) {
-	f := newOpClaim(t)
-	f.d.grant()
-	runID := f.chatRun(t)
-	wkr := f.worker(t)
-	run, err := f.svc.claimChatRun(f.env.ctx, wkr, f.chatClaimParams(wkr))
-	if err != nil || run.ID != runID {
-		t.Fatalf("claimChat = (%v, %v)", run.ID, err)
-	}
-	payload, err := f.svc.assembleChatClaim(f.env.ctx, wkr, run)
+	t.Run("organization chat is refused", func(t *testing.T) {
+		f := newOpClaim(t)
+		f.d.grant()
+		runID := f.chatRun(t)
+		wkr := f.worker(t)
+		run, err := f.svc.claimChatRun(f.env.ctx, wkr, f.chatClaimParams(wkr))
+		if err != nil || run.ID != runID {
+			t.Fatalf("claimChat = (%v, %v)", run.ID, err)
+		}
+		payload, err := f.svc.assembleChatClaim(f.env.ctx, wkr, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.svc.txBeginner = nil
+		got, err := f.svc.finishChatClaim(f.env.ctx, wkr, run, payload)
+		if got != nil || !errors.Is(err, errClaimRecoveryNoTx) {
+			t.Fatalf("finishChatClaim without a transaction = (%v, %v), want a refusal", got != nil, err)
+		}
+	})
+	t.Run("per-user-key chat is delivered as assembled", func(t *testing.T) {
+		f := newOpClaim(t)
+		runID := f.chat(t) // the personal provider's chat (the pcFix seeder), not the organization one
+		wkr := f.worker(t)
+		run, err := f.svc.claimChatRun(f.env.ctx, wkr, f.chatClaimParams(wkr))
+		if err != nil || run.ID != runID {
+			t.Fatalf("claimChat = (%v, %v)", run.ID, err)
+		}
+		payload, err := f.svc.assembleChatClaim(f.env.ctx, wkr, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.svc.txBeginner = nil
+		got, err := f.svc.finishChatClaim(f.env.ctx, wkr, run, payload)
+		if err != nil || got == nil || got.Secrets.Provider == nil {
+			t.Fatalf("finishChatClaim without a transaction = (delivered=%t, %v), want the per-user-key chat delivered", got != nil, err)
+		}
+		if got.Secrets.Provider.Credential != f.plain || got.Secrets.Provider.KeyMode != "" {
+			t.Fatal("the per-user-key chat did not deliver its own key, or carried organization facts")
+		}
+	})
+}
+
+// opTwoRecipients is two owners of two fixtures sharing ONE organization-funded definition (f1's), each
+// granted by name, each with a queued run frozen at the definition's current custody row.
+func opTwoRecipients(t *testing.T) (f1, f2 *opClaim, r1, r2 uuid.UUID) {
+	t.Helper()
+	f1 = newOpClaim(t)
+	f2 = newOpClaim(t)
+	d2 := *f1.d
+	d2.userID = f2.userID
+	f1.d.grant()
+	d2.grant()
+	r1 = f1.issue(t)
+	r2 = f2.issue(t)
+	d2.bindRun(r2)
+	return f1, f2, r1, r2
+}
+
+// TestOperatorTwoRecipientsAndAnAdminBothOrdersLiveDB: recipients U1 and U2 are granted; an admin revokes U1
+// only. Order 1: the revoke commits after both claims assembled and before either finisher decides, so U1 is
+// refused (zero deliveries, park provider_not_granted) and U2 is delivered. Order 2: both claims finish
+// first and are delivered (a delivered claim keeps its authority), the revoke commits afterwards, and U1's
+// NEXT claim is refused.
+func TestOperatorTwoRecipientsAndAnAdminBothOrdersLiveDB(t *testing.T) {
+	t.Run("revoke commits before both finishers decide", func(t *testing.T) {
+		f1, f2, r1, r2 := opTwoRecipients(t)
+		w1, w2 := f1.worker(t), f2.worker(t)
+		assembled := make(chan string, 2)
+		release := make(chan struct{})
+		hold := func(who string) *claimTestHooks {
+			return &claimTestHooks{afterAssembly: func(context.Context, store.Run, *ClaimPayload, error) {
+				assembled <- who
+				<-release
+			}}
+		}
+		f1.svc.claimHooks, f2.svc.claimHooks = hold("u1"), hold("u2")
+		type result struct {
+			p   *ClaimPayload
+			err error
+		}
+		c1, c2 := make(chan result, 1), make(chan result, 1)
+		go func() { p, err := f1.svc.Claim(f1.env.ctx, w1, nil); c1 <- result{p, err} }()
+		go func() { p, err := f2.svc.Claim(f2.env.ctx, w2, nil); c2 <- result{p, err} }()
+		for i := 0; i < 2; i++ {
+			select {
+			case <-assembled:
+			case <-time.After(30 * time.Second):
+				close(release)
+				t.Fatal("a claim never reached its finisher")
+			}
+		}
+		f1.d.revoke() // U1's named grant only; U2's stays
+		close(release)
+		var got1, got2 result
+		for i := 0; i < 2; i++ {
+			select {
+			case got1 = <-c1:
+			case got2 = <-c2:
+			case <-time.After(30 * time.Second):
+				t.Fatal("a claim never finished")
+			}
+		}
+		if got1.err != nil || got1.p != nil {
+			t.Fatalf("U1 Claim = (delivered=%t, %v), want zero deliveries", got1.p != nil, got1.err)
+		}
+		f1.wantParked(t, r1, "provider_not_granted")
+		if got2.err != nil || got2.p == nil || got2.p.RunID != r2.String() {
+			t.Fatalf("U2 Claim = (delivered=%t, %v), want delivery", got2.p != nil, got2.err)
+		}
+		wantOrgBinding(t, got2.p.Secrets.Provider, got2.p.Secrets.AnthropicOAuthToken, f1.d)
+		if r := mustRun(t, f2.env, r2); r.Status != "claimed" {
+			t.Fatalf("U2 run status = %s, want claimed", r.Status)
+		}
+	})
+	t.Run("claims finish before the revoke commits", func(t *testing.T) {
+		f1, f2, r1, r2 := opTwoRecipients(t)
+		p1, err1 := f1.claim(t)
+		p2, err2 := f2.claim(t)
+		if err1 != nil || p1 == nil || p1.RunID != r1.String() || err2 != nil || p2 == nil || p2.RunID != r2.String() {
+			t.Fatalf("claims = (U1 delivered=%t %v) (U2 delivered=%t %v), want both delivered", p1 != nil, err1, p2 != nil, err2)
+		}
+		f1.d.revoke()
+		// A delivered claim keeps its authority: the revoke does not touch it.
+		for id, f := range map[uuid.UUID]*opClaim{r1: f1, r2: f2} {
+			if r := mustRun(t, f.env, id); r.Status != "claimed" || r.HoldReason.Valid {
+				t.Fatalf("delivered run %s after the revoke = %s hold=%v, want untouched claimed", id, r.Status, r.HoldReason)
+			}
+		}
+		// U1's NEXT claim is refused. The worker is freed first, as the delivered run ends.
+		f1.env.exec(`UPDATE runs SET status = 'completed', worker_id = NULL WHERE id = $1`, r1)
+		next := f1.issue(t)
+		if p, err := f1.claim(t); err != nil || p != nil {
+			t.Fatalf("U1 next Claim = (delivered=%t, %v), want refused", p != nil, err)
+		}
+		f1.wantParked(t, next, "provider_not_granted")
+	})
+}
+
+// opAdminDelete is the admin delete's transaction (AdminDeleteSharedProvider): the definition FOR UPDATE
+// first, then the selection count, the custody presence read, the keys, the definition.
+type opAdminDelete struct {
+	tx pgx.Tx
+	q  *store.Queries
+	id uuid.UUID
+}
+
+func beginOpAdminDelete(ctx context.Context, pool interface {
+	Begin(context.Context) (pgx.Tx, error)
+}, id uuid.UUID) (*opAdminDelete, error) {
+	tx, err := pool.Begin(ctx)
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
-	f.svc.txBeginner = nil
-	got, err := f.svc.finishChatClaim(f.env.ctx, wkr, run, payload)
-	if got != nil || !errors.Is(err, errClaimRecoveryNoTx) {
-		t.Fatalf("finishChatClaim without a transaction = (%v, %v), want a refusal", got != nil, err)
+	q := store.New(tx)
+	if _, err := q.LockSharedModelProviderForDelete(ctx, id); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, fmt.Errorf("lock the definition for delete: %w", err)
 	}
+	return &opAdminDelete{tx: tx, q: q, id: id}, nil
+}
+
+// finish runs the rest of the handler's sequence and commits.
+func (a *opAdminDelete) finish(ctx context.Context) error {
+	defer func() { _ = a.tx.Rollback(ctx) }()
+	if n, err := a.q.CountSharedProviderSelections(ctx, a.id); err != nil || n != 0 {
+		return fmt.Errorf("selections = %d, err %v: the delete is refused while selected", n, err)
+	}
+	if _, err := a.q.LockOperatorProviderKeyForWrite(ctx, a.id); err != nil {
+		return fmt.Errorf("lock the custody row: %w", err)
+	}
+	if _, err := a.q.DeleteSharedProviderKeys(ctx, a.id); err != nil {
+		return fmt.Errorf("delete the keys: %w", err)
+	}
+	if n, err := a.q.DeleteSharedModelProvider(ctx, a.id); err != nil || n != 1 {
+		return fmt.Errorf("delete the definition: n=%d err=%v", n, err)
+	}
+	return a.tx.Commit(ctx)
+}
+
+func (a *opAdminDelete) abort(ctx context.Context) { _ = a.tx.Rollback(ctx) }
+
+// clearSelections is the precondition the delete handler imposes (ADR-4324 D8): nobody selects the
+// definition. The frozen run is kept: runs carry no foreign key to the definition.
+func (f *opClaim) clearSelections() {
+	f.env.exec(`UPDATE users SET claude_provider_id = NULL, claude_provider_scope_id = NULL WHERE claude_provider_id = $1`, f.d.op)
+}
+
+// TestOperatorFinalDecisionAgainstAdminDeleteLiveDB: the final decision's definition fence is NOWAIT, and the
+// admin delete takes the definition FOR UPDATE. (a) The delete holds the row while the finisher decides: 55P03,
+// the bounded retry, and once the delete commits the claim refuses as stale with zero deliveries (the frozen
+// run is kept). (b) The finisher holds its locks first: the delete waits until the finisher commits, then
+// completes.
+func TestOperatorFinalDecisionAgainstAdminDeleteLiveDB(t *testing.T) {
+	const fence = "-- name: LockOperatorBindingDefinitionForShareNowait"
+	t.Run("a: the delete holds the definition first", func(t *testing.T) {
+		f := newOpClaim(t)
+		f.d.grant()
+		f.clearSelections()
+		runID := f.issue(t)
+		del, err := beginOpAdminDelete(f.env.ctx, f.env.pool, f.d.op)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer del.abort(f.env.ctx)
+		hook := &opHookTracer{prefix: fence, fn: func(err error) {
+			if !isLockNotAvailable(err) {
+				t.Errorf("the first fence attempt err = %v, want 55P03", err)
+			}
+			if err := del.finish(f.env.ctx); err != nil {
+				t.Errorf("the admin delete: %v", err)
+			}
+		}}
+		f.trace = traceService(t, f.env, f.svc, false, hook)
+		if p, err := f.claim(t); err != nil || p != nil {
+			t.Fatalf("Claim = (delivered=%t, %v), want zero deliveries", p != nil, err)
+		}
+		var n, failed int
+		for _, r := range f.trace.named(fence) {
+			n++
+			if r.err != nil {
+				failed++
+			}
+		}
+		if n != 2 || failed != 1 {
+			t.Fatalf("fence attempts = %d (%d failed), want 2 with the first refused", n, failed)
+		}
+		f.wantParked(t, runID, "provider_binding_stale")
+		f.wantBindingUnchanged(t, runID) // the frozen run is kept
+		var defs int
+		if err := f.env.pool.QueryRow(f.env.ctx, `SELECT count(*) FROM model_providers WHERE id = $1`, f.d.op).Scan(&defs); err != nil || defs != 0 {
+			t.Fatalf("definition rows after the delete = %d (%v), want 0", defs, err)
+		}
+	})
+	t.Run("b: the finisher holds its locks first", func(t *testing.T) {
+		f := newOpClaim(t)
+		f.d.grant()
+		f.clearSelections()
+		runID := f.issue(t)
+		var wg sync.WaitGroup
+		var delErr error
+		hook := &opHookTracer{prefix: fence, fn: func(err error) {
+			if err != nil {
+				t.Errorf("the finisher's fence err = %v, want it taken", err)
+				return
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				del, err := beginOpAdminDelete(f.env.ctx, f.env.pool, f.d.op) // blocks on the finisher's FOR SHARE
+				if err != nil {
+					delErr = err
+					return
+				}
+				delErr = del.finish(f.env.ctx)
+			}()
+			waitOpBlocked(t, f.env, "LockSharedModelProviderForDelete")
+		}}
+		f.trace = traceService(t, f.env, f.svc, false, hook)
+		payload, err := f.claim(t)
+		if err != nil || payload == nil || payload.RunID != runID.String() {
+			t.Fatalf("Claim = (delivered=%t, %v), want delivery: the finisher held the fence first", payload != nil, err)
+		}
+		wg.Wait()
+		if delErr != nil {
+			t.Fatalf("the admin delete that waited for the finisher: %v", delErr)
+		}
+		var defs int
+		if err := f.env.pool.QueryRow(f.env.ctx, `SELECT count(*) FROM model_providers WHERE id = $1`, f.d.op).Scan(&defs); err != nil || defs != 0 {
+			t.Fatalf("definition rows after the waiting delete = %d (%v), want 0", defs, err)
+		}
+		if r := mustRun(t, f.env, runID); r.Status != "claimed" {
+			t.Fatalf("delivered run after the delete = %s, want claimed", r.Status)
+		}
+	})
+}
+
+// TestOperatorCollidingIdentityIsStaleLiveDB: the binding is a TAGGED identity (mode plus id), so an id that
+// collides with a row of the other credential table never opens it. Each shape refuses at claim as
+// provider_binding_stale with zero opens of either table's key.
+func TestOperatorCollidingIdentityIsStaleLiveDB(t *testing.T) {
+	const userSecretOpen = "-- name: GetUserSecretCiphertextByID"
+	t.Run("operator_key run whose key id is a real user_secrets row of the same user", func(t *testing.T) {
+		f := newOpClaim(t)
+		f.d.grant()
+		runID := f.issue(t)
+		f.env.exec(`UPDATE runs SET model_provider_key_secret_id = $2 WHERE id = $1`, runID, f.key)
+		if p, err := f.claim(t); err != nil || p != nil {
+			t.Fatalf("Claim = (delivered=%t, %v), want zero deliveries", p != nil, err)
+		}
+		f.wantParked(t, runID, "provider_binding_stale")
+		if n := sinkReads(f.trace); n != 0 {
+			t.Fatalf("custody key reads = %d, want zero", n)
+		}
+		if f.trace.anyMentions(userSecretOpen) {
+			t.Fatal("the user_secrets key was opened for an organization binding")
+		}
+	})
+	t.Run("user_key run whose key id is the custody row id", func(t *testing.T) {
+		f := newOpClaim(t)
+		f.d.grant()
+		runID := f.run(t)
+		f.env.exec(`UPDATE runs SET model_provider_key_secret_id = $2 WHERE id = $1`, runID, f.d.custody)
+		if p, err := f.claim(t); err != nil || p != nil {
+			t.Fatalf("Claim = (delivered=%t, %v), want zero deliveries", p != nil, err)
+		}
+		f.wantParked(t, runID, "provider_binding_stale")
+		if n := sinkReads(f.trace); n != 0 {
+			t.Fatalf("custody key reads = %d, want zero", n)
+		}
+		if f.trace.anyMentions(userSecretOpen) {
+			t.Fatal("a user_secrets key was opened for a colliding custody id")
+		}
+	})
+	t.Run("operator_key binding whose provider is a per-user-key definition", func(t *testing.T) {
+		f := newOpClaim(t)
+		f.d.grant()
+		runID := f.issue(t)
+		f.env.exec(`UPDATE runs SET model_provider_id = $2 WHERE id = $1`, runID, f.provider)
+		if p, err := f.claim(t); err != nil || p != nil {
+			t.Fatalf("Claim = (delivered=%t, %v), want zero deliveries", p != nil, err)
+		}
+		f.wantParked(t, runID, "provider_binding_stale")
+		if n := sinkReads(f.trace); n != 0 {
+			t.Fatalf("custody key reads = %d, want zero", n)
+		}
+		if f.trace.anyMentions(userSecretOpen) {
+			t.Fatal("the per-user key was opened for an operator_key binding")
+		}
+	})
 }
 
 // TestOperatorInheritAndPromotionStillRefuseAsStaleLiveDB: the inherit and promotion decisions are not this
