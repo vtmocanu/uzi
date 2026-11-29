@@ -353,7 +353,7 @@ func evaluateGradeIdentity(row store.ListEvalGradeIdentitiesRow) providers.Ident
 	return providers.Independent
 }
 
-func gradeIdentitySide(harness string, providerBound bool, requested, observed, endpoint pgtype.Text, rawMap []byte, explicit bool) providers.IdentitySide {
+func gradeIdentitySide(harness string, providerBound bool, requested, observed, endpoint pgtype.Text, rawMap []byte, reviewer bool) providers.IdentitySide {
 	resolved := observed.Valid && observed.String != "" && observed.String != "inherit" && observed.String != "default" &&
 		!slices.Contains(providers.ModelAliases, observed.String)
 	if !providerBound {
@@ -373,9 +373,9 @@ func gradeIdentitySide(harness string, providerBound bool, requested, observed, 
 		return side
 	}
 	var models providers.ModelMap
-	if !requested.Valid || requested.String == "" || json.Unmarshal(rawMap, &models) != nil {
+	if !reviewer || !requested.Valid || requested.String == "" || json.Unmarshal(rawMap, &models) != nil {
 		return side
 	}
-	side.ModelID, side.Resolved = providers.ResolveModelID(harness, models, requested.String, explicit)
+	side.ModelID, side.Resolved = providers.ResolveModelID(harness, models, requested.String, true)
 	return side
 }

@@ -147,6 +147,52 @@ func TestModelProviderPruneKeepsRunReferencedRevisionsLiveDB(t *testing.T) {
 	}
 }
 
+func TestEvalReviewerRevisionSurvivesProviderPruneLiveDB(t *testing.T) {
+	for _, role := range []string{"lead", "cross"} {
+		t.Run(role, func(t *testing.T) {
+			ctx, pool, q := productLiveDB(t)
+			ids := rollbackOwner(ctx, t, pool)
+			const endpoint = "https://gw.example.com/anthropic"
+			var provider store.ModelProvider
+			var prune func() (int64, error)
+			if role == "lead" {
+				provider = newProvider(ctx, t, q, ids.user, "reviewer-prune")
+				if _, err := q.BumpModelProviderRevision(ctx, store.BumpModelProviderRevisionParams{ID: provider.ID, OwnerUserID: ids.user}); err != nil {
+					t.Fatal(err)
+				}
+				prune = func() (int64, error) {
+					return q.PruneModelProviderRevisions(ctx, store.PruneModelProviderRevisionsParams{ProviderID: provider.ID, OwnerUserID: ids.user})
+				}
+			} else {
+				shared, err := q.InsertSharedModelProvider(ctx, store.InsertSharedModelProviderParams{Engine: "claude", Name: "reviewer-prune-shared"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				provider.ID = shared.ID
+				addRevision(ctx, t, q, provider.ID, 1, endpoint)
+				if _, err := q.BumpSharedModelProviderRevision(ctx, provider.ID); err != nil {
+					t.Fatal(err)
+				}
+				prune = func() (int64, error) { return q.PruneSharedModelProviderRevisions(ctx, provider.ID) }
+			}
+			addRevision(ctx, t, q, provider.ID, 2, endpoint)
+			evalID := uuid.New()
+			mustExec(ctx, t, pool, `INSERT INTO evals (id,owner_user_id,repo_id,idempotency_key,issue_iid,issue_title,issue_body,
+				issue_digest,base_sha,max_trials,admission_summary,grade_config)
+				VALUES ($1,$2,$3,'reviewer-prune',42,'Fixture','',repeat('a',64),repeat('b',40),1,'{}',
+					jsonb_build_object($4::text || '_reviewer', jsonb_build_object('provider',$5::uuid),
+						$4::text || '_provider_revision', 1))`, evalID, ids.user, ids.repo, role, provider.ID)
+			if n, err := prune(); err != nil || n != 0 {
+				t.Fatalf("prune with a reviewer-only reference deleted %d revisions: %v", n, err)
+			}
+			mustExec(ctx, t, pool, "DELETE FROM evals WHERE id=$1", evalID)
+			if n, err := prune(); err != nil || n != 1 {
+				t.Fatalf("prune after reviewer deletion removed %d revisions: %v", n, err)
+			}
+		})
+	}
+}
+
 func TestModelProviderEditWaitsForFreezeLockLiveDB(t *testing.T) {
 	ctx, pool, q := productLiveDB(t)
 	owner, _ := newProductUser(ctx, t, pool)

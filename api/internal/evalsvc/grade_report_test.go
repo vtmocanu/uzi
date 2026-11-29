@@ -52,6 +52,11 @@ func TestGradeIdentityPrefersObservedProviderModel(t *testing.T) {
 	if got := evaluateGradeIdentity(row); got != providers.SameModel {
 		t.Fatalf("observed identity: got %v, want SameModel", got)
 	}
+	row.TrialObservedModel = pgconv.Text("")
+	row.TrialProviderModels = []byte(`{"sonnet":{"model":"runtime-model"}}`)
+	if got := evaluateGradeIdentity(row); got != providers.Unresolved {
+		t.Fatalf("requested-only trial: got %v, want Unresolved", got)
+	}
 }
 
 func TestGradePanelPendingUntilBothReviewersSettle(t *testing.T) {
