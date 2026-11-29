@@ -18,7 +18,8 @@ var (
 	// ErrAnswerAlreadySubmitted refuses a Required-mode answer for a (run, question) that
 	// already has a receipt (PRD #4847 module 2) -> 409.
 	ErrAnswerAlreadySubmitted = errors.New("an answer for this question was already submitted")
-	// ErrCommitUncertain wraps EVERY error COMMIT returned for SubmitAnswers: the server may
+	// ErrCommitUncertain wraps EVERY error COMMIT returned for SubmitAnswers and for the Slack
+	// plan-gate claim path (SubmitInputOptions.Precondition/ClientRef, ReconcileSlackGateClaim): the server may
 	// or may not have applied the transaction, so the caller must not retry blindly or claim
 	// the answer was not recorded. Errors raised before COMMIT are returned unwrapped and
 	// the transaction rolled back.

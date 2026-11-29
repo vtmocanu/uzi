@@ -13,12 +13,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -1996,6 +1998,143 @@ func translateGateSubmitErr(err error) error {
 		return slacksvc.ErrFollowUpFinalizing
 	}
 	return err
+}
+
+// Slack plan-gate claim adapter (PRD #4847 m4): slacksvc.GateClaimer over the store and workersvc.
+var _ slacksvc.GateClaimer = gateSubmitter{}
+
+// ClaimGate is the atomic anchor claim (store.ClaimSlackRunGate); no row means it was lost.
+func (g gateSubmitter) ClaimGate(ctx context.Context, req slacksvc.GateClaimRequest) (store.SlackRunMessage, bool, error) {
+	msg, err := g.q.ClaimSlackRunGate(ctx, store.ClaimSlackRunGateParams{
+		Kind: req.Kind, ClaimID: req.ClaimID, RunID: req.RunID, GateTs: req.GateTS,
+		GateRevision: req.GateRevision, Allowed: req.Allowed,
+	})
+	return msg, wroteRow(err), claimWriteErr(err)
+}
+
+// SubmitClaimedGate writes the claimed verdict through the service's transactional gate path,
+// fenced by SlackGatePrecondition and correlated by the claim id as the input's client_ref.
+func (g gateSubmitter) SubmitClaimedGate(ctx context.Context, req slacksvc.GateSubmitRequest) error {
+	opts := workersvc.SubmitInputOptions{
+		ExpectedGateRevision: req.ExpectedGateRevision,
+		Precondition:         workersvc.SlackGatePrecondition(req.GateTS, req.GateRevision, req.ClaimID),
+		ClientRef:            req.ClaimID,
+	}
+	var (
+		kind string
+		sel  *workersvc.AgentSelection
+	)
+	switch req.Kind {
+	case slacksvc.GateClaimApprove:
+		kind, sel = "approve_plan", &workersvc.AgentSelection{Source: req.Source, Exclusions: []string{}}
+	case slacksvc.GateClaimRevise:
+		kind = "revise_plan"
+	case slacksvc.GateClaimReject:
+		kind = "reject_plan"
+	default:
+		return fmt.Errorf("unknown gate claim kind %q", req.Kind)
+	}
+	body := req.Body
+	if kind == "approve_plan" {
+		body = ""
+	}
+	_, err := g.svc.SubmitInputWithOptions(ctx, req.UserID, req.RunID, kind, body, sel, opts)
+	return translateClaimedGateErr(err)
+}
+
+func (g gateSubmitter) SettleGateClaim(ctx context.Context, runID, claimID uuid.UUID) (store.SlackRunMessage, bool, error) {
+	msg, err := g.q.SettleSlackRunGateClaim(ctx, store.SettleSlackRunGateClaimParams{RunID: runID, ClaimID: claimID})
+	return msg, wroteRow(err), claimWriteErr(err)
+}
+
+func (g gateSubmitter) RestoreGateClaim(ctx context.Context, runID, claimID uuid.UUID) (store.SlackRunMessage, bool, error) {
+	msg, err := g.q.RestoreSlackRunGateClaim(ctx, store.RestoreSlackRunGateClaimParams{RunID: runID, ClaimID: claimID})
+	return msg, wroteRow(err), claimWriteErr(err)
+}
+
+func (g gateSubmitter) ClearGateClaim(ctx context.Context, runID, claimID uuid.UUID) (store.SlackRunMessage, bool, error) {
+	msg, err := g.q.ClearSlackRunGateClaim(ctx, store.ClearSlackRunGateClaimParams{RunID: runID, ClaimID: claimID})
+	return msg, wroteRow(err), claimWriteErr(err)
+}
+
+// wroteRow and claimWriteErr split a fenced :one write's error: pgx.ErrNoRows is "the fence
+// refused, nothing written", not a failure.
+func wroteRow(err error) bool { return err == nil }
+
+func claimWriteErr(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	return err
+}
+
+// ReconcileGateClaim runs workersvc.ReconcileSlackGateClaim and maps its outcome.
+func (g gateSubmitter) ReconcileGateClaim(ctx context.Context, runID, claimID uuid.UUID) (slacksvc.GateReconcileResult, error) {
+	r, err := g.svc.ReconcileSlackGateClaim(ctx, runID, claimID)
+	if err != nil {
+		return slacksvc.GateReconcileResult{}, translateClaimedGateErr(err)
+	}
+	out := map[workersvc.GateReconcileOutcome]slacksvc.GateReconcileOutcome{
+		workersvc.GateReconcileNoClaim:  slacksvc.GateReconcileNoClaim,
+		workersvc.GateReconcileSettled:  slacksvc.GateReconcileSettled,
+		workersvc.GateReconcileRestored: slacksvc.GateReconcileRestored,
+		workersvc.GateReconcileCleared:  slacksvc.GateReconcileCleared,
+		workersvc.GateReconcilePending:  slacksvc.GateReconcilePending,
+	}[r.Outcome]
+	return slacksvc.GateReconcileResult{Outcome: out, Row: r.Row, ClaimKind: r.ClaimKind, InputKind: r.InputKind}, nil
+}
+
+// translateClaimedGateErr classifies a claimed-gate write for the Slack handlers:
+//
+//   - nil: the verdict landed (an earlier attempt's commit included).
+//   - slacksvc.ErrGateCommitUncertain: COMMIT returned an error (any error). Checked first, so a
+//     pgx or pg cause can never be read as a definite failure.
+//   - slacksvc.ErrGateNotWritten (also matching the specific slacksvc sentinel when one exists):
+//     a typed failure raised before COMMIT was issued, including statement-raised lock_timeout
+//     and statement_timeout. Nothing was written.
+//   - anything else (a context deadline, a transport error) passes through unclassified and must
+//     be treated as uncertain by the caller.
+func translateClaimedGateErr(err error) error {
+	var mismatch *workersvc.GateRevisionMismatchError
+	notWritten := func(specific error) error {
+		if specific == nil {
+			return fmt.Errorf("%w: %w", slacksvc.ErrGateNotWritten, err)
+		}
+		return errors.Join(slacksvc.ErrGateNotWritten, specific, err)
+	}
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, workersvc.ErrCommitUncertain):
+		return fmt.Errorf("%w: %w", slacksvc.ErrGateCommitUncertain, err)
+	case errors.As(err, &mismatch), errors.Is(err, workersvc.ErrApprovalMilestonesMoved):
+		return notWritten(slacksvc.ErrGateRevisionMismatch)
+	case errors.Is(err, workersvc.ErrGateClaimLost):
+		return notWritten(slacksvc.ErrGateClaimLost)
+	case errors.Is(err, workersvc.ErrPlanRevisionPending):
+		return notWritten(slacksvc.ErrPlanRevisionPending)
+	case errors.Is(err, workersvc.ErrReviseCapReached):
+		return notWritten(slacksvc.ErrReviseCapReached)
+	case errors.Is(err, workersvc.ErrInvalidSelection):
+		return notWritten(slacksvc.ErrSelectionRejected)
+	case errors.Is(err, workersvc.ErrRunTerminal), errors.Is(err, workersvc.ErrRunNotFound),
+		errors.Is(err, workersvc.ErrCapabilityUnmet), errors.Is(err, workersvc.ErrReconciliationRequired),
+		errors.Is(err, workersvc.ErrSemanticGateMismatch), errors.Is(err, workersvc.ErrGateClaimNotApplicable),
+		isStatementTimeout(err):
+		return notWritten(nil)
+	}
+	return err
+}
+
+// isStatementTimeout reports a lock_timeout (55P03) or statement_timeout (57014 "statement
+// timeout") raised by a statement. Both fire before COMMIT is issued, so the transaction never
+// committed. A 57014 from a client-side cancel is not matched: that stays unclassified.
+func isStatementTimeout(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	return pgErr.Code == "55P03" || (pgErr.Code == "57014" && strings.Contains(pgErr.Message, "statement timeout"))
 }
 
 // SubmitAnswers adapts the Slack clarification answer (PRD #88 M3, PRD #4847 module 2) to
