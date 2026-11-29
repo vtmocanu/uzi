@@ -147,7 +147,7 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   threaded reply:
   - **Reject** opens a form with an optional reason (up to 2,000 characters).
     Submitting it, with or without a reason, rejects the plan.
-  - **Request changes** opens a form with required feedback (up to 4,000
+  - **Request changes** opens a form with required feedback (up to 3,000
     characters) and an optional milestone picker. A chosen milestone is
     prepended to your feedback as `Milestone <id>: …`.
 - **Requesting changes from Slack**: press **Request changes**, type your

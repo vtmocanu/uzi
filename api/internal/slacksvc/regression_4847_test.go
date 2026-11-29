@@ -45,17 +45,29 @@ func stuckClaim(t *testing.T) *gateEnv {
 		a.GateClaimedAt = pgtype.Timestamptz{Time: time.Now().Add(-time.Hour), Valid: true}
 	})
 	e.sub.run.Status = "running" // the run left the gate
-	e.fp.ephemerals = nil
+	e.fp.ephemerals, e.fp.updateBlocks = nil, nil
 	return e
+}
+
+// wantGateClearedAndRetired asserts the production outcome for a stale claim on a run that left
+// the gate: the claim is cleared (not restored), gate_ts is dropped, and the card is edited once
+// to the button-free "no longer open" notice.
+func wantGateClearedAndRetired(t *testing.T, cl *fakeClaimer, fp *fakePoster) {
+	t.Helper()
+	a := cl.Anchor()
+	if len(cl.reconciled) != 1 || cl.cleared != 1 || cl.restored != 0 || a.GateTs.Valid || a.GateState.Valid || a.GateClaimID.Valid {
+		t.Fatalf("the stranded claim must be cleared: reconciled=%d cleared=%d restored=%d %+v", len(cl.reconciled), cl.cleared, cl.restored, a)
+	}
+	if len(fp.updateBlocks) != 1 || fp.updateBlocks[0].fallback != gateNoLongerOpenText || len(fp.updateBlocks[0].actionIDs) != 0 {
+		t.Fatalf("want one button-free no-longer-open card edit: %+v", fp.updateBlocks)
+	}
 }
 
 // A press on a run that already left the gate recovers a claim stranded on the anchor.
 func TestGatekeeperPressAfterRunLeftGateReconcilesClaim(t *testing.T) {
 	e := stuckClaim(t)
 	e.press(ActionGateApprove)
-	if len(e.cl.reconciled) != 1 || e.cl.restored != 1 || e.cl.Anchor().GateState.String == gateStateSubmitting {
-		t.Fatalf("the stranded claim must be reconciled: reconciled=%d restored=%d %+v", len(e.cl.reconciled), e.cl.restored, e.cl.Anchor())
-	}
+	wantGateClearedAndRetired(t, e.cl, e.fp)
 	if len(e.fp.ephemerals) != 1 || !strings.Contains(e.fp.ephemerals[0].text, "already handled") {
 		t.Fatalf("the press is still told the plan was handled: %+v", e.fp.ephemerals)
 	}
@@ -71,9 +83,19 @@ func TestGateModalSubmissionAfterRunLeftGateReconcilesClaim(t *testing.T) {
 		a.GateClaimedAt = pgtype.Timestamptz{Time: time.Now().Add(-time.Hour), Valid: true}
 	})
 	e.sub.run.Status = "running"
+	e.fp.updateBlocks = nil
 	e.submit(CallbackReject, meta, rejectValues(""))
-	if len(e.cl.reconciled) != 1 || e.cl.restored != 1 || e.cl.Anchor().GateState.String == gateStateSubmitting {
-		t.Fatalf("the stranded claim must be reconciled: reconciled=%d restored=%d %+v", len(e.cl.reconciled), e.cl.restored, e.cl.Anchor())
+	wantGateClearedAndRetired(t, e.cl, e.fp)
+}
+
+// Control: the same stale claim on a run still awaiting approval is restored, not cleared.
+func TestGatekeeperPressStaleClaimStillAwaitingRestores(t *testing.T) {
+	e := stuckClaim(t)
+	e.sub.run.Status = "awaiting_approval"
+	e.cl.submitErr = nil
+	e.press(ActionGateApprove)
+	if len(e.cl.reconciled) != 1 || e.cl.restored != 1 || e.cl.cleared != 0 {
+		t.Fatalf("a stale claim on a run at the gate must be restored: reconciled=%d restored=%d cleared=%d", len(e.cl.reconciled), e.cl.restored, e.cl.cleared)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -334,10 +335,29 @@ func TestGateClaimEveryCommitErrorIsUncertainLiveDB(t *testing.T) {
 	}
 }
 
-// failScopeStore fails the scope-settle step of the server-side reject fan-out.
-type failScopeStore struct{ *store.Queries }
+// failScopeStore fails the scope-settle step of the server-side reject fan-out, recording each
+// call and the run status a separate connection saw at that moment.
+type failScopeStore struct {
+	*store.Queries
+	pool  *pgxpool.Pool
+	mu    sync.Mutex
+	calls []scopeSettleCall
+}
 
-func (failScopeStore) SettleScopeInputDisposition(_ context.Context, _ store.SettleScopeInputDispositionParams) (int64, error) {
+type scopeSettleCall struct {
+	run         uuid.UUID
+	disposition string
+	statusSeen  string
+}
+
+func (s *failScopeStore) SettleScopeInputDisposition(ctx context.Context, arg store.SettleScopeInputDispositionParams) (int64, error) {
+	var status string
+	if err := s.pool.QueryRow(ctx, `SELECT status FROM runs WHERE id = $1`, arg.RunID).Scan(&status); err != nil {
+		status = "read error: " + err.Error()
+	}
+	s.mu.Lock()
+	s.calls = append(s.calls, scopeSettleCall{run: arg.RunID, disposition: arg.Disposition.String, statusSeen: status})
+	s.mu.Unlock()
 	return 0, errors.New("scope settle unavailable")
 }
 
@@ -349,7 +369,8 @@ func TestGateClaimServerSideRejectFanOutRunsAfterCommitLiveDB(t *testing.T) {
 	f.gcAnchor(run, "g1", "open", 1, 1)
 	claim := f.gcClaim(run, "g1", 1, "reject", "open")
 
-	svc := New(failScopeStore{f.q}, newBox(t), testParams())
+	fs := &failScopeStore{Queries: f.q, pool: f.pool}
+	svc := New(fs, newBox(t), testParams())
 	svc.SetTxBeginner(f.pool)
 	bc := &gateBcast{}
 	svc.SetBroadcaster(bc)
@@ -365,6 +386,11 @@ func TestGateClaimServerSideRejectFanOutRunsAfterCommitLiveDB(t *testing.T) {
 	}
 	if r := f.row(run); r.status != "failed" {
 		t.Fatalf("run = %+v", r)
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if len(fs.calls) != 1 || fs.calls[0].run != run || fs.calls[0].disposition != "declined" || fs.calls[0].statusSeen != "failed" {
+		t.Fatalf("scope settle must run once after commit with declined: %+v", fs.calls)
 	}
 }
 

@@ -179,9 +179,17 @@ func (c *fakeClaimer) ClearGateClaim(_ context.Context, _, claimID uuid.UUID) (s
 	return c.anchor, true, nil
 }
 
-// ReconcileGateClaim is the default reconciliation: an input written under the claim id settles
-// it; otherwise a claim at least gateClaimStaleAfter old is restored and a younger one is pending.
-func (c *fakeClaimer) ReconcileGateClaim(_ context.Context, _, claimID uuid.UUID) (GateReconcileResult, error) {
+// ReconcileGateClaim is the default reconciliation for a run still at the gate: an input written
+// under the claim id settles it; otherwise a claim at least gateClaimStaleAfter old is restored
+// and a younger one is pending.
+func (c *fakeClaimer) ReconcileGateClaim(ctx context.Context, runID, claimID uuid.UUID) (GateReconcileResult, error) {
+	return c.reconcileAt(ctx, runID, claimID, true)
+}
+
+// reconcileAt mirrors workersvc.ReconcileSlackGateClaim: with no input, a stale claim on a run
+// still awaiting approval is restored, and one on a run that left the gate is cleared (gate_ts
+// and gate_state dropped, no decided revision).
+func (c *fakeClaimer) reconcileAt(_ context.Context, _, claimID uuid.UUID, awaiting bool) (GateReconcileResult, error) {
 	c.mu.Lock()
 	c.reconciled = append(c.reconciled, claimID)
 	override := c.reconcileResult
@@ -204,6 +212,12 @@ func (c *fakeClaimer) ReconcileGateClaim(_ context.Context, _, claimID uuid.UUID
 	}
 	if c.now().Sub(c.anchor.GateClaimedAt.Time) < gateClaimStaleAfter {
 		return GateReconcileResult{Outcome: GateReconcilePending, Row: c.anchor, ClaimKind: claimKind}, nil
+	}
+	if !awaiting {
+		c.anchor.GateTs, c.anchor.GateState = pgtype.Text{}, pgtype.Text{}
+		c.clearClaim()
+		c.cleared++
+		return GateReconcileResult{Outcome: GateReconcileCleared, Row: c.anchor, ClaimKind: claimKind}, nil
 	}
 	c.anchor.GateState = c.anchor.GateClaimPriorState
 	c.clearClaim()
@@ -255,11 +269,12 @@ func (f *fakeSubmitter) ClearGateClaim(ctx context.Context, runID, claimID uuid.
 	return f.cl.ClearGateClaim(ctx, runID, claimID)
 }
 
+// ReconcileGateClaim reconciles against the fake run's status, as production reads the run.
 func (f *fakeSubmitter) ReconcileGateClaim(ctx context.Context, runID, claimID uuid.UUID) (GateReconcileResult, error) {
 	if f.cl == nil {
 		return GateReconcileResult{}, errNoClaimer
 	}
-	return f.cl.ReconcileGateClaim(ctx, runID, claimID)
+	return f.cl.reconcileAt(ctx, runID, claimID, f.run.Status == "awaiting_approval")
 }
 
 // gateRev7 is the fixture revision the revision-bound tests stamp on an anchor.
