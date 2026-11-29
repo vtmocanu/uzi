@@ -75,9 +75,16 @@ func (s *Service) FreezeEvalTrialSettings(ctx context.Context, q *store.Queries,
 	if err != nil {
 		return out, err
 	}
-	templates, err := q.ListClaimAgentTemplates(ctx, pgconv.UUID(ownerID))
+	templateSnapshot, err := q.GetEvalTemplateSnapshot(ctx, pgconv.UUID(ownerID))
 	if err != nil {
 		return out, err
+	}
+	if !templateSnapshot.WithinLimit {
+		return out, fmt.Errorf("%w: agent templates exceed the eval snapshot limit", ErrEvalConfigurationInvalidated)
+	}
+	var templates []store.AgentTemplate
+	if err := json.Unmarshal(templateSnapshot.Payload, &templates); err != nil {
+		return out, fmt.Errorf("read bounded eval templates: %w", err)
 	}
 	allocations, err := q.ListEvalSkillAllocations(ctx, pgconv.UUID(ownerID))
 	if err != nil {

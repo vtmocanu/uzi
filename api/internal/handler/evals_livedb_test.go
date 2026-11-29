@@ -16,6 +16,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	"github.com/vtmocanu/uzi/api/internal/forgesvc"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
 )
 
 func TestEvalPublicRoutesLiveDB(t *testing.T) {
@@ -150,7 +151,7 @@ func TestEvalRetentionCapOnCancelLiveDB(t *testing.T) {
 		SELECT id,'a','claude','sonnet','',1 FROM evals WHERE owner_user_id=$1`, owner)
 	cliMustExec(t, pool, `INSERT INTO eval_trials (eval_id,candidate_id,ordinal,base_sha,status,finished_at,
 		artifact_receipt_id,artifact_worker_id,artifact_claim_generation,artifact_digest,patch,patch_sha256,patch_size,neutral_pack)
-		SELECT e.id,c.id,1,e.base_sha,'completed',COALESCE(e.finished_at,now()),gen_random_uuid(),gen_random_uuid(),
+		SELECT e.id,c.id,1,e.base_sha,'completed',COALESCE(e.finished_at,now()-interval '2 days'),gen_random_uuid(),gen_random_uuid(),
 		1,repeat('c',64),repeat('x',2097152)::bytea,repeat('c',64),2097152,repeat('x',2097152)::bytea
 		FROM evals e JOIN eval_candidates c ON c.eval_id=e.id WHERE e.owner_user_id=$1`, owner)
 	if view, err := h.evalSvc.Cancel(t.Context(), owner, active); err != nil || view.Status != "cancelled" {
@@ -160,10 +161,55 @@ func TestEvalRetentionCapOnCancelLiveDB(t *testing.T) {
 	var evicted bool
 	if err := pool.QueryRow(t.Context(), `SELECT
 		sum(COALESCE(octet_length(t.patch),0)+COALESCE(octet_length(t.neutral_pack),0)),
-		bool_or(e.idempotency_key='retained-50' AND t.patch IS NULL AND t.neutral_pack IS NULL
+		bool_or(e.idempotency_key='cancel-at-cap' AND t.patch IS NULL AND t.neutral_pack IS NULL
 			AND t.artifacts_purged_at IS NOT NULL AND t.artifact_receipt_id IS NOT NULL AND t.patch_size=2097152)
 		FROM evals e JOIN eval_trials t ON t.eval_id=e.id WHERE e.owner_user_id=$1`, owner).
 		Scan(&bytes, &evicted); err != nil || bytes != 200*1024*1024 || !evicted {
 		t.Fatalf("retention cap = %d bytes, oldest evicted=%t, err=%v", bytes, evicted, err)
+	}
+}
+
+func TestEvalSnapshotReadQuotasLiveDB(t *testing.T) {
+	fixture, _, pool := cliLiveDB(t)
+	owner := cliSeedUser(t, pool, false)
+	ownerID := pgconv.UUID(owner)
+	for _, tc := range []struct {
+		name        string
+		rows, bytes int
+	}{
+		{"count", 257, 1},
+		{"bytes", 40, 65536},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			template := uuid.New()
+			cliMustExec(t, pool, `INSERT INTO agent_templates(id,name,description,prompt_body,scope,user_id)
+				VALUES($1,$2,'description','body','user',$3)`, template, "skill-quota-"+tc.name, owner)
+			cliMustExec(t, pool, `WITH made AS (
+				INSERT INTO skills(name,description,body,scope,user_id)
+				SELECT $2||n,'description',repeat('x',$3),'user',$1 FROM generate_series(1,$4::int) n
+				RETURNING id)
+				INSERT INTO agent_skill_allocations(template_id,skill_id,user_id)
+				SELECT $5,id,$1 FROM made`, owner, tc.name, tc.bytes, tc.rows, template)
+			rows, err := fixture.q.ListEvalSkillAllocations(t.Context(), ownerID)
+			if err != nil || len(rows) == 0 || len(rows) > 257 {
+				t.Fatalf("skill quota rows=%d err=%v", len(rows), err)
+			}
+			for _, row := range rows {
+				if row.WithinLimit || row.Body != "" || row.Description != "" {
+					t.Fatal("oversized skills returned body data")
+				}
+			}
+			cliMustExec(t, pool, "DELETE FROM skills WHERE user_id=$1", owner)
+		})
+	}
+	cliMustExec(t, pool, `WITH made AS (
+		INSERT INTO agent_templates(name,description,prompt_body,scope,user_id)
+		SELECT 'template-quota-'||n,'description','body','user',$1 FROM generate_series(1,65) n
+		RETURNING id)
+		INSERT INTO agent_template_allocations(template_id,user_id,enabled)
+		SELECT id,$1,true FROM made`, owner)
+	snapshot, err := fixture.q.GetEvalTemplateSnapshot(t.Context(), ownerID)
+	if err != nil || snapshot.WithinLimit || string(snapshot.Payload) != "[]" {
+		t.Fatalf("oversized template snapshot: within=%t bytes=%d err=%v", snapshot.WithinLimit, len(snapshot.Payload), err)
 	}
 }

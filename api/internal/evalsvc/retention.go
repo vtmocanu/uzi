@@ -13,7 +13,7 @@ const retainedArtifactBytes = 200 * 1024 * 1024
 func trimRetainedArtifacts(ctx context.Context, tx pgx.Tx, owner uuid.UUID) error {
 	const prune = `WITH retained AS (
 		SELECT t.id, sum(COALESCE(octet_length(t.patch),0) + COALESCE(octet_length(t.neutral_pack),0))
-			OVER (ORDER BY e.finished_at DESC,e.id DESC,t.finished_at DESC,t.id DESC ROWS UNBOUNDED PRECEDING) AS bytes
+			OVER (ORDER BY t.finished_at DESC NULLS LAST,t.id DESC ROWS UNBOUNDED PRECEDING) AS bytes
 		FROM evals e JOIN eval_trials t ON t.eval_id=e.id
 		WHERE e.owner_user_id=$1 AND e.finished_at IS NOT NULL
 			AND (t.patch IS NOT NULL OR t.neutral_pack IS NOT NULL)

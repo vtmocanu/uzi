@@ -121,8 +121,11 @@ func (s *Service) advanceLocked(ctx context.Context, q *store.Queries, row store
 		if candidate.ID != trial.CandidateID {
 			continue
 		}
-		if settings != nil && !matchesCandidateSettings(settings, candidate) {
-			return workersvc.ErrEvalConfigurationInvalidated
+		if settings != nil {
+			if !matchesCandidateSettings(settings, candidate) {
+				return workersvc.ErrEvalConfigurationInvalidated
+			}
+			model = pgconv.TextPtr(settings.Candidates[candidate.Label].Model)
 		}
 		if candidate.ProviderID.Valid {
 			if err := s.validateFrozenCredential(ctx, q, row.OwnerUserID, candidate); err != nil {

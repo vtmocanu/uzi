@@ -78,6 +78,12 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 	owner := cliSeedUser(t, pool, false)
 	ownerToken := cliMintToken(t, pool, owner, "user")
 	repo := cliSeedOwnedRepo(t, pool, owner)
+	cliMustExec(t, pool, "UPDATE users SET default_claude_model='sonnet' WHERE id=$1", owner)
+	templateID := uuid.New()
+	cliMustExec(t, pool, `INSERT INTO agent_templates (id,name,description,prompt_body,scope,user_id,tools)
+		VALUES ($1,'eval-frozen-helper','fixture','frozen prompt','user',$2,'["Read"]')`, templateID, owner)
+	cliMustExec(t, pool, `INSERT INTO agent_template_allocations (template_id,user_id,enabled) VALUES ($1,$2,true)`, templateID, owner)
+
 	pat, err := forges.EncryptToken("eval-forge-fixture")
 	if err != nil {
 		t.Fatal(err)
@@ -122,12 +128,15 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 		return view
 	}
 	createBody := fmt.Sprintf(`{"repo_id":%q,"issue_iid":42,"base_sha":%q,"idempotency_key":"eval-flow",
-		"candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":2},{"label":"b","harness":"claude","model":"sonnet","trials":1}],"spend_threshold_usd":5}`, repo, evalFlowBase)
+		"candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":2},{"label":"b","harness":"claude","model":"inherit","trials":1}],"spend_threshold_usd":5}`, repo, evalFlowBase)
 	draft := readEval(bearerReqBody(router, http.MethodPost, "/api/evals", ownerToken, createBody), http.StatusCreated)
 	if draft.ID == uuid.Nil || draft.Status != "draft" || draft.Revision != 1 || draft.TrialID != nil ||
 		draft.AdmissionSummary.BaseSHA != evalFlowBase {
 		t.Fatalf("unexpected draft: %+v", draft)
 	}
+	cliMustExec(t, pool, "UPDATE users SET default_claude_model='opus' WHERE id=$1", owner)
+	cliMustExec(t, pool, "UPDATE agent_templates SET prompt_body='changed prompt' WHERE id=$1", templateID)
+
 	evalPath := "/api/evals/" + draft.ID.String()
 	confirmed := readEval(bearerReqBody(router, http.MethodPost, evalPath+"/confirm", ownerToken,
 		fmt.Sprintf(`{"revision":%d}`, draft.Revision)), http.StatusOK)
@@ -285,6 +294,15 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 	if err != nil || nextID == runID || next.ClaimGeneration != 1 || next.Config.RepoDevboxOptIn != claim.Config.RepoDevboxOptIn {
 		t.Fatalf("second claim = %s generation %d, %v", next.RunID, next.ClaimGeneration, err)
 	}
+	nextRun, err := fixture.q.GetRunByID(ctx, nextID)
+	if err != nil || nextRun.Model.String != "sonnet" || next.Config.DefaultModel == nil || *next.Config.DefaultModel != "sonnet" {
+		t.Fatalf("second trial used the current model default: stored=%q claim=%v err=%v", nextRun.Model.String, next.Config.DefaultModel, err)
+	}
+	if !slices.ContainsFunc(next.Agents, func(agent workersvc.ClaimAgent) bool {
+		return agent.Name == "eval-frozen-helper" && agent.PromptBody == "frozen prompt" && slices.Contains(agent.Tools, "Read")
+	}) {
+		t.Fatal("later trial lost its frozen template inputs")
+	}
 	nextPath := "/runs/" + next.RunID
 	workerPost(nextPath+"/state", `{"status":"running","claim_generation":1}`, http.StatusOK)
 	workerPost(nextPath+"/messages", `{"claim_generation":1,"messages":[{"seq":1,"kind":"status","agent":"lead","payload":{"event":"result",
@@ -376,6 +394,13 @@ func proveEvalUsageBeforeCancel(t *testing.T, pool *pgxpool.Pool, router http.Ha
 		if cost, err := view.Trials[0].CostUSD.Float64(); err != nil || cost != 3 {
 			t.Fatalf("cancellation froze cost %v, %v; want 3", cost, err)
 		}
+		var sameFinish bool
+		if err := pool.QueryRow(ctx, `SELECT e.finished_at=t.finished_at AND t.finished_at=r.finished_at
+			FROM eval_trials t JOIN evals e ON e.id=t.eval_id JOIN runs r ON r.id=t.run_id WHERE t.id=$1`,
+			view.Trials[0].ID).Scan(&sameFinish); err != nil || !sameFinish {
+			t.Fatalf("cancel settlement timestamps differ: %v", err)
+		}
+
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}

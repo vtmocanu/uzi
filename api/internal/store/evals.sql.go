@@ -565,6 +565,43 @@ func (q *Queries) GetEvalRepoSettings(ctx context.Context, arg GetEvalRepoSettin
 	return i, err
 }
 
+const getEvalTemplateSnapshot = `-- name: GetEvalTemplateSnapshot :one
+WITH chosen AS MATERIALIZED (
+    SELECT t.id FROM agent_templates t
+    LEFT JOIN agent_template_allocations uo ON uo.template_id=t.id AND uo.user_id=$1
+    LEFT JOIN agent_template_allocations g ON g.template_id=t.id AND g.user_id IS NULL
+    WHERE (t.scope IN ('builtin','global') OR (t.scope='user' AND t.user_id=$1))
+      AND CASE WHEN uo.template_id IS NOT NULL THEN uo.enabled ELSE COALESCE(g.enabled,false) END
+      AND NOT (t.scope='user' AND EXISTS (SELECT 1 FROM agent_templates s WHERE s.scope<>'user' AND s.name=t.name))
+    ORDER BY t.name LIMIT 65
+), templates AS MATERIALIZED (
+    SELECT t.name, to_jsonb(t) || jsonb_build_object('tools', encode(convert_to(t.tools::text, 'UTF8'), 'base64')) AS payload
+    FROM chosen c JOIN agent_templates t ON t.id=c.id
+), quota AS (
+    SELECT (count(*) <= 64 AND COALESCE(sum(octet_length(payload::text) + 2),0) <= 2097152)::boolean AS within_limit
+    FROM templates
+)
+SELECT within_limit,
+       (CASE WHEN within_limit THEN
+           (SELECT COALESCE(jsonb_agg(payload ORDER BY name),'[]'::jsonb) FROM templates)
+        ELSE '[]'::jsonb END)::jsonb AS payload
+FROM quota
+`
+
+type GetEvalTemplateSnapshotRow struct {
+	WithinLimit bool   `json:"within_limit"`
+	Payload     []byte `json:"payload"`
+}
+
+// Apply the same allocation and shared-name precedence as ListClaimAgentTemplates.
+// Bound the serialized template payload before sending it to the API.
+func (q *Queries) GetEvalTemplateSnapshot(ctx context.Context, userID pgtype.UUID) (GetEvalTemplateSnapshotRow, error) {
+	row := q.db.QueryRow(ctx, getEvalTemplateSnapshot, userID)
+	var i GetEvalTemplateSnapshotRow
+	err := row.Scan(&i.WithinLimit, &i.Payload)
+	return i, err
+}
+
 const getEvalTrialByRun = `-- name: GetEvalTrialByRun :one
 SELECT id, eval_id, candidate_id, ordinal, run_id, status, failure_reason, base_sha, wall_deadline_at, finished_at, artifact_receipt_id, artifact_worker_id, artifact_claim_generation, artifact_digest, head_sha, tree_sha, patch, patch_sha256, patch_size, neutral_pack, artifacts_purged_at, queue_ms, active_ms, elapsed_ms, limit_wait_count, usage_finalized_at, usage_snapshot, cost_usd, cost_status FROM eval_trials WHERE run_id = $1
 `

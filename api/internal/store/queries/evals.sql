@@ -211,3 +211,27 @@ SELECT chosen.template_name, chosen.skill_id, chosen.skill_name, chosen.scope,
        quota.within_limit
 FROM chosen CROSS JOIN quota JOIN skills s ON s.id = chosen.skill_id
 ORDER BY chosen.template_name, chosen.skill_name, chosen.skill_id;
+
+-- name: GetEvalTemplateSnapshot :one
+-- Apply the same allocation and shared-name precedence as ListClaimAgentTemplates.
+-- Bound the serialized template payload before sending it to the API.
+WITH chosen AS MATERIALIZED (
+    SELECT t.id FROM agent_templates t
+    LEFT JOIN agent_template_allocations uo ON uo.template_id=t.id AND uo.user_id=sqlc.arg(user_id)
+    LEFT JOIN agent_template_allocations g ON g.template_id=t.id AND g.user_id IS NULL
+    WHERE (t.scope IN ('builtin','global') OR (t.scope='user' AND t.user_id=sqlc.arg(user_id)))
+      AND CASE WHEN uo.template_id IS NOT NULL THEN uo.enabled ELSE COALESCE(g.enabled,false) END
+      AND NOT (t.scope='user' AND EXISTS (SELECT 1 FROM agent_templates s WHERE s.scope<>'user' AND s.name=t.name))
+    ORDER BY t.name LIMIT 65
+), templates AS MATERIALIZED (
+    SELECT t.name, to_jsonb(t) || jsonb_build_object('tools', encode(convert_to(t.tools::text, 'UTF8'), 'base64')) AS payload
+    FROM chosen c JOIN agent_templates t ON t.id=c.id
+), quota AS (
+    SELECT (count(*) <= 64 AND COALESCE(sum(octet_length(payload::text) + 2),0) <= 2097152)::boolean AS within_limit
+    FROM templates
+)
+SELECT within_limit,
+       (CASE WHEN within_limit THEN
+           (SELECT COALESCE(jsonb_agg(payload ORDER BY name),'[]'::jsonb) FROM templates)
+        ELSE '[]'::jsonb END)::jsonb AS payload
+FROM quota;
