@@ -10,6 +10,7 @@ const manager = config.customManagers.find((m) => m.datasourceTemplate === "dock
   m.matchStrings.some((s) => s.includes("UZI_CI_PG_IMAGE")));
 assert.ok(manager, "dedicated Postgres manager must exist");
 assert.equal(manager.versioningTemplate, "docker");
+assert.equal(manager.packageNameTemplate, "postgres", "CI uses Docker Hub for lookup");
 assert.equal(manager.matchStrings.length, 1);
 assert.ok(manager.managerFilePatterns.some((p) =>
   new RegExp(p.slice(1, -1)).test(".github/workflows/ci.yml")));
@@ -29,9 +30,10 @@ assert.ok(group.matchDepNames.includes("postgres"), "compose and CI must stay gr
 // Simulate Renovate's captured version/digest substitutions, including a major bump.
 const oldPin = `${dep.currentValue}@${dep.currentDigest}`;
 const newDigest = `sha256:${"a".repeat(64)}`;
-const updated = workflow.replace(oldPin, `18@${newDigest}`);
+const updated = workflow.replace(oldPin, `19.0@${newDigest}`);
 assert.equal(extract(updated).length, 1);
-assert.equal(extract(updated)[0].currentValue, "18");
+assert.equal(extract(updated)[0].depName, dep.depName, "updates preserve the CI pull mirror");
+assert.equal(extract(updated)[0].currentValue, "19.0");
 assert.equal(extract(updated)[0].currentDigest, newDigest);
 for (const invalid of [
   workflow.replace(`@${dep.currentDigest}`, ""),
@@ -70,8 +72,8 @@ for (const file of ["e2e/codex-m3b/testserver.sh", "e2e/codex-m3b/run-lifecycle.
   const pin = matches[0].groups;
   assert.equal(pin.depName, "postgres");
   extracted.push({ file, manager: "custom.regex", ...pin });
-  const update = source.replace(`${pin.currentValue}@${pin.currentDigest}`, `18@${newDigest}`);
-  assert.equal(match(update)[0].groups.currentValue, "18");
+  const update = source.replace(`${pin.currentValue}@${pin.currentDigest}`, `19.0@${newDigest}`);
+  assert.equal(match(update)[0].groups.currentValue, "19.0");
   assert.equal(match(update)[0].groups.currentDigest, newDigest);
   for (const bad of [source.replace(`@${pin.currentDigest}`, ""), source.replace(pin.currentDigest, "sha256:abc"),
     source.replace(pin.currentDigest, `${pin.currentDigest}a`)]) {
@@ -94,5 +96,44 @@ for (const item of extracted) {
   assert.equal(item.currentDigest, dep.currentDigest, `${item.file}: shared digest`);
   assert.ok(group.matchDepNames.includes(item.depName), `${item.file}: postgres group`);
   console.log(`${item.file}: ${item.depName}:${item.currentValue}@${item.currentDigest} (${item.manager}, group=postgres)`);
+}
+
+const floating = config.customManagers.find((m) => m.depTypeTemplate === "postgres-floating");
+assert.ok(floating, "floating PostgreSQL defaults must be managed");
+assert.equal(floating.datasourceTemplate, "docker");
+assert.equal(floating.versioningTemplate, "docker");
+assert.equal(floating.depNameTemplate, "postgres");
+assert.ok(group.matchDepNames.includes(floating.depNameTemplate));
+const floatingRule = config.packageRules.find((r) => r.matchDepTypes?.includes(floating.depTypeTemplate));
+assert.equal(floatingRule?.pinDigests, false, "floating defaults must stay tag-only");
+
+const floatPatterns = floating.matchStrings.map((p) => new RegExp(p, "g"));
+const floatMatches = (source) => floatPatterns.flatMap((p) => [...source.matchAll(p)]);
+const nextTag = dep.currentValue === "18.8" ? "18.9" : "18.8";
+for (const file of [
+  "e2e/run-store-it.sh",
+  "e2e/reset-recovery-tables.sh",
+  "e2e/reset-recovery-tables.live.test.sh",
+  "e2e/reset-recovery-tables.test.sh",
+  "scripts/measure-run-message-rollups.sh",
+]) {
+  assert.ok(floating.managerFilePatterns.some((p) => new RegExp(p.slice(1, -1)).test(file)), file);
+  const source = read(file);
+  const matches = floatMatches(source);
+  assert.equal(matches.length, 1, `${file}: one managed floating tag`);
+  const [match] = matches;
+  assert.deepEqual({ ...match.groups }, { currentValue: dep.currentValue });
+  const updated = source.replace(match[0], match[0].replace(`postgres:${dep.currentValue}`, `postgres:${nextTag}`));
+  assert.deepEqual({ ...floatMatches(updated)[0].groups }, { currentValue: nextTag });
+}
+assert.ok(floating.managerFilePatterns.some((p) => new RegExp(p.slice(1, -1)).test(".github/workflows/ci.yml")));
+assert.equal(floatMatches(workflow).length, 0, "the CI digest pin belongs to its own manager");
+assert.equal(floatMatches(`UZI_STORE_IT_PG_IMAGE: postgres:${oldPin}`).length, 0);
+for (const line of [
+  '          UZI_STORE_IT_PG_IMAGE: "mirror.gcr.io/library/postgres:18.8"',
+  "      - run: ./scripts/docker-pull-fallback.sh postgres:18.8",
+]) {
+  assert.deepEqual(floatMatches(line).map((m) => ({ ...m.groups })), [{ currentValue: "18.8" }]);
+  assert.equal(floatMatches(`# ${line}`).length, 0, "comments are not dependencies");
 }
 console.log("Renovate Postgres contract: PASS");

@@ -2034,7 +2034,7 @@ web_containerSecurityContext:
 # converge on the api's single DATABASE_URL secret ref (api.database), so the api
 # Deployment is identical across modes.
 #   simple   (DEFAULT — public / self-host): the chart runs a single plain
-#            postgres:17 StatefulSet + PVC in-namespace and auto-generates the
+#            postgres:18.7 StatefulSet + PVC in-namespace and auto-generates the
 #            password, so a stranger's `helm install` just works with no operator and
 #            no external deps. NOT highly available (one replica).
 #   cnpg     (production): the CloudNativePG operator subchart (postgres.* below).
@@ -2048,7 +2048,7 @@ database:
   simple:
     image:
       repository: postgres
-      tag: "17@sha256:846a7ddaa67a4b354ae1d21087b683901aa6113a4ed626d3787cfbf6c85e3e07"
+      tag: "18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
       pullPolicy: IfNotPresent
     # DB name + owning role, created on first boot by the postgres image entrypoint.
     user: uzi
@@ -2095,16 +2095,12 @@ database:
 
 # --- CloudNativePG Postgres (subchart, aliased `postgres`) ----------------------
 # Used ONLY with database.mode: cnpg. uzi REQUIRES a database (unlike example-app, which wired CNPG for a future feature).
-# SHIPS DISABLED here (generic default, so the chart stays cluster-agnostic — no
-# concrete image/storageClass/S3 target); every cluster that deploys uzi turns it on
-# in deploy/values/<cluster>.yaml and supplies those. The api's DATABASE_URL is
-# wired to the CNPG-generated postgres-uzi-cluster-app Secret (api.database above).
-#
-# Postgres image: the per-cluster values pin a specific tag from a private registry
-# mirror (cloudnative-pg). dev-cluster standardizes on 16.x (fleet-consistent
-# + confirmed mirrored); do NOT copy example-app's PG18 image here. (The fleet's CNPG
-# operator 1.30.1 supports newer majors, so 16.x is a fleet-convention choice, not an
-# operator-imposed ceiling.)
+# Disabled by default. CNPG mode requires an explicit operand image and
+# rejects image catalogs. Supply storage classes and backup configuration in
+# the deployment values. The API reads DATABASE_URL from the
+# CNPG-generated postgres-uzi-cluster-app Secret (api.database above).
+# For an existing cluster, follow the PostgreSQL major-upgrade runbook before
+# changing the image. Keep the configured major and the image tag in sync.
 postgres:
   enabled: false
   type: postgresql
@@ -2114,9 +2110,8 @@ postgres:
   # (postgres-uzi-cluster-app, ...) and the S3 serverName follow it.
   fullnameOverride: postgres-uzi-cluster
   version:
-    # Major series; the pinned imageName in the per-cluster values is authoritative
-    # for the exact tag. Keep this major in sync with that tag.
-    postgresql: "16"
+    # Keep this major in sync with the explicit imageName.
+    postgresql: "18"
   cluster:
     # Protect the DB from ArgoCD prune: without Prune=false a chart refactor /
     # rollback / disabling postgres would let Argo delete the Cluster + its PVCs.
@@ -2126,7 +2121,7 @@ postgres:
       argocd.argoproj.io/sync-options: Prune=false
     # Dev sizing: single instance (no HA). Raise per-cluster for stage/prod.
     instances: 1
-    # Cluster-specific (a private registry mirror) -> set in deploy/values/<cluster>.yaml.
+    # Set the operand image explicitly in deployment values.
     imageName: ""
     imagePullSecrets: []
     # The PriorityClass the subchart stamps onto every instance pod. Must equal the name
