@@ -193,7 +193,11 @@ The rows carry the session ids `backfill-events-2026-11-29` and
 `backfill-estimate-2026-11-29`, so they can be found and removed. Estimated
 dollars are not measured spend: about $173.29 of the $175.75 added is
 estimated. As with the earlier backfill, a later usage refold can revert a
-row, and uzi still does not backfill automatically.
+row, and uzi still does not backfill automatically. Because the Codex
+estimates use the model `unknown`, the admin health check for Codex price
+coverage reported them as recent usage on an unpriced model for seven days
+after they were written; that warning came from the synthetic rows, not from
+a missing price.
 
 The UI shows metered zero as **$0.00**. A metered sub-label is
 "API-equivalent · Claude SDK", "API-equivalent · uzi price table" for Codex,
