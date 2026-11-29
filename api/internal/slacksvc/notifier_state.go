@@ -697,6 +697,9 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 func (n *Notifier) closeGate(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block)) step {
 	closedTs, closedGen := anchor.GateTs, anchor.GateGeneration
 	carded := n.cardActive()
+	if carded && n.cards.gateCloseWaiting(rc.ID, n.cards.now()) {
+		return stepOK // backing off after a failed close; the wake armed with it comes back
+	}
 	if carded {
 		if _, err := n.cardStore.SetSlackGateClosePendingIf(ctx, store.SetSlackGateClosePendingIfParams{
 			RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
@@ -718,8 +721,10 @@ func (n *Notifier) closeGate(ctx context.Context, rc store.GetSlackRunContextRow
 	if err != nil {
 		n.logf("close gate", err)
 		if carded && !permanentEditError(err) {
-			// Keep the gate: the close is retried, paced by the admission budget's next token.
-			n.markCardAfter(rc.ID, PriorityDecision, n.cards.gateCloseRetryAt(rc.ID, n.nextAdmission(PriorityDecision)))
+			// Keep the gate: the close is retried, paced by the admission budget's next token. The
+			// retry time lives apart from the card's dirty entry, so other marks are served at once.
+			at := n.cards.gateCloseRetryAt(rc.ID, n.nextAdmission(PriorityDecision))
+			n.WakeAt(rc.ID, at, "gate-close@"+at.UTC().Format(time.RFC3339Nano))
 			return stepOK
 		}
 	}

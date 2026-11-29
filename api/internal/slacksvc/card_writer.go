@@ -155,7 +155,7 @@ func (n *Notifier) OnLinkConfirmed(slackID string) {
 	}
 	n.cards.clearUndeliverable(user.ID)
 	for _, id := range ids {
-		n.markCard(id, PriorityStatus)
+		n.cards.markNow(id, PriorityStatus)
 	}
 }
 
@@ -206,6 +206,11 @@ type wakeEntry struct {
 	at time.Time
 }
 
+type gateCloseState struct {
+	fails   int
+	retryAt time.Time
+}
+
 type cardWriter struct {
 	n   *Notifier
 	now func() time.Time
@@ -220,10 +225,14 @@ type cardWriter struct {
 	// editNotBefore is the method-wide not-before a 429 on chat.update set.
 	editNotBefore time.Time
 	// undeliverable is, per owner, until when a pass that found them undeliverable is not repeated
-	// (OnLinkConfirmed clears it).
+	// (OnLinkConfirmed clears it). The runs of such an owner are retried at that time, not dropped.
 	undeliverable map[uuid.UUID]time.Time
-	// gateFails counts a run's consecutive failed gate closes, for the retry backoff.
-	gateFails map[uuid.UUID]int
+	// linkGen is, per owner, a counter clearUndeliverable bumps: a pass that read the owner as
+	// undeliverable records it only when the counter did not move since before its verifier call.
+	linkGen map[uuid.UUID]uint64
+	// gateClose is, per run, the failed gate closes in a row and when the close may next be tried.
+	// It is kept apart from the run's dirty entry, so a backed-off close never delays another mark.
+	gateClose map[uuid.UUID]gateCloseState
 	// fingerprint is cardFingerprint; a test replaces it.
 	fingerprint func(string, []slack.Block) string
 
@@ -242,7 +251,8 @@ func newCardWriter(n *Notifier) *cardWriter {
 		wake:      make(chan struct{}, 1),
 
 		undeliverable: make(map[uuid.UUID]time.Time),
-		gateFails:     make(map[uuid.UUID]int),
+		linkGen:       make(map[uuid.UUID]uint64),
+		gateClose:     make(map[uuid.UUID]gateCloseState),
 		fingerprint:   cardFingerprint,
 	}
 }
@@ -277,6 +287,17 @@ func (w *cardWriter) mark(runID uuid.UUID, prio Priority, notBefore time.Time) {
 	}
 	w.mu.Unlock()
 	w.signal()
+}
+
+// markNow is mark that also makes an existing entry due at once: a retry waiting out the
+// undeliverable memo must not outlast the link confirmation that lifted it.
+func (w *cardWriter) markNow(runID uuid.UUID, prio Priority) {
+	w.mark(runID, prio, time.Time{})
+	w.mu.Lock()
+	if e := w.dirty[runID]; e != nil {
+		e.notBefore, e.fails = time.Time{}, 0
+	}
+	w.mu.Unlock()
 }
 
 // hold marks a run dirty at prio and keeps it from being served before at, even when it already
@@ -359,48 +380,76 @@ func (w *cardWriter) takeRead(now time.Time) (at time.Time, ok bool) {
 	return time.Time{}, true
 }
 
-// isUndeliverable reports whether a pass found the owner undeliverable recently.
-func (w *cardWriter) isUndeliverable(userID uuid.UUID, now time.Time) bool {
+// undeliverableUntil reports until when the owner is memoed undeliverable, if they are.
+func (w *cardWriter) undeliverableUntil(userID uuid.UUID, now time.Time) (until time.Time, memoed bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.undeliverable[userID].After(now)
+	until = w.undeliverable[userID]
+	return until, until.After(now)
 }
 
-func (w *cardWriter) setUndeliverable(userID uuid.UUID, until time.Time) {
+// linkGeneration is the owner's counter, to be read before the verifier call.
+func (w *cardWriter) linkGeneration(userID uuid.UUID) uint64 {
 	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.linkGen[userID]
+}
+
+// setUndeliverable memoes the owner until the given time, unless a link confirmation cleared the
+// memo since gen was read (the verdict it rests on may be stale). It reports whether it was set.
+func (w *cardWriter) setUndeliverable(userID uuid.UUID, until time.Time, gen uint64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.linkGen[userID] != gen {
+		return false
+	}
 	if len(w.undeliverable) >= cardMemoMax {
 		clear(w.undeliverable)
 	}
 	w.undeliverable[userID] = until
-	w.mu.Unlock()
+	return true
 }
 
 func (w *cardWriter) clearUndeliverable(userID uuid.UUID) {
 	w.mu.Lock()
 	delete(w.undeliverable, userID)
+	if _, ok := w.linkGen[userID]; !ok && len(w.linkGen) >= cardMemoMax {
+		clear(w.linkGen) // a cleared counter only risks one skipped memo, which costs a verifier call
+	}
+	w.linkGen[userID]++
 	w.mu.Unlock()
 }
 
 // gateCloseRetryAt is when a failed gate close is tried again: not before the admission budget's
-// next token (admit, or zero), and not sooner than a backoff that doubles with each failure.
+// next token (admit, or zero), and not sooner than a backoff that doubles with each failure. It
+// records that time for gateCloseWaiting.
 func (w *cardWriter) gateCloseRetryAt(runID uuid.UUID, admit time.Time) time.Time {
 	w.mu.Lock()
-	if _, ok := w.gateFails[runID]; !ok && len(w.gateFails) >= cardMemoMax {
-		clear(w.gateFails)
+	defer w.mu.Unlock()
+	if _, ok := w.gateClose[runID]; !ok && len(w.gateClose) >= cardMemoMax {
+		clear(w.gateClose)
 	}
-	w.gateFails[runID]++
-	fails := w.gateFails[runID]
-	w.mu.Unlock()
-	at := w.now().Add(backoffFor(fails))
+	st := w.gateClose[runID]
+	st.fails++
+	at := w.now().Add(backoffFor(st.fails))
 	if admit.After(at) {
 		at = admit
 	}
+	st.retryAt = at
+	w.gateClose[runID] = st
 	return at
+}
+
+// gateCloseWaiting reports whether a failed close of the run is still backing off.
+func (w *cardWriter) gateCloseWaiting(runID uuid.UUID, now time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.gateClose[runID].retryAt.After(now)
 }
 
 func (w *cardWriter) gateCloseDone(runID uuid.UUID) {
 	w.mu.Lock()
-	delete(w.gateFails, runID)
+	delete(w.gateClose, runID)
 	w.mu.Unlock()
 }
 
@@ -610,16 +659,28 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 	cardSeq := int64(rc.LastSeq)
 
 	// An owner found undeliverable stays so for a backoff, so their marks cost no verifier call;
-	// OnLinkConfirmed lifts it. The mark is dropped either way: a relink re-marks.
-	if w.isUndeliverable(rc.UserID, w.now()) {
-		return cardResult{}
+	// OnLinkConfirmed lifts it. A live run's mark is retried when the memo expires, never dropped:
+	// the owner may become deliverable with nothing to re-mark the run (slack_notify re-enabled), so
+	// suppression lasts at most one backoff. A terminal run is dropped: it gets no first card late.
+	if until, memoed := w.undeliverableUntil(rc.UserID, w.now()); memoed {
+		if isTerminalStatus(rc.Status) {
+			return cardResult{}
+		}
+		return cardResult{retry: true, at: until}
 	}
+	gen := w.linkGeneration(rc.UserID)
 	channel, _, verdict := n.verifier.VerifiedDM(ctx, rc.UserID)
 	switch verdict {
 	case VerdictMatch:
-	case VerdictUndeliverable:
-		w.setUndeliverable(rc.UserID, w.now().Add(cardBackoffMin))
-		return cardResult{} // unlinked, opted out or deactivated: nothing may be sent
+	case VerdictUndeliverable: // unlinked, opted out or deactivated: nothing may be sent
+		if isTerminalStatus(rc.Status) {
+			return cardResult{}
+		}
+		until := w.now().Add(cardBackoffMin)
+		if !w.setUndeliverable(rc.UserID, until, gen) {
+			return cardResult{retry: true, at: w.now()} // the owner was just linked: look again
+		}
+		return cardResult{retry: true, at: until}
 	default:
 		return cardFail()
 	}
