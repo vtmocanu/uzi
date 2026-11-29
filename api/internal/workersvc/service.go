@@ -4075,10 +4075,11 @@ var errCustomModelCapabilityMissing = errors.New("worker lacks codex_custom_mode
 var errPhaseModelsCapabilityMissing = errors.New("worker lacks the harness phase-models capability for a planning phase")
 
 // errRunEnvCapabilityMissing marks a claim that would deliver run environment variables
-// (PRD #4416 M2) to a worker that does not advertise run_env_v1. Like
+// (PRD #4416 M2/M4) to a worker that does not advertise run_env_v1, or a user-scope variable to one
+// that does not advertise run_env_v2. Like
 // errCustomModelCapabilityMissing it is transient: the run returns to queued for a capable
 // worker and nothing is delivered. Its message carries no secret bytes.
-var errRunEnvCapabilityMissing = errors.New("worker lacks run_env_v1 for a run with environment variables")
+var errRunEnvCapabilityMissing = errors.New("worker lacks the run_env capability for a run with environment variables")
 
 // errRunEnvStale marks a claim whose run environment lists changed between assembly and the
 // finish transaction (a create, rotation, delete, disable or enable). Transient: the run

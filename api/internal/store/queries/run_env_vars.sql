@@ -68,6 +68,66 @@ SELECT coalesce(sum(value_bytes), 0)::bigint AS secret_bytes
 FROM run_env_vars
 WHERE user_id = @user_id AND secret AND (repo_id = @repo_id OR repo_id IS NULL);
 
+-- PRD #4416 M4: user-scope twins of the repo queries above (repo_id IS NULL, no repo
+-- parameter). The column lists match the repo queries so a handler can share its code.
+
+-- name: ListRunEnvVarsForUserScope :many
+-- ListRunEnvVarsForRepo for the user scope (the variables every repo of the user receives).
+SELECT r.id, r.var_id, r.name, r.secret, r.description, r.ciphertext, r.sealed_with, r.value_bytes, r.rev,
+       r.disabled_at, r.pending_delete_at, r.created_at, r.updated_at, r.aad_version, u.vault_epoch
+FROM run_env_vars r
+JOIN users u ON u.id = r.user_id
+WHERE r.user_id = @user_id AND r.repo_id IS NULL AND r.retired_at IS NULL
+ORDER BY r.name, (r.pending_delete_at IS NOT NULL), r.rev DESC;
+
+-- name: GetLiveRunEnvVarByNameForUserScope :one
+-- GetLiveRunEnvVarByName for the user scope.
+SELECT id, var_id, user_id, repo_id, name, secret, description, ciphertext, sealed_with, value_bytes,
+       rev, retired_at, disabled_at, pending_delete_at, created_at, updated_at, aad_version
+FROM run_env_vars
+WHERE user_id = @user_id AND repo_id IS NULL AND name = @name
+  AND retired_at IS NULL AND pending_delete_at IS NULL;
+
+-- name: GetLiveRunEnvVarByNameForUserScopeWithEpoch :one
+-- GetLiveRunEnvVarByNameWithEpoch for the user scope.
+SELECT r.id, r.var_id, r.user_id, r.repo_id, r.name, r.secret, r.description, r.ciphertext, r.sealed_with,
+       r.value_bytes, r.rev, r.retired_at, r.disabled_at, r.pending_delete_at, r.created_at, r.updated_at,
+       r.aad_version, u.vault_epoch
+FROM run_env_vars r
+JOIN users u ON u.id = r.user_id
+WHERE r.user_id = @user_id AND r.repo_id IS NULL AND r.name = @name
+  AND r.retired_at IS NULL AND r.pending_delete_at IS NULL;
+
+-- name: GetLiveRunEnvVarByNameForUserScopeForUpdate :one
+-- GetLiveRunEnvVarByNameForUpdate for the user scope.
+SELECT id, var_id, user_id, repo_id, name, secret, description, ciphertext, sealed_with, value_bytes,
+       rev, retired_at, disabled_at, pending_delete_at, created_at, updated_at, aad_version
+FROM run_env_vars
+WHERE user_id = @user_id AND repo_id IS NULL AND name = @name
+  AND retired_at IS NULL AND pending_delete_at IS NULL
+FOR UPDATE;
+
+-- name: GetRunEnvUserScopeUsage :one
+-- GetRunEnvScopeUsage for the user scope.
+SELECT (count(*) FILTER (WHERE pending_delete_at IS NULL))::bigint AS live_count,
+       (count(*) FILTER (WHERE pending_delete_at IS NULL AND disabled_at IS NOT NULL))::bigint AS disabled_count,
+       (count(*) FILTER (WHERE pending_delete_at IS NOT NULL))::bigint AS pending_count,
+       coalesce(sum(value_bytes), 0)::bigint AS value_bytes
+FROM run_env_vars
+WHERE user_id = @user_id AND repo_id IS NULL AND retired_at IS NULL;
+
+-- name: GetRunEnvUserFormBudgetUsage :one
+-- The secret value bytes the worst repo's run of this user can register for masking when a
+-- user-scope variable is written: every user-scope secret row (any state, retired included)
+-- plus the largest per-repo total of secret rows (any state). A user-scope variable reaches
+-- every repo's runs, so the budget is checked against the worst repo, not one repo.
+SELECT (coalesce(sum(v.value_bytes) FILTER (WHERE v.repo_id IS NULL), 0)
+        + coalesce((SELECT max(x.s) FROM (SELECT sum(w.value_bytes) AS s FROM run_env_vars w
+                                          WHERE w.user_id = @user_id AND w.secret AND w.repo_id IS NOT NULL
+                                          GROUP BY w.repo_id) x), 0))::bigint AS secret_bytes
+FROM run_env_vars v
+WHERE v.user_id = @user_id AND v.secret;
+
 -- name: GetRunEnvRetiredUsage :one
 -- The per-user history budget: retired versions across both scopes.
 SELECT count(*)::bigint AS retired_count,

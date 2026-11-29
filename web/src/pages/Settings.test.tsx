@@ -41,6 +41,12 @@ vi.mock("../lib/api", async (importActual) => {
       getMyCodexRateLimits: vi.fn().mockResolvedValue({ accounts: [] }),
       // The Notifications section (a child of Settings) loads its own state.
       getMySlack: vi.fn(),
+      // The user-level env card (PRD #4416 M4) loads its list on mount.
+      listMyEnv: vi.fn().mockResolvedValue({
+        variables: [],
+        counts: { total: 0, disabled: 0, pending_deletion: 0, limit: 50 },
+        vault_locked: false,
+      }),
       setMySlackNotify: vi.fn(),
       setMySlackOverride: vi.fn(),
       testMySlackDM: vi.fn(),
@@ -155,6 +161,19 @@ describe("Settings — vault (PRD #32)", () => {
 });
 
 // ── Sidebar meter opt-in (round-3 IA feedback) ───────────────────────────────
+describe("Settings — user-level environment variables (PRD #4416 M4)", () => {
+  it("mounts the all-repos env panel on the Account & tokens tab", async () => {
+    render(
+      <MemoryRouter>
+        <Settings />
+      </MemoryRouter>,
+    );
+    const group = await screen.findByRole("group", { name: "Environment variables for all your repos" });
+    expect(group.textContent).toContain("A repo variable with the same name wins");
+    await waitFor(() => expect(mockApi.listMyEnv).toHaveBeenCalled());
+  });
+});
+
 describe("Settings — per-token 'Show in sidebar' toggle", () => {
   const twoSecrets = [
     {

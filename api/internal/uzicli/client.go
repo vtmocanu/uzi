@@ -775,6 +775,11 @@ type Client interface {
 	// vault is locked. Read-only: the CLI has no write twin.
 	ListRepoEnv(ctx context.Context, repoID string) (apitypes.RunEnvListDTO, error)
 
+	// ListMyEnv reads the caller's user-level run variables, which every repo of theirs
+	// inherits (PRD #4416 M4): GET /api/me/env. Same response and withholding as ListRepoEnv;
+	// read-only, the CLI has no write twin.
+	ListMyEnv(ctx context.Context) (apitypes.RunEnvListDTO, error)
+
 	// GetProjectSyncStatus reads a repo's GitHub Projects v2 sync health (PRD #576
 	// M7): GET /api/repos/{id}/github-project-sync. RequireUser since M7 moved the
 	// route out of the cookie-only group, so a uzc_ Bearer reaches it (issue #428

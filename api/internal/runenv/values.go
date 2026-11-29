@@ -17,6 +17,12 @@ const (
 	MaxScopeValueBytes   = 262144
 	MaxRetiredVersions   = 200
 	MaxRetiredValueBytes = 2097152
+
+	// MaxClaimVars and MaxClaimValueBytes bound the run_env a single claim carries: the
+	// repo scope plus the user scope (PRD #4416 M4), each at its own per-scope limit. The
+	// worker's claim decoder reads the same figures from fixtures/run-env/claim-limits.json.
+	MaxClaimVars       = 2 * MaxVarsPerScope
+	MaxClaimValueBytes = 2 * MaxScopeValueBytes
 )
 
 // userinfoURL matches scheme://user[:pass]@ anywhere in a value, on any line: a URL

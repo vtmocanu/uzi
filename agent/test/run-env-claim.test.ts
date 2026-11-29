@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import {
   RUN_ENV_CAPABILITY,
+  RUN_ENV_V2_CAPABILITY,
   RUN_ENV_MAX_DESCRIPTION_BYTES,
   RUN_ENV_MAX_REDACT_ENTRIES,
   RUN_ENV_MAX_REV,
@@ -49,6 +50,7 @@ describe("run-env claim limits equal the shared fixture", () => {
 
 describe("run-env claim fixtures", () => {
   it("capability name", () => assert.equal(RUN_ENV_CAPABILITY, "run_env_v1"));
+  it("v2 capability name", () => assert.equal(RUN_ENV_V2_CAPABILITY, "run_env_v2"));
 
   it("the claim fixture decodes and round-trips", () => {
     const d = decodeRunEnvClaim(claimFixture);
@@ -71,7 +73,12 @@ describe("run-env claim fixtures", () => {
 describe("run-env claim limits fail closed", () => {
   it("more than the variable cap", () => {
     assert.doesNotThrow(() => decode(Array.from({ length: RUN_ENV_MAX_VARS }, (_, i) => plain(i + 1))));
-    assert.throws(() => decode(Array.from({ length: RUN_ENV_MAX_VARS + 1 }, (_, i) => plain(i + 1))), /run_env: at most 50/);
+    assert.throws(() => decode(Array.from({ length: RUN_ENV_MAX_VARS + 1 }, (_, i) => plain(i + 1))), new RegExp(`run_env: at most ${RUN_ENV_MAX_VARS}`));
+  });
+
+  it("a repo-scope and a user-scope variable with different names both decode", () => {
+    const d = decode([plain(1), { ...plain(2), scope: "user" }]);
+    assert.deepEqual(d.runEnv.map((v) => [v.name, v.scope]), [["NAME_1", "repo"], ["NAME_2", "user"]]);
   });
 
   it("value over the per-value cap (counted in UTF-8 bytes)", () => {
@@ -164,6 +171,12 @@ describe("run-env claim limits fail closed", () => {
   it("duplicate variable names in run_env", () => {
     assert.throws(() => decode([plain(1), { ...plain(2), name: "NAME_1" }]), /run_env\[1\]\.name: duplicate name/);
     assert.doesNotThrow(() => decode([plain(1), { ...plain(2), name: "OTHER" }]));
+    // M4: a name is unique across scopes too; the api delivers the repo variable and never the
+    // same-named user one, so a repo and a user entry sharing a name is a contract violation.
+    assert.throws(
+      () => decode([plain(1), { ...plain(2), name: "NAME_1", scope: "user" }]),
+      /run_env\[1\]\.name: duplicate name/,
+    );
     // redact entries are versions, not variables: a name may repeat there.
     assert.doesNotThrow(() => decode([], [redact(1, "longenough"), redact(2, "otherlonger")]));
   });

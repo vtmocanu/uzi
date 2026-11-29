@@ -620,7 +620,7 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	}
 	// PRD #4416 M2: recompute both run-environment lists under the owner's users row and compare
 	// them with the assembly snapshot. Any change (create, rotation, delete, disable, enable), or
-	// a non-empty set on a worker without run_env_v1, returns the run to queued with nothing
+	// a non-empty set on a worker without run_env_v1 (or a user-scope variable on one without run_env_v2), returns the run to queued with nothing
 	// delivered; a receipted version that went missing parks it.
 	//
 	// The lock is FOR KEY SHARE NOWAIT (order worker -> run -> users), taken as late as possible
