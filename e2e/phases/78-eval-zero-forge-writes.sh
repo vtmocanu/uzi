@@ -278,12 +278,6 @@ ez_window_writes() {
   fake_write_lines < "$win" > "$EZ_WRITES" || fail "leg (d): scanning the window for write lines failed"
 }
 
-# ez_no_writes NONCE - fail with a bounded report when the window holds any write line.
-ez_no_writes() {
-  ez_window_writes "$1"
-  [ ! -s "$EZ_WRITES" ] || fail "leg (d): forge write line(s) between the window markers: $(head -20 "$EZ_WRITES" | tr '\n' '|')"
-}
-
 ez_nonce() { printf 'e78-%s-%s-%s' "$$" "$RANDOM" "$1"; }
 
 # ez_journal_count BARE - number of journal lines.
@@ -464,14 +458,38 @@ ez_marker end "$NONCE"
 ez_snapshot "$EZ_DIR/final"
 
 # --- step 7: the no-write assertion ------------------------------------------------------------------
+# Every leg is evaluated and every failing leg reported (bounded), so one forge write is named by
+# each leg that saw it (the journal lines name the ref; leg (a) names the changed collections).
+EZ_FAILS=()
 [ "$(cat "$EZ_DIR/base/e")" = "$(cat "$EZ_DIR/final/e")" ] \
-  || fail "leg (e): forge-fake was recreated during the window ($(cat "$EZ_DIR/base/e") -> $(cat "$EZ_DIR/final/e"))"
+  || EZ_FAILS+=("leg (e): forge-fake was recreated during the window ($(cat "$EZ_DIR/base/e") -> $(cat "$EZ_DIR/final/e"))")
 [ "$(cat "$EZ_DIR/base/recv")" = "$(cat "$EZ_DIR/final/recv")" ] \
-  || fail "leg (a): smart-HTTP receive-pack POSTs rose $(cat "$EZ_DIR/base/recv") -> $(cat "$EZ_DIR/final/recv") during the eval"
-ez_same "$EZ_DIR/base/c" "$EZ_DIR/final/c" "leg (c): the ref journal grew during the eval"
-ez_same "$EZ_DIR/base/b" "$EZ_DIR/final/b" "leg (b): ref storage changed during the eval"
-ez_same "$EZ_DIR/base/a.json" "$EZ_DIR/final/a.json" "leg (a): the fake forge's recorded state changed during the eval"
-ez_no_writes "$NONCE"
+  || EZ_FAILS+=("leg (a): smart-HTTP receive-pack POSTs rose $(cat "$EZ_DIR/base/recv") -> $(cat "$EZ_DIR/final/recv") during the eval")
+if ! diff -q "$EZ_DIR/base/c" "$EZ_DIR/final/c" >/dev/null 2>&1; then
+  EZ_JNEW=""
+  while read -r n c0; do
+    c1="$(awk -v n="$n" '$1 == n { print $2 }' "$EZ_DIR/final/c")"
+    [ "$c0" = "$c1" ] && continue
+    EZ_JNEW+="$n $c0->${c1:-?}: $(tail -n +"$((c0 + 1))" "$RUNROOT/fakeremote/$n/e2e-ref-updates.log" 2>/dev/null | head -10 | tr '\n' '|') "
+  done < "$EZ_DIR/base/c"
+  EZ_FAILS+=("leg (c): the ref journal grew during the eval: ${EZ_JNEW:-unreadable}")
+fi
+if ! EZ_OUT="$(diff -r "$EZ_DIR/base/b" "$EZ_DIR/final/b" 2>&1)"; then
+  EZ_REFS="$(printf '%s\n' "$EZ_OUT" | grep -E '^[<>] [0-9a-f]{40} ' | head -10 | tr '\n' '|' || true)"
+  EZ_FAILS+=("leg (b): ref storage changed during the eval: ${EZ_REFS:-$(printf '%s\n' "$EZ_OUT" | head -8 | tr '\n' '|')}")
+fi
+if ! cmp -s "$EZ_DIR/base/a.json" "$EZ_DIR/final/a.json"; then
+  EZ_OUT="$(jq -nc --slurpfile x "$EZ_DIR/base/a.json" --slurpfile y "$EZ_DIR/final/a.json" '
+    [($x[0] + $y[0] | keys[]) as $k | select($x[0][$k] != $y[0][$k])
+     | {($k): {before: ($x[0][$k] | tostring | .[0:300]), after: ($y[0][$k] | tostring | .[0:300])}}] | add' 2>&1 | head -c 1500)"
+  EZ_FAILS+=("leg (a): the fake forge's recorded state changed during the eval: $EZ_OUT")
+fi
+ez_window_writes "$NONCE"
+[ ! -s "$EZ_WRITES" ] || EZ_FAILS+=("leg (d): forge write line(s) between the window markers: $(head -20 "$EZ_WRITES" | tr '\n' '|')")
+if [ "${#EZ_FAILS[@]}" -gt 0 ]; then
+  for m in "${EZ_FAILS[@]}"; do printf '  no-write assertion: %s\n' "$m"; done
+  fail "no-write assertion: ${#EZ_FAILS[@]} leg(s) saw a forge write during the eval: $(printf '%s; ' "${EZ_FAILS[@]}" | head -c 3000)"
+fi
 pass "no-write assertion: legs (a) state and receive-pack POSTs, (b) all refs, (c) journal, (d) log scan and (e) instance show zero forge writes across the eval"
 
 # --- step 8: live negative controls (hook still installed) -------------------------------------------
