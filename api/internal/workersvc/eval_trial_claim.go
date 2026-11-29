@@ -221,3 +221,28 @@ func checkEvalVendorClaim(ctx context.Context, q evalVendorClaimReader, run stor
 	}
 	return err
 }
+
+func checkEvalProviderClaim(ctx context.Context, q *store.Queries, run store.Run) error {
+	c, err := q.GetEvalCandidateByRunForOwner(ctx, store.GetEvalCandidateByRunForOwnerParams{
+		RunID: pgconv.UUID(run.ID), OwnerUserID: run.UserID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrEvalConfigurationInvalidated
+	}
+	if err != nil {
+		return err
+	}
+	if !c.ProviderID.Valid || run.Harness != c.Harness ||
+		run.ModelProviderID != c.ProviderID || run.ModelProviderRevision != c.ProviderRevision ||
+		run.ModelProviderKeyMode != c.ProviderKeyMode || run.ModelProviderKeySecretID != c.ProviderKeySecretID ||
+		run.ModelProviderKeyRev != c.ProviderKeyRev {
+		return ErrEvalConfigurationInvalidated
+	}
+	provider, err := q.LockModelProviderForShare(ctx, store.LockModelProviderForShareParams{
+		ID: uuid.UUID(c.ProviderID.Bytes), OwnerUserID: run.UserID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && provider.RetiredAt.Valid) {
+		return ErrEvalConfigurationInvalidated
+	}
+	return err
+}

@@ -16,7 +16,7 @@ import (
 )
 
 type evalProviderResolver struct {
-	VendorCredentialBinder
+	*workersvc.Service
 	allowed string
 }
 
@@ -100,14 +100,16 @@ func TestProviderDraftBindingLiveDB(t *testing.T) {
 				t.Fatal(err)
 			}
 			src := &sourceFixture{base: strings.Repeat("a", 40), issue: forge.Issue{IID: 9, State: "opened"}}
-			resolver := &evalProviderResolver{allowed: baseURL}
+			resolver := &evalProviderResolver{Service: workersvc.New(q, nil, workersvc.Params{}), allowed: baseURL}
 			svc := New(pool, src, resolver)
-			req := CreateRequest{RepoID: repo, IssueIID: 9, IdempotencyKey: "frozen", Candidates: []Candidate{c}}
+			other := c
+			other.Label = "b"
+			req := CreateRequest{RepoID: repo, IssueIID: 9, IdempotencyKey: "frozen", Candidates: []Candidate{c, other}}
 			draft, err := svc.Create(ctx, owner, req)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if a := draft.AdmissionSummary; a.ProviderRevision == nil || *a.ProviderRevision != 1 ||
+			if a := draft.AdmissionSummary.Candidates[0]; a.ProviderRevision == nil || *a.ProviderRevision != 1 ||
 				a.Candidate.ProviderID == nil || *a.Candidate.ProviderID != provider.ID ||
 				(tc.engine == "claude" && a.Candidate.Model != "sonnet") {
 				t.Fatalf("provider disclosure = %+v", a)
@@ -142,7 +144,7 @@ func TestProviderDraftBindingLiveDB(t *testing.T) {
 			}
 			resolver.allowed = baseURL
 			confirmed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
-			if err != nil || confirmed.TrialID == nil {
+			if err != nil || len(confirmed.Trials) != 2 {
 				t.Fatalf("confirm frozen revision: trial=%v err=%v", confirmed.TrialID, err)
 			}
 			var runProvider, runKey uuid.UUID
@@ -150,7 +152,7 @@ func TestProviderDraftBindingLiveDB(t *testing.T) {
 			var runKeyRev int64
 			err = pool.QueryRow(ctx, `SELECT r.model_provider_id,r.model_provider_revision,
 				r.model_provider_key_secret_id,r.model_provider_key_rev
-				FROM runs r JOIN eval_trials t ON t.run_id=r.id WHERE t.id=$1`, *confirmed.TrialID).
+				FROM runs r JOIN eval_trials t ON t.run_id=r.id WHERE t.id=$1`, confirmed.Trials[0].ID).
 				Scan(&runProvider, &runRev, &runKey, &runKeyRev)
 			if err != nil || runProvider != provider.ID || runRev != 1 || runKey != key.ID || runKeyRev != 0 {
 				t.Fatalf("run binding = %s/%d %s/%d, err=%v", runProvider, runRev, runKey, runKeyRev, err)
@@ -158,6 +160,7 @@ func TestProviderDraftBindingLiveDB(t *testing.T) {
 
 			req.IdempotencyKey = "stale"
 			req.Candidates[0].ProviderID = &provider.ID
+			req.Candidates[1].ProviderID = &provider.ID
 			stale, err := svc.Create(ctx, owner, req)
 			if err != nil {
 				t.Fatal(err)
@@ -230,7 +233,7 @@ func TestVendorDraftBindingLiveDB(t *testing.T) {
 			src := &sourceFixture{base: strings.Repeat("a", 40), issue: forge.Issue{IID: 9, State: "opened"}}
 			svc := New(pool, src, workersvc.New(q, nil, workersvc.Params{}))
 			req := CreateRequest{RepoID: repo, IssueIID: 9, IdempotencyKey: "frozen",
-				Candidates: []Candidate{{Label: "a", Harness: tc.harness, Model: tc.model, Trials: 1}}}
+				Candidates: []Candidate{{Label: "a", Harness: tc.harness, Model: tc.model, Trials: 1}, {Label: "b", Harness: tc.harness, Model: tc.model, Trials: 1}}}
 			draft, err := svc.Create(ctx, owner, req)
 			if err != nil {
 				t.Fatal(err)
@@ -241,7 +244,7 @@ func TestVendorDraftBindingLiveDB(t *testing.T) {
 				t.Fatal(err)
 			}
 			candidates, err := q.ListEvalCandidates(ctx, draft.ID)
-			if err != nil || len(candidates) != 1 {
+			if err != nil || len(candidates) != 2 {
 				t.Fatalf("candidates = %d, err=%v", len(candidates), err)
 			}
 			c := candidates[0]
@@ -252,11 +255,11 @@ func TestVendorDraftBindingLiveDB(t *testing.T) {
 			exec(`UPDATE user_secrets SET is_default=false WHERE id=$1`, original)
 			exec(`UPDATE user_secrets SET is_default=true WHERE id=$1`, replacement)
 			confirmed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
-			if err != nil || confirmed.TrialID == nil {
+			if err != nil || len(confirmed.Trials) != 2 {
 				t.Fatalf("confirm after moving default: trial=%v err=%v", confirmed.TrialID, err)
 			}
 			var runID uuid.UUID
-			if err := pool.QueryRow(ctx, "SELECT run_id FROM eval_trials WHERE id=$1", *confirmed.TrialID).Scan(&runID); err != nil {
+			if err := pool.QueryRow(ctx, "SELECT run_id FROM eval_trials WHERE id=$1", confirmed.Trials[0].ID).Scan(&runID); err != nil {
 				t.Fatal(err)
 			}
 			run, err := q.GetRunByID(ctx, runID)

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -61,10 +62,11 @@ type EvalProviderDestinationChecker interface {
 }
 
 type Service struct {
-	db      DB
-	q       *store.Queries
-	forges  RepoSides
-	harness VendorCredentialBinder
+	maintenance maintenanceState
+	db          DB
+	q           *store.Queries
+	forges      RepoSides
+	harness     VendorCredentialBinder
 }
 
 func New(db DB, forges RepoSides, harness VendorCredentialBinder) *Service {
@@ -90,17 +92,27 @@ type CreateRequest struct {
 }
 
 type AdmissionSummary struct {
-	IssueDigest       string    `json:"issue_digest"`
-	BaseSHA           string    `json:"base_sha"`
-	MaxTrials         int       `json:"max_trials"`
-	TrialWallSeconds  int       `json:"trial_wall_seconds"`
-	EstimatedSpendUSD *float64  `json:"estimated_spend_usd"`
-	SpendThresholdUSD *float64  `json:"spend_threshold_usd,omitempty"`
-	CapacityNotice    string    `json:"capacity_notice"`
-	SpendNotice       string    `json:"spend_notice"`
-	HasRepoEnv        bool      `json:"has_repo_env"`
-	ProviderRevision  *int32    `json:"provider_revision,omitempty"`
-	Candidate         Candidate `json:"candidate"`
+	MaxIterations     *int32               `json:"max_iterations,omitempty"`
+	PlanMaxRevisions  *int                 `json:"plan_max_revisions,omitempty"`
+	RepoDevboxOptIn   *bool                `json:"repo_devbox_opt_in,omitempty"`
+	ToolPackages      []string             `json:"tool_packages,omitempty"`
+	IssueDigest       string               `json:"issue_digest"`
+	BaseSHA           string               `json:"base_sha"`
+	MaxTrials         int                  `json:"max_trials"`
+	TrialWallSeconds  int                  `json:"trial_wall_seconds"`
+	EstimatedSpendUSD *float64             `json:"estimated_spend_usd"`
+	SpendThresholdUSD *float64             `json:"spend_threshold_usd,omitempty"`
+	CapacityNotice    string               `json:"capacity_notice"`
+	SpendNotice       string               `json:"spend_notice"`
+	HasRepoEnv        bool                 `json:"has_repo_env"`
+	ProviderRevision  *int32               `json:"provider_revision,omitempty"`
+	Candidate         *Candidate           `json:"candidate,omitempty"`
+	Candidates        []AdmissionCandidate `json:"candidates,omitempty"`
+}
+
+type AdmissionCandidate struct {
+	Candidate
+	ProviderRevision *int32 `json:"provider_revision,omitempty"`
 }
 
 type storedAdmission struct {
@@ -109,9 +121,11 @@ type storedAdmission struct {
 }
 
 type View struct {
+	Trials           []TrialView      `json:"trials,omitempty"`
 	ID               uuid.UUID        `json:"id"`
 	Revision         int32            `json:"revision"`
 	Status           string           `json:"status"`
+	FailureReason    string           `json:"failure_reason,omitempty"`
 	AdmissionSummary AdmissionSummary `json:"admission_summary"`
 	TrialID          *uuid.UUID       `json:"trial_id,omitempty"`
 }
@@ -129,24 +143,33 @@ func normalize(req CreateRequest) (CreateRequest, error) {
 		(*threshold < 0 || math.IsNaN(*threshold) || math.IsInf(*threshold, 0)) {
 		return req, fmt.Errorf("%w: expected a finite non-negative spend threshold", ErrInvalidRequest)
 	}
-	if len(req.Candidates) != 1 || req.Candidates[0].Trials != 1 {
-		return req, fmt.Errorf("%w: expected one candidate and one trial", ErrInvalidRequest)
+	if len(req.Candidates) != 2 && (len(req.Candidates) != 1 || req.Candidates[0].Trials != 1) {
+		return req, fmt.Errorf("%w: expected two candidates, or one legacy candidate with one trial", ErrInvalidRequest)
 	}
-	candidate := req.Candidates[0]
-	if (candidate.Label != "a" && candidate.Label != "b") ||
-		(candidate.ProviderID != nil && *candidate.ProviderID == uuid.Nil) {
-		return req, fmt.Errorf("%w: invalid candidate label or provider", ErrInvalidRequest)
+	req.Candidates = slices.Clone(req.Candidates)
+	for i, candidate := range req.Candidates {
+		if (candidate.Label != "a" && candidate.Label != "b") || candidate.Trials < 1 || candidate.Trials > 3 ||
+			(candidate.ProviderID != nil && *candidate.ProviderID == uuid.Nil) {
+			return req, fmt.Errorf("%w: invalid candidate label, trials or provider", ErrInvalidRequest)
+		}
+		model, err := agenttmpl.ValidateFamilyModel(candidate.Harness, candidate.Model)
+		if err != nil || model == "" {
+			return req, fmt.Errorf("%w: invalid candidate harness or model", ErrInvalidRequest)
+		}
+		effort, err := agenttmpl.ValidateFamilyEffort(candidate.Harness, candidate.Effort)
+		if err != nil {
+			return req, fmt.Errorf("%w: invalid candidate effort", ErrInvalidRequest)
+		}
+		req.Candidates[i].Model, req.Candidates[i].Effort = model, effort
 	}
-	model, err := agenttmpl.ValidateFamilyModel(candidate.Harness, candidate.Model)
-	if err != nil || model == "" {
-		return req, fmt.Errorf("%w: invalid candidate harness or model", ErrInvalidRequest)
+	if len(req.Candidates) == 2 {
+		if req.Candidates[0].Label == req.Candidates[1].Label {
+			return req, fmt.Errorf("%w: candidate labels must be unique", ErrInvalidRequest)
+		}
+		if req.Candidates[0].Label == "b" {
+			req.Candidates[0], req.Candidates[1] = req.Candidates[1], req.Candidates[0]
+		}
 	}
-	effort, err := agenttmpl.ValidateFamilyEffort(candidate.Harness, candidate.Effort)
-	if err != nil {
-		return req, fmt.Errorf("%w: invalid candidate effort", ErrInvalidRequest)
-	}
-	candidate.Model, candidate.Effort = model, effort
-	req.Candidates = []Candidate{candidate}
 	return req, nil
 }
 

@@ -57,7 +57,10 @@ func lockTrialSettlement(ctx context.Context, q *store.Queries, ownerID, runID u
 // The caller has already locked the worker, owner, eval, usage boundary and run.
 func (s *Service) SettleWorkerTrial(ctx context.Context, tx pgx.Tx, worker store.Worker, eval store.Eval, trial store.EvalTrial, run store.Run, status, reason string) error {
 	locked := trialSettlement{eval: eval, trial: trial, run: run}
-	return locked.settle(ctx, tx, s.q.WithTx(tx), worker, status, reason, "")
+	if err := locked.settle(ctx, tx, s.q.WithTx(tx), worker, status, reason, ""); err != nil {
+		return err
+	}
+	return trimIfEvalTerminal(ctx, tx, eval.ID, eval.OwnerUserID)
 }
 
 // settle is the common transactional path for worker-owned terminal outcomes.
@@ -124,7 +127,8 @@ func (s trialSettlement) snapshotAndFinish(ctx context.Context, tx pgx.Tx, finis
     usage_finalized_at=r.finished_at,
 	    usage_snapshot=to_jsonb(usage), cost_status=usage.cost_status, cost_usd=usage.cost_usd
 	FROM runs r CROSS JOIN usage
-	WHERE t.id=$1 AND t.run_id=r.id AND r.id=$2 AND r.claim_released_at IS NOT NULL
+	WHERE t.id=$1 AND t.run_id=r.id AND r.id=$2
+	    AND (r.claim_released_at IS NOT NULL OR (r.claim_generation=0 AND r.status='cancelled'))
 	    AND t.status='running' AND t.usage_finalized_at IS NULL`
 	tag, err := tx.Exec(ctx, snapshot, s.trial.ID, s.run.ID, status, reason)
 	if err != nil {
@@ -139,7 +143,7 @@ func (s trialSettlement) snapshotAndFinish(ctx context.Context, tx pgx.Tx, finis
 	const finishEval = `UPDATE evals SET status='completed', finished_at=$2
 	WHERE id=$1 AND status='running' AND NOT EXISTS (
 	    SELECT 1 FROM eval_trials WHERE eval_id=$1
-	    AND (status IN ('running','not_started') OR (run_id IS NOT NULL AND usage_finalized_at IS NULL))
+	    AND ((status = 'running' OR (status = 'not_started' AND failure_reason IS NULL)) OR (run_id IS NOT NULL AND usage_finalized_at IS NULL))
 	)`
 	_, err = tx.Exec(ctx, finishEval, s.eval.ID, finished)
 	return err

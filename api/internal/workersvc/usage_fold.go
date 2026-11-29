@@ -298,7 +298,7 @@ func (s *Service) appendMessages(ctx context.Context, wkr store.Worker, runID uu
 	if s.txBeginner == nil {
 		return s.appendMessagesLocked(ctx, wkr, runID, msgs, claimGen, nil)
 	}
-	child, run, tx, err := s.beginClaimMutation(ctx, wkr, runID, claimGen)
+	child, run, tx, err := s.beginClaimMutationWithUsage(ctx, wkr, runID, claimGen, true)
 	if err != nil {
 		return appendObservation{}, err
 	}
@@ -333,6 +333,17 @@ func (s *Service) appendMessagesLocked(ctx context.Context, wkr store.Worker, ru
 		return appendObservation{}, err
 	}
 	obs := appendObservation{resolved: true, status: run.Status, lastSeq: run.LastSeq, generation: run.ClaimGeneration}
+	if run.Kind == runkind.EvalTrial {
+		if claimGen == nil {
+			return obs, ErrMissingClaimGeneration
+		}
+		if committedMessages == nil || *claimGen != run.ClaimGeneration || run.ClaimGeneration != 1 ||
+			run.ClaimReleasedAt.Valid || run.StopKind.Valid ||
+			(run.Status != "claimed" && run.Status != "running" && run.Status != "limit_wait") {
+			return obs, ErrStaleClaim
+		}
+	}
+
 	// Generation-zero chats retain legacy supplied-mismatch compatibility. Fresh chat claims
 	// advance the generation, so honor any supplied generation throughout insertion, stale
 	// detection, high-water updates and usage attribution. Omitted chat generations remain
@@ -579,7 +590,16 @@ func (s *Service) appendMessagesLocked(ctx context.Context, wkr store.Worker, ru
 	// re-delivers and the fold retries. No terminal-status guard — a result frame
 	// that lands after a mid-flight cancel still folds (pre-cancel spend is real
 	// spend, Decision 4).
-	if err := s.foldRunUsage(ctx, run, msgs); err != nil {
+	foldMessages := msgs
+	if run.Kind == runkind.EvalTrial {
+		// A successful insert and its usage fold commit together for evals.
+		// A duplicate sequence can never replace the original frame's usage.
+		foldMessages = inserted
+		for i := range foldMessages {
+			foldMessages[i].ClaimGeneration = effectiveClaimGen
+		}
+	}
+	if err := s.foldRunUsage(ctx, run, foldMessages); err != nil {
 		return obs, err
 	}
 	if committedMessages != nil {

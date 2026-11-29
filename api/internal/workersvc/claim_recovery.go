@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"reflect"
 	"strings"
 	"time"
 
@@ -482,15 +483,29 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		if expired {
 			return s.finishEvalClaimRefusal(ctx, live, evalClaim, evalWallExceeded, "agent_failure")
 		}
+		frozen, _, err := evalSettingsForClaim(ctx, live.Queries, locked)
+		if errors.Is(err, ErrEvalConfigurationInvalidated) || errors.Is(assemblyErr, ErrEvalConfigurationInvalidated) ||
+			(err == nil && payload != nil && !reflect.DeepEqual(frozen, payload.evalSettings)) {
+			return s.invalidateEvalClaim(ctx, live, evalClaim, EvalConfigurationInvalidated, "provisioning_failed")
+		}
+		if err != nil {
+			return nil, "", err
+		}
 		if !providerBoundRun(run) {
 			err := checkEvalVendorClaim(ctx, live.Queries, locked)
 			if errors.Is(err, errEvalVendorBindingStale) {
-				return s.finishEvalClaimRefusal(ctx, live, evalClaim, err.Error(), "credential_unavailable")
+				return s.invalidateEvalClaim(ctx, live, evalClaim, err.Error(), "credential_unavailable")
 			}
 			if err != nil {
 				return nil, "", err
 			}
+		} else if err := checkEvalProviderClaim(ctx, live.Queries, locked); err != nil {
+			if errors.Is(err, ErrEvalConfigurationInvalidated) {
+				return s.invalidateEvalClaim(ctx, live, evalClaim, EvalConfigurationInvalidated, "credential_unavailable")
+			}
+			return nil, "", err
 		}
+
 	}
 
 	// Issue #4689: a transient forge guardrail block of an already-released claim has nothing to
@@ -562,7 +577,10 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	// Its refusal (from assembly, or found by the locked re-check above) settles terminally through
 	// the generic FailClaimAssemblyExact arm below, with fail_origin credential_unavailable and the
 	// refusal reason as the typed failure_reason.
-	if providerRefusal != nil && (run.Kind == runkind.Judge || run.Kind == runkind.Job || run.Kind == runkind.EvalTrial) {
+	if providerRefusal != nil && run.Kind == runkind.EvalTrial {
+		return s.invalidateEvalClaim(ctx, q.(pgxClaimFinishTx), evalClaim, providerRefusal.Error(), "credential_unavailable")
+	}
+	if providerRefusal != nil && (run.Kind == runkind.Judge || run.Kind == runkind.Job) {
 		assemblyErr = fmt.Errorf("%w: %w", errCredentialUnavailable, providerRefusal)
 		payload, providerRefusal = nil, nil
 	}
@@ -788,6 +806,11 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	}
 
 	if run.Kind == runkind.EvalTrial {
+		if errors.Is(decision, errToolPackagesRejected) || errors.Is(decision, errCredentialUnavailable) ||
+			errors.Is(decision, errCredentialDisabled) || errors.Is(decision, errRunOverrideUnavailable) ||
+			errors.Is(decision, errClaimTooLarge) {
+			return s.invalidateEvalClaim(ctx, q.(pgxClaimFinishTx), evalClaim, decision.Error(), origin)
+		}
 		return s.finishEvalClaimRefusal(ctx, q.(pgxClaimFinishTx), evalClaim, decision.Error(), origin)
 	}
 

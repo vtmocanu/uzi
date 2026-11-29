@@ -208,6 +208,26 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 			return nil, err
 		}
 	}
+	var frozen *EvalTrialSettings
+	var frozenCandidate EvalCandidateSettings
+	if evalTrial {
+		q, ok := s.q.(evalSettingsClaimReader)
+		if !ok {
+			return nil, errors.New("eval trial settings store unavailable")
+		}
+		var err error
+		frozen, frozenCandidate, err = evalSettingsForClaim(ctx, q, run)
+		if err != nil {
+			return nil, err
+		}
+		if frozen != nil && !slices.Contains(wkr.ProtocolCapabilities, capability.TemplateEffortV1) {
+			for _, agent := range frozenCandidate.Agents {
+				if agent.Effort != nil {
+					return nil, errPhaseModelsCapabilityMissing
+				}
+			}
+		}
+	}
 	pending, pendingErr := CompletionPending(run)
 	if pendingErr != nil {
 		return nil, pendingErr
@@ -467,9 +487,12 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// M7): builtin/global defaults ± the owner's overlay + the owner's own
 	// allocated user templates. The reserved-name check (M6) guarantees at most
 	// one lead-matching template can exist, so the payload can never carry two.
-	templates, err := s.q.ListClaimAgentTemplates(ctx, pgconv.UUID(run.UserID))
-	if err != nil {
-		return nil, fmt.Errorf("list claim agent templates: %w", err)
+	var templates []store.AgentTemplate
+	if frozen == nil {
+		templates, err = s.q.ListClaimAgentTemplates(ctx, pgconv.UUID(run.UserID))
+		if err != nil {
+			return nil, fmt.Errorf("list claim agent templates: %w", err)
+		}
 	}
 
 	// PRD #1551 M4 (D4): read the per-harness model lane matching the ALREADY-FROZEN run
@@ -492,7 +515,9 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	var leadSettings LeadSettings
 	var leadInput LeadSettingsInput
 	leadResolved := false
-	if checkerResolution == nil && (harness != HarnessCodex || !isReviewRun) {
+	if frozen != nil {
+		defaultModel = pgconv.TextPtr(frozenCandidate.Model)
+	} else if checkerResolution == nil && (harness != HarnessCodex || !isReviewRun) {
 		lanes, lerr := s.q.GetUserHarnessModelDefaults(ctx, run.UserID)
 		if lerr != nil {
 			return nil, fmt.Errorf("harness model defaults lookup: %w", lerr)
@@ -578,7 +603,9 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// passes through resolveHarnessEffortPtr unchanged and the worker's ordinary
 	// preference cannot omit it.
 	var defaultEffort pgtype.Text
-	if checkerResolution != nil {
+	if frozen != nil {
+		defaultEffort = pgconv.TextPtr(frozenCandidate.Effort)
+	} else if checkerResolution != nil {
 		defaultEffort = pgconv.TextOrNull(checkerResolution.Effort)
 	} else {
 		defaultEffort, err = s.readUserDefaultEffort(ctx, run.UserID, Harness(run.Harness))
@@ -592,7 +619,9 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// value and its source come from one resolver.
 	var defaultModelSource, defaultEffortSource *string
 	shippedEffort := resolveHarnessEffortPtr(harness, defaultEffort)
-	if checkerResolution == nil {
+	if frozen != nil {
+		shippedEffort = frozenCandidate.Effort
+	} else if checkerResolution == nil {
 		// PRD #3250: a frozen run_override effort ships on every non-checker claim, including the
 		// lanes the lead block skips (a Codex review). An out-of-set one parks here, before any
 		// payload exists; the lead block above already caught it for the lanes it covers.
@@ -643,19 +672,24 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// Re-assembled on every claim, including resume — a skill deleted between claim
 	// and resume simply disappears from the resumed session (accepted; the worker
 	// logs it). All skill content is user data, never a secret.
-	skillRows, err := s.q.ListRunSkillAllocations(ctx, pgconv.UUID(run.UserID))
-	if err != nil {
-		return nil, fmt.Errorf("list run skill allocations: %w", err)
-	}
-	skills := assembleRunSkills(skillRows, s.p.SkillsMaxPerRun)
-
-	// Tier-1 tool packages for the worker's provisioning engine (PRD #18 M4): the
-	// owner's per-repo profile, re-validated against the current allowlist. A
-	// rejected package fails the claim (errToolPackagesRejected → the run is failed
-	// in Claim, not delivered). The tier-2 opt-in flag rides from the repos row.
-	toolPackages, err := s.resolveTooling(ctx, run)
-	if err != nil {
-		return nil, err
+	var skills assembledSkills
+	var agents []ClaimAgent
+	var toolPackages []string
+	if frozen != nil {
+		skills = assembledSkills{union: frozen.Skills, dropped: frozen.SkillsDropped}
+		agents = frozenCandidate.Agents
+		toolPackages = frozen.ToolPackages
+	} else {
+		skillRows, err := s.q.ListRunSkillAllocations(ctx, pgconv.UUID(run.UserID))
+		if err != nil {
+			return nil, fmt.Errorf("list run skill allocations: %w", err)
+		}
+		skills = assembleRunSkills(skillRows, s.p.SkillsMaxPerRun)
+		agents = agentsFromTemplates(templates, skills.perTemplate, run.Harness, templateEffortSupported)
+		toolPackages, err = s.resolveTooling(ctx, run)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// A ci_fix run carries no issue and instead delivers the failed-pipeline
@@ -1076,7 +1110,7 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 			AnthropicOAuthToken: string(anthropic),
 			Provider:            providerBinding,
 		},
-		Agents:        agentsFromTemplates(templates, skills.perTemplate, run.Harness, templateEffortSupported),
+		Agents:        agents,
 		Skills:        skills.union,
 		SkillsDropped: skills.dropped,
 		Config: ClaimConfig{
@@ -1203,6 +1237,19 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// PRD #1798 D9: the existing PR's description record, for a PR-producing run whose PR
 	// already exists. Best-effort (a read error omits it); nil keeps the wire unchanged.
 	// Skipped for a profile-bound run (it has no PR, and stripForIsolation clears it anyway).
+	if frozen != nil {
+		payload.evalSettings = frozen
+		payload.Repo.SkillsEnabled = frozen.RepoSkills
+		payload.Repo.ClaudemdEnabled = frozen.RepoClaudemd
+		payload.Config.RepoDevboxOptIn = frozen.RepoDevbox
+		payload.Config.RunTimeoutSeconds = int(frozen.WallSeconds)
+		payload.Config.MaxIterations = int(frozen.MaxIterations)
+		payload.Config.IdleTimeoutSeconds = frozen.IdleSeconds
+		payload.Config.PlanMaxRevisions = frozen.PlanMaxRevisions
+		payload.Config.SkillMaxBytes = frozen.SkillMaxBytes
+		payload.Config.SkillsMaxPerRun = frozen.SkillsMaxPerRun
+	}
+
 	if !isolated && !evalTrial {
 		payload.PrDescription = s.claimPrDescription(ctx, run)
 	}
@@ -1459,20 +1506,30 @@ func firstNonEmptyLine(s string) string {
 // flag rides separately (set from the repos row in assembleClaim); the worker does
 // the tier-2 extraction after clone (PRD #18 M5).
 func (s *Service) resolveTooling(ctx context.Context, run store.Run) (toolPackages []string, err error) {
-	// assembleClaim only reaches resolveTooling for a run-lane (issue/ci_fix) run,
-	// whose repo_id is always non-NULL (runs_kind_shape), so the conversion is safe.
-	profile, err := s.q.GetRepoToolProfile(ctx, store.GetRepoToolProfileParams{UserID: run.UserID, RepoID: uuid.UUID(run.RepoID.Bytes)})
+	return resolveClaimToolProfile(ctx, s.q, run.UserID, uuid.UUID(run.RepoID.Bytes))
+}
+
+type claimToolReader interface {
+	GetRepoToolProfile(context.Context, store.GetRepoToolProfileParams) (store.RepoToolProfile, error)
+	ListToolAllowlist(context.Context) ([]store.ToolAllowlist, error)
+}
+
+func resolveClaimToolProfile(ctx context.Context, q claimToolReader, ownerID, repoID uuid.UUID) ([]string, error) {
+	profile, err := q.GetRepoToolProfile(ctx, store.GetRepoToolProfileParams{UserID: ownerID, RepoID: repoID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return []string{}, nil
+	}
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return []string{}, nil // no profile ⇒ no tier-1 provisioning
-		}
 		return nil, fmt.Errorf("get repo tool profile: %w", err)
 	}
-	desired := decodePackageList(profile.Packages)
+	return validateClaimToolPackages(ctx, q, decodePackageList(profile.Packages))
+}
+
+func validateClaimToolPackages(ctx context.Context, q claimToolReader, desired []string) ([]string, error) {
 	if len(desired) == 0 {
 		return []string{}, nil
 	}
-	rules, err := s.loadToolRules(ctx)
+	rules, err := loadClaimToolRules(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -1503,8 +1560,8 @@ func (s *Service) resolveTooling(ctx context.Context, run store.Run) (toolPackag
 // loadToolRules projects the DB tool_allowlist into the toolprofile.Rules map the
 // pure resolver consumes, via the shared loader (identical to the write-time
 // loader in the handler, so save and claim can never diverge).
-func (s *Service) loadToolRules(ctx context.Context) (toolprofile.Rules, error) {
-	rows, err := s.q.ListToolAllowlist(ctx)
+func loadClaimToolRules(ctx context.Context, q claimToolReader) (toolprofile.Rules, error) {
+	rows, err := q.ListToolAllowlist(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list tool allowlist: %w", err)
 	}

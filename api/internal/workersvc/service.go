@@ -2257,6 +2257,7 @@ type Service struct {
 	// run without the permit transaction. A LEGACY completion never touches it.
 	txBeginner      TxBeginner
 	settleEvalTrial EvalTrialSettler
+	maintainEvals   func(context.Context) error
 	// terminalStopFault is a test seam (nil in production): the publication-context terminal stop
 	// (issue #4616) calls it at the named phase of each attempt, and a non-nil error is treated
 	// exactly like the corresponding store failure. See terminalStopFaultPhase.

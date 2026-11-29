@@ -118,7 +118,7 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 		return view
 	}
 	createBody := fmt.Sprintf(`{"repo_id":%q,"issue_iid":42,"base_sha":%q,"idempotency_key":"eval-flow",
-		"candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":1}]}`, repo, evalFlowBase)
+		"candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":2},{"label":"b","harness":"claude","model":"sonnet","trials":1}],"spend_threshold_usd":5}`, repo, evalFlowBase)
 	draft := readEval(bearerReqBody(router, http.MethodPost, "/api/evals", ownerToken, createBody), http.StatusCreated)
 	if draft.ID == uuid.Nil || draft.Status != "draft" || draft.Revision != 1 || draft.TrialID != nil ||
 		draft.AdmissionSummary.BaseSHA != evalFlowBase {
@@ -127,7 +127,7 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 	evalPath := "/api/evals/" + draft.ID.String()
 	confirmed := readEval(bearerReqBody(router, http.MethodPost, evalPath+"/confirm", ownerToken,
 		fmt.Sprintf(`{"revision":%d}`, draft.Revision)), http.StatusOK)
-	if confirmed.ID != draft.ID || confirmed.Status != "running" || confirmed.TrialID == nil {
+	if confirmed.ID != draft.ID || confirmed.Status != "running" || len(confirmed.Trials) != 3 {
 		t.Fatalf("unexpected confirmed eval: %+v", confirmed)
 	}
 
@@ -151,7 +151,7 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 		t.Fatalf("unexpected trial claim for run %q: %v", claim.RunID, err)
 	}
 	trial, err := fixture.q.GetEvalTrialByRun(ctx, pgconv.UUID(runID))
-	if err != nil || trial.ID != *confirmed.TrialID || !trial.WallDeadlineAt.Time.Equal(claim.EvalTrial.WallDeadlineAt) {
+	if err != nil || trial.ID != confirmed.Trials[0].ID || !trial.WallDeadlineAt.Time.Equal(claim.EvalTrial.WallDeadlineAt) {
 		t.Fatalf("claimed run did not match the confirmed trial and deadline: %v", err)
 	}
 
@@ -175,9 +175,9 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 	}
 	workerPost(runPath+"/messages", fmt.Sprintf(`{"claim_generation":%d,"messages":[
 		{"seq":1,"kind":"status","agent":"lead","payload":{"event":"result",
-		"modelUsage":{"sonnet":{"inputTokens":123,"outputTokens":17,"costUSD":0.012345}}}}]}`, claim.ClaimGeneration), http.StatusNoContent)
+		"modelUsage":{"sonnet":{"inputTokens":123,"outputTokens":17,"costUSD":3}}}}]}`, claim.ClaimGeneration), http.StatusNoContent)
 
-	patchPath := evalPath + "/trials/" + confirmed.TrialID.String() + "/patch"
+	patchPath := evalPath + "/trials/" + confirmed.Trials[0].ID.String() + "/patch"
 	assertStatus(bearerReq(router, http.MethodGet, patchPath, ownerToken), http.StatusNotFound)
 	if failureReason == "" {
 		patch := uploadEvalFlowArtifact(t, router, runID, token, claim.ClaimGeneration)
@@ -205,15 +205,61 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 			trial.Status, trial.FailureReason.String, trial.UsageFinalizedAt, trial.CostStatus.String, err)
 	}
 	var metered bool
-	err = pool.QueryRow(ctx, `SELECT COALESCE(cost_usd=0.012345
-		AND usage_snapshot @> '{"input_tokens":123,"output_tokens":17,"cost_usd":0.012345,"cost_status":"metered"}', false)
+	err = pool.QueryRow(ctx, `SELECT COALESCE(cost_usd=3
+		AND usage_snapshot @> '{"input_tokens":123,"output_tokens":17,"cost_usd":3,"cost_status":"metered"}', false)
 		FROM eval_trials WHERE id=$1`, trial.ID).Scan(&metered)
 	if err != nil || !metered {
 		t.Fatalf("unexpected frozen usage %s: %v", trial.UsageSnapshot, err)
 	}
 	ended := readEval(bearerReq(router, http.MethodGet, evalPath, ownerToken), http.StatusOK)
-	if ended.Status != "completed" {
-		t.Fatalf("eval status = %s, want completed after its only trial settled", ended.Status)
+	if ended.Status != "running" {
+		t.Fatalf("eval status = %s, want running between trial settlements", ended.Status)
+	}
+
+	workerPost("/runs/claim", "", http.StatusNoContent)
+	if err := h.evalSvc.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if terminalStatus == "failed" {
+		// The next trial is queued. Owner cancellation settles it without
+		// inventing a worker claim, and never starts the remaining trial.
+		cancelled := readEval(bearerReqBody(router, http.MethodPost, evalPath+"/cancel", ownerToken, ""), http.StatusOK)
+		if cancelled.Status != "cancelled" || cancelled.Trials[1].Status != "cancelled" ||
+			cancelled.Trials[2].Status != "not_started" || cancelled.Trials[2].RunID != nil ||
+			cancelled.Trials[1].CostStatus == nil || *cancelled.Trials[1].CostStatus != "unreported" {
+			t.Fatalf("cancelled eval = %+v", cancelled)
+		}
+		workerPost("/runs/claim", "", http.StatusNoContent)
+		return
+	}
+	var next workersvc.ClaimPayload
+	rec = workerPost("/runs/claim", "", http.StatusOK)
+	if err := json.Unmarshal(rec.Body.Bytes(), &next); err != nil {
+		t.Fatal(err)
+	}
+	nextID, err := uuid.Parse(next.RunID)
+	if err != nil || nextID == runID || next.ClaimGeneration != 1 {
+		t.Fatalf("second claim = %s generation %d, %v", next.RunID, next.ClaimGeneration, err)
+	}
+	nextPath := "/runs/" + next.RunID
+	workerPost(nextPath+"/state", `{"status":"running","claim_generation":1}`, http.StatusOK)
+	workerPost(nextPath+"/messages", `{"claim_generation":1,"messages":[{"seq":1,"kind":"status","agent":"lead","payload":{"event":"result",
+		"modelUsage":{"sonnet":{"inputTokens":123,"outputTokens":17,"costUSD":3}}}}]}`, http.StatusNoContent)
+	uploadEvalFlowArtifact(t, router, nextID, token, next.ClaimGeneration)
+	if err := h.evalSvc.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	workerPost("/runs/claim", "", http.StatusNoContent)
+	rec = bearerReq(router, http.MethodGet, evalPath+"/report", ownerToken)
+	assertStatus(rec, http.StatusOK)
+	var report evalsvc.Report
+	if err := json.Unmarshal(rec.Body.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Status != "completed" || len(report.Counts) != 2 || report.Counts[0].Passes != 1 ||
+		report.Counts[1].Passes != 1 || len(report.Trials) != 3 || report.Trials[2].FailureReason == nil ||
+		*report.Trials[2].FailureReason != "spend_threshold" || report.Trials[2].RunID != nil {
+		t.Fatalf("spend-controlled report = %+v", report)
 	}
 }
 

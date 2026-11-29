@@ -18,6 +18,10 @@ func (h *Handler) mountEvalRoutes(r chi.Router) {
 		r.Use(h.requireUser())
 		r.Use(h.requireEvalService)
 		r.Post("/evals", h.createEval)
+		r.Get("/evals", h.listEvals)
+		r.Get("/evals/{id}/report", h.reportEval)
+		r.Post("/evals/{id}/cancel", h.cancelEval)
+		r.Delete("/evals/{id}", h.deleteEval)
 		r.Get("/evals/{id}", h.getEval)
 		r.Post("/evals/{id}/confirm", h.confirmEval)
 		r.Get("/evals/{id}/trials/{trial}/patch", h.getEvalPatch)
@@ -94,6 +98,53 @@ func (h *Handler) getEvalPatch(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(patch)
 }
 
+func (h *Handler) listEvals(w http.ResponseWriter, r *http.Request) {
+	user, _ := mw.UserFromContext(r.Context())
+	page, err := h.evalSvc.List(r.Context(), user.ID, r.URL.Query().Get("cursor"))
+	if err != nil {
+		writeEvalError(w, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, page)
+}
+
+func (h *Handler) reportEval(w http.ResponseWriter, r *http.Request) {
+	id, ok := httpx.PathUUID(w, r, "id", "eval")
+	if !ok {
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	report, err := h.evalSvc.Report(r.Context(), user.ID, id)
+	if err != nil {
+		writeEvalError(w, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, report)
+}
+
+func (h *Handler) cancelEval(w http.ResponseWriter, r *http.Request) {
+	id, ok := httpx.PathUUID(w, r, "id", "eval")
+	if !ok {
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	view, err := h.evalSvc.Cancel(r.Context(), user.ID, id)
+	writeEvalView(w, http.StatusOK, view, err)
+}
+
+func (h *Handler) deleteEval(w http.ResponseWriter, r *http.Request) {
+	id, ok := httpx.PathUUID(w, r, "id", "eval")
+	if !ok {
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	if err := h.evalSvc.Delete(r.Context(), user.ID, id); err != nil {
+		writeEvalError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func writeEvalView(w http.ResponseWriter, status int, view evalsvc.View, err error) {
 	if err != nil {
 		writeEvalError(w, err)
@@ -114,6 +165,8 @@ func writeEvalError(w http.ResponseWriter, err error) {
 		httpx.ErrorReason(w, http.StatusConflict, "issue is not open", evalsvc.ErrIssueNotOpen.Error())
 	case errors.Is(err, evalsvc.ErrIdempotencyConflict):
 		httpx.ErrorReason(w, http.StatusConflict, "idempotency key was already used for a different request", evalsvc.ErrIdempotencyConflict.Error())
+	case errors.Is(err, evalsvc.ErrStateConflict):
+		httpx.ErrorReason(w, http.StatusConflict, "eval operation conflicts with its current state", "eval_state_conflict")
 	case errors.Is(err, evalsvc.ErrRevisionConflict):
 		httpx.ErrorReason(w, http.StatusConflict, "eval revision no longer matches", evalsvc.ErrRevisionConflict.Error())
 	case errors.Is(err, evalsvc.ErrAdmissionChanged):

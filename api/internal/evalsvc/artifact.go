@@ -164,6 +164,9 @@ func (s *Service) IngestArtifact(ctx context.Context, worker store.Worker, runID
 	if tag.RowsAffected() != 1 {
 		return ArtifactReceipt{}, ErrArtifactConflict
 	}
+	if err := trimIfEvalTerminal(ctx, tx, locked.eval.ID, locked.eval.OwnerUserID); err != nil {
+		return ArtifactReceipt{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return ArtifactReceipt{}, err
 	}

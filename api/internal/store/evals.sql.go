@@ -25,7 +25,12 @@ WITH next_trial AS (
       AND NOT EXISTS (
           SELECT 1 FROM eval_trials prev
           WHERE prev.eval_id = e.id AND prev.id <> t.id
-            AND (prev.status = 'running' OR (prev.run_id IS NOT NULL AND prev.usage_finalized_at IS NULL))
+            AND (prev.status = 'running' OR (prev.run_id IS NOT NULL AND (
+                prev.usage_finalized_at IS NULL OR EXISTS (
+                    SELECT 1 FROM runs r WHERE r.id = prev.run_id
+                      AND r.status NOT IN ('completed', 'failed', 'cancelled')
+                )
+            )))
       )
       AND (c.provider_id IS NULL OR EXISTS (
           SELECT 1
@@ -44,11 +49,11 @@ WITH next_trial AS (
 ), new_run AS (
     INSERT INTO runs (
         user_id, repo_id, kind, issue_title, issue_description, report_only, auto_approve,
-        wait_on_limit, harness, model, effort, budget_wall_seconds, model_provider_id,
+        wait_on_limit, harness, model, effort, budget_wall_seconds, budget_max_iterations, model_provider_id,
         model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev
     )
     SELECT owner_user_id, repo_id, 'eval_trial', issue_title, issue_body, true, true, true,
-           harness, model, effort, trial_wall_seconds, provider_id, provider_revision,
+           harness, model, effort, trial_wall_seconds, $3::int, provider_id, provider_revision,
            provider_key_mode, provider_key_secret_id, provider_key_rev
     FROM next_trial
     RETURNING id
@@ -59,15 +64,16 @@ RETURNING eval_trials.id, eval_trials.eval_id, eval_trials.candidate_id, eval_tr
 `
 
 type AdmitEvalTrialParams struct {
-	TrialID     uuid.UUID `json:"trial_id"`
-	OwnerUserID uuid.UUID `json:"owner_user_id"`
+	TrialID             uuid.UUID   `json:"trial_id"`
+	OwnerUserID         uuid.UUID   `json:"owner_user_id"`
+	BudgetMaxIterations pgtype.Int4 `json:"budget_max_iterations"`
 }
 
 // Hold the eval row lock, owner's shared secret-mutation lock and frozen provider
 // share lock in the caller's admission transaction. For a vendor candidate,
 // bind its frozen alias to the new run before committing. Check spend there too.
 func (q *Queries) AdmitEvalTrial(ctx context.Context, arg AdmitEvalTrialParams) (EvalTrial, error) {
-	row := q.db.QueryRow(ctx, admitEvalTrial, arg.TrialID, arg.OwnerUserID)
+	row := q.db.QueryRow(ctx, admitEvalTrial, arg.TrialID, arg.OwnerUserID, arg.BudgetMaxIterations)
 	var i EvalTrial
 	err := row.Scan(
 		&i.ID,
@@ -160,13 +166,13 @@ const createEval = `-- name: CreateEval :one
 INSERT INTO evals (
     owner_user_id, repo_id, idempotency_key, issue_iid, issue_title, issue_body,
     issue_digest, base_sha, max_trials, trial_wall_seconds, spend_threshold_usd,
-    admission_summary
+    admission_summary, trial_settings
 )
 SELECT $1, rp.id, $2, $3, $4, $5,
        $6, $7, $8, $9, $10,
-       $11
+       $11, $12
 FROM repos rp JOIN forge_connections fc ON fc.id = rp.connection_id
-WHERE rp.id = $12 AND fc.user_id = $1
+WHERE rp.id = $13 AND fc.user_id = $1
 ON CONFLICT (owner_user_id, idempotency_key) DO NOTHING
 RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at
 `
@@ -183,6 +189,7 @@ type CreateEvalParams struct {
 	TrialWallSeconds  int32          `json:"trial_wall_seconds"`
 	SpendThresholdUsd pgtype.Numeric `json:"spend_threshold_usd"`
 	AdmissionSummary  []byte         `json:"admission_summary"`
+	TrialSettings     []byte         `json:"trial_settings"`
 	RepoID            uuid.UUID      `json:"repo_id"`
 }
 
@@ -199,6 +206,7 @@ func (q *Queries) CreateEval(ctx context.Context, arg CreateEvalParams) (Eval, e
 		arg.TrialWallSeconds,
 		arg.SpendThresholdUsd,
 		arg.AdmissionSummary,
+		arg.TrialSettings,
 		arg.RepoID,
 	)
 	var i Eval
@@ -360,6 +368,62 @@ func (q *Queries) DeleteEvalForOwner(ctx context.Context, arg DeleteEvalForOwner
 	return result.RowsAffected(), nil
 }
 
+const estimateEvalCandidateCost = `-- name: EstimateEvalCandidateCost :one
+SELECT avg(sample.cost_usd)::numeric AS estimated_cost
+FROM (
+    SELECT u.cost_usd
+    FROM runs r JOIN run_usage_totals u ON u.run_id = r.id
+    WHERE r.user_id = $1 AND r.repo_id = $2
+      AND r.harness = $3 AND r.model IS NOT DISTINCT FROM $4::text
+      AND r.model_provider_id IS NOT DISTINCT FROM $5::uuid
+      AND r.model_provider_revision IS NOT DISTINCT FROM $6::int
+      AND ($7::text IS NULL OR r.effort = $7::text)
+      AND r.kind IN ('issue', 'eval_trial') AND r.status = 'completed'
+      AND r.finished_at >= now() - interval '30 days'
+      AND u.cost_status = 'metered' AND u.cost_usd IS NOT NULL
+    ORDER BY r.finished_at DESC, r.id DESC LIMIT 10
+) sample
+`
+
+type EstimateEvalCandidateCostParams struct {
+	OwnerUserID      uuid.UUID   `json:"owner_user_id"`
+	RepoID           pgtype.UUID `json:"repo_id"`
+	Harness          string      `json:"harness"`
+	Model            pgtype.Text `json:"model"`
+	ProviderID       pgtype.UUID `json:"provider_id"`
+	ProviderRevision pgtype.Int4 `json:"provider_revision"`
+	Effort           pgtype.Text `json:"effort"`
+}
+
+func (q *Queries) EstimateEvalCandidateCost(ctx context.Context, arg EstimateEvalCandidateCostParams) (pgtype.Numeric, error) {
+	row := q.db.QueryRow(ctx, estimateEvalCandidateCost,
+		arg.OwnerUserID,
+		arg.RepoID,
+		arg.Harness,
+		arg.Model,
+		arg.ProviderID,
+		arg.ProviderRevision,
+		arg.Effort,
+	)
+	var estimated_cost pgtype.Numeric
+	err := row.Scan(&estimated_cost)
+	return estimated_cost, err
+}
+
+const evalSpendThresholdReached = `-- name: EvalSpendThresholdReached :one
+SELECT (e.spend_threshold_usd IS NOT NULL AND
+    COALESCE((SELECT sum(t.cost_usd) FROM eval_trials t
+              WHERE t.eval_id = e.id AND t.usage_finalized_at IS NOT NULL), 0) >= e.spend_threshold_usd)::boolean
+FROM evals e WHERE e.id = $1
+`
+
+func (q *Queries) EvalSpendThresholdReached(ctx context.Context, id uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, evalSpendThresholdReached, id)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const getEvalByIdempotencyKey = `-- name: GetEvalByIdempotencyKey :one
 SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at FROM evals WHERE owner_user_id = $1 AND idempotency_key = $2
 `
@@ -471,6 +535,30 @@ func (q *Queries) GetEvalForOwner(ctx context.Context, arg GetEvalForOwnerParams
 	return i, err
 }
 
+const getEvalRepoSettings = `-- name: GetEvalRepoSettings :one
+SELECT r.repo_skills_enabled, r.repo_claudemd_enabled, r.repo_devbox_opt_in
+FROM repos r JOIN forge_connections fc ON fc.id = r.connection_id
+WHERE r.id = $1 AND fc.user_id = $2
+`
+
+type GetEvalRepoSettingsParams struct {
+	RepoID      uuid.UUID `json:"repo_id"`
+	OwnerUserID uuid.UUID `json:"owner_user_id"`
+}
+
+type GetEvalRepoSettingsRow struct {
+	RepoSkillsEnabled   bool `json:"repo_skills_enabled"`
+	RepoClaudemdEnabled bool `json:"repo_claudemd_enabled"`
+	RepoDevboxOptIn     bool `json:"repo_devbox_opt_in"`
+}
+
+func (q *Queries) GetEvalRepoSettings(ctx context.Context, arg GetEvalRepoSettingsParams) (GetEvalRepoSettingsRow, error) {
+	row := q.db.QueryRow(ctx, getEvalRepoSettings, arg.RepoID, arg.OwnerUserID)
+	var i GetEvalRepoSettingsRow
+	err := row.Scan(&i.RepoSkillsEnabled, &i.RepoClaudemdEnabled, &i.RepoDevboxOptIn)
+	return i, err
+}
+
 const getEvalTrialByRun = `-- name: GetEvalTrialByRun :one
 SELECT id, eval_id, candidate_id, ordinal, run_id, status, failure_reason, base_sha, wall_deadline_at, finished_at, artifact_receipt_id, artifact_worker_id, artifact_claim_generation, artifact_digest, head_sha, tree_sha, patch, patch_sha256, patch_size, neutral_pack, artifacts_purged_at, queue_ms, active_ms, elapsed_ms, limit_wait_count, usage_finalized_at, usage_snapshot, cost_usd, cost_status FROM eval_trials WHERE run_id = $1
 `
@@ -508,6 +596,37 @@ func (q *Queries) GetEvalTrialByRun(ctx context.Context, runID pgtype.UUID) (Eva
 		&i.UsageSnapshot,
 		&i.CostUsd,
 		&i.CostStatus,
+	)
+	return i, err
+}
+
+const getEvalTrialSettingsForRun = `-- name: GetEvalTrialSettingsForRun :one
+SELECT e.max_trials, e.trial_wall_seconds, e.trial_settings, c.label
+FROM evals e JOIN eval_trials t ON t.eval_id = e.id
+JOIN eval_candidates c ON c.id = t.candidate_id AND c.eval_id = e.id
+WHERE t.run_id = $1 AND e.owner_user_id = $2 AND e.status = 'running'
+`
+
+type GetEvalTrialSettingsForRunParams struct {
+	RunID       pgtype.UUID `json:"run_id"`
+	OwnerUserID uuid.UUID   `json:"owner_user_id"`
+}
+
+type GetEvalTrialSettingsForRunRow struct {
+	MaxTrials        int32  `json:"max_trials"`
+	TrialWallSeconds int32  `json:"trial_wall_seconds"`
+	TrialSettings    []byte `json:"trial_settings"`
+	Label            string `json:"label"`
+}
+
+func (q *Queries) GetEvalTrialSettingsForRun(ctx context.Context, arg GetEvalTrialSettingsForRunParams) (GetEvalTrialSettingsForRunRow, error) {
+	row := q.db.QueryRow(ctx, getEvalTrialSettingsForRun, arg.RunID, arg.OwnerUserID)
+	var i GetEvalTrialSettingsForRunRow
+	err := row.Scan(
+		&i.MaxTrials,
+		&i.TrialWallSeconds,
+		&i.TrialSettings,
+		&i.Label,
 	)
 	return i, err
 }
@@ -641,6 +760,60 @@ func (q *Queries) LockEvalTrialByRun(ctx context.Context, runID pgtype.UUID) (Ev
 	return i, err
 }
 
+const nextPendingEvalTrial = `-- name: NextPendingEvalTrial :one
+SELECT t.id, t.eval_id, t.candidate_id, t.ordinal, t.run_id, t.status, t.failure_reason, t.base_sha, t.wall_deadline_at, t.finished_at, t.artifact_receipt_id, t.artifact_worker_id, t.artifact_claim_generation, t.artifact_digest, t.head_sha, t.tree_sha, t.patch, t.patch_sha256, t.patch_size, t.neutral_pack, t.artifacts_purged_at, t.queue_ms, t.active_ms, t.elapsed_ms, t.limit_wait_count, t.usage_finalized_at, t.usage_snapshot, t.cost_usd, t.cost_status FROM eval_trials t
+JOIN eval_candidates c ON c.id = t.candidate_id AND c.eval_id = t.eval_id
+WHERE t.eval_id = $1 AND t.status = 'not_started' AND t.failure_reason IS NULL AND t.run_id IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM eval_trials prev WHERE prev.eval_id = t.eval_id
+        AND (prev.status = 'running' OR (prev.run_id IS NOT NULL AND (
+                prev.usage_finalized_at IS NULL OR EXISTS (
+                    SELECT 1 FROM runs r WHERE r.id = prev.run_id
+                      AND r.status NOT IN ('completed', 'failed', 'cancelled')
+                )
+            )))
+  )
+ORDER BY t.ordinal, c.label LIMIT 1
+`
+
+// Alternate candidates at each ordinal. Hold the parent lock before this read.
+func (q *Queries) NextPendingEvalTrial(ctx context.Context, evalID uuid.UUID) (EvalTrial, error) {
+	row := q.db.QueryRow(ctx, nextPendingEvalTrial, evalID)
+	var i EvalTrial
+	err := row.Scan(
+		&i.ID,
+		&i.EvalID,
+		&i.CandidateID,
+		&i.Ordinal,
+		&i.RunID,
+		&i.Status,
+		&i.FailureReason,
+		&i.BaseSha,
+		&i.WallDeadlineAt,
+		&i.FinishedAt,
+		&i.ArtifactReceiptID,
+		&i.ArtifactWorkerID,
+		&i.ArtifactClaimGeneration,
+		&i.ArtifactDigest,
+		&i.HeadSha,
+		&i.TreeSha,
+		&i.Patch,
+		&i.PatchSha256,
+		&i.PatchSize,
+		&i.NeutralPack,
+		&i.ArtifactsPurgedAt,
+		&i.QueueMs,
+		&i.ActiveMs,
+		&i.ElapsedMs,
+		&i.LimitWaitCount,
+		&i.UsageFinalizedAt,
+		&i.UsageSnapshot,
+		&i.CostUsd,
+		&i.CostStatus,
+	)
+	return i, err
+}
+
 const stampEvalTrialDeadline = `-- name: StampEvalTrialDeadline :one
 UPDATE eval_trials t SET wall_deadline_at = COALESCE(t.wall_deadline_at,
     r.claimed_at + make_interval(secs => e.trial_wall_seconds))
@@ -656,4 +829,32 @@ func (q *Queries) StampEvalTrialDeadline(ctx context.Context, runID pgtype.UUID)
 	var wall_deadline_at pgtype.Timestamptz
 	err := row.Scan(&wall_deadline_at)
 	return wall_deadline_at, err
+}
+
+const stopEvalAdmission = `-- name: StopEvalAdmission :exec
+WITH stopped AS (
+    UPDATE evals SET status = $2, failure_reason = $3, finished_at = clock_timestamp()
+    WHERE evals.id = $4 AND evals.status = 'running'
+    RETURNING id
+)
+UPDATE eval_trials SET failure_reason = $1
+WHERE eval_id IN (SELECT id FROM stopped) AND status = 'not_started' AND failure_reason IS NULL
+`
+
+type StopEvalAdmissionParams struct {
+	TrialReason pgtype.Text `json:"trial_reason"`
+	Status      string      `json:"status"`
+	EvalReason  pgtype.Text `json:"eval_reason"`
+	EvalID      uuid.UUID   `json:"eval_id"`
+}
+
+// Hold the parent lock. A claimed trial, if any, must settle in this transaction.
+func (q *Queries) StopEvalAdmission(ctx context.Context, arg StopEvalAdmissionParams) error {
+	_, err := q.db.Exec(ctx, stopEvalAdmission,
+		arg.TrialReason,
+		arg.Status,
+		arg.EvalReason,
+		arg.EvalID,
+	)
+	return err
 }

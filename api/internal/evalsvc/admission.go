@@ -8,6 +8,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
 
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
@@ -29,6 +32,9 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	repo, err := getOwnedRepo(ctx, s.q, ownerID, req.RepoID)
 	if err != nil {
 		return View{}, err
+	}
+	if len(req.Candidates) != 2 {
+		return View{}, fmt.Errorf("%w: new evals require candidates a and b", ErrInvalidRequest)
 	}
 	issue, base, err := s.freezeSource(ctx, ownerID, repo, req)
 	if err != nil {
@@ -71,28 +77,55 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if _, err := getOwnedRepo(ctx, q, ownerID, repo.ID); err != nil {
 		return View{}, err
 	}
-	candidate := req.Candidates[0]
-	frozen, err := s.freezeCandidate(ctx, q, ownerID, candidate)
-	if err != nil {
-		return View{}, err
-	}
-	candidate.Model = frozen.Model
-	if frozen.ProviderID.Valid {
-		id := uuid.UUID(frozen.ProviderID.Bytes)
-		candidate.ProviderID = &id
-	}
 	hasEnv, err := hasRepoEnv(ctx, tx, ownerID, repo.ID)
 	if err != nil {
 		return View{}, err
 	}
 	summary := AdmissionSummary{
-		IssueDigest: issueDigest, BaseSHA: base, MaxTrials: 1, TrialWallSeconds: trialWallSeconds,
-		SpendThresholdUSD: req.SpendThresholdUSD, Candidate: candidate, HasRepoEnv: hasEnv,
-		CapacityNotice: "One trial uses an ordinary run slot at normal priority.",
-		SpendNotice:    "No estimate. The spend threshold is recorded for this draft and is not enforced by single-trial admission.",
+		IssueDigest: issueDigest, BaseSHA: base, TrialWallSeconds: trialWallSeconds,
+		SpendThresholdUSD: req.SpendThresholdUSD, HasRepoEnv: hasEnv,
+		CapacityNotice: "Each trial uses an ordinary run slot at normal priority.",
+		SpendNotice:    "Only metered costs from prior trials count. Subscription and unreported costs are unknown. The threshold provides no hard cost ceiling.",
 	}
-	if frozen.ProviderRevision.Valid {
-		summary.ProviderRevision = &frozen.ProviderRevision.Int32
+	frozen := make([]store.CreateEvalCandidateParams, 0, len(req.Candidates))
+	for _, candidate := range req.Candidates {
+		binding, err := s.freezeCandidate(ctx, q, ownerID, candidate)
+		if err != nil {
+			return View{}, err
+		}
+		frozen = append(frozen, binding)
+		candidate.Model = binding.Model
+		var revision *int32
+		if binding.ProviderID.Valid {
+			id := uuid.UUID(binding.ProviderID.Bytes)
+			candidate.ProviderID = &id
+			revision = &binding.ProviderRevision.Int32
+		}
+		summary.Candidates = append(summary.Candidates, AdmissionCandidate{Candidate: candidate, ProviderRevision: revision})
+		summary.MaxTrials += int(candidate.Trials)
+	}
+	freezer, ok := s.harness.(evalSettingsFreezer)
+	if !ok {
+		return View{}, ErrCredentialBinding
+	}
+	settings, err := freezer.FreezeEvalTrialSettings(ctx, q, ownerID, repo.ID, trialWallSeconds, frozen)
+	if err != nil {
+		if errors.Is(err, workersvc.ErrEvalConfigurationInvalidated) {
+			return View{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+		}
+		return View{}, err
+	}
+	rawSettings, err := json.Marshal(settings)
+	if err != nil {
+		return View{}, err
+	}
+	summary.MaxIterations = &settings.MaxIterations
+	summary.PlanMaxRevisions = &settings.PlanMaxRevisions
+	summary.RepoDevboxOptIn = &settings.RepoDevbox
+	summary.ToolPackages = settings.ToolPackages
+	summary.EstimatedSpendUSD, err = estimateSpend(ctx, q, ownerID, repo.ID, settings, frozen)
+	if err != nil {
+		return View{}, err
 	}
 	raw, err := json.Marshal(storedAdmission{AdmissionSummary: summary, RequestDigest: requestDigest})
 	if err != nil {
@@ -101,20 +134,60 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	row, err := q.CreateEval(ctx, store.CreateEvalParams{
 		OwnerUserID: ownerID, RepoID: repo.ID, IdempotencyKey: req.IdempotencyKey,
 		IssueIid: req.IssueIID, IssueTitle: issue.Title, IssueBody: issue.Description,
-		IssueDigest: issueDigest, BaseSha: base, MaxTrials: 1, TrialWallSeconds: trialWallSeconds,
-		SpendThresholdUsd: threshold, AdmissionSummary: raw,
+		IssueDigest: issueDigest, BaseSha: base, MaxTrials: int32(summary.MaxTrials), TrialWallSeconds: trialWallSeconds,
+		SpendThresholdUsd: threshold, AdmissionSummary: raw, TrialSettings: rawSettings,
 	})
 	if err != nil {
 		return View{}, mapNotFound(err)
 	}
-	frozen.EvalID = row.ID
-	if _, err := q.CreateEvalCandidate(ctx, frozen); err != nil {
+	for _, candidate := range frozen {
+		candidate.EvalID = row.ID
+		inserted, err := q.CreateEvalCandidate(ctx, candidate)
+		if err != nil {
+			return View{}, err
+		}
+		for ordinal := int32(1); ordinal <= inserted.Trials; ordinal++ {
+			if _, err := q.CreateEvalTrial(ctx, store.CreateEvalTrialParams{CandidateID: inserted.ID, Ordinal: ordinal}); err != nil {
+				return View{}, err
+			}
+		}
+	}
+	view, err := loadView(ctx, tx, row)
+	if err != nil {
 		return View{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return View{}, err
 	}
-	return View{ID: row.ID, Revision: row.Revision, Status: row.Status, AdmissionSummary: summary}, nil
+	return view, nil
+}
+
+type evalSettingsFreezer interface {
+	FreezeEvalTrialSettings(context.Context, *store.Queries, uuid.UUID, uuid.UUID, int32, []store.CreateEvalCandidateParams) (workersvc.EvalTrialSettings, error)
+}
+
+func estimateSpend(ctx context.Context, q *store.Queries, ownerID, repoID uuid.UUID, settings workersvc.EvalTrialSettings, candidates []store.CreateEvalCandidateParams) (*float64, error) {
+	var total float64
+	for _, candidate := range candidates {
+		effective := settings.Candidates[candidate.Label]
+		value, err := q.EstimateEvalCandidateCost(ctx, store.EstimateEvalCandidateCostParams{
+			OwnerUserID: ownerID, RepoID: pgconv.UUID(repoID), Harness: candidate.Harness,
+			Model: pgconv.TextPtr(effective.Model), Effort: pgconv.TextOrNull(candidate.Effort),
+			ProviderID: candidate.ProviderID, ProviderRevision: candidate.ProviderRevision,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !value.Valid {
+			return nil, nil
+		}
+		cost, err := value.Float64Value()
+		if err != nil {
+			return nil, err
+		}
+		total += cost.Float64 * float64(candidate.Trials)
+	}
+	return &total, nil
 }
 
 func replayCreate(ctx context.Context, db store.DBTX, q *store.Queries, key store.GetEvalByIdempotencyKeyParams, requestDigest string) (View, error) {
@@ -148,6 +221,9 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if err := store.LockSecretMutationShared(ctx, tx, ownerID); err != nil {
 		return View{}, err
 	}
+	if err := q.LockEvalOwner(ctx, ownerID); err != nil {
+		return View{}, err
+	}
 	row, err := q.LockEvalForOwner(ctx, store.LockEvalForOwnerParams{ID: id, OwnerUserID: ownerID})
 	if err != nil {
 		return View{}, mapNotFound(err)
@@ -179,34 +255,59 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if err != nil {
 		return View{}, err
 	}
-	if len(candidates) != 1 || candidates[0].Trials != 1 || row.MaxTrials != 1 {
+	if !validTrialPlan(row.MaxTrials, candidates) {
 		return View{}, ErrRevisionConflict
 	}
-	candidate := candidates[0]
-	if err := s.validateFrozenCredential(ctx, q, ownerID, candidate); err != nil {
-		return View{}, err
+	settings, err := workersvc.DecodeEvalTrialSettings(row.TrialSettings, row.MaxTrials, row.TrialWallSeconds)
+	if err != nil {
+		return View{}, ErrAdmissionChanged
+	}
+	for _, candidate := range candidates {
+		if settings != nil {
+			if !matchesCandidateSettings(settings, candidate) {
+				return View{}, ErrAdmissionChanged
+			}
+			if !candidate.ProviderID.Valid {
+				continue
+			}
+		}
+		if err := s.validateFrozenCredential(ctx, q, ownerID, candidate); err != nil {
+			return View{}, err
+		}
 	}
 	row, err = q.ConfirmEval(ctx, store.ConfirmEvalParams{ID: id, OwnerUserID: ownerID, Revision: revision})
 	if err != nil {
 		return View{}, err
 	}
-	trial, err := q.CreateEvalTrial(ctx, store.CreateEvalTrialParams{CandidateID: candidate.ID, Ordinal: 1})
-	if err != nil {
+	if row.MaxTrials == 1 {
+		if _, err := q.CreateEvalTrial(ctx, store.CreateEvalTrialParams{CandidateID: candidates[0].ID, Ordinal: 1}); err != nil {
+			return View{}, err
+		}
+	}
+	if err := s.advanceLocked(ctx, q, row); err != nil {
 		return View{}, err
 	}
-	trial, err = s.admitTrial(ctx, q, ownerID, trial.ID, candidate)
+	view, err := s.getView(ctx, tx, q, ownerID, id)
 	if err != nil {
 		return View{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return View{}, err
 	}
-	return View{ID: row.ID, Revision: row.Revision, Status: row.Status, AdmissionSummary: admission, TrialID: &trial.ID}, nil
+	return view, nil
+}
+
+func validTrialPlan(maxTrials int32, candidates []store.EvalCandidate) bool {
+	if maxTrials == 1 {
+		return len(candidates) == 1 && candidates[0].Trials == 1
+	}
+	return len(candidates) == 2 && candidates[0].Label == "a" && candidates[1].Label == "b" &&
+		candidates[0].Trials+candidates[1].Trials == maxTrials
 }
 
 // admitTrial attaches the run and its candidate binding in the same transaction.
-func (s *Service) admitTrial(ctx context.Context, q *store.Queries, ownerID, trialID uuid.UUID, candidate store.EvalCandidate) (store.EvalTrial, error) {
-	trial, err := q.AdmitEvalTrial(ctx, store.AdmitEvalTrialParams{TrialID: trialID, OwnerUserID: ownerID})
+func (s *Service) admitTrial(ctx context.Context, q *store.Queries, ownerID, trialID uuid.UUID, candidate store.EvalCandidate, iterations pgtype.Int4) (store.EvalTrial, error) {
+	trial, err := q.AdmitEvalTrial(ctx, store.AdmitEvalTrialParams{TrialID: trialID, OwnerUserID: ownerID, BudgetMaxIterations: iterations})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return store.EvalTrial{}, ErrAdmissionChanged
 	}
@@ -231,26 +332,32 @@ func (s *Service) admitTrial(ctx context.Context, q *store.Queries, ownerID, tri
 }
 
 func (s *Service) Get(ctx context.Context, ownerID, id uuid.UUID) (View, error) {
-	row, err := s.q.GetEvalForOwner(ctx, store.GetEvalForOwnerParams{ID: id, OwnerUserID: ownerID})
+	return s.getView(ctx, s.db, s.q, ownerID, id)
+}
+
+func (s *Service) getView(ctx context.Context, db store.DBTX, q *store.Queries, ownerID, id uuid.UUID) (View, error) {
+	row, err := q.GetEvalForOwner(ctx, store.GetEvalForOwnerParams{ID: id, OwnerUserID: ownerID})
 	if err != nil {
 		return View{}, mapNotFound(err)
 	}
-	return loadView(ctx, s.db, row)
+	return loadView(ctx, db, row)
 }
 
 func loadView(ctx context.Context, db store.DBTX, row store.Eval) (View, error) {
-	view := View{ID: row.ID, Revision: row.Revision, Status: row.Status}
+	view := View{ID: row.ID, Revision: row.Revision, Status: row.Status, FailureReason: row.FailureReason.String}
 	if err := json.Unmarshal(row.AdmissionSummary, &view.AdmissionSummary); err != nil {
 		return View{}, fmt.Errorf("read eval admission summary: %w", err)
 	}
-	if row.ConfirmedAt.Valid {
-		const query = `SELECT t.id FROM eval_trials t JOIN evals e ON e.id = t.eval_id
-			WHERE e.id = $1 AND e.owner_user_id = $2 AND t.ordinal = 1`
-		var trialID uuid.UUID
-		if err := db.QueryRow(ctx, query, row.ID, row.OwnerUserID).Scan(&trialID); err != nil {
-			return View{}, mapNotFound(err)
+	trials, err := listTrialViews(ctx, db, row)
+	if err != nil {
+		return View{}, err
+	}
+	view.Trials = trials
+	if row.ConfirmedAt.Valid && row.MaxTrials == 1 {
+		if len(trials) != 1 {
+			return View{}, ErrNotFound
 		}
-		view.TrialID = &trialID
+		view.TrialID = &trials[0].ID
 	}
 	return view, nil
 }
@@ -258,7 +365,8 @@ func loadView(ctx context.Context, db store.DBTX, row store.Eval) (View, error) 
 func (s *Service) Patch(ctx context.Context, ownerID, evalID, trialID uuid.UUID) ([]byte, error) {
 	const query = `SELECT t.patch FROM eval_trials t JOIN evals e ON e.id = t.eval_id
 		WHERE e.owner_user_id = $1 AND e.id = $2 AND t.id = $3
-		  AND t.artifact_receipt_id IS NOT NULL AND t.patch IS NOT NULL`
+		  AND t.artifact_receipt_id IS NOT NULL AND t.patch IS NOT NULL
+		  AND (e.finished_at IS NULL OR e.finished_at > statement_timestamp() - interval '30 days')`
 	var patch []byte
 	if err := s.db.QueryRow(ctx, query, ownerID, evalID, trialID).Scan(&patch); err != nil {
 		return nil, mapNotFound(err)

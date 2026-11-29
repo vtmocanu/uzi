@@ -143,7 +143,7 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 	svc := New(pool, src, workersvc.New(store.New(pool), nil, workersvc.Params{}))
 	threshold := 1.25
 	req := CreateRequest{RepoID: repo, IssueIID: 9, IdempotencyKey: "retry", SpendThresholdUSD: &threshold,
-		Candidates: []Candidate{{Label: "a", Harness: "claude", Model: "sonnet", Effort: "medium", Trials: 1}}}
+		Candidates: []Candidate{{Label: "a", Harness: "claude", Model: "sonnet", Effort: "medium", Trials: 1}, {Label: "b", Harness: "claude", Model: "sonnet", Effort: "medium", Trials: 1}}}
 	if _, err := svc.Create(ctx, other, req); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("foreign create: %v", err)
 	}
@@ -200,18 +200,18 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 		t.Fatalf("changed request replay: %v", err)
 	}
 	running, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
-	if err != nil || running.Status != "running" || running.TrialID == nil {
+	if err != nil || running.Status != "running" || len(running.Trials) != 2 {
 		t.Fatalf("confirm = %+v, %v", running, err)
 	}
 	again, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
-	if err != nil || again.TrialID == nil || *again.TrialID != *running.TrialID {
+	if err != nil || len(again.Trials) != 2 || again.Trials[0].ID != running.Trials[0].ID {
 		t.Fatalf("confirm retry = %+v, %v", again, err)
 	}
 	var title, body, base string
 	var issueLess, restricted bool
 	err = pool.QueryRow(ctx, `SELECT r.issue_title, r.issue_description, t.base_sha, r.issue_iid IS NULL,
 		r.report_only AND r.auto_approve AND r.kind = 'eval_trial'
-		FROM runs r JOIN eval_trials t ON t.run_id=r.id WHERE t.id=$1`, *running.TrialID).
+		FROM runs r JOIN eval_trials t ON t.run_id=r.id WHERE t.id=$1`, running.Trials[0].ID).
 		Scan(&title, &body, &base, &issueLess, &restricted)
 	if err != nil || title != "before" || body != "frozen body" || base != draft.AdmissionSummary.BaseSHA || !issueLess || !restricted {
 		t.Fatalf("trial run = %q, %q, %q, %t, %t, %v", title, body, base, issueLess, restricted, err)
@@ -220,7 +220,7 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 		t.Fatalf("confirmed runs = %d, %v", count, err)
 	}
 
-	trialID := *running.TrialID
+	trialID := running.Trials[0].ID
 	if _, err := svc.Patch(ctx, owner, draft.ID, trialID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("patch before freeze: %v", err)
 	}

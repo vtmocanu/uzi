@@ -1,0 +1,140 @@
+package evalsvc
+
+import (
+	"context"
+	"errors"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/store"
+	"github.com/vtmocanu/uzi/api/internal/workersvc"
+)
+
+const spendThresholdReason = "spend_threshold"
+
+// Advance admits at most one trial for a confirmed eval. It is safe to call
+// concurrently or repeatedly, including when settlement has not finalized usage.
+func (s *Service) Advance(ctx context.Context, ownerID, evalID uuid.UUID) error {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		return err
+	}
+	q := s.q.WithTx(tx)
+	if err := store.LockSecretMutationShared(ctx, tx, ownerID); err != nil {
+		return err
+	}
+	if err := q.LockEvalOwner(ctx, ownerID); err != nil {
+		return err
+	}
+	row, err := q.LockEvalForOwner(ctx, store.LockEvalForOwnerParams{ID: evalID, OwnerUserID: ownerID})
+	if err != nil {
+		return mapNotFound(err)
+	}
+	if row.Status != "running" {
+		return nil
+	}
+	// A savepoint lets a permanent refusal discard any partly prepared run
+	// before marking the parent and remaining trials in the outer transaction.
+	attempt, err := tx.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = attempt.Rollback(ctx) }()
+	nextQ := q.WithTx(attempt)
+	err = s.advanceLocked(ctx, nextQ, row)
+	if err == nil {
+		if err := attempt.Commit(ctx); err != nil {
+			return err
+		}
+	} else {
+		if !permanentAdmissionError(err) {
+			return err
+		}
+		if err := attempt.Rollback(ctx); err != nil {
+			return err
+		}
+		if err := q.StopEvalAdmission(ctx, store.StopEvalAdmissionParams{
+			EvalID: row.ID, Status: "failed",
+			EvalReason:  pgconv.Text(workersvc.EvalConfigurationInvalidated),
+			TrialReason: pgconv.Text(workersvc.EvalConfigurationInvalidated),
+		}); err != nil {
+			return err
+		}
+	}
+	if err := trimIfEvalTerminal(ctx, tx, row.ID, row.OwnerUserID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func permanentAdmissionError(err error) bool {
+	return errors.Is(err, workersvc.ErrEvalConfigurationInvalidated) ||
+		errors.Is(err, ErrAdmissionChanged) || errors.Is(err, ErrCredentialUnavailable) ||
+		errors.Is(err, ErrInvalidRequest) || errors.Is(err, ErrNotFound) ||
+		errors.Is(err, store.ErrRepoNeverEnabled) || errors.Is(err, store.ErrRepoSourceLocked)
+}
+
+func (s *Service) advanceLocked(ctx context.Context, q *store.Queries, row store.Eval) error {
+	trial, err := q.NextPendingEvalTrial(ctx, row.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	settings, err := workersvc.DecodeEvalTrialSettings(row.TrialSettings, row.MaxTrials, row.TrialWallSeconds)
+	if err != nil {
+		return err
+	}
+	var iterations pgtype.Int4
+	if settings != nil {
+		reached, err := q.EvalSpendThresholdReached(ctx, row.ID)
+		if err != nil {
+			return err
+		}
+		if reached {
+			return q.StopEvalAdmission(ctx, store.StopEvalAdmissionParams{
+				EvalID: row.ID, Status: "completed", TrialReason: pgconv.Text(spendThresholdReason),
+			})
+		}
+		if err := workersvc.ValidateEvalTrialTools(ctx, q, settings); err != nil {
+			return err
+		}
+		iterations = pgtype.Int4{Int32: settings.MaxIterations, Valid: settings.MaxIterations > 0}
+	}
+	if _, err := getOwnedRepo(ctx, q, row.OwnerUserID, row.RepoID); err != nil {
+		return err
+	}
+	candidates, err := q.ListEvalCandidates(ctx, row.ID)
+	if err != nil {
+		return err
+	}
+	for _, candidate := range candidates {
+		if candidate.ID != trial.CandidateID {
+			continue
+		}
+		if settings != nil && !matchesCandidateSettings(settings, candidate) {
+			return workersvc.ErrEvalConfigurationInvalidated
+		}
+		if candidate.ProviderID.Valid {
+			if err := s.validateFrozenCredential(ctx, q, row.OwnerUserID, candidate); err != nil {
+				return err
+			}
+		}
+		_, err := s.admitTrial(ctx, q, row.OwnerUserID, trial.ID, candidate, iterations)
+		return err
+	}
+	return workersvc.ErrEvalConfigurationInvalidated
+}
+
+func matchesCandidateSettings(settings *workersvc.EvalTrialSettings, candidate store.EvalCandidate) bool {
+	pin, ok := settings.Candidates[candidate.Label]
+	return ok && pin.Harness == candidate.Harness && pin.PinnedModel == candidate.Model && pin.PinnedEffort == candidate.Effort
+}

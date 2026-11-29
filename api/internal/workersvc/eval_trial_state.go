@@ -36,6 +36,10 @@ func (s *Service) SetEvalTrialSettler(settle EvalTrialSettler) {
 	s.settleEvalTrial = settle
 }
 
+func (s *Service) SetEvalMaintenance(maintain func(context.Context) error) {
+	s.maintainEvals = maintain
+}
+
 type lockedEvalTrial struct {
 	worker store.Worker
 	eval   store.Eval
@@ -89,6 +93,16 @@ func (s *Service) finishEvalTrial(ctx context.Context, tx pgx.Tx, l lockedEvalTr
 		return l.run, err
 	}
 	return store.New(tx).GetRunByID(ctx, l.run.ID)
+}
+
+func (s *Service) invalidateEvalClaim(ctx context.Context, tx pgxClaimFinishTx, l lockedEvalTrial, reason, origin string) (*ClaimPayload, string, error) {
+	if err := tx.StopEvalAdmission(ctx, store.StopEvalAdmissionParams{
+		EvalID: l.eval.ID, Status: "failed",
+		EvalReason: pgconv.Text(EvalConfigurationInvalidated), TrialReason: pgconv.Text(EvalConfigurationInvalidated),
+	}); err != nil {
+		return nil, "", err
+	}
+	return s.finishEvalClaimRefusal(ctx, tx, l, reason, origin)
 }
 
 func (s *Service) finishEvalClaimRefusal(ctx context.Context, tx pgxClaimFinishTx, l lockedEvalTrial, reason, origin string) (*ClaimPayload, string, error) {

@@ -52,7 +52,7 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 	evalPath := "/api/evals/" + evalID.String()
 	confirmPath := evalPath + "/confirm"
 	patchPath := evalPath + "/trials/" + trialID.String() + "/patch"
-	createBody := fmt.Sprintf(`{"repo_id":%q,"issue_iid":42,"idempotency_key":"create","candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":1}]}`, repo.String())
+	createBody := fmt.Sprintf(`{"repo_id":%q,"issue_iid":42,"idempotency_key":"create","candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":1},{"label":"b","harness":"claude","model":"sonnet","trials":1}]}`, repo.String())
 	confirmBody := `{"revision":2}`
 	assertStatus := func(t *testing.T, rec *httptest.ResponseRecorder, want int) {
 		t.Helper()
