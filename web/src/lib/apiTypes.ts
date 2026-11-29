@@ -1554,7 +1554,8 @@ export interface LatestRun {
   // 'iteration_budget_exhausted' is a nonterminal owner hold: "Iteration limit reached".
   // Resume grants a fresh finite allowance; Extend adds wall time without resuming; Cancel ends it.
   // 'run_override_unavailable' (issue #3250) reads "model choice unavailable: owner hold".
-  // 'provider_not_granted' (PRD #4540) reads "provider access revoked: owner hold" (owner Resume after an admin restores access). The set of
+  // 'provider_not_granted' (PRD #4540) reads "provider access revoked: owner hold" (owner Resume after
+  // an admin restores access).
   // 'phase_switch_unavailable' (issue #3252) reads "planning switch unavailable: owner hold". The set of
   // these non-completion holds is NON_COMPLETION_HOLDS in lib/runBadge.ts.
   // Optional for api/web rollout skew: an absent key reads as no hold.

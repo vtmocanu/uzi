@@ -112,6 +112,6 @@ func TestResumeRunNowRefusesProviderHoldsLiveDB(t *testing.T) {
 	}
 	var status string
 	if err := pool.QueryRow(ctx, `SELECT status FROM runs WHERE id = $1`, granted).Scan(&status); err != nil || status == "paused" {
-		t.Fatalf("provider_not_granted: status=%q err=%v, want the run left paused", status, err)
+		t.Fatalf("provider_not_granted: status=%q err=%v, want the run re-queued (not paused)", status, err)
 	}
 }
