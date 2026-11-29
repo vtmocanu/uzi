@@ -598,7 +598,7 @@ type ClaimSecrets struct {
 	// RunEnv are the run-scoped environment variables (PRD #4416 M2) the worker injects into the
 	// commands the agent runs. omitempty is load-bearing: a claim with no variables emits NO
 	// `run_env` key, so its JSON is byte-identical to today's wire. Only a worker advertising
-	// run_env_v1 is sent it. Secret values are plaintext here: never logged, never persisted.
+	// run_env_v1 is sent it; a user-scope entry (scope "user") needs run_env_v2. Secret values are plaintext here: never logged, never persisted.
 	RunEnv []ClaimRunEnvVar `json:"run_env,omitempty"`
 	// RunEnvRedact are the secret versions this run holds a receipt for that are not in RunEnv
 	// (older versions of a rotated secret, disabled secrets, secrets pending deletion): the worker

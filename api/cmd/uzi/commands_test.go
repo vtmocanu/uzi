@@ -49,7 +49,7 @@ func TestCommandTree(t *testing.T) {
 
 	topWant := []string{
 		"login", "logout", "auth", "whoami", "run", "review", "findings",
-		"worker", "token", "provider", "rate-limits", "repo", "docs", "project-sync", "handoff", "job", "admin", "skill", "version",
+		"worker", "token", "provider", "rate-limits", "repo", "env", "docs", "project-sync", "handoff", "job", "admin", "skill", "version",
 	}
 	for _, name := range topWant {
 		if findCmd(root, name) == nil {

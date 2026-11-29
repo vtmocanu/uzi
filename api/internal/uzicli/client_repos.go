@@ -250,6 +250,14 @@ func (c *HTTPClient) ListRepoEnv(ctx context.Context, repoID string) (apitypes.R
 	return out, nil
 }
 
+func (c *HTTPClient) ListMyEnv(ctx context.Context) (apitypes.RunEnvListDTO, error) {
+	var out apitypes.RunEnvListDTO
+	if err := c.get(ctx, "/api/me/env", &out); err != nil {
+		return apitypes.RunEnvListDTO{}, err
+	}
+	return out, nil
+}
+
 func (c *HTTPClient) GetProjectSyncStatus(ctx context.Context, repoID string) (ProjectSyncStatus, error) {
 	var out ProjectSyncStatus
 	if err := c.get(ctx, "/api/repos/"+url.PathEscape(repoID)+"/github-project-sync", &out); err != nil {

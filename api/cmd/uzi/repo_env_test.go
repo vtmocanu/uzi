@@ -141,3 +141,61 @@ func TestShellQuote(t *testing.T) {
 		}
 	}
 }
+
+func TestEnvListTable(t *testing.T) {
+	fc := &uzicli.FakeClient{MyEnvResult: repoEnvFake().RepoEnvResult}
+	out, _, code := runCLI(t, fakeEnv(fc), "env", "list")
+	if code != uzicli.ExitOK {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	if fc.ListMyEnvCalls != 1 {
+		t.Errorf("ListMyEnv calls = %d, want 1", fc.ListMyEnvCalls)
+	}
+	for _, want := range []string{"NAME", "KIND", "STATE", "VALUE", "DESCRIPTION", "UPDATED",
+		"API_URL", "plain", "https://api.example.test", "base url",
+		"TOKEN", "secret", "(secret)", "disabled", "(withheld)", "2026-03-04"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "\x1b") {
+		t.Errorf("output carries a raw escape byte: %q", out)
+	}
+}
+
+func TestEnvListJSONAndVaultNote(t *testing.T) {
+	const note = "Your vault is locked or its state could not be checked: plain values are withheld. If it is locked, run:"
+	locked := &uzicli.FakeClient{MyEnvResult: repoEnvFake().RepoEnvResult}
+	locked.MyEnvResult.VaultLocked = true
+	_, errOut, code := runCLI(t, fakeEnv(locked), "env", "list", "--context", "my ctx")
+	if code != uzicli.ExitOK || !strings.Contains(errOut, note) || !strings.Contains(errOut, "uzi vault unlock --context 'my ctx'") {
+		t.Errorf("locked table: exit=%d stderr=%q", code, errOut)
+	}
+	out, jerr, jcode := runCLI(t, fakeEnv(locked), "env", "list", "--json")
+	if jcode != uzicli.ExitOK || strings.Contains(jerr, note) {
+		t.Fatalf("--json: exit=%d stderr=%q", jcode, jerr)
+	}
+	var got apitypes.RunEnvListDTO
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("not JSON: %v\n%s", err, out)
+	}
+	if len(got.Variables) != 4 || got.Variables[1].Value != nil || !got.VaultLocked {
+		t.Errorf("decoded = %+v", got)
+	}
+}
+
+func TestEnvListRejectsArgsAndHasNoWriteVerb(t *testing.T) {
+	if _, _, code := runCLI(t, fakeEnv(&uzicli.FakeClient{}), "env", "list", "r1"); code == uzicli.ExitOK {
+		t.Fatal("want usage failure with an argument")
+	}
+	root := newRootCmd(fakeEnv(&uzicli.FakeClient{}))
+	envCmd := findCmd(root, "env")
+	if envCmd == nil {
+		t.Fatal("no env command")
+	}
+	for _, c := range envCmd.Commands() {
+		if c.Name() != "list" && c.Name() != "help" {
+			t.Errorf("uzi env has a verb %q besides list; the CLI never writes variables", c.Name())
+		}
+	}
+}
