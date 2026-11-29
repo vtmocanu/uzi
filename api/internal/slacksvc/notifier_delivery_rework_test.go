@@ -408,6 +408,25 @@ func TestHealthNudgeMovedAnchorRepostsTheGate(t *testing.T) {
 	}
 }
 
+// A fenced miss in the nudge-path re-drive ends the event: no nudge reaches the new root.
+func TestHealthNudgeMovedAnchorFencedMissSkipsTheNudge(t *testing.T) {
+	e := newLiveEnv(t, "awaiting_approval")
+	e.withPlan()
+	e.state("awaiting_approval")
+	hp := &hookPoster{fakePoster: e.fp, atTs: e.ls.row.RootTs, onUpdate: func() { e.relink("U2") }}
+	e.n = NewNotifier(e.ls, hp, fixedBase, nil)
+	e.ls.forceMiss = "SetSlackRunGateGen"
+	m := e.mark()
+	e.health("stalled", true)
+
+	row := e.assertMovedTo("D2")
+	for _, c := range e.fp.blocks[m.blocks:] {
+		if c.channel == "D2" && c.thread == row.RootTs && c.fallback != "" && !strings.HasPrefix(c.fallback, "Plan ready for review") {
+			t.Fatalf("nudge posted after a fenced gate miss in the re-drive: %+v", c)
+		}
+	}
+}
+
 // Failing OpenDM calls record nothing in the owner index.
 func TestVerifiedDMFailuresDoNotGrowTheOwnerIndex(t *testing.T) {
 	st := &countingDeliveryStore{text: txt("U1")}
