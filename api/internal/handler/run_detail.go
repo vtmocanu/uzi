@@ -30,7 +30,8 @@ type RunDetailOptions struct {
 
 // RunDetailMeta describes one RunDetail read.
 type RunDetailMeta struct {
-	// ReadAt is the single clock reading the read used for its time-dependent derivations.
+	// ReadAt is the clock reading RunDetail used for the milestones-live derivation, exposed so
+	// the card's budget computation uses the same instant.
 	ReadAt time.Time
 }
 

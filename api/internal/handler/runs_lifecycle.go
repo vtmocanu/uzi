@@ -566,9 +566,9 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	_, present := r.URL.Query()["reconciliation_before_gate_revision"]
+	values, present := r.URL.Query()["reconciliation_before_gate_revision"]
 	dto, _, err := h.RunDetail(r.Context(), user, id, RunDetailOptions{
-		ReconciliationBeforeGateRevision: r.URL.Query()["reconciliation_before_gate_revision"],
+		ReconciliationBeforeGateRevision: values,
 		HasReconciliationParam:           present,
 	})
 	if err != nil {
@@ -593,6 +593,9 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 // serves, shared with the Slack live run card. It returns ErrRunNotFound, ErrRunDetailBadRequest
 // or ErrRunDetailInternal; GetRun maps each to its status and text.
 func (h *Handler) RunDetail(ctx context.Context, viewer store.User, runID uuid.UUID, opt RunDetailOptions) (apitypes.RunDTO, RunDetailMeta, error) {
+	// The overlays below (queue reasons, account cooldowns, publication intents) read the viewer
+	// from ctx, so bind the explicit viewer for a caller whose ctx carries no user.
+	ctx = mw.ContextWithUser(ctx, viewer)
 	now := h.clock()
 	meta := RunDetailMeta{ReadAt: now}
 	isAdmin := viewer.IsAdmin && !opt.OwnerOnly

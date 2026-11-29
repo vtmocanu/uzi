@@ -21,7 +21,7 @@ func seedCardRun(t *testing.T, e *leadOverlayEnv, status, health string, inProgr
 	t.Helper()
 	runID := rmSeedRun(t, e.pool, e.owner, e.repo, status)
 	cliMustExec(t, e.pool, `UPDATE runs SET issue_iid=$2 WHERE id=$1`, runID, e.nextIID())
-	cliMustExec(t, e.pool, `UPDATE runs SET status=$2, health=$3, claim_generation=1, worker_id=$4, iteration_count=1,
+	cliMustExec(t, e.pool, `UPDATE runs SET status=$2, health=$3, claim_generation=1, worker_id=$4, iteration_count=1, budget_wall_seconds=3600,
 		milestones_frozen='[{"id":"m1","title":"One"},{"id":"m2","title":"Two"},{"id":"m3","title":"Three"}]',
 		milestones_completed='["m1"]', milestones_in_progress=$5::jsonb,
 		started_at = now() - interval '10 minutes', first_started_at = now() - interval '12 minutes'
@@ -34,6 +34,7 @@ func seedCardRun(t *testing.T, e *leadOverlayEnv, status, health string, inProgr
 		insertNote(t, e.pool, runID, 1, "m2", "Running the tests for the second milestone")
 		cliMustExec(t, e.pool, `INSERT INTO run_messages (run_id, seq, kind, agent, payload, claim_generation)
 			VALUES ($1, 2, 'tool_use', 'lead', '{"id":"call-1","name":"Edit","input":{"file_path":"api/a.go"}}', 1)`, runID)
+		cliMustExec(t, e.pool, `UPDATE run_messages SET agent_label='Fix the card' WHERE run_id=$1 AND seq=2`, runID)
 	}
 	cliMustExec(t, e.pool, `INSERT INTO run_usage (run_id, session_id, model, lineage_epoch, lineage_index, usage_basis,
 		input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, cost_usd, cost_status)
@@ -64,6 +65,7 @@ func TestRunDetailForCardEquivalenceLiveDB(t *testing.T) {
 		{"percent", "running", "ok", "percent", true, true, true, true},
 		{"stalled", "running", "stalled", "stalled", true, false, false, true},
 		{"waiting", "awaiting_approval", "ok", "waiting", true, false, false, true},
+		{"revising", "awaiting_approval", "ok", "planning", true, false, false, true},
 		{"terminal", "completed", "ok", "", true, false, false, false},
 	}
 	for _, c := range cases {
@@ -72,6 +74,29 @@ func TestRunDetailForCardEquivalenceLiveDB(t *testing.T) {
 			if c.name == "planning" {
 				cliMustExec(t, e.pool, `UPDATE runs SET iteration_count=0 WHERE id=$1`, runID)
 			}
+			switch c.name {
+			case "queued":
+				// A held Codex account admission gives the queued run a queue reason. The overlay
+				// reads it with the viewer id, so it needs the viewer bound into the context.
+				alias, account := uuid.New(), uuid.New()
+				cliMustExec(t, e.pool, `INSERT INTO user_secrets (id,user_id,kind,label,ciphertext,sealed_with)
+					VALUES ($1,$2,'codex_auth',$3,$4,'master')`, alias, e.owner, alias.String(), []byte("fixture"))
+				cliMustExec(t, e.pool, `INSERT INTO codex_provider_account (id,user_id,provider_user_id,workspace_account_id,sealed_login,sealed_with)
+					VALUES ($1,$2,$3,$3,$4,'master')`, account, e.owner, account.String(), []byte("fixture"))
+				cliMustExec(t, e.pool, `INSERT INTO codex_credential_state (user_secret_id,user_id,status,provider_account_id)
+					VALUES ($1,$2,'linked',$3)`, alias, e.owner, account)
+				cliMustExec(t, e.pool, `INSERT INTO codex_account_admission_throttle
+					(user_id,provider_account_id,rate_expiry,effective_expiry,episode_id,spread_width_ms)
+					VALUES ($1,$2,now()+interval '1 hour',now()+interval '1 hour',gen_random_uuid(),60000)`, e.owner, account)
+				cliMustExec(t, e.pool, `UPDATE runs SET harness='codex', codex_auth_mode='subscription',
+					codex_secret_id=$2, codex_material_revision=0 WHERE id=$1`, runID, alias)
+			case "revising":
+				// The latest plan-ish frame is plan_revising (applyRevising).
+				cliMustExec(t, e.pool, `INSERT INTO run_messages (run_id, seq, kind, agent, payload, claim_generation)
+					VALUES ($1, 3, 'plan_revising', 'lead', '{}', 1)`, runID)
+			}
+			// t.Context() carries no user: RunDetail must bind the explicit viewer itself, or the
+			// ctx-reading overlays (queue reasons, cooldowns, publication intents) vanish.
 			full, _, err := h.RunDetail(t.Context(), e.viewer, runID, RunDetailOptions{OwnerOnly: true})
 			if err != nil {
 				t.Fatalf("full read: %v", err)
@@ -88,7 +113,11 @@ func TestRunDetailForCardEquivalenceLiveDB(t *testing.T) {
 				t.Fatalf("card projection differs from the full read:\n card=%+v\n full=%+v", got, want)
 			}
 
-			if got.Engine.Harness != "claude" {
+			wantHarness := "claude"
+			if c.name == "queued" {
+				wantHarness = "codex" // bound to a Codex admission alias above
+			}
+			if got.Engine.Harness != wantHarness {
 				t.Errorf("harness = %q", got.Engine.Harness)
 			}
 			if got.Usage == nil || got.Usage.TotalInput != 160 || got.Usage.Output != 20 || got.Usage.CostUSD != 1.25 || got.Usage.CostStatus != "metered" {
@@ -128,6 +157,15 @@ func TestRunDetailForCardEquivalenceLiveDB(t *testing.T) {
 			}
 			if (got.Activity != nil) != c.wantAct {
 				t.Errorf("activity = %+v, want present=%v", got.Activity, c.wantAct)
+			}
+			if c.name == "queued" && got.QueueReason == "" {
+				t.Errorf("queue reason empty for a codex-admission-held queued run")
+			}
+			if c.status == "running" && (got.Timing.BudgetUsedSeconds == nil || got.Timing.BudgetTotalSeconds == nil || got.Timing.DeadlineAt == nil) {
+				t.Errorf("timing = %+v, want budget and deadline", got.Timing)
+			}
+			if got.Activity != nil && got.Activity.AgentLabel != "Fix the card" {
+				t.Errorf("activity agent label = %q", got.Activity.AgentLabel)
 			}
 			if got.Activity != nil && (got.Activity.Tool != "Edit" || got.Activity.Detail != "api/a.go" || got.Activity.At.IsZero()) {
 				t.Errorf("activity fields = %+v", got.Activity)
