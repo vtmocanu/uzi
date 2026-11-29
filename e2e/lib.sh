@@ -2018,6 +2018,22 @@ close_issue() { fake_post "/_e2e/issues/$1/state" '{"state":"closed"}' >/dev/nul
 # does not abort the run; the /_e2e mutators (fake_post) stay unwrapped (writes).
 fake_state() { retry_read curl -fsSk "$FAKE_BASE/_e2e/state"; }
 
+# fake_write_lines — from forge-fake log text on stdin, print the lines that record a forge
+# WRITE: every handled-write log line (issue labels/state/note/create, MR create/update/state/
+# discussion note, the label-catalog create, the /_e2e mutators, pipeline set; the fj and gh
+# dialect twins of the issue ones) and any unserved NON-GET request (`unhandled <method>
+# <path>`, `unhandled /api/v3 <method> <path>`). `unhandled GET` lines (including the window
+# markers of the eval zero-forge-writes phase) are reads and never print. Prints nothing and
+# exits 0 when there is no write line, so the caller tests for non-empty output.
+fake_write_lines() {
+  awk '
+    /\[forge-fake\] (fj |gh )?(issue [0-9]+ labels ->|issue [0-9]+ state ->|note on issue|issue created)/ { print; next }
+    /\[forge-fake\] (MR updated|MR created|MR [0-9]+ state ->|MR discussion note)/ { print; next }
+    /\[forge-fake\] (_e2e issue created|_e2e comment on issue|_e2e label event|pipeline set|label created)/ { print; next }
+    /\[forge-fake\] unhandled (\/api\/v3 )?(POST|PUT|PATCH|DELETE)( |$)/ { print }
+  '
+}
+
 # fake_has_label IID LABEL — "yes" if the fake forge currently shows LABEL on issue
 # IID, else "no". Use with wait_eq to POLL rather than read once: a label toggle is
 # forge-first and the fake forge applies it synchronously, but under heavy concurrent-

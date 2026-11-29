@@ -3794,6 +3794,49 @@ dw_case "hold census helpers: baseline, run attribution and open-hold gates" cen
 dw_case "predecessor shape: attempt-shaped vs exactly {runId, clonePath}" p-shape
 dw_case "canonical refusal: one successor claim, no seed, frozen log and feed, recovery_wait/adoption-failed" refusal
 
+# fake_write_lines (eval zero-forge-writes phase). The REAL helper is extracted from lib.sh; the
+# fixture lines are the forge-fake log() output shapes (ISO timestamp, "[forge-fake]", args joined
+# by a space), with the compose log prefix on some so both shapes are covered. One line per handled
+# write pattern must print; reads, window markers and non-write chatter must not.
+eval "$(awk '/^fake_write_lines\(\) \{/,/^\}/' "$LIB")"
+FWL_TS="2026-01-02T03:04:05.678Z [forge-fake]"
+FWL_DC="forge-fake-1  | $FWL_TS"
+fwl_expect() { # NAME LINE EXPECT(match|nomatch)
+  cases=$((cases + 1))
+  local got want="$3"
+  got="$(printf '%s\n' "$2" | fake_write_lines)"
+  if { [ "$want" = match ] && [ "$got" = "$2" ]; } || { [ "$want" = nomatch ] && [ -z "$got" ]; }; then
+    passed=$((passed + 1)); echo "PASS: fake_write_lines $1"
+  else echo "FAIL: fake_write_lines $1: want $want, got [$got]"; fi
+}
+fwl_expect "issue labels write"            "$FWL_TS issue 7 labels -> [\"uzi\"]" match
+fwl_expect "issue note write"              "$FWL_DC note on issue 7 \"hello\"" match
+fwl_expect "issue created"                 "$FWL_TS issue created 8 \"title\" in group/repo" match
+fwl_expect "issue state change"            "$FWL_TS issue 7 state -> closed" match
+fwl_expect "MR updated"                    "$FWL_TS MR updated 3" match
+fwl_expect "MR created"                    "$FWL_DC MR created 3 agent/issue-7 -> main in group/repo" match
+fwl_expect "MR state change"               "$FWL_TS MR 3 state -> merged" match
+fwl_expect "MR discussion note"            "$FWL_TS MR discussion note 3 id 9 author 2 \"please fix\"" match
+fwl_expect "e2e issue created"             "$FWL_TS _e2e issue created 9 \"t\" labels []" match
+fwl_expect "e2e comment on issue"          "$FWL_TS _e2e comment on issue 9 by reviewer" match
+fwl_expect "e2e label event"               "$FWL_TS _e2e label event 9 add autopilot by bob id 4" match
+fwl_expect "pipeline set"                  "$FWL_TS pipeline set agent/issue-7 -> success #12" match
+fwl_expect "label created"                 "$FWL_DC label created \"uzi\"" match
+fwl_expect "fj issue created"              "$FWL_TS fj issue created 8 \"title\"" match
+fwl_expect "fj issue labels"               "$FWL_TS fj issue 7 labels -> []" match
+fwl_expect "gh note on issue"              "$FWL_TS gh note on issue 7 \"x\"" match
+fwl_expect "unhandled POST"                "$FWL_TS unhandled POST /api/v4/projects/1/anything" match
+fwl_expect "unhandled PUT"                 "$FWL_DC unhandled PUT /api/v4/projects/1/anything" match
+fwl_expect "unhandled PATCH"               "$FWL_TS unhandled PATCH /x" match
+fwl_expect "unhandled DELETE"              "$FWL_TS unhandled DELETE /x" match
+fwl_expect "unhandled /api/v3 POST"        "$FWL_TS unhandled /api/v3 POST /api/v3/repos/o/r/issues" match
+fwl_expect "unhandled GET is a read"       "$FWL_TS unhandled GET /api/v4/projects/1/other" nomatch
+fwl_expect "window start marker (GET)"     "$FWL_TS unhandled GET /_e2e-window-start-abc123" nomatch
+fwl_expect "window end marker (GET)"       "$FWL_DC unhandled GET /_e2e-window-end-abc123" nomatch
+fwl_expect "unhandled /api/v3 GET is a read" "$FWL_TS unhandled /api/v3 GET /api/v3/repos/o/r" nomatch
+fwl_expect "fault armed is not a forge write" "$FWL_TS _e2e fault armed create-mr 500 x 1" nomatch
+fwl_expect "listening chatter"             "$FWL_TS listening on 443" nomatch
+
 bash "$ROOT/e2e/restore-fixtures.test.sh"
 node --test "$ROOT/e2e/settlement-diagnostic.test.mjs"
 node --test "$ROOT/e2e/recovery-record-projection.test.mjs"
