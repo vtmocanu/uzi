@@ -429,6 +429,11 @@ func (r *Recorder) GetDraftMergeRequest(ctx context.Context, repo forge.DraftRep
 	return r.inner.GetDraftMergeRequest(ctx, repo, iid)
 }
 
+func (r *Recorder) ListDraftCheckRuns(ctx context.Context, repo forge.DraftRepository, headSHA string) ([]forge.DraftCheckRun, error) {
+	r.record("ListDraftCheckRuns", repo, headSHA)
+	return r.inner.ListDraftCheckRuns(ctx, repo, headSHA)
+}
+
 func (r *Recorder) ListMergeRequestsBySourceHead(ctx context.Context, repo forge.DraftRepository, ref string) ([]forge.DraftMergeRequest, error) {
 	r.record("ListMergeRequestsBySourceHead", repo, ref)
 	return r.inner.ListMergeRequestsBySourceHead(ctx, repo, ref)

@@ -280,6 +280,10 @@ func (*BaseFake) GetDraftMergeRequest(context.Context, forge.DraftRepository, in
 	return forge.DraftMergeRequest{}, notStubbed("GetDraftMergeRequest")
 }
 
+func (*BaseFake) ListDraftCheckRuns(context.Context, forge.DraftRepository, string) ([]forge.DraftCheckRun, error) {
+	return nil, notStubbed("ListDraftCheckRuns")
+}
+
 func (*BaseFake) ListMergeRequestsBySourceHead(context.Context, forge.DraftRepository, string) ([]forge.DraftMergeRequest, error) {
 	return nil, notStubbed("ListMergeRequestsBySourceHead")
 }

@@ -235,6 +235,10 @@ func (*forgejo) GetDraftMergeRequest(context.Context, DraftRepository, int64) (D
 	return DraftMergeRequest{}, ErrUnsupported
 }
 
+func (*forgejo) ListDraftCheckRuns(context.Context, DraftRepository, string) ([]DraftCheckRun, error) {
+	return nil, ErrUnsupported
+}
+
 func (*forgejo) ListMergeRequestsBySourceHead(context.Context, DraftRepository, string) ([]DraftMergeRequest, error) {
 	return nil, ErrUnsupported
 }

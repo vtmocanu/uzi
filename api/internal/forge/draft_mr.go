@@ -53,3 +53,20 @@ type DraftMergeRequest struct {
 	PublicationID                          uuid.UUID
 	CreatedAt                              time.Time
 }
+
+// DraftCheckRun preserves the forge's per-run identity and state. PullRequests
+// lists the associations reported on the run, including associations to other
+// PRs on the same commit. Eval evidence requires an independent draft read.
+type DraftCheckRun struct {
+	ID, AppID                         int64
+	HeadSHA, Name, Status, Conclusion string
+	PullRequests                      []DraftCheckPullRequest
+}
+
+// DraftCheckPullRequest is a PR association from a check run. Refs are fully qualified.
+type DraftCheckPullRequest struct {
+	ID, IID                                int64
+	SourceRepositoryID, TargetRepositoryID int64
+	SourceRef, TargetRef                   string
+	HeadSHA, BaseSHA                       string
+}

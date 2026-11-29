@@ -764,6 +764,10 @@ func (*gitLab) GetDraftMergeRequest(context.Context, DraftRepository, int64) (Dr
 	return DraftMergeRequest{}, ErrUnsupported
 }
 
+func (*gitLab) ListDraftCheckRuns(context.Context, DraftRepository, string) ([]DraftCheckRun, error) {
+	return nil, ErrUnsupported
+}
+
 func (*gitLab) ListMergeRequestsBySourceHead(context.Context, DraftRepository, string) ([]DraftMergeRequest, error) {
 	return nil, ErrUnsupported
 }
