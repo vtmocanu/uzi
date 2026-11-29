@@ -61,8 +61,7 @@ EZ_FIRST_FAIL=""
 EZ_EVAL_ID=""
 EZ_ISSUE_IID=""
 EZ_BARES=()
-EZ_HOOKED=()                   # bookkeeping: bares where this phase wrote its hook and journal
-EZ_BACKED_UP=()                # bookkeeping: bares whose pre-existing hook this phase moved aside
+EZ_HOOKED=()                   # bares where this phase started hook and journal installation
 EZ_AGENT_SRC=/tmp/e2e78-src
 # The phase-scoped hook. Git runs hooks with cwd=GIT_DIR in a bare repository, so the journal
 # path is relative and resolves under $RUNROOT/fakeremote, /fakeremote (agent) and /gitroot
@@ -109,7 +108,7 @@ ez_git() { local g="$1"; shift; seed_git -C "$g" "$@"; }
 # Runs on every exit (fail() exits). Records each cleanup error and appends it to the first
 # failure; the exit status stays non-zero when the body failed or a cleanup step failed.
 ez_cleanup() {
-  local rc="$1" errs=() g n s deadline msg canaries
+  local rc="$1" errs=() g n s deadline msg canaries backup
   trap - EXIT
   set +e
   # 1. the eval: cancel while non-terminal, wait until terminal, delete.
@@ -164,13 +163,16 @@ ez_cleanup() {
       fi
     fi
     rm -f "$g/e2e-ref-updates.log" "$g/hooks/.reference-transaction.e2e78-tmp" || errs+=("could not remove the journal or the hook staging file in $g")
-  done
-  for g in "${EZ_BACKED_UP[@]+"${EZ_BACKED_UP[@]}"}"; do
-    if [ -e "$g/hooks/reference-transaction" ] || [ -L "$g/hooks/reference-transaction" ]; then
-      errs+=("cannot restore the pre-existing hook in $g: a hook is still in place (backup kept at .e2e78-backup)")
-    else
-      mv "$g/hooks/reference-transaction.e2e78-backup" "$g/hooks/reference-transaction" \
-        || errs+=("could not restore the pre-existing reference-transaction hook in $g")
+    # Preflight rejects stale backups before adding a bare to EZ_HOOKED. The
+    # backup on disk is authoritative even if a signal interrupted its rename.
+    backup="$g/hooks/reference-transaction.e2e78-backup"
+    if [ -e "$backup" ] || [ -L "$backup" ]; then
+      if [ -e "$g/hooks/reference-transaction" ] || [ -L "$g/hooks/reference-transaction" ]; then
+        errs+=("cannot restore the pre-existing hook in $g: a hook is still in place (backup kept at .e2e78-backup)")
+      else
+        mv "$backup" "$g/hooks/reference-transaction" \
+          || errs+=("could not restore the pre-existing reference-transaction hook in $g")
+      fi
     fi
   done
   for g in "${EZ_HOOKED[@]+"${EZ_HOOKED[@]}"}"; do
@@ -325,14 +327,14 @@ for r in "${E2E_REPOSITORIES[@]}"; do
   EZ_BARES+=("$g")
 done
 for g in "${EZ_BARES[@]}"; do
-  [ ! -e "$g/hooks/reference-transaction.e2e78-backup" ] || fail "stale hook backup in $g (a previous phase 78 run did not clean up)"
+  backup="$g/hooks/reference-transaction.e2e78-backup"
+  [ ! -e "$backup" ] && [ ! -L "$backup" ] || fail "stale hook backup in $g (a previous phase 78 run did not clean up)"
   [ ! -e "$g/e2e-ref-updates.log" ] && [ ! -e "$g/e2e-ref-updates.log.e2e78-displaced" ] \
     || fail "stale ref journal in $g (a previous phase 78 run did not clean up)"
   EZ_HOOKED+=("$g")
   if [ -e "$g/hooks/reference-transaction" ] || [ -L "$g/hooks/reference-transaction" ]; then
-    mv "$g/hooks/reference-transaction" "$g/hooks/reference-transaction.e2e78-backup" \
+    mv "$g/hooks/reference-transaction" "$backup" \
       || fail "could not back up the existing reference-transaction hook in $g"
-    EZ_BACKED_UP+=("$g")
   fi
   # Stage, then rename into place, so a failed write never leaves a truncated live hook.
   printf '%s' "$EZ_HOOK_BODY" > "$g/hooks/.reference-transaction.e2e78-tmp" \

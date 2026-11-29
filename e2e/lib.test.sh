@@ -3794,6 +3794,45 @@ dw_case "hold census helpers: baseline, run attribution and open-hold gates" cen
 dw_case "predecessor shape: attempt-shaped vs exactly {runId, clonePath}" p-shape
 dw_case "canonical refusal: one successor claim, no seed, frozen log and feed, recovery_wait/adoption-failed" refusal
 
+# Run the real phase until its first hook backup. Send TERM after the rename and
+# before control returns to the installer. The EXIT trap must restore the hook.
+EZ_FIXTURE="$SEQ_DIR/eval-hook-restore"
+EZ_FIXTURE_HOOK="$EZ_FIXTURE/fakeremote/repo.git/hooks/reference-transaction"
+mkdir -p "$(dirname "$EZ_FIXTURE_HOOK")"
+printf '#!/bin/sh\nexit 0\n' > "$EZ_FIXTURE/original-hook"
+cp "$EZ_FIXTURE/original-hook" "$EZ_FIXTURE_HOOK"
+EZ_FIXTURE_RC=0
+bash -s -- "$ROOT/e2e/phases/78-eval-zero-forge-writes.sh" "$EZ_FIXTURE" > "$EZ_FIXTURE/output" 2>&1 <<'HOOK_HARNESS' || EZ_FIXTURE_RC=$?
+set -euo pipefail
+RUNROOT="$2"
+EXECUTOR=stub
+E2E_REPOSITORIES=(repo)
+COMPOSE=(fake_compose)
+say() { :; }
+fake_compose() { [ "$*" = 'exec -T agent rm -rf /tmp/e2e78-src' ]; }
+seed_git() { [ "$3" = for-each-ref ]; }
+mv() {
+  command mv "$@" || return
+  if [[ "$2" == */reference-transaction.e2e78-backup ]]; then
+    printf 'interrupting after hook backup\n'
+    kill -TERM "$BASHPID"
+  fi
+}
+source "$1"
+HOOK_HARNESS
+cases=$((cases + 1))
+if [ "$EZ_FIXTURE_RC" -eq 143 ] \
+  && grep -qxF 'interrupting after hook backup' "$EZ_FIXTURE/output" \
+  && cmp -s "$EZ_FIXTURE/original-hook" "$EZ_FIXTURE_HOOK" \
+  && [ ! -e "$EZ_FIXTURE_HOOK.e2e78-backup" ] && [ ! -L "$EZ_FIXTURE_HOOK.e2e78-backup" ] \
+  && ! grep -qF 'cleanup error:' "$EZ_FIXTURE/output"; then
+  passed=$((passed + 1)); echo 'PASS: eval phase restores the hook when interrupted after backup'
+else
+  echo "FAIL: eval phase did not restore the hook cleanly after backup interruption (exit $EZ_FIXTURE_RC)"
+  ls -la "$(dirname "$EZ_FIXTURE_HOOK")"
+  cat "$EZ_FIXTURE/output"
+fi
+
 # fake_write_lines (eval zero-forge-writes phase). The REAL helper is extracted from lib.sh; the
 # fixture lines are the forge-fake log() output shapes (ISO timestamp, "[forge-fake]", args joined
 # by a space), with the compose log prefix on some so both shapes are covered. One line per handled
