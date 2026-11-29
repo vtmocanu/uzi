@@ -1542,7 +1542,7 @@ func TestAnalyticsPrecomputeLegacySpendBackoffLiveDB(t *testing.T) {
 	assertState("spend", publications+2, 0, time.Time{})
 }
 
-// Mutation it must catch: a publish whose failure reset is a separate transaction (before or after
+// Mutation it must catch: a publish whose revision upsert (which resets the failures) is a separate transaction (before or after
 // the set swap). It does not test the status read's own atomicity (nothing commits during the read). While the publisher is paused
 // after its last statement, a single-statement reader sees the old generation with the old count; after
 // COMMIT, the new generation with no failure.
@@ -1573,8 +1573,8 @@ func TestAnalyticsPrecomputeFailureResetVisibilityLiveDB(t *testing.T) {
 	}
 }
 
-// Mutation it must catch: a failure reset that runs outside the publish transaction (the writer then
-// would not wait on the uncommitted delete), or a failure record that deadlocks with a publisher.
+// Mutation it must catch: a revision upsert that runs outside the publish transaction (the writer then
+// would not wait on the uncommitted upsert), or a failure record that deadlocks with a publisher.
 // A concurrent RecordAnalyticsPrecomputeFailure for the section waits on the publisher's uncommitted
 // delete of the row; the barrier is pg_blocking_pids, not elapsed time.
 func TestAnalyticsPrecomputeFailureRecordVsPublishLiveDB(t *testing.T) {
@@ -1628,7 +1628,7 @@ func TestAnalyticsPrecomputeFailureRecordVsPublishLiveDB(t *testing.T) {
 	}
 }
 
-// Mutation it must catch: a publish that resets the failure row before the guard or in a separate
+// Mutation it must catch: a publish that upserts the section row (resetting its failures) before the guard or in a separate
 // transaction: after an abort at the last statement the old set AND the old failure row must remain.
 func TestAnalyticsPrecomputeAbortAfterFailureResetLiveDB(t *testing.T) {
 	e := apOpenEnv(t)
@@ -2134,7 +2134,7 @@ type apRecorded struct {
 	err error
 }
 
-// runOverlapPublishFirst pauses a publish of apSection holding the section row (seedRev > 0 seeds the
+// apOverlapPublishFirst pauses a publish of apSection holding the section row (seedRev > 0 seeds the
 // row at that revision first, 0 leaves the section without a row), starts a fenced record with the
 // pre-publish revision on a waiter connection, observes it blocked behind the publisher, then lets
 // the publish commit. prep runs on the waiter connection before the record starts.
@@ -2459,6 +2459,12 @@ func TestAnalyticsPrecomputeSectionRevisionMigrationLiveDB(t *testing.T) {
 	rows.Close()
 	if len(sections) != 1 || sections[0] != "mig-fail" {
 		t.Fatalf("sections after Down = %v, want only mig-fail", sections)
+	}
+	if err := pool.QueryRow(ctx, `SELECT failure_count, last_failure_at FROM analytics_precomputed_section_state WHERE section = 'mig-fail'`).Scan(&count, &last); err != nil {
+		t.Fatal(err)
+	}
+	if count != 3 || !last.Valid || !last.Time.Equal(failAt) {
+		t.Fatalf("row after Down = (%d, %v), want it unchanged (count 3 at %v)", count, last, failAt)
 	}
 	if def := conDef(); !strings.Contains(def, "failure_count > 0") {
 		t.Fatalf("constraint after Down = %q, want failure_count > 0", def)
