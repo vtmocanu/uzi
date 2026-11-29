@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +23,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/vtmocanu/uzi/api/internal/analyticsprecompute"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -48,6 +51,17 @@ import (
 //	UZI_PRECOMPUTE_EVIDENCE_BUILDS         full builds to time (default 2)
 //	UZI_PRECOMPUTE_EVIDENCE_SNAP_N         snapshot read samples (default 30)
 //	UZI_PRECOMPUTE_EVIDENCE_LIVE_N         live idle samples per scope (default 12)
+//	UZI_PRECOMPUTE_EVIDENCE_SECTIONS=0     skip the final all-sections pass phase (default on)
+//	UZI_PRECOMPUTE_EVIDENCE_SECTIONS_ONLY=1  run only that phase: skip the fold, Spend builds, reads and
+//	                                       during-build sampling (default off)
+//
+// The final phase (issue #4837 m4) runs after every other one: it DELETEs analytics_precomputed_docs and
+// analytics_precomputed_section_state, then times ONE production scheduler pass
+// (analyticsprecompute.NewWithClock over AllTimeSections(): spend, reliability, capacity, quality, flow)
+// on an advancing clock that starts at the pinned seed instant, on the production-sized pool. It logs
+// the scheduler's own "published" lines (section, variants, duration), the wall time of Pass+Wait, and
+// every section's stored status; a pass that left a section unpublished is logged as INCOMPLETE
+// (never as a sum of successes), with elapsed time, the unpublished sections and whether 5 minutes had passed.
 //
 // The handler clock is pinned at the seed's now. Every result line starts with
 // "PRECOMPUTE-EVIDENCE".
@@ -424,6 +438,11 @@ func TestAnalyticsPrecomputeEvidenceLiveDB(t *testing.T) {
 		logf("FOLD-COVERAGE %s runs=%d eligible=%d no_state=%d stale=%d folded=%d folded_pct=%.1f", label, runs, elig, none, stale, fresh, pct)
 	}
 	report("before")
+	sectionsOnly := os.Getenv("UZI_PRECOMPUTE_EVIDENCE_SECTIONS_ONLY") == "1"
+	if sectionsOnly {
+		pcSectionsPhase(t, ctx, prod, now, logf)
+		return
+	}
 	if os.Getenv("UZI_PRECOMPUTE_EVIDENCE_FOLD") == "1" {
 		deadline := 40 * time.Minute
 		if v := os.Getenv("UZI_PRECOMPUTE_EVIDENCE_FOLD_DEADLINE"); v != "" {
@@ -636,4 +655,94 @@ sampling:
 	for i, s := range samples {
 		logf("DURING-BUILD sample=%d scope=%s class=%s ms=%.1f", i+1, s.scope, pcClass(s.r), pcMs(s.r.dur))
 	}
+	if os.Getenv("UZI_PRECOMPUTE_EVIDENCE_SECTIONS") != "0" {
+		pcSectionsPhase(t, ctx, prod, now, logf)
+	}
+}
+
+// pcRecordHandler collects slog records so the scheduler's own log lines can be re-logged.
+type pcRecordHandler struct {
+	mu   *sync.Mutex
+	recs *[]string
+}
+
+func (h pcRecordHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h pcRecordHandler) Handle(_ context.Context, r slog.Record) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s", r.Level, r.Message)
+	r.Attrs(func(a slog.Attr) bool { fmt.Fprintf(&b, " %s=%v", a.Key, a.Value); return true })
+	h.mu.Lock()
+	*h.recs = append(*h.recs, b.String())
+	h.mu.Unlock()
+	return nil
+}
+func (h pcRecordHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h pcRecordHandler) WithGroup(string) slog.Handler      { return h }
+
+// pcSectionsPhase is the final phase: one production scheduler pass over every stored section.
+func pcSectionsPhase(t *testing.T, ctx context.Context, prod *pgxpool.Pool, seed time.Time, logf func(string, ...any)) {
+	t.Helper()
+	if _, err := prod.Exec(ctx, `DELETE FROM analytics_precomputed_docs`); err != nil {
+		t.Fatalf("empty docs: %v", err)
+	}
+	if _, err := prod.Exec(ctx, `DELETE FROM analytics_precomputed_section_state`); err != nil {
+		t.Fatalf("empty section state: %v", err)
+	}
+	sections := AllTimeSections()
+	total := 0
+	for _, sec := range sections {
+		total += len(sec.Keys)
+	}
+	var mu sync.Mutex
+	var recs []string
+	prev := slog.Default()
+	slog.SetDefault(slog.New(pcRecordHandler{mu: &mu, recs: &recs}))
+	restored := false
+	restore := func() {
+		if !restored {
+			restored = true
+			slog.SetDefault(prev)
+		}
+	}
+	defer restore()
+
+	start := time.Now()
+	clk := func() time.Time { return seed.Add(time.Since(start)) }
+	sch := analyticsprecompute.NewWithClock(prod, 4*time.Hour, sections, clk)
+	sch.Start(ctx)
+	t0 := time.Now()
+	if _, err := sch.Pass(ctx); err != nil {
+		t.Fatalf("pass: %v", err)
+	}
+	sch.Wait()
+	elapsed := time.Since(t0)
+	sch.Stop()
+	restore()
+
+	mu.Lock()
+	lines := append([]string(nil), recs...)
+	mu.Unlock()
+	for _, l := range lines {
+		logf("SECTIONS-PASS log %s", l)
+	}
+	var unpublished []string
+	for _, sec := range sections {
+		st, err := store.ReadAnalyticsPrecomputeStatus(ctx, prod, sec.Name, sec.Keys)
+		if err != nil {
+			t.Errorf("status %s: %v", sec.Name, err)
+			unpublished = append(unpublished, sec.Name+"(status unreadable)")
+			continue
+		}
+		logf("SECTIONS-PASS status section=%s present=%d/%d oldest_generated_at=%s failure_count=%d", sec.Name, st.Present, len(sec.Keys), st.OldestGeneratedAt.Format(time.RFC3339), st.FailureCount)
+		if st.Present != int64(len(sec.Keys)) {
+			unpublished = append(unpublished, fmt.Sprintf("%s(%d/%d keys)", sec.Name, st.Present, len(sec.Keys)))
+		}
+	}
+	over := elapsed > 5*time.Minute
+	if len(unpublished) > 0 {
+		logf("SECTIONS-PASS INCOMPLETE elapsed=%s unpublished=%s variants_total=%d over_5min=%v", elapsed.Round(time.Millisecond), strings.Join(unpublished, ","), total, over)
+		t.Errorf("INCOMPLETE pass: unpublished sections %v after %s", unpublished, elapsed)
+		return
+	}
+	logf("SECTIONS-PASS COMPLETE total_wall=%s sections=%d variants_total=%d over_5min=%v", elapsed.Round(time.Millisecond), len(sections), total, over)
 }
