@@ -781,7 +781,7 @@ func TestCardMRLinkURLIsEscapedAndFallbackRepoIsEscaped(t *testing.T) {
 // A format (Cf) rune such as a bidi override or a zero-width space in the URL means no link: it
 // would otherwise reach the emitted link unencoded.
 func TestCardMRLinkWithFormatRuneInURLEmitsNoLink(t *testing.T) {
-	for name, r := range map[string]string{"bidi override": "‮", "zero-width space": "​"} {
+	for name, r := range map[string]string{"bidi override": "\u202e", "zero-width space": "\u200b"} {
 		t.Run(name, func(t *testing.T) {
 			rc := cardRC()
 			rc.MrWebUrl = pgtype.Text{String: "https://github.com/acme/api/pull/1?a=x" + r + "y", Valid: true}
