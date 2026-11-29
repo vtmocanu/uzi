@@ -62,11 +62,11 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 	fixture, _, pool := cliLiveDB(t)
 	ctx := t.Context()
 	forgeCalls := forgetest.NewRecorder(&evalFlowForge{})
-	wantForgeReads := 0
+	// Each create reads the issue and the base commit; confirm rechecks the issue before admitting.
+	var wantForgeCalls []string
 	t.Cleanup(func() {
-		want := slices.Repeat([]string{"GetIssue(1, 42)", fmt.Sprintf("LookupCommit(1, %q)", evalFlowBase)}, wantForgeReads)
-		if got := forgeCalls.Calls(); !slices.Equal(got, want) {
-			t.Errorf("forge calls = %v, want only %v", got, want)
+		if got := forgeCalls.Calls(); !slices.Equal(got, wantForgeCalls) {
+			t.Errorf("forge calls = %v, want only %v", got, wantForgeCalls)
 		}
 		if got := forgeCalls.Moves(); len(got) != 0 {
 			t.Errorf("unexpected forge column moves: %v", got)
@@ -146,7 +146,7 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 		return view
 	}
 	createEval := func(key string) *httptest.ResponseRecorder {
-		wantForgeReads++
+		wantForgeCalls = append(wantForgeCalls, "GetIssue(1, 42)", fmt.Sprintf("LookupCommit(1, %q)", evalFlowBase))
 		body := fmt.Sprintf(`{"repo_id":%q,"issue_iid":42,"base_sha":%q,"idempotency_key":%q,
 			"candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":2},{"label":"b","harness":"claude","model":"inherit","trials":1}],"spend_threshold_usd":5}`, repo, evalFlowBase, key)
 		return bearerReqBody(router, http.MethodPost, "/api/evals", ownerToken, body)
@@ -163,6 +163,7 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 	cliMustExec(t, pool, "UPDATE agent_templates SET prompt_body='changed prompt' WHERE id=$1", templateID)
 
 	evalPath := "/api/evals/" + draft.ID.String()
+	wantForgeCalls = append(wantForgeCalls, "GetIssue(1, 42)")
 	confirmed := readEval(bearerReqBody(router, http.MethodPost, evalPath+"/confirm", ownerToken,
 		fmt.Sprintf(`{"revision":%d}`, draft.Revision)), http.StatusOK)
 	if confirmed.ID != draft.ID || confirmed.Status != "running" || len(confirmed.Trials) != 3 {
