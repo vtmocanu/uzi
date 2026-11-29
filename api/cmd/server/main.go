@@ -341,7 +341,7 @@ func run() error {
 	// linker, and the /me/slack test-DM endpoint all post through it. It reads the
 	// CURRENT bot token per call (hot-rotation safe), bounded by the Slack HTTP
 	// timeout.
-	slackPoster := slacksvc.NewPoster(settingsCache.SlackBotToken, &http.Client{Timeout: cfg.SlackHTTPTimeout})
+	slackPoster := slacksvc.NewPoster(settingsCache.SlackBotToken, &http.Client{Timeout: cfg.SlackHTTPTimeout}, slacksvc.NewSlackBudget())
 
 	// Account linker (PRD #25 M3): the email auto-match pass (fired on every socket
 	// connect) plus the link-confirmation DM round-trip (Confirm / Not-me). It is

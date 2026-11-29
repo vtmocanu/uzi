@@ -198,7 +198,7 @@ func (n *Notifier) updateRoot(ctx context.Context, rc store.GetSlackRunContextRo
 			n.rememberRoot(rc, ch, anchor.RootTs, fallback, blocks)
 			return nil
 		}
-		if err := n.poster.UpdateBlocks(ctx, ch, anchor.RootTs, fallback, blocks); err != nil {
+		if err := n.poster.UpdateBlocks(WithSlackPriority(ctx, PriorityStatus), ch, anchor.RootTs, fallback, blocks); err != nil {
 			// An ambiguous failed write cannot prove what Slack currently displays.
 			delete(n.rootRenders, rc.ID)
 			return err
