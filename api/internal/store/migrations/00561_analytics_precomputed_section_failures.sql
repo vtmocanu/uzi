@@ -25,11 +25,11 @@ SET LOCAL lock_timeout = '5s';
 --
 -- MIXED-VERSION ROLL, Spend only. Old replicas never read or write this table and their publish
 -- resets only the shared state-row columns, so a new replica's spend row can survive an old
--- replica's publish and make new replicas treat Spend as backed off. They may then serve the older
--- set longer (no delete) or leave Spend pending (503) after a user or repo delete. The eligibility
--- bound is at most the backoff, capped at 1 h from last_failure_at. Time to recover: until a later
--- pass builds and a NEW replica successfully publishes Spend, which is the only thing that clears
--- the row and may be after the last old replica is gone.
+-- replica's publish. An old replica's successful Spend publish still restores a pending response or
+-- replaces a stale document (serving reads the document, and the scheduler checks freshness before
+-- any backoff). Clearing the leftover row needs a successful publish by a NEW replica, which may
+-- come after the last old replica is gone. Until then the row only delays new replicas' own
+-- rebuilds of Spend, by its backoff, capped at 1 h from last_failure_at.
 CREATE TABLE analytics_precomputed_section_state (
     section         text        PRIMARY KEY CHECK (section <> ''),
     failure_count   int         NOT NULL CHECK (failure_count > 0),

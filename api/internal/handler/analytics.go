@@ -423,7 +423,7 @@ func (h *Handler) serveAnalytics(w http.ResponseWriter, r *http.Request, admin b
 		return
 	}
 	if req.precomputed {
-		h.serveStored(w, r, user.ID, req)
+		h.serveStored(w, r, user.ID, req, now)
 		return
 	}
 

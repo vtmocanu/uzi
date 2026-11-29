@@ -392,6 +392,7 @@ type phaseFailure struct {
 	at         time.Time
 	unobserved bool // no phase observer saw it: a session refusal, or a rollback failure after the builder succeeded
 	panicked   bool
+	returned   error // the error the session call returned when it differs from err (e.g. a joined rollback failure)
 }
 
 // runSection works one section. passCtx is base bounded by the shared pass budget; earlierBuilt
@@ -472,6 +473,8 @@ func (s *Scheduler) runSection(passCtx, base context.Context, sec Section, earli
 		// never read as the budget running out. A build error never leads to a publish.
 		if pf == nil {
 			capture(phaseBuild, err, true)
+		} else if err != pf.err {
+			pf.returned = err
 		}
 		return
 	}
@@ -485,6 +488,8 @@ func (s *Scheduler) runSection(passCtx, base context.Context, sec Section, earli
 	}
 	if pf == nil {
 		capture(phasePublish, err, true)
+	} else if err != pf.err {
+		pf.returned = err
 	}
 	return
 }
@@ -503,7 +508,7 @@ func (s *Scheduler) classify(base context.Context, sec Section, pf phaseFailure,
 		slog.Info(analyticsPrecomputeLogName+": pass budget spent", "section", sec.Name, "phase", pf.phase, "error", pf.err)
 		return sectionOutcome{kind: outBudgetSpent, at: pf.at}
 	}
-	s.logFailure(base, sec.Name, pf.phase, pf.err, pf.panicked)
+	s.logFailure(base, sec.Name, pf)
 	s.recordFailure(base, sec.Name, pf.at, pf.err)
 	return sectionOutcome{kind: outFailed, at: pf.at}
 }
@@ -544,12 +549,16 @@ func (s *Scheduler) skip(st store.AnalyticsPrecomputeState, sec Section) (bool, 
 }
 
 // logFailure logs a failed section. A process shutdown (base cancelled) is expected, not an error.
-func (s *Scheduler) logFailure(base context.Context, section, phase string, err error, panicked bool) {
+func (s *Scheduler) logFailure(base context.Context, section string, pf phaseFailure) {
+	attrs := []any{"section", section, "phase", pf.phase, "panic", pf.panicked, "error", pf.err}
+	if pf.returned != nil {
+		attrs = append(attrs, "returned_error", pf.returned)
+	}
 	if base.Err() != nil {
-		slog.Info(analyticsPrecomputeLogName+": build cancelled by shutdown", "section", section, "phase", phase, "panic", panicked, "error", err)
+		slog.Info(analyticsPrecomputeLogName+": build cancelled by shutdown", attrs...)
 		return
 	}
-	slog.Error(analyticsPrecomputeLogName+": build failed", "section", section, "phase", phase, "panic", panicked, "error", err)
+	slog.Error(analyticsPrecomputeLogName+": build failed", attrs...)
 }
 
 // recordFailure writes the failure on a fresh pooled connection under its own deadline. A process

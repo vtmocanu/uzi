@@ -1741,6 +1741,49 @@ func TestAnalyticsPrecomputePhaseObservationLiveDB(t *testing.T) {
 			t.Fatalf("err = %v, want the rollback error joined", err)
 		}
 	})
+	t.Run("counter read deadline is observed before the rollback", func(t *testing.T) {
+		e := apOpenEnv(t)
+		s := e.open(t)
+		// Another connection holds the state table exclusively, so the counter SELECT blocks until
+		// the build context's deadline fires.
+		lockConn, err := e.pool.Acquire(e.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lockConn.Release()
+		ltx, err := lockConn.Begin(e.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		released := false
+		release := func() {
+			if !released {
+				released = true
+				_ = ltx.Rollback(context.Background())
+			}
+		}
+		defer release()
+		if _, err := ltx.Exec(e.ctx, `LOCK TABLE analytics_precomputed_state IN ACCESS EXCLUSIVE MODE`); err != nil {
+			t.Fatal(err)
+		}
+		evs, obs := newRecorder()
+		s.hooks.rollbackFault = func() error { *evs = append(*evs, event{kind: "rollback"}); return deadline }
+		bctx, cancel := context.WithTimeout(e.ctx, time.Second)
+		defer cancel()
+		started := time.Now()
+		err = s.RunBuildObserved(bctx, obs, noFn(t))
+		elapsed := time.Since(started)
+		release()
+		if elapsed < 800*time.Millisecond {
+			t.Fatalf("RunBuildObserved returned after %v: the counter read was not blocked until the deadline", elapsed)
+		}
+		if len(*evs) != 2 || (*evs)[0].kind != "observe" || (*evs)[0].phase != AnalyticsBuildPhaseCounter || (*evs)[1].kind != "rollback" {
+			t.Fatalf("err = %v, events = %+v, want observe(counter) then the rollback", err, *evs)
+		}
+		if oe := (*evs)[0].err; !errors.Is(oe, context.DeadlineExceeded) && !errors.Is(ClassifyAnalyticsErr(oe), ErrAnalyticsTimeout) {
+			t.Fatalf("observed error %v is not deadline-caused", oe)
+		}
+	})
 	t.Run("SET LOCAL failure with the transaction open is observed before the rollback", func(t *testing.T) {
 		e := apOpenEnv(t)
 		s := e.open(t)

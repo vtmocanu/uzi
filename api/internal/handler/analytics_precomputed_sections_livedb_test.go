@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
 	"github.com/vtmocanu/uzi/api/internal/store"
+	"github.com/vtmocanu/uzi/api/internal/vault"
 )
 
 // Issue #4837: the stored all-time Reliability, Capacity, Quality and Flow documents against a
@@ -322,6 +325,68 @@ func TestAllTimeCapacityLiveGaugesLiveDB(t *testing.T) {
 		}
 	})
 
+	t.Run("vault boundary held by another operation is vault_status_unavailable without waiting", func(t *testing.T) {
+		origVault := f.h.vault
+		defer func() { f.h.vault = origVault }()
+		var waits atomic.Int32
+		var armed atomic.Bool
+		var calls atomic.Int32
+		barrier := &vaultPolicyBarrier{Queries: f.h.q, armed: &armed, calls: &calls, entered: make(chan struct{}), release: make(chan struct{})}
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(barrier.release) }) }
+		defer release()
+		f.h.vault = newWrappedPostgresVault(f.h.box, f.pool, barrier, func(q *store.Queries) vault.Store { return q },
+			vault.WithLifecycleWaitObserverForTest(func(uuid.UUID) { waits.Add(1) }))
+
+		armed.Store(true)
+		sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		statusDone := make(chan error, 1)
+		go func() {
+			_, err := f.h.vault.Status(sctx, u)
+			statusDone <- err
+		}()
+		select {
+		case <-barrier.entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("concurrent Status never reached GetVaultPolicy")
+		}
+
+		adminJWT := cliMintJWT(t, f.pool, admin)
+		serve := cookieReqPrepared(t, f.router, http.MethodGet, path, adminJWT, "")
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() { done <- serve() }()
+		var rec *httptest.ResponseRecorder
+		select {
+		case rec = <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the stored Capacity request did not return within 2s while the vault boundary was held")
+		}
+		got, _ := scDecodeCapacity(t, rec)
+		cg := got.Gauges.Codex
+		if cg.Status != "unavailable" || cg.Reason == nil || *cg.Reason != "vault_status_unavailable" || len(cg.Identities) != 0 || cg.SetState != nil {
+			t.Fatalf("codex gauge = %+v, want unavailable/vault_status_unavailable", cg)
+		}
+		if got.Gauges.Anthropic.Status != "available" {
+			t.Fatalf("anthropic gauge %+v", got.Gauges.Anthropic.AnalyticsCapacityGaugeBaseDTO)
+		}
+		if !bytes.Equal(scPrefix(t, rec), prefix) {
+			t.Fatal("the stored part of the document changed with the held boundary")
+		}
+		if n := waits.Load(); n != 0 {
+			t.Fatalf("lifecycle wait observer fired %d times: the stored request waited on the held boundary", n)
+		}
+		release()
+		select {
+		case err := <-statusDone:
+			if err != nil {
+				t.Fatalf("concurrent Status: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("concurrent Status did not finish after release")
+		}
+	})
+
 	t.Run("ordinary gauge errors are unavailable", func(t *testing.T) {
 		for _, provider := range []string{"anthropic", "codex"} {
 			deps.beforeGauge = func(ctx context.Context, db store.DBTX, p string) error {
@@ -433,35 +498,42 @@ func TestAllTimeFlowWaitingNowIsFrozenLiveDB(t *testing.T) {
 	admin, u := f.user(true), f.user(false)
 	repo, _ := f.repoOwnedBy(u, "scflow")
 	T := f.now
-	waiting := anSeedFlowRun(t, f.pool, anFlowRun{user: u, repo: repo, status: "queued", at: T.Add(-3 * time.Hour), statusAt: T.Add(-90 * time.Minute)})
+	anSeedFlowRun(t, f.pool, anFlowRun{user: u, repo: repo, status: "queued", at: T.Add(-3 * time.Hour), statusAt: T.Add(-90 * time.Minute)})
 	anSeedFlowRun(t, f.pool, anFlowRun{user: u, repo: repo, status: "completed", at: T.Add(-5 * time.Hour), finished: T.Add(-4 * time.Hour)})
 
-	liveFlow := func(now time.Time) apitypes.AnalyticsFlowWaitStateDTO {
+	// liveFlow is the live waiting_now block at now, JSON encoded, so the whole block (every state's
+	// count and oldest age) is compared.
+	liveFlow := func(now time.Time) []byte {
 		t.Helper()
 		req, msg := parseAnalyticsRequest(map[string][]string{"window": {"all"}}, true, analytics.SectionFlow, uuid.Nil, true)
 		if msg != "" {
 			t.Fatal(msg)
 		}
-		var st apitypes.AnalyticsFlowWaitStateDTO
+		var enc []byte
 		err := store.RunAnalyticsSnapshot(context.Background(), f.pool, func(ctx context.Context, s *store.AnalyticsSnapshot) error {
 			dto, err := f.h.analyticsDeps.flow(ctx, s, req, now)
 			if err == nil {
-				st = dto.WaitingNow.States[0]
+				enc, err = json.Marshal(dto.WaitingNow)
 			}
 			return err
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		return st
+		return enc
 	}
-	if st := liveFlow(T); st.State != "queued" || st.Count != 1 || st.OldestAgeSeconds == nil || *st.OldestAgeSeconds != 5400 {
+	atBuild := liveFlow(T)
+	var buildWaiting apitypes.AnalyticsFlowWaitingDTO
+	if err := json.Unmarshal(atBuild, &buildWaiting); err != nil {
+		t.Fatal(err)
+	}
+	if st := buildWaiting.States[0]; st.State != "queued" || st.Count != 1 || st.OldestAgeSeconds == nil || *st.OldestAgeSeconds != 5400 {
 		t.Fatalf("live at T: %+v, want one queued run aged 5400s", st)
 	}
 	scPublish(t, f, analytics.SectionFlow)
 
-	// The waiting run finishes and another starts waiting with a different age; time moves on.
-	cliMustExec(t, f.pool, `UPDATE runs SET status = 'completed', finished_at = $2, status_since = $2 WHERE id = $1`, waiting, T.Add(time.Minute))
+	// Another run starts waiting beside the first (a different count and a younger run), and time
+	// moves on.
 	anSeedFlowRun(t, f.pool, anFlowRun{user: u, repo: repo, status: "queued", at: T.Add(-time.Hour), statusAt: T.Add(-10 * time.Minute)})
 	f.now = T.Add(30 * time.Minute)
 
@@ -476,12 +548,15 @@ func TestAllTimeFlowWaitingNowIsFrozenLiveDB(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &served); err != nil {
 		t.Fatal(err)
 	}
-	st := served.WaitingNow.States[0]
-	if st.State != "queued" || st.Count != 1 || st.OldestAgeSeconds == nil || *st.OldestAgeSeconds != 5400 || !served.Snapshot.GeneratedAt.Equal(T) {
-		t.Fatalf("served waiting_now %+v snapshot %+v, want the published one run aged 5400s generated at %v", st, served.Snapshot, T)
+	servedEnc, err := json.Marshal(served.WaitingNow)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if lv := liveFlow(f.now); lv.OldestAgeSeconds == nil || *lv.OldestAgeSeconds == 5400 {
-		t.Fatalf("live at the new clock %+v still equals the published value; the test does not distinguish frozen from live", lv)
+	if !bytes.Equal(servedEnc, atBuild) || !served.Snapshot.GeneratedAt.Equal(T) {
+		t.Fatalf("served waiting_now %s snapshot %+v, want the build-time block %s generated at %v", servedEnc, served.Snapshot, atBuild, T)
+	}
+	if lv := liveFlow(f.now); bytes.Equal(lv, atBuild) {
+		t.Fatalf("live at the new clock %s still equals the published value; the test does not distinguish frozen from live", lv)
 	}
 }
 

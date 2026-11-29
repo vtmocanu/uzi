@@ -863,15 +863,13 @@ covers Spend, Reliability, Capacity, Quality and Flow, and is controlled by
 - **During a rolling upgrade.** Old replicas answer 400 for the four new
   sections and do not back off on a new replica's failures (extra build
   attempts, never wrong data). Spend only, since old replicas publish only
-  Spend: an old replica's publish does not clear a failure count a new replica
-  recorded for Spend, so the stored Spend set can stay older than one interval
-  (new replicas skip rebuilding Spend while that leftover failure backoff lasts,
-  and old replicas still publish Spend to the same shared table), or new
-  replicas keep answering 503 pending after a user or repo delete. The
-  eligibility bound is that backoff, capped at 1 hour from the last failure.
-  Recovery takes until a new replica later builds and successfully publishes
-  Spend, which is the only thing that clears it and may come after the last old
-  replica is gone.
+  Spend: an old replica's successful Spend publish does restore a pending
+  response or replace a stale document (serving reads the document, and the
+  scheduler checks freshness before any backoff), but it does not clear a
+  failure row a new replica recorded for Spend. Clearing that leftover row
+  needs a successful publish by a new replica. Until then the row only delays
+  new replicas' own rebuilds of Spend, by its backoff, capped at 1 hour from
+  the last failure; it can outlast the last old replica.
 - **Deletion.** Deleting a user or a repo (a run goes with its repo, and deleting
   a forge connection cascades to its repos) removes every stored snapshot
   document of all five sections in the same transaction, through deferred
@@ -889,8 +887,9 @@ covers Spend, Reliability, Capacity, Quality and Flow, and is controlled by
   the deferred triggers; it is not claimed for `TRUNCATE` (its trigger fires
   immediately), for an explicit `SET CONSTRAINTS ... IMMEDIATE`, or for any
   future deferred trigger that takes locks of its own. A `REPEATABLE READ` or
-  `SERIALIZABLE` user or repo delete fails closed with SQLSTATE `40001` and must
-  be retried. The analytics-specific causes of `40001` for such a deleter are a publish, another users
+  `SERIALIZABLE` user or repo delete fails closed with SQLSTATE `40001` only
+  when such a state-row write committed after its snapshot, and must be
+  retried when it returns `40001`. The analytics-specific causes of `40001` for such a deleter are a publish, another users
   or repos delete or a `TRUNCATE`, and, during a mixed-version roll, an old
   replica's failure record committed on the state row after its snapshot (the
   app's own deletes run `READ COMMITTED`).

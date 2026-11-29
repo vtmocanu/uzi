@@ -1242,6 +1242,12 @@ func TestBuildBoundExpiryRecordsOneFailureOnADetachedContext(t *testing.T) {
 	if !strings.Contains(logs.String(), "build failed") || !strings.Contains(logs.String(), "level=ERROR") {
 		t.Fatalf("an expired build bound must log an ERROR build failure, not a shutdown: %s", logs)
 	}
+	if e.recCtx != nil {
+		t.Fatalf("recordFailure got a done context (%v): it must not inherit the build bound", e.recCtx)
+	}
+	if left := time.Until(e.recDl); left < 3*time.Second || left > recordFailureTimeout {
+		t.Fatalf("recordFailure deadline %v away, want about %v", left, recordFailureTimeout)
+	}
 	e.clock.set(failAt.Add(failureBackoffBase - time.Nanosecond))
 	if cycle(t, s, e) {
 		t.Fatal("Pass before failure+5m started a build")
@@ -1249,12 +1255,6 @@ func TestBuildBoundExpiryRecordsOneFailureOnADetachedContext(t *testing.T) {
 	e.clock.set(failAt.Add(failureBackoffBase))
 	if !cycle(t, s, e) {
 		t.Fatal("Pass at failure+5m did not start a build")
-	}
-	if e.recCtx != nil {
-		t.Fatalf("recordFailure got a done context (%v): it must not inherit the build bound", e.recCtx)
-	}
-	if left := time.Until(e.recDl); left < 3*time.Second || left > recordFailureTimeout {
-		t.Fatalf("recordFailure deadline %v away, want about %v", left, recordFailureTimeout)
 	}
 }
 

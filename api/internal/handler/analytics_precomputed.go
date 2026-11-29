@@ -193,14 +193,14 @@ func (h *Handler) writeStored(w http.ResponseWriter, doc []byte, generatedAt tim
 // serveStored answers an admin all-users all-time request from the stored document of its
 // variant. Spend, Reliability, Quality and Flow read one row and take no analytics admission slot;
 // Capacity adds live gauges (serveStoredCapacity).
-func (h *Handler) serveStored(w http.ResponseWriter, r *http.Request, userID uuid.UUID, req analyticsRequest) {
+func (h *Handler) serveStored(w http.ResponseWriter, r *http.Request, userID uuid.UUID, req analyticsRequest, now time.Time) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	doc, generatedAt, ok := h.loadStored(w, r, req.section, storedKey(req))
 	if !ok {
 		return
 	}
 	if req.section == analytics.SectionCapacity {
-		h.serveStoredCapacity(w, r, userID, req, doc, generatedAt)
+		h.serveStoredCapacity(w, r, userID, req, doc, generatedAt, now)
 		return
 	}
 	h.writeStored(w, doc, generatedAt, nil)
@@ -208,8 +208,9 @@ func (h *Handler) serveStored(w http.ResponseWriter, r *http.Request, userID uui
 
 // serveStoredCapacity completes a stored Capacity document with the live provider gauges. The
 // stored document is read first, so a pending snapshot never touches admission; the slot is then held
-// through the write. It skips authorize: the stored request is fixed (all users, unfiltered, UTC).
-func (h *Handler) serveStoredCapacity(w http.ResponseWriter, r *http.Request, userID uuid.UUID, req analyticsRequest, doc []byte, generatedAt time.Time) {
+// through the write. now is the request clock captured by serveAnalytics before parsing, as on the
+// live route. It skips authorize: the stored request is fixed (all users, unfiltered, UTC).
+func (h *Handler) serveStoredCapacity(w http.ResponseWriter, r *http.Request, userID uuid.UUID, req analyticsRequest, doc []byte, generatedAt time.Time, now time.Time) {
 	deps := h.analyticsDeps
 	release, err := deps.admission.Acquire(userID.String(), analytics.SectionCapacity)
 	if err != nil {
@@ -218,7 +219,6 @@ func (h *Handler) serveStoredCapacity(w http.ResponseWriter, r *http.Request, us
 		return
 	}
 	defer release()
-	now := h.clock().UTC().Truncate(time.Microsecond)
 
 	var gauges apitypes.AnalyticsCapacityGaugesDTO
 	var codex capacityCodexSet
