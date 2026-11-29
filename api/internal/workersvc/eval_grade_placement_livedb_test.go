@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/vtmocanu/uzi/api/internal/capability"
@@ -21,7 +22,7 @@ func testEvalGradePeerPlacement(t *testing.T, provider bool) {
 	gradeCaps := []string{capability.EvalTrialV1, capability.EvalGradeV1}
 	partialCaps := []string{capability.EvalTrialV1}
 	if provider {
-		partialCaps = append(partialCaps, capability.EvalGradeV1, capability.ClaudeProviderV1)
+		partialCaps = append(partialCaps, capability.EvalGradeV1, capability.EvalGradeProviderV1, capability.ClaudeProviderV1)
 		gradeCaps = append(append([]string{}, partialCaps...), capability.ClaudeProviderJudgeV1)
 	}
 	claimant := e.seedSpreadWorker(t, gradeCaps, 2)
@@ -86,8 +87,8 @@ func TestEvalGradeQueuedHealthLiveDB(t *testing.T) {
 
 	e.exec(t, `UPDATE runs SET model_provider_id=$2, model_provider_revision=1, model_provider_key_mode='user_key',
 		model_provider_key_secret_id=$3, model_provider_key_rev=1 WHERE id=$1`, run, uuid.New(), uuid.New())
-	e.seedSpreadWorker(t, []string{capability.EvalGradeV1, capability.ClaudeProviderV1}, 2)
+	e.seedSpreadWorker(t, []string{capability.EvalGradeV1, capability.EvalGradeProviderV1, capability.ClaudeProviderV1}, 2)
 	check("no worker that supports eval grading is online")
-	e.seedSpreadWorker(t, []string{capability.EvalGradeV1, capability.ClaudeProviderV1, capability.ClaudeProviderJudgeV1}, 2)
+	e.seedSpreadWorker(t, []string{capability.EvalGradeV1, capability.EvalGradeProviderV1, capability.ClaudeProviderV1, capability.ClaudeProviderJudgeV1}, 2)
 	check(reasonWaitingWorker)
 }

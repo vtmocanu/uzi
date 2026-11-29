@@ -59,7 +59,7 @@ func TestEvalWorkerFlowLiveDB(t *testing.T) {
 }
 
 func TestEvalGradeWorkerFlowLiveDB(t *testing.T) {
-	for _, scenario := range []string{"grade_provider_claude", "grade_provider_codex", "grade_provider_revoked"} {
+	for _, scenario := range []string{"grade_provider_claude", "grade_provider_codex", "grade_provider_revoked", "grade_provider_key_busy"} {
 		t.Run(scenario, func(t *testing.T) { testEvalWorkerFlow(t, scenario, "completed", "") })
 	}
 	t.Run("result", func(t *testing.T) {
@@ -367,13 +367,16 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 		workerPost("/runs/claim", "", http.StatusNoContent)
 		gradeCaps := `["eval_trial_v1","eval_grade_v1","run_env_v1"` + providerCaps
 		if providerGrade {
-			register(gradeCaps + "]")
+			register(gradeCaps + `,"eval_grade_provider_v1"]`)
 			workerPost("/runs/claim", "", http.StatusNoContent)
 			if scenario == "grade_provider_claude" {
 				gradeCaps += `,"claude_provider_judge_v1"`
 			} else {
 				gradeCaps += `,"codex_provider_checker_v1"`
 			}
+			register(gradeCaps + "]")
+			workerPost("/runs/claim", "", http.StatusNoContent) // M1 reported the engine bits already.
+			gradeCaps += `,"eval_grade_provider_v1"`
 		}
 		register(gradeCaps + "]")
 		claimed := workerPost("/runs/claim", "", http.StatusOK)
@@ -399,12 +402,23 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 			assertStatus(rec, want)
 			return rec
 		}
-		if scenario == "grade_provider_revoked" {
-			cliMustExec(t, pool, "UPDATE user_secrets SET enablement_rev=enablement_rev+1 WHERE id=$1", reviewerKey)
+		if scenario == "grade_provider_revoked" || scenario == "grade_provider_key_busy" {
+			if scenario == "grade_provider_revoked" {
+				cliMustExec(t, pool, "UPDATE user_secrets SET enablement_rev=enablement_rev+1 WHERE id=$1", reviewerKey)
+			} else {
+				tx, err := pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = tx.Rollback(ctx) }()
+				if _, err := tx.Exec(ctx, "SELECT id FROM user_secrets WHERE id=$1 FOR UPDATE", reviewerKey); err != nil {
+					t.Fatal(err)
+				}
+			}
 			makeRequest(http.MethodGet, "/eval-grade-input", "", 1, http.StatusUnprocessableEntity)
 			report := readReport()
 			if report.Status != "completed" || len(report.Grades) != 1 || !strings.Contains(string(report.Grades[0].Result), "reviewer_unavailable") {
-				t.Fatalf("revoked reviewer was not settled as unavailable: %+v", report)
+				t.Fatalf("unavailable reviewer was not settled: %+v", report)
 			}
 			return
 		}

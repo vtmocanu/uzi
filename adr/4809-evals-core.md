@@ -170,6 +170,8 @@ admission has stopped and eval records have been deleted.
 Keep eval ingress closed during a mixed-version API rollout. Upgrade every API
 replica serving eval or worker traffic and stop or fence legacy maintenance
 processes sharing the database, even if they are already drained from ingress.
+Upgrade or fence all owner and shared provider edit and pruning paths, and let
+their in-flight writes finish before permitting reviewer-bearing drafts.
 Before reopening eval ingress, confirm every remaining process is running the
 complete #4810 release. Check claim, credential release and route fences, and
 verify worker registration on the provisioned image.
@@ -178,8 +180,10 @@ After the cutover, enable grade admission using `UZI_EVAL_GRADING_ENABLED`.
 It defaults to false. With it off, the progression worker leaves expected
 grades pending without creating a run or starting the grade clock. Grade
 workers must advertise `eval_grade_v1`. A provider-bound reviewer also
-requires the engine's provider protocol together with `claude_provider_judge_v1`
-or `codex_provider_checker_v1`. Grades use ordinary run slots, including when
+requires `eval_grade_provider_v1` and the engine's provider protocol together
+with `claude_provider_judge_v1` or `codex_provider_checker_v1`. Verify the
+provisioned workers advertise the Codex checker capability with the configured
+live checker lane before enabling provider grades on Codex. Grades use ordinary run slots, including when
 the live checker pool is busy. A provider binding that becomes unusable
 settles as reviewer unavailable without sending the diff to another endpoint.
 

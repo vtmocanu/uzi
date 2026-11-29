@@ -84,10 +84,14 @@ func TestEvalGradeMigrationRolloutLiveDB(t *testing.T) {
 
 	ids := rollbackOwner(ctx, t, pool)
 	evalID := uuid.New()
-	mustExec(ctx, t, pool, `INSERT INTO evals (id,owner_user_id,repo_id,idempotency_key,issue_iid,issue_title,issue_body,
-		issue_digest,base_sha,max_trials,admission_summary,grade_config)
-		VALUES ($1,$2,$3,'grade-migration',1,'Fixture','',repeat('b',64),repeat('a',40),1,'{}','{"rubric_version":1}')`,
-		evalID, ids.user, ids.repo)
+	seedDraft := func() {
+		t.Helper()
+		mustExec(ctx, t, pool, `INSERT INTO evals (id,owner_user_id,repo_id,idempotency_key,issue_iid,issue_title,issue_body,
+			issue_digest,base_sha,max_trials,admission_summary,grade_config)
+			VALUES ($1,$2,$3,'grade-migration',1,'Fixture','',repeat('b',64),repeat('a',40),1,'{}','{"rubric_version":1}')`,
+			evalID, ids.user, ids.repo)
+	}
+	seedDraft()
 	refuseDown := func() {
 		t.Helper()
 		if err := down(ctx); err == nil || !strings.Contains(err.Error(), "grading configuration or run history remains") {
@@ -102,6 +106,29 @@ func TestEvalGradeMigrationRolloutLiveDB(t *testing.T) {
 		VALUES ($1,$2,$3,'eval_grade','Eval grade','','cancelled',true,'claude',now())`, run, ids.user, ids.repo)
 	refuseDown()
 	mustExec(ctx, t, pool, "DELETE FROM runs WHERE id=$1", run)
+	for _, suffix := range []string{"eval_grade_resolved_model", "eval_grade_provider_protocol"} {
+		files, err := filepath.Glob("migrations/*_" + suffix + ".sql")
+		if err != nil || len(files) != 1 {
+			t.Fatalf("grading migration %s: %v %v", suffix, files, err)
+		}
+		prefix, _, _ := strings.Cut(filepath.Base(files[0]), "_")
+		next, err := strconv.ParseInt(prefix, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.MigrateTo(ctx, dsn, next); err != nil {
+			t.Fatal(err)
+		}
+		seedDraft()
+		if err := store.MigrateDownTo(ctx, dsn, next-1); err == nil || !strings.Contains(err.Error(), "grading configuration or run history remains") {
+			t.Fatalf("Down of %s accepted existing reviewer configuration: %v", suffix, err)
+		}
+		mustExec(ctx, t, pool, "DELETE FROM evals WHERE id=$1", evalID)
+		if err := store.MigrateDownTo(ctx, dsn, version); err != nil {
+			t.Fatalf("pre-use Down of %s: %v", suffix, err)
+		}
+		assertSchema(true)
+	}
 	timeout(down)
 	assertSchema(true)
 	if err := down(ctx); err != nil {

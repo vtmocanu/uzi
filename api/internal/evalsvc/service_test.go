@@ -212,17 +212,17 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 		frozenID != secretID || rubricVersion != 1 || bytes.Contains(admission, []byte(secretID.String())) {
 		t.Fatalf("frozen grade config = %v, %d, %v, admission = %s", frozenID, rubricVersion, err, admission)
 	}
-	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, false); !errors.Is(err, ErrInvalidRequest) {
+	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, false, false); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("confirm without grading consent: %v", err)
 	}
 	var count int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM runs WHERE user_id=$1`, owner).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("draft runs = %d, %v", count, err)
 	}
-	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision+1, true); !errors.Is(err, ErrRevisionConflict) {
+	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision+1, true, false); !errors.Is(err, ErrRevisionConflict) {
 		t.Fatalf("wrong revision: %v", err)
 	}
-	if _, err := svc.Confirm(ctx, other, draft.ID, draft.Revision, true); !errors.Is(err, ErrNotFound) {
+	if _, err := svc.Confirm(ctx, other, draft.ID, draft.Revision, true, false); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("foreign confirm: %v", err)
 	}
 	if _, err := svc.Get(ctx, other, draft.ID); !errors.Is(err, ErrNotFound) {
@@ -231,7 +231,7 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 	varID := uuid.New()
 	exec(`INSERT INTO run_env_vars (var_id,user_id,repo_id,name,secret,ciphertext,sealed_with,value_bytes,rev)
 		VALUES ($1,$2,$3,'EXAMPLE',true,$4,'master_aad',1,1)`, varID, owner, repo, []byte{1})
-	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true); !errors.Is(err, ErrAdmissionChanged) {
+	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true, false); !errors.Is(err, ErrAdmissionChanged) {
 		t.Fatalf("confirm after env became effective: %v", err)
 	}
 	envReq := req
@@ -259,11 +259,11 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 	}
 	// Confirm rechecks the issue on the forge: a forge error or an issue closed after the
 	// draft was created refuses confirmation and admits nothing.
-	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true); err == nil {
+	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true, false); err == nil {
 		t.Fatal("confirm with the forge offline succeeded")
 	}
 	src.issueErr, src.issue.State = nil, "closed"
-	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true); !errors.Is(err, ErrIssueNotOpen) {
+	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true, false); !errors.Is(err, ErrIssueNotOpen) {
 		t.Fatalf("confirm after the issue closed: %v", err)
 	}
 	still, err := svc.Get(ctx, owner, draft.ID)
@@ -279,13 +279,13 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 		t.Fatalf("runs after refused confirm = %d, %v", count, err)
 	}
 	src.issue.State = "opened"
-	running, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true)
+	running, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true, false)
 	if err != nil || running.Status != "running" || len(running.Trials) != 2 {
 		t.Fatalf("confirm = %+v, %v", running, err)
 	}
 	// A confirmed eval keeps returning its result even after the issue closes.
 	src.issue.State = "closed"
-	again, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true)
+	again, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true, false)
 	if err != nil || len(again.Trials) != 2 || again.Trials[0].ID != running.Trials[0].ID {
 		t.Fatalf("confirm retry = %+v, %v", again, err)
 	}

@@ -108,7 +108,8 @@ WHERE r.id = $1 AND r.kind = 'eval_grade' AND r.user_id = $2 AND e.owner_user_id
   AND r.status IN ('claimed', 'running') AND e.status IN ('running', 'grading')
   AND g.finished_at IS NULL AND g.deadline_at > clock_timestamp()
   AND (r.model_provider_id IS NULL OR (
-      CASE WHEN g.reviewer = 'cross' THEN e.grade_config -> 'cross_reviewer' ->> 'provider'
+      fn_eval_grade_protocol_admits(w.protocol_capabilities, r.harness, true)
+      AND CASE WHEN g.reviewer = 'cross' THEN e.grade_config -> 'cross_reviewer' ->> 'provider'
            ELSE e.grade_config -> 'lead_reviewer' ->> 'provider' END = r.model_provider_id::text
       AND CASE WHEN g.reviewer = 'cross' THEN e.grade_config ->> 'cross_provider_revision'
                ELSE e.grade_config ->> 'lead_provider_revision' END = r.model_provider_revision::text

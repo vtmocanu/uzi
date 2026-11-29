@@ -45,8 +45,9 @@ type evalCreateRequest struct {
 }
 
 type evalConfirmRequest struct {
-	Revision       int32 `json:"revision"`
-	ConfirmGrading bool  `json:"confirm_grading,omitempty"`
+	Revision            int32 `json:"revision"`
+	ConfirmGrading      bool  `json:"confirm_grading,omitempty"`
+	ConfirmCrossGrading bool  `json:"confirm_cross_grading,omitempty"`
 }
 
 func newEvalCmd(env Env, gf *globalFlags) *cobra.Command {
@@ -251,14 +252,15 @@ func newEvalConfirmCmd(env Env, gf *globalFlags) *cobra.Command {
 			if req.Revision <= 0 {
 				return uzicli.Exitf(uzicli.ExitUsage, "--revision must be a positive revision")
 			}
-			if env.StdinTTY && !req.ConfirmGrading {
-				proceed, consent, err := previewEvalGrading(cmd, env, gf, id, req.Revision)
+			consent := req
+			if env.StdinTTY || req.ConfirmGrading {
+				proceed, preview, err := previewEvalGrading(cmd, env, gf, id, req)
 				if err != nil || !proceed {
 					return err
 				}
-				req.ConfirmGrading = consent
+				consent = preview
 			}
-			return requestEval(cmd, env, gf, http.MethodPost, evalPath+"/"+id+"/confirm", req)
+			return requestEval(cmd, env, gf, http.MethodPost, evalPath+"/"+id+"/confirm", consent)
 		},
 	}
 	cmd.Flags().Int32Var(&req.Revision, "revision", 0, "reviewed draft revision (required)")
@@ -266,10 +268,11 @@ func newEvalConfirmCmd(env Env, gf *globalFlags) *cobra.Command {
 	return cmd
 }
 
-func previewEvalGrading(cmd *cobra.Command, env Env, gf *globalFlags, id string, rev int32) (bool, bool, error) {
+func previewEvalGrading(cmd *cobra.Command, env Env, gf *globalFlags, id string, consent evalConfirmRequest) (bool, evalConfirmRequest, error) {
+	rev := consent.Revision
 	body, err := evalRequest(cmd.Context(), env, gf, http.MethodGet, evalPath+"/"+id, nil, false)
 	if err != nil {
-		return false, false, err
+		return false, consent, err
 	}
 	var draft struct {
 		Revision  int32 `json:"revision"`
@@ -283,32 +286,39 @@ func previewEvalGrading(cmd *cobra.Command, env Env, gf *globalFlags, id string,
 		} `json:"admission_summary"`
 	}
 	if err := json.Unmarshal(body, &draft); err != nil {
-		return false, false, uzicli.Exitf(uzicli.ExitGeneric, "malformed eval draft response")
+		return false, consent, uzicli.Exitf(uzicli.ExitGeneric, "malformed eval draft response")
 	}
 	if draft.Revision != rev {
-		return false, false, uzicli.Exitf(uzicli.ExitConflict, "draft revision changed")
+		return false, consent, uzicli.Exitf(uzicli.ExitConflict, "draft revision changed")
 	}
 	grading := draft.Admission.Grading
 	if grading == nil {
-		return true, false, nil
+		return true, evalConfirmRequest{Revision: rev}, nil
 	}
 	if grading.AdmissionNotice != "" {
 		if _, err := fmt.Fprintln(env.Stderr, uzicli.CellText(grading.AdmissionNotice)); err != nil {
-			return false, false, err
+			return false, consent, err
 		}
 	}
 	endpoints := uzicli.CellText(grading.Endpoint)
 	if grading.CrossEndpoint != "" {
 		endpoints += " (lead) and " + uzicli.CellText(grading.CrossEndpoint) + " (cross)"
 	}
-	if _, err := fmt.Fprintf(env.Stderr, "Revision %d allows up to %d grading runs and sends trial diffs to %s. Continue? [y/N] ",
-		rev, grading.MaxRuns, endpoints); err != nil {
-		return false, false, err
+	suffix := "\n"
+	if !consent.ConfirmGrading {
+		suffix = " Continue? [y/N] "
 	}
-	var answer string
-	_, _ = fmt.Fscanln(env.Stdin, &answer)
-	confirmed := strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes")
-	return confirmed, confirmed, nil
+	if _, err := fmt.Fprintf(env.Stderr, "Revision %d allows up to %d grading runs and sends trial diffs to %s.%s",
+		rev, grading.MaxRuns, endpoints, suffix); err != nil {
+		return false, consent, err
+	}
+	if !consent.ConfirmGrading {
+		var answer string
+		_, _ = fmt.Fscanln(env.Stdin, &answer)
+		consent.ConfirmGrading = strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes")
+	}
+	consent.ConfirmCrossGrading = consent.ConfirmGrading && grading.CrossEndpoint != ""
+	return consent.ConfirmGrading, consent, nil
 }
 
 func newEvalGetCmd(env Env, gf *globalFlags) *cobra.Command {

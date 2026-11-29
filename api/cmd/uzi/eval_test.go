@@ -107,6 +107,10 @@ func TestEvalCreateLegacyEmptyOverrides(t *testing.T) {
 
 func TestEvalConfirmStaleRevision(t *testing.T) {
 	code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, `{"revision":7,"admission_summary":{"grading":{"endpoint":"https://lead.example.test","max_runs":2}}}`)
+			return
+		}
 		body, err := io.ReadAll(r.Body)
 		if err != nil || r.Method != http.MethodPost || r.URL.Path != "/api/evals/"+evalTestID+"/confirm" || string(body) != `{"revision":7,"confirm_grading":true}` {
 			t.Errorf("confirm request: %s %s %q (%v)", r.Method, r.URL.Path, body, err)
@@ -116,6 +120,24 @@ func TestEvalConfirmStaleRevision(t *testing.T) {
 	}, false, "confirm", evalTestID, "--revision", "7", "--confirm-grading")
 	if code != uzicli.ExitConflict || out != "" || !strings.Contains(stderr, "revision_mismatch") {
 		t.Fatalf("code=%d, stdout=%q, stderr=%q", code, out, stderr)
+	}
+}
+
+func TestEvalConfirmPreviewsBothReviewerDestinations(t *testing.T) {
+	code, _, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, `{"revision":7,"admission_summary":{"grading":{"endpoint":"https://lead.example.test","cross_endpoint":"https://cross.example.test","max_runs":8}}}`)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != `{"revision":7,"confirm_grading":true,"confirm_cross_grading":true}` {
+			t.Errorf("confirmation = %q (%v)", body, err)
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}, false, "confirm", evalTestID, "--revision", "7", "--confirm-grading")
+	if code != 0 || !strings.Contains(stderr, "up to 8 grading runs") ||
+		!strings.Contains(stderr, "https://lead.example.test (lead) and https://cross.example.test (cross)") {
+		t.Fatalf("confirm code=%d, preview=%q", code, stderr)
 	}
 }
 

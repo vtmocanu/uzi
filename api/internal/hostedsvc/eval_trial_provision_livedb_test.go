@@ -21,7 +21,7 @@ func TestEvalGradeReplacesLegacyBoundWorkerLiveDB(t *testing.T) {
 }
 
 func TestEvalGradeReplacesWorkerMissingReviewerProtocolLiveDB(t *testing.T) {
-	partial := []string{"eval_grade_v1", "claude_provider_v1"}
+	partial := []string{"eval_grade_v1", "eval_grade_provider_v1", "claude_provider_v1"}
 	testEvalReplacesLegacyBoundWorker(t, "eval_grade", partial, append(append([]string{}, partial...), "claude_provider_judge_v1"))
 }
 

@@ -22,8 +22,8 @@ func testEvalGradeHibernationWake(t *testing.T, provider bool) {
 	trialCaps := []string{capability.EvalTrialV1}
 	gradeCaps := []string{capability.EvalTrialV1, capability.EvalGradeV1}
 	if provider {
-		trialCaps = append(trialCaps, capability.EvalGradeV1, capability.ClaudeProviderV1)
-		gradeCaps = append(gradeCaps, capability.ClaudeProviderV1, capability.ClaudeProviderJudgeV1)
+		trialCaps = append(trialCaps, capability.EvalGradeV1, capability.EvalGradeProviderV1, capability.ClaudeProviderV1)
+		gradeCaps = append(gradeCaps, capability.EvalGradeProviderV1, capability.ClaudeProviderV1, capability.ClaudeProviderJudgeV1)
 	}
 	old := e.sleeper(nil, trialCaps, 2*time.Hour)
 	run := e.queuedRun()

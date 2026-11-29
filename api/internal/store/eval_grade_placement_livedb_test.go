@@ -82,8 +82,8 @@ func TestEvalGradeProviderCapacityLiveDB(t *testing.T) {
 		common   []string
 		reviewer string
 	}{
-		{"claude", []string{capability.EvalGradeV1, capability.ClaudeProviderV1}, capability.ClaudeProviderJudgeV1},
-		{"codex", []string{capability.EvalGradeV1, capability.CodexProviderV1, capability.CodexHarnessV1,
+		{"claude", []string{capability.EvalGradeV1, capability.EvalGradeProviderV1, capability.ClaudeProviderV1}, capability.ClaudeProviderJudgeV1},
+		{"codex", []string{capability.EvalGradeV1, capability.EvalGradeProviderV1, capability.CodexProviderV1, capability.CodexHarnessV1,
 			capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexCustomModelV1}, capability.CodexProviderCheckerV1},
 	} {
 		t.Run(tc.engine, func(t *testing.T) {

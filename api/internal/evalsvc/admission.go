@@ -227,7 +227,7 @@ func replayCreate(ctx context.Context, db store.DBTX, q *store.Queries, key stor
 	return loadView(ctx, db, row)
 }
 
-func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision int32, confirmGrading bool) (View, error) {
+func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision int32, confirmGrading, confirmCrossGrading bool) (View, error) {
 	if revision <= 0 {
 		return View{}, ErrInvalidRequest
 	}
@@ -269,7 +269,7 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if row.Revision != revision {
 		return View{}, ErrRevisionConflict
 	}
-	if err := s.checkGradingConsent(ctx, q, row, confirmGrading); err != nil {
+	if err := s.checkGradingConsent(ctx, q, row, confirmGrading, confirmCrossGrading); err != nil {
 		return View{}, err
 	}
 	if row.Status != "draft" {

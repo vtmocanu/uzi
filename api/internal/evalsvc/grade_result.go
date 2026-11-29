@@ -18,6 +18,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/providers"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
+	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
 type GradeInput struct {
@@ -94,48 +95,55 @@ func (s *Service) withGradeClaim(ctx context.Context, presented store.Worker, ru
 
 func (s *Service) ReadGradeInput(ctx context.Context, worker store.Worker, runID uuid.UUID, generation int64) (GradeInput, error) {
 	var input GradeInput
-	unavailable := false
-	err := s.withGradeClaim(ctx, worker, runID, generation, func(tx pgx.Tx, q *store.Queries, eval store.Eval, run store.Run, trialID uuid.UUID) error {
-		if run.ModelProviderID.Valid {
-			err := s.recheckGradeProviderInput(ctx, q, worker, run)
-			if errors.Is(err, ErrCredentialUnavailable) {
-				unavailable = true
-				grade, err := lockGradeLifecycle(ctx, tx, eval.ID, run.ID)
+	err := workersvc.RetryEvalGradeProviderFence(ctx, func() error {
+		return s.withGradeClaim(ctx, worker, runID, generation,
+			func(tx pgx.Tx, q *store.Queries, eval store.Eval, run store.Run, trialID uuid.UUID) error {
+				if run.ModelProviderID.Valid {
+					if err := s.recheckGradeProviderInput(ctx, q, worker, run); err != nil {
+						return err
+					}
+				}
+				err := tx.QueryRow(ctx, `SELECT base_sha, tree_sha, patch FROM eval_trials
+					WHERE id=$1 AND eval_id=$2 AND status='completed' AND usage_finalized_at IS NOT NULL`,
+					trialID, eval.ID).Scan(&input.BaseSHA, &input.TreeSHA, &input.Patch)
 				if err != nil {
-					return err
+					return mapNotFound(err)
 				}
-				if err := closeGradeWithoutResult(ctx, tx, q, run, grade, "reviewer_unavailable"); err != nil {
-					return err
+				var ok bool
+				input.Prompt, ok = evalgrade.SinglePrompt(eval.IssueTitle, eval.IssueBody, input.Patch)
+				if !ok || len(input.Patch) == 0 {
+					return ErrArtifactConflict
 				}
-				if err := q.FinishEvalAfterGrades(ctx, eval.ID); err != nil {
-					return err
-				}
-				return trimIfEvalTerminal(ctx, tx, eval.ID, eval.OwnerUserID)
-			}
-			if err != nil {
-				return err
-			}
-		}
-		err := tx.QueryRow(ctx, `SELECT base_sha, tree_sha, patch FROM eval_trials
-			WHERE id=$1 AND eval_id=$2 AND status='completed' AND usage_finalized_at IS NOT NULL`,
-			trialID, eval.ID).Scan(&input.BaseSHA, &input.TreeSHA, &input.Patch)
-		if err != nil {
-			return mapNotFound(err)
-		}
-		var ok bool
-		input.Prompt, ok = evalgrade.SinglePrompt(eval.IssueTitle, eval.IssueBody, input.Patch)
-		if !ok || len(input.Patch) == 0 {
-			return ErrArtifactConflict
-		}
-		return nil
+				return nil
+			})
 	})
+	if errors.Is(err, ErrCredentialUnavailable) || errors.Is(err, workersvc.ErrEvalGradeProviderBusy) {
+		if err := s.rejectGradeInput(ctx, worker, runID, generation); err != nil {
+			return GradeInput{}, err
+		}
+		return GradeInput{}, ErrCredentialUnavailable
+	}
 	if err != nil {
 		return GradeInput{}, err
 	}
-	if unavailable {
-		return GradeInput{}, ErrCredentialUnavailable
-	}
 	return input, nil
+}
+
+func (s *Service) rejectGradeInput(ctx context.Context, worker store.Worker, runID uuid.UUID, generation int64) error {
+	return s.withGradeClaim(ctx, worker, runID, generation,
+		func(tx pgx.Tx, q *store.Queries, eval store.Eval, run store.Run, _ uuid.UUID) error {
+			grade, err := lockGradeLifecycle(ctx, tx, eval.ID, run.ID)
+			if err != nil {
+				return err
+			}
+			if err := closeGradeWithoutResult(ctx, tx, q, run, grade, "reviewer_unavailable"); err != nil {
+				return err
+			}
+			if err := q.FinishEvalAfterGrades(ctx, eval.ID); err != nil {
+				return err
+			}
+			return trimIfEvalTerminal(ctx, tx, eval.ID, eval.OwnerUserID)
+		})
 }
 
 // Recheck the frozen destination and key under the live input fence. NOWAIT

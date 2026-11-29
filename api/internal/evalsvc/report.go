@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -305,10 +306,10 @@ func (p trialGradeResults) verdict(crossEnabled bool) string {
 		return p.lead.Verdict
 	}
 	switch {
-	case p.lead.Verdict == "unknown" || p.cross.Verdict == "unknown":
-		return "unknown"
 	case p.lead.Verdict == "" || p.cross.Verdict == "":
 		return ""
+	case p.lead.Verdict == "unknown" || p.cross.Verdict == "unknown":
+		return "unknown"
 	case p.lead.Verdict == "pass" && p.cross.Verdict == "pass":
 		return "pass"
 	default:
@@ -353,12 +354,13 @@ func evaluateGradeIdentity(row store.ListEvalGradeIdentitiesRow) providers.Ident
 }
 
 func gradeIdentitySide(harness string, providerBound bool, requested, observed, endpoint pgtype.Text, rawMap []byte, explicit bool) providers.IdentitySide {
+	resolved := observed.Valid && observed.String != "" && observed.String != "inherit" && observed.String != "default" &&
+		!slices.Contains(providers.ModelAliases, observed.String)
 	if !providerBound {
-		return providers.IdentitySide{ModelID: observed.String, Resolved: observed.Valid && observed.String != ""}
+		return providers.IdentitySide{ModelID: observed.String, Resolved: resolved}
 	}
 	side := providers.IdentitySide{ProviderBound: true}
-	var models providers.ModelMap
-	if !requested.Valid || requested.String == "" || !endpoint.Valid || json.Unmarshal(rawMap, &models) != nil {
+	if !endpoint.Valid {
 		return side
 	}
 	host, err := providers.NormalizedHost(endpoint.String)
@@ -366,6 +368,14 @@ func gradeIdentitySide(harness string, providerBound bool, requested, observed, 
 		return side
 	}
 	side.Host = host
+	if resolved {
+		side.ModelID, side.Resolved = observed.String, true
+		return side
+	}
+	var models providers.ModelMap
+	if !requested.Valid || requested.String == "" || json.Unmarshal(rawMap, &models) != nil {
+		return side
+	}
 	side.ModelID, side.Resolved = providers.ResolveModelID(harness, models, requested.String, explicit)
 	return side
 }

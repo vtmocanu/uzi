@@ -1,3 +1,4 @@
+import { redactStrings, type TextRedactor } from "./redact.js";
 import type { ClaimResponse } from "./protocol.js";
 import { EVAL_ARTIFACT_LIMIT } from "./eval-trial.js";
 
@@ -10,6 +11,8 @@ export type EvalGradeClaim = ClaimResponse & {
     codex_auth_mode?: string;
   };
 };
+
+export const EVAL_GRADE_PROVIDER_CAPABILITY = "eval_grade_provider_v1";
 
 const PROMPT_LIMIT = 512 * 1024;
 export const EVAL_GRADE_RESULT_LIMIT = 64 * 1024;
@@ -57,7 +60,7 @@ export class InvalidEvalGradeResult extends Error {
   constructor() { super("malformed eval grade result"); }
 }
 
-export function validateEvalGradeResult(text: string): void {
+export function validateEvalGradeResult(text: string, scrub?: TextRedactor): void {
   const fail = (): never => { throw new InvalidEvalGradeResult(); };
   if (Buffer.byteLength(text) > EVAL_GRADE_RESULT_LIMIT) fail();
   let value: unknown;
@@ -78,4 +81,5 @@ export function validateEvalGradeResult(text: string): void {
     if (Object.keys(score).length !== 2 || ![1, 2, 3, 4, 5, null].includes(score.score as number | null) ||
         !line(score.evidence, 300)) fail();
   }
+  if (scrub && JSON.stringify(redactStrings(grade, scrub)) !== JSON.stringify(grade)) fail();
 }

@@ -28,7 +28,7 @@ import type { EffortLevel, HookInput, HookJSONOutput, Options as SdkOptions, Spa
 
 import type { ClaimResponse } from "./protocol.js";
 import { PROVIDER_LANE_UNSUPPORTED, resolveProviderModel, sdkCredentialFromBinding, stripProviderCost } from "./provider-binding.js";
-import { providerKeyForms } from "./redact.js";
+import { makeTextRedactor, providerKeyForms, redactStrings } from "./redact.js";
 import type { Logger } from "./log.js";
 import type { SdkQueryFn } from "./sdk-executor.js";
 import { CODE_VERDICT_SCHEMA, PLAN_VERDICT_SCHEMA, codeCrossCheckBrief, codeCrossCheckBriefWithGuidance, codeGuidanceOf, crossCheckBrief, crossCheckPrompt, CrossCheckMalformedError, validateCodeFindings, validateVerdict } from "./codex/cross-check.js";
@@ -493,6 +493,8 @@ export class ClaudeCrossCheck {
     }
     const protectedValues = provider ? providerKeyForms(provider.credential) : [token!];
     for (const value of protectedValues) this.log.addSecret(value);
+    const scrub = grading ? makeTextRedactor(protectedValues) : undefined;
+    const gradeUsage = (payload: Record<string, unknown>) => postUsage(scrub ? redactStrings(payload, scrub) : payload);
     const gate: InitGate = { passed: false };
     const abort = new AbortController();
     const onCancel = (): void => abort.abort(signal.reason);
@@ -555,7 +557,7 @@ export class ClaudeCrossCheck {
           }
           try { activity?.modelStarted(); } catch { /* telemetry only */ }
           for (const em of mapSdkMessage(msg)) {
-            if (em.payload["event"] === "init") { await postUsage({ ...em.payload, harness: "claude" }); usageInit = true; }
+            if (em.payload["event"] === "init") { await gradeUsage({ ...em.payload, harness: "claude" }); usageInit = true; }
           }
           continue;
         }
@@ -580,7 +582,7 @@ export class ClaudeCrossCheck {
         if (em.payload["event"] === "result") {
           resultPosted = true;
           const usage = provider ? stripProviderCost(em) : em;
-          await postUsage({ ...usage.payload, is_error: isErrorResult(resultFrame) });
+          await gradeUsage({ ...usage.payload, is_error: isErrorResult(resultFrame) });
         }
       }
       if (resultFrame["subtype"] === "error_max_structured_output_retries" && typeof resultFrame["is_error"] === "boolean") {
@@ -602,7 +604,7 @@ export class ClaudeCrossCheck {
       }
       if (grading) {
         if (protectedValues.some(value => text.includes(value))) throw new InvalidEvalGradeResult();
-        validateEvalGradeResult(text);
+        validateEvalGradeResult(text, scrub);
       }
       else if (code) validateCodeFindings(text);
       else validateVerdict(text);

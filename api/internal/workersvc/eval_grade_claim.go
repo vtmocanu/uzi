@@ -66,6 +66,29 @@ func verifyGradeVendor(ctx context.Context, q evalVendorCredentialReader, row st
 	return nil
 }
 
+var ErrEvalGradeProviderBusy = errors.New("eval grade provider binding is busy")
+
+// RetryEvalGradeProviderFence retries an entire fenced transaction after a
+// provider lock refuses NOWAIT. The transaction must roll back before retrying.
+func RetryEvalGradeProviderFence(ctx context.Context, fence func() error) error {
+	for attempt := 1; ; attempt++ {
+		err := fence()
+		if !isLockNotAvailable(err) {
+			return err
+		}
+		if attempt >= finishRunClaimAttempts {
+			return ErrEvalGradeProviderBusy
+		}
+		timer := time.NewTimer(finishRunClaimRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 func (s *Service) assembleGradeClaim(ctx context.Context, worker store.Worker, run store.Run) (*ClaimPayload, error) {
 	payload, err := s.readGradePayload(ctx, worker, run)
 	if err == nil || !providerBoundRun(run) {
@@ -73,7 +96,7 @@ func (s *Service) assembleGradeClaim(ctx context.Context, worker store.Worker, r
 	}
 	_, refused := isProviderClaimRefusal(err)
 	if !refused && !errors.Is(err, ErrProviderBindingStale) && !errors.Is(err, ErrProviderLaneUnsupported) &&
-		!errors.Is(err, errCredentialUnavailable) && !errors.Is(err, errVaultLocked) {
+		!errors.Is(err, errCredentialUnavailable) && !errors.Is(err, errVaultLocked) && !errors.Is(err, ErrEvalGradeProviderBusy) {
 		return nil, err
 	}
 	if markErr := s.failUnavailableGradeClaim(ctx, worker, run); markErr != nil {
@@ -145,7 +168,9 @@ func (s *Service) readGradePayload(ctx context.Context, worker store.Worker, run
 		return nil, err
 	}
 	if payload.Secrets.Provider != nil {
-		if err := s.fenceGradeProviderDelivery(ctx, worker, run); err != nil {
+		if err := RetryEvalGradeProviderFence(ctx, func() error {
+			return s.fenceGradeProviderDelivery(ctx, worker, run)
+		}); err != nil {
 			return nil, err
 		}
 	} else if _, err := readGradeClaim(ctx, s.q, worker, run.ID); err != nil {

@@ -1,4 +1,4 @@
-import { decodeEvalGradeInput, EVAL_GRADE_INPUT_LIMIT, EVAL_GRADE_RESULT_LIMIT } from "./eval-grade-contract.js";
+import { decodeEvalGradeInput, EVAL_GRADE_INPUT_LIMIT, EVAL_GRADE_PROVIDER_CAPABILITY, EVAL_GRADE_RESULT_LIMIT } from "./eval-grade-contract.js";
 import type { EvalArtifact } from "./eval-trial.js";
 import {
   validatePolicyHoldRequest, decodePolicyHoldReply, POLICY_HOLD_MAX_BYTES, normalizePolicyPreserveClaim,
@@ -1565,7 +1565,7 @@ export class WorkerClient {
   private hasMemoryAuthorityClaimCapability = false;
   /** Whether this registration advertised claude_provider_v1; a provider claim is refused without it. */
   private hasClaudeProviderCapability = false;
-  private hasEvalGradeCapability = false;
+  private hasEvalGradeProviderCapability = false;
   private hasClaudeProviderJudgeCapability = false;
   private hasCodexProviderJudgeCapability = false;
   private hasCodexProviderCheckerCapability = false;
@@ -2165,7 +2165,7 @@ export class WorkerClient {
     this.registeredWorkerId = undefined;
     this.hasExactHoldCapability = false;
     this.hasClaudeProviderCapability = false;
-    this.hasEvalGradeCapability = false;
+    this.hasEvalGradeProviderCapability = false;
     this.hasClaudeProviderJudgeCapability = false;
     this.hasCodexProviderJudgeCapability = false;
     this.hasCodexProviderCheckerCapability = false;
@@ -2254,7 +2254,8 @@ export class WorkerClient {
     this.hasBindinglessHoldCapability = originalCapabilities?.includes("recovery_bindingless_closed_v1") ?? false;
     this.hasMemoryAuthorityClaimCapability = originalCapabilities?.includes("worker_memory_authority_claim_v1") ?? false;
     this.hasClaudeProviderCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_CAPABILITY) ?? false;
-    this.hasEvalGradeCapability = originalCapabilities?.includes("eval_grade_v1") ?? false;
+    this.hasEvalGradeProviderCapability = originalCapabilities?.includes("eval_grade_v1") === true &&
+      originalCapabilities.includes(EVAL_GRADE_PROVIDER_CAPABILITY);
     this.hasClaudeProviderJudgeCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_JUDGE_CAPABILITY) ?? false;
     this.hasCodexProviderJudgeCapability = originalCapabilities?.includes(CODEX_PROVIDER_JUDGE_CAPABILITY) ?? false;
     this.hasCodexProviderCheckerCapability = originalCapabilities?.includes(CODEX_PROVIDER_CHECKER_CAPABILITY) ?? false;
@@ -2923,7 +2924,7 @@ export class WorkerClient {
  *  additionally needs codex_provider_judge_v1, and a Codex CROSS-CHECK claim (issue #4574 M2)
  *  codex_provider_checker_v1. */
   private requireProviderCapability(engine: "claude" | "codex", kind?: string): void {
-    if (kind === "eval_grade" && !this.hasEvalGradeCapability) {
+    if (kind === "eval_grade" && !this.hasEvalGradeProviderCapability) {
       throw new ProviderBindingError("eval grade capability not advertised");
     }
     if (engine === "codex") {

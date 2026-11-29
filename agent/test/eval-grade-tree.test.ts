@@ -90,6 +90,8 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
   });
   let calls = 0;
   let malformed = false;
+  let leaksKey = false;
+  const usage: Record<string, unknown>[] = [];
   const key = "fixture-gateway-credential";
   const observedModel = provider ? "gateway/reviewer" : "sonnet";
   const queryFn = (async function* ({ prompt: stream, options }) {
@@ -109,7 +111,13 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
       Object.keys(options!.outputFormat.schema.properties), ["rubric_version", "criteria", "verdict", "findings"]);
     yield { type: "system", subtype: "init", session_id: "grade", model: observedModel, tools: ["Read", "Grep", "Glob"],
       mcp_servers: [], plugins: [], agents: ["claude", "general-purpose", "statusline-setup"], skills: ["doctor"] };
-    yield { type: "result", subtype: "success", is_error: false, structured_output: malformed ? { verdict: "approve" } : grade };
+    const modelUsage = provider ? { [key]: { inputTokens: 3, costUSD: 2 } } : undefined;
+    if (leaksKey) {
+      const escaped = JSON.stringify({ ...grade, findings: [key] }).replace(key, "\\u0066" + key.slice(1));
+      yield { type: "result", subtype: "success", is_error: false, result: escaped, modelUsage };
+    } else {
+      yield { type: "result", subtype: "success", is_error: false, structured_output: malformed ? { verdict: "approve" } : grade, modelUsage };
+    }
   }) as SdkQueryFn;
   const claude = new ClaudeCrossCheck(log, { secretPaths: ["/run/secrets"], queryFn });
   const claim = { kind: "eval_grade", run_id: "frozen", repo: { clone_url: fixture.originPath },
@@ -124,7 +132,7 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
   } as EvalGradeClaim;
   const run = () => runEvalGrade(claim, {
     client, git: cache, claude, log, homeRoot: directory, deadline: Date.now() + 10_000,
-    signal: new AbortController().signal, postUsage: async () => {},
+    signal: new AbortController().signal, postUsage: async entry => { usage.push(entry); },
     codex: { runGrade: async () => { assert.fail("unexpected Codex dispatch"); } },
   });
   await run();
@@ -137,6 +145,21 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
   assert.deepEqual(requests, Array.from({ length: 3 }, () => [
     "GET /api/worker/runs/frozen/eval-grade-input", "POST /api/worker/runs/frozen/eval-grade-result",
   ]).flat());
+  if (provider) {
+    const usageWire = JSON.stringify(usage);
+    assert.ok(usageWire.includes("inputTokens"));
+    assert.ok(!usageWire.includes(key));
+    assert.ok(!usageWire.includes("costUSD"));
+    offeredTree = treeSha;
+    leaksKey = true;
+    await run();
+    assert.equal(calls, 3);
+    assert.deepEqual(results.at(-1), {});
+    claim.secrets.anthropic_oauth_token = "contradictory-credential";
+    await run();
+    assert.equal(calls, 3);
+    assert.deepEqual(results.at(-1), { rubric_version: 1, verdict: "unknown", reason: "reviewer_unavailable" });
+  }
   assert.deepEqual(await fs.readdir(directory), []);
 });
 

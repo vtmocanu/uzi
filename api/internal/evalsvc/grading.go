@@ -165,19 +165,22 @@ func (s *Service) validateFrozenReviewer(ctx context.Context, q *store.Queries, 
 	return err
 }
 
-func (s *Service) checkGradingConsent(ctx context.Context, q *store.Queries, row store.Eval, confirmGrading bool) error {
+func (s *Service) checkGradingConsent(ctx context.Context, q *store.Queries, row store.Eval, confirmGrading, confirmCrossGrading bool) error {
 	if len(row.GradeConfig) == 0 {
 		return nil
 	}
 	if !confirmGrading {
 		return fmt.Errorf("%w: confirm_grading is required for this revision", ErrInvalidRequest)
 	}
-	if row.Status != "draft" {
-		return nil
-	}
 	var config frozenGradeConfig
 	if err := json.Unmarshal(row.GradeConfig, &config); err != nil {
 		return err
+	}
+	if config.CrossReviewer != nil && !confirmCrossGrading {
+		return fmt.Errorf("%w: confirm_cross_grading is required for this revision; use an updated CLI to review both destinations", ErrInvalidRequest)
+	}
+	if row.Status != "draft" {
+		return nil
 	}
 	if err := s.validateFrozenReviewer(ctx, q, row.OwnerUserID, config.LeadReviewer, config.LeadProviderRevision, config.frozenReviewerBinding); err != nil {
 		return err

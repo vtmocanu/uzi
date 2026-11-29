@@ -1,6 +1,13 @@
 package evalsvc
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/vtmocanu/uzi/api/internal/evalgrade"
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/providers"
+	"github.com/vtmocanu/uzi/api/internal/store"
+)
 
 func TestCountGradedTrial(t *testing.T) {
 	nonempty := int64(50)
@@ -30,5 +37,30 @@ func TestCountGradedTrial(t *testing.T) {
 				t.Fatalf("counts = %+v", got)
 			}
 		})
+	}
+}
+
+func TestGradeIdentityPrefersObservedProviderModel(t *testing.T) {
+	row := store.ListEvalGradeIdentitiesRow{
+		TrialHarness: "claude", TrialProviderBound: true,
+		TrialRequestedModel: pgconv.Text("sonnet"), TrialObservedModel: pgconv.Text("runtime-model"),
+		TrialProviderUrl: pgconv.Text("https://reviewer.test"), TrialProviderModels: []byte(`{"sonnet":{"model":"configured-trial"}}`),
+		GradeHarness: "claude", GradeProviderBound: true,
+		GradeRequestedModel: pgconv.Text("sonnet"), GradeObservedModel: pgconv.Text("runtime-model"),
+		GradeProviderUrl: pgconv.Text("https://reviewer.test"), GradeProviderModels: []byte(`{"sonnet":{"model":"configured-grade"}}`),
+	}
+	if got := evaluateGradeIdentity(row); got != providers.SameModel {
+		t.Fatalf("observed identity: got %v, want SameModel", got)
+	}
+}
+
+func TestGradePanelPendingUntilBothReviewersSettle(t *testing.T) {
+	pair := trialGradeResults{lead: evalgrade.Result{Verdict: "unknown"}}
+	if got := pair.verdict(true); got != "" {
+		t.Fatalf("unfinished panel = %q", got)
+	}
+	pair.cross = evalgrade.Result{Verdict: "pass"}
+	if got := pair.verdict(true); got != "unknown" {
+		t.Fatalf("finished panel = %q", got)
 	}
 }

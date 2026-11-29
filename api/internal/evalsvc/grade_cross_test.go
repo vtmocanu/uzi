@@ -27,6 +27,9 @@ func TestEvalCrossGradesLiveDB(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := gradeLifecycleFixture(t)
 			ctx, owner := t.Context(), f.worker.UserID
+			gradeLifecycleExec(t, f, `UPDATE workers SET protocol_capabilities=ARRAY['eval_grade_v1','eval_grade_provider_v1',
+				'claude_provider_v1','claude_provider_judge_v1','codex_harness_v1','codex_runtime_v2','codex_runtime_v3',
+				'codex_provider_v1','codex_provider_checker_v1'] WHERE id=$1`, f.worker.ID)
 			row, err := f.q.GetEvalForOwner(ctx, store.GetEvalForOwnerParams{ID: f.evalID, OwnerUserID: owner})
 			if err != nil {
 				t.Fatal(err)
@@ -63,8 +66,11 @@ func TestEvalCrossGradesLiveDB(t *testing.T) {
 				consent.CrossProviderRevision == nil || *consent.CrossProviderRevision != 1 {
 				t.Fatalf("grading consent = %+v", consent)
 			}
-			if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, false); !errors.Is(err, ErrInvalidRequest) {
+			if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, false, false); !errors.Is(err, ErrInvalidRequest) {
 				t.Fatalf("confirmation without grading consent: %v", err)
+			}
+			if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true, false); !errors.Is(err, ErrInvalidRequest) {
+				t.Fatalf("lead-only confirmation accepted for both reviewers: %v", err)
 			}
 			req.CrossReviewer.Harness = "codex"
 			if replay, err := svc.Create(ctx, owner, req); err != nil || replay.ID != draft.ID {
@@ -76,7 +82,7 @@ func TestEvalCrossGradesLiveDB(t *testing.T) {
 			}
 
 			// Use the frozen draft config on the fixture's already settled trial.
-			gradeLifecycleExec(t, f, `UPDATE evals e SET grade_config=d.grade_config, admission_summary=d.admission_summary
+			gradeLifecycleExec(t, f, `UPDATE evals e SET grade_config=d.grade_config, admission_summary=d.admission_summary, trial_settings=d.trial_settings
 				FROM evals d WHERE e.id=$1 AND d.id=$2`, f.evalID, draft.ID)
 			recordTrialGradeTestIdentity(t, f)
 			expectedTrials := 1
@@ -141,6 +147,7 @@ func TestEvalCrossGradesLiveDB(t *testing.T) {
 			if err := svc.IngestGradeResult(ctx, f.worker, cross, 1, gradeTestResult(tc.crossScore)); err != nil {
 				t.Fatal(err)
 			}
+			seenInputs := map[string]bool{leadInput.Prompt: true}
 			for i := 1; i < expectedTrials; i++ {
 				lead := startGrade("lead", "claude", claude, claudeKey)
 				claimLifecycleGrade(t, f, lead)
@@ -148,6 +155,10 @@ func TestEvalCrossGradesLiveDB(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if seenInputs[input.Prompt] {
+					t.Fatalf("trial %d reused another trial's prompt", i+1)
+				}
+				seenInputs[input.Prompt] = true
 				if err := svc.IngestGradeResult(ctx, f.worker, lead, 1, gradeTestResult("5")); err != nil {
 					t.Fatal(err)
 				}
@@ -171,7 +182,11 @@ func TestEvalCrossGradesLiveDB(t *testing.T) {
 				}
 			}
 			for _, count := range report.Counts {
-				if count.Passes != int(repetitions) || count.Denominator != int(repetitions) {
+				want := int(repetitions)
+				if count.Label == "b" && expectedTrials == 1 {
+					want = 0
+				}
+				if count.Passes != want || count.Denominator != want {
 					t.Errorf("candidate counts: %+v", count)
 				}
 			}
@@ -199,9 +214,10 @@ func seedRemainingReviewerTrials(t *testing.T, f artifactFixture) {
 		VALUES ($1,'b','codex','gpt-6-sol','medium',2)`, f.evalID)
 	gradeLifecycleExec(t, f, `INSERT INTO eval_trials (eval_id,candidate_id,ordinal,status,base_sha,finished_at,
 		tree_sha,patch,patch_sha256,patch_size,usage_finalized_at,usage_snapshot,cost_status,cost_usd)
-		SELECT t.eval_id,c.id,n.ordinal,'completed',t.base_sha,t.finished_at,t.tree_sha,t.patch,t.patch_sha256,
-			t.patch_size,t.usage_finalized_at,t.usage_snapshot,t.cost_status,t.cost_usd
+		SELECT t.eval_id,c.id,n.ordinal,'completed',t.base_sha,t.finished_at,t.tree_sha,artifact.patch,
+			encode(sha256(artifact.patch),'hex'),octet_length(artifact.patch),t.usage_finalized_at,t.usage_snapshot,t.cost_status,t.cost_usd
 		FROM eval_trials t JOIN eval_candidates c ON c.eval_id=t.eval_id CROSS JOIN generate_series(1,2) AS n(ordinal)
+		CROSS JOIN LATERAL (SELECT t.patch || convert_to(format(E'\nfixture %s%s\n', c.label,n.ordinal),'UTF8') AS patch) artifact
 		WHERE t.id=$1 AND (c.id<>t.candidate_id OR n.ordinal<>t.ordinal)`, f.trialID)
 }
 

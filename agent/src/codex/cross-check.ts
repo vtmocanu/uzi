@@ -25,7 +25,7 @@ import { createCodexAppServerAuth, type CodexAppServerAuthSession } from "./apps
 import { selectCodexExecutionAuthority } from "./select.js";
 import { codexCustomProviderName } from "./config.js";
 import { ProviderModelUnmappedError, resolveCodexProviderModelSlot } from "../provider-binding.js";
-import { providerKeyForms } from "../redact.js";
+import { makeTextRedactor, providerKeyForms, redactStrings } from "../redact.js";
 import type { ClaimCodexProviderBinding } from "../protocol.js";
 import { CodexUsageAccountant } from "./token-accounting.js";
 import { launchCodexRoot, launchCodexEffectRoot, CODEX_BIN, SUPERVISOR_BIN, PROVIDER_CHILD_ARGV, type CodexRootHandle } from "./launcher.js";
@@ -463,6 +463,8 @@ export class CodexCrossCheck {
   }
   // Reference-counted against the runner's own registration of the same forms.
   if (providerAuthority) for (const form of providerKeyForms(providerAuthority.providerBinding.credential)) registerToken(form);
+  const gradeUsage = (payload: Record<string, unknown>) =>
+   postUsage(grading ? redactStrings(payload, makeTextRedactor(Array.from(secrets))) : payload);
   const registry = new ExecutionRegistry(newLocalExecutionEpoch(0));
   const handles: CodexRootHandle[] = [];
   let transport: CodexTransport | undefined;
@@ -492,7 +494,7 @@ export class CodexCrossCheck {
     if (modelUsage === undefined) return;
     cpOffered++;
     cpLastAt = cpNow();
-    void Promise.resolve(postUsage({ event: CODEX_USAGE_CHECKPOINT_EVENT, subtype: "cross_check", modelUsage }))
+    void Promise.resolve(gradeUsage({ event: CODEX_USAGE_CHECKPOINT_EVENT, subtype: "cross_check", modelUsage }))
      .catch((error: unknown) => this.log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) }));
    } catch (error) {
     this.log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) });
@@ -646,7 +648,7 @@ export class CodexCrossCheck {
     observeModel?.(observedModel);
    }
    accountant.registerThread(threadId, model, false);
-   await postUsage({ event: "init", model, harness: "codex" });
+   await gradeUsage({ event: "init", model, harness: "codex" });
    usageInit = true;
    let permit: (() => boolean | void) | undefined;
    do {
@@ -800,7 +802,7 @@ export class CodexCrossCheck {
      }
      if (grading) {
       if (Array.from(secrets).some(secret => verdictText!.includes(secret))) throw new InvalidEvalGradeResult();
-      validateEvalGradeResult(verdictText);
+      validateEvalGradeResult(verdictText, makeTextRedactor(Array.from(secrets)));
      } else if (claim.cross_check?.stage === "code") {
       validateCodeFindings(verdictText);
      } else {
@@ -846,7 +848,7 @@ export class CodexCrossCheck {
    }
    try { await fileopHandle?.dispose(); } catch { cleanupOK = false; }
    try {
-    if (usageInit) await postUsage({ event: "result", subtype: "cross_check", is_error: !succeeded || !cleanupOK || signal.aborted,
+    if (usageInit) await gradeUsage({ event: "result", subtype: "cross_check", is_error: !succeeded || !cleanupOK || signal.aborted,
      // A provider run reports tokens but never a vendor-table cost: no pricing context at all.
      modelUsage: accountant.aggregateByModel(authMode ? { authMode, now: new Date() } : undefined) ?? {} });
    } catch (error) {
