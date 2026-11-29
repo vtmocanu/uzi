@@ -335,18 +335,19 @@ func renderEvalResponse(env Env, gf *globalFlags, body []byte) error {
 
 func renderEval(p *uzicli.Printer, body []byte) error {
 	var eval struct {
-		ID                string          `json:"id"`
-		Status            string          `json:"status"`
-		Revision          int64           `json:"revision"`
-		Admission         json.RawMessage `json:"admission_summary"`
-		TrialID           string          `json:"trial_id"`
-		Trials            json.RawMessage `json:"trials"`
-		FailureReason     string          `json:"failure_reason"`
-		Counts            json.RawMessage `json:"candidate_counts"`
-		Publications      json.RawMessage `json:"publications"`
-		PublicationReason string          `json:"publication_reason"`
-		CostNotice        string          `json:"cost_notice"`
-		TimingNotice      string          `json:"timing_notice"`
+		ID                  string          `json:"id"`
+		Status              string          `json:"status"`
+		Revision            int64           `json:"revision"`
+		Admission           json.RawMessage `json:"admission_summary"`
+		TrialID             string          `json:"trial_id"`
+		Trials              json.RawMessage `json:"trials"`
+		FailureReason       string          `json:"failure_reason"`
+		Counts              json.RawMessage `json:"candidate_counts"`
+		Publications        json.RawMessage `json:"publications"`
+		PublicationReason   string          `json:"publication_reason"`
+		PublicationCINotice string          `json:"publication_ci_notice"`
+		CostNotice          string          `json:"cost_notice"`
+		TimingNotice        string          `json:"timing_notice"`
 	}
 	if json.Unmarshal(body, &eval) != nil || eval.ID == "" || eval.Status == "" || eval.Revision <= 0 {
 		return printEvalJSON(p, body)
@@ -396,7 +397,7 @@ func renderEval(p *uzicli.Printer, body []byte) error {
 			return err
 		}
 	}
-	for _, notice := range []string{eval.CostNotice, eval.TimingNotice} {
+	for _, notice := range []string{eval.PublicationCINotice, eval.CostNotice, eval.TimingNotice} {
 		if notice != "" {
 			p.Println(uzicli.CellText(notice))
 		}

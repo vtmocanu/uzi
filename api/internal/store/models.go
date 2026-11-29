@@ -557,6 +557,7 @@ type EvalPublicationPolicy struct {
 	RepoID         uuid.UUID `json:"repo_id"`
 	Revision       int64     `json:"revision"`
 	DraftPrEnabled bool      `json:"draft_pr_enabled"`
+	ExpectedChecks []byte    `json:"expected_checks"`
 }
 
 type EvalPublicationSetting struct {

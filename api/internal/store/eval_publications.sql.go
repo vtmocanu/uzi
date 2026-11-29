@@ -221,7 +221,8 @@ func (q *Queries) FreezeEvalPublicationSettings(ctx context.Context, arg FreezeE
 
 const getEvalPublicationPolicy = `-- name: GetEvalPublicationPolicy :one
 SELECT COALESCE(p.revision, 0)::bigint AS revision,
-       COALESCE(p.draft_pr_enabled, true)::boolean AS draft_pr_enabled
+       COALESCE(p.draft_pr_enabled, true)::boolean AS draft_pr_enabled,
+       COALESCE(p.expected_checks, '[]'::jsonb)::jsonb AS expected_checks
 FROM repos r
 JOIN forge_connections c ON c.id = r.connection_id
 LEFT JOIN eval_publication_policies p ON p.repo_id = r.id AND p.owner_user_id = c.user_id
@@ -234,15 +235,16 @@ type GetEvalPublicationPolicyParams struct {
 }
 
 type GetEvalPublicationPolicyRow struct {
-	Revision       int64 `json:"revision"`
-	DraftPrEnabled bool  `json:"draft_pr_enabled"`
+	Revision       int64  `json:"revision"`
+	DraftPrEnabled bool   `json:"draft_pr_enabled"`
+	ExpectedChecks []byte `json:"expected_checks"`
 }
 
 // Revision zero represents the default before a policy is configured.
 func (q *Queries) GetEvalPublicationPolicy(ctx context.Context, arg GetEvalPublicationPolicyParams) (GetEvalPublicationPolicyRow, error) {
 	row := q.db.QueryRow(ctx, getEvalPublicationPolicy, arg.RepoID, arg.OwnerUserID)
 	var i GetEvalPublicationPolicyRow
-	err := row.Scan(&i.Revision, &i.DraftPrEnabled)
+	err := row.Scan(&i.Revision, &i.DraftPrEnabled, &i.ExpectedChecks)
 	return i, err
 }
 
@@ -936,24 +938,27 @@ func (q *Queries) RevokeEvalPublicationAuthority(ctx context.Context, arg Revoke
 }
 
 const setEvalPublicationPolicy = `-- name: SetEvalPublicationPolicy :one
-INSERT INTO eval_publication_policies (owner_user_id, repo_id, revision, draft_pr_enabled)
-SELECT c.user_id, r.id, $1::bigint + 1, $2
+INSERT INTO eval_publication_policies (owner_user_id, repo_id, revision, draft_pr_enabled, expected_checks)
+SELECT c.user_id, r.id, $1::bigint + 1, $2,
+       COALESCE($3::jsonb, '[]'::jsonb)
 FROM repos r JOIN forge_connections c ON c.id = r.connection_id
-WHERE r.id = $3 AND c.user_id = $4
+WHERE r.id = $4 AND c.user_id = $5
   AND ($1::bigint = 0 OR EXISTS (
       SELECT 1 FROM eval_publication_policies p
       WHERE p.owner_user_id = c.user_id AND p.repo_id = r.id
         AND p.revision = $1::bigint
   ))
 ON CONFLICT (owner_user_id, repo_id) DO UPDATE
-SET revision = EXCLUDED.revision, draft_pr_enabled = EXCLUDED.draft_pr_enabled
+SET revision = EXCLUDED.revision, draft_pr_enabled = EXCLUDED.draft_pr_enabled,
+    expected_checks = COALESCE($3::jsonb, eval_publication_policies.expected_checks)
 WHERE eval_publication_policies.revision = $1::bigint
-RETURNING owner_user_id, repo_id, revision, draft_pr_enabled
+RETURNING owner_user_id, repo_id, revision, draft_pr_enabled, expected_checks
 `
 
 type SetEvalPublicationPolicyParams struct {
 	ExpectedRevision int64     `json:"expected_revision"`
 	DraftPrEnabled   bool      `json:"draft_pr_enabled"`
+	ExpectedChecks   []byte    `json:"expected_checks"`
 	RepoID           uuid.UUID `json:"repo_id"`
 	OwnerUserID      uuid.UUID `json:"owner_user_id"`
 }
@@ -963,6 +968,7 @@ func (q *Queries) SetEvalPublicationPolicy(ctx context.Context, arg SetEvalPubli
 	row := q.db.QueryRow(ctx, setEvalPublicationPolicy,
 		arg.ExpectedRevision,
 		arg.DraftPrEnabled,
+		arg.ExpectedChecks,
 		arg.RepoID,
 		arg.OwnerUserID,
 	)
@@ -972,6 +978,7 @@ func (q *Queries) SetEvalPublicationPolicy(ctx context.Context, arg SetEvalPubli
 		&i.RepoID,
 		&i.Revision,
 		&i.DraftPrEnabled,
+		&i.ExpectedChecks,
 	)
 	return i, err
 }

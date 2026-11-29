@@ -411,15 +411,24 @@ func (s *Service) admitTrial(ctx context.Context, q *store.Queries, ownerID, tri
 }
 
 func (s *Service) Get(ctx context.Context, ownerID, id uuid.UUID) (View, error) {
-	tx, err := s.db.Begin(ctx)
+	tx, err := s.beginEvalRead(ctx)
 	if err != nil {
 		return View{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"); err != nil {
-		return View{}, err
-	}
 	return s.getView(ctx, tx, s.q.WithTx(tx), ownerID, id)
+}
+
+func (s *Service) beginEvalRead(ctx context.Context) (pgx.Tx, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+	return tx, nil
 }
 
 func (s *Service) getView(ctx context.Context, db store.DBTX, q *store.Queries, ownerID, id uuid.UUID) (View, error) {
@@ -434,6 +443,17 @@ func loadView(ctx context.Context, db store.DBTX, row store.Eval) (View, error) 
 	view := View{ID: row.ID, Revision: row.Revision, Status: row.Status, FailureReason: row.FailureReason.String}
 	if err := json.Unmarshal(row.AdmissionSummary, &view.AdmissionSummary); err != nil {
 		return View{}, fmt.Errorf("read eval admission summary: %w", err)
+	}
+	if publication := view.AdmissionSummary.Publication; publication != nil {
+		if !validPublicationRepoPath(publication.Repository) {
+			publication.Repository = ""
+		}
+		if !validPublicationTargetRef(publication.TargetRef) {
+			publication.TargetRef = ""
+		}
+		if !fullSHA.MatchString(publication.BaseSHA) {
+			publication.BaseSHA = ""
+		}
 	}
 	trials, err := listTrialViews(ctx, db, row)
 	if err != nil {

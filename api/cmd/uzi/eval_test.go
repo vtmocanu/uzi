@@ -262,6 +262,10 @@ func TestEvalPublicationCommands(t *testing.T) {
 	}{
 		{"get", http.MethodGet, "", nil},
 		{"configure", http.MethodPut, `{"revision":0,"draft_pr_enabled":false}`, []string{"--revision", "0", "--draft-pr-enabled=false"}},
+		{"configure", http.MethodPut, `{"revision":1,"draft_pr_enabled":true,"expected_checks":[{"app_id":8,"name":" test, linux: amd64 "},{"app_id":2,"name":"unit tests"}]}`,
+			[]string{"--revision", "1", "--draft-pr-enabled=true", "--check", "8: test, linux: amd64 ", "--check", "2:unit tests"}},
+		{"configure", http.MethodPut, `{"revision":2,"draft_pr_enabled":true,"expected_checks":[]}`,
+			[]string{"--revision", "2", "--draft-pr-enabled=true", "--check="}},
 	} {
 		t.Run(tc.command, func(t *testing.T) {
 			args := append([]string{"publication", tc.command, "--repo", evalTestRepo}, tc.flags...)
@@ -308,5 +312,26 @@ func TestEvalConfirmRefreshedPublication(t *testing.T) {
 				t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
 			}
 		})
+	}
+}
+
+func TestEvalPublicationReportRendering(t *testing.T) {
+	const summary = `{"publication":{"expected_checks":[{"app_id":7,"name":"unit tests"}]}}`
+	for _, jsonOutput := range []bool{false, true} {
+		code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/evals/"+evalTestID+"/report" {
+				t.Errorf("unexpected request %s", r.URL.Path)
+			}
+			_, _ = io.WriteString(w, `{"id":"`+evalTestID+`","status":"completed","revision":2,"admission_summary":`+summary+
+				`,"publications":[{"ci_on_live_target":{"published_base_sha":"baseline","checks":[{"app_id":7,"name":"unit tests","status":"ungraded"}]}}],"publication_ci_notice":"CI on live target may miss a move and return between polls."}`)
+		}, jsonOutput, "report", evalTestID)
+		if code != uzicli.ExitOK {
+			t.Fatalf("code=%d stderr=%q", code, stderr)
+		}
+		for _, want := range []string{"expected_checks", "unit tests", "published_base_sha", "ungraded", "CI on live target", "between polls"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("missing %q in %q", want, out)
+			}
+		}
 	}
 }

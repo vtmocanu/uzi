@@ -1,7 +1,8 @@
 -- name: GetEvalPublicationPolicy :one
 -- Revision zero represents the default before a policy is configured.
 SELECT COALESCE(p.revision, 0)::bigint AS revision,
-       COALESCE(p.draft_pr_enabled, true)::boolean AS draft_pr_enabled
+       COALESCE(p.draft_pr_enabled, true)::boolean AS draft_pr_enabled,
+       COALESCE(p.expected_checks, '[]'::jsonb)::jsonb AS expected_checks
 FROM repos r
 JOIN forge_connections c ON c.id = r.connection_id
 LEFT JOIN eval_publication_policies p ON p.repo_id = r.id AND p.owner_user_id = c.user_id
@@ -9,8 +10,9 @@ WHERE r.id = @repo_id AND c.user_id = @owner_user_id;
 
 -- name: SetEvalPublicationPolicy :one
 -- Compare and swap. A missing row accepts only expected revision zero.
-INSERT INTO eval_publication_policies (owner_user_id, repo_id, revision, draft_pr_enabled)
-SELECT c.user_id, r.id, sqlc.arg(expected_revision)::bigint + 1, @draft_pr_enabled
+INSERT INTO eval_publication_policies (owner_user_id, repo_id, revision, draft_pr_enabled, expected_checks)
+SELECT c.user_id, r.id, sqlc.arg(expected_revision)::bigint + 1, @draft_pr_enabled,
+       COALESCE(sqlc.narg(expected_checks)::jsonb, '[]'::jsonb)
 FROM repos r JOIN forge_connections c ON c.id = r.connection_id
 WHERE r.id = @repo_id AND c.user_id = @owner_user_id
   AND (sqlc.arg(expected_revision)::bigint = 0 OR EXISTS (
@@ -19,7 +21,8 @@ WHERE r.id = @repo_id AND c.user_id = @owner_user_id
         AND p.revision = sqlc.arg(expected_revision)::bigint
   ))
 ON CONFLICT (owner_user_id, repo_id) DO UPDATE
-SET revision = EXCLUDED.revision, draft_pr_enabled = EXCLUDED.draft_pr_enabled
+SET revision = EXCLUDED.revision, draft_pr_enabled = EXCLUDED.draft_pr_enabled,
+    expected_checks = COALESCE(sqlc.narg(expected_checks)::jsonb, eval_publication_policies.expected_checks)
 WHERE eval_publication_policies.revision = sqlc.arg(expected_revision)::bigint
 RETURNING *;
 

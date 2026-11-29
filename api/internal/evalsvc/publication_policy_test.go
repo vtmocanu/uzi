@@ -2,10 +2,12 @@ package evalsvc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -98,7 +100,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 		t.Fatalf("trial bases after refresh: %d, %v", updatedTrials, err)
 	}
 	draft = changed
-	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 0, false); err != nil {
+	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 0, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	refreshed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
@@ -134,7 +136,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 		settings.ForgeProjectID != 42 || settings.PolicyRevision != 1 || string(settings.ExpectedChecks) != "[]" {
 		t.Fatalf("independent settings: %+v, %v", settings, err)
 	}
-	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 1, true); err != nil {
+	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 1, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	src.draftRepo.Visibility = forge.RepositoryPublic
@@ -203,6 +205,30 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	}
 
 	exec(`UPDATE evals SET status='completed', finished_at=now() WHERE id IN ($1,$2)`, local.ID, override.ID)
+
+	checksDraft := create("")
+	checks := []ExpectedPublicationCheck{{AppID: 12, Name: "lint, full: suite"}, {AppID: 7, Name: "unit tests"}}
+	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 2, true, checks); err != nil {
+		t.Fatal(err)
+	}
+	refrozen, err := svc.Confirm(ctx, owner, checksDraft.ID, checksDraft.Revision)
+	wantChecks := []ExpectedPublicationCheck{checks[1], checks[0]}
+	if err != nil || refrozen.Status != "draft" || refrozen.Revision != checksDraft.Revision+1 ||
+		refrozen.AdmissionSummary.Publication.PolicyRevision != 3 ||
+		!slices.Equal(refrozen.AdmissionSummary.Publication.ExpectedChecks, wantChecks) {
+		t.Fatalf("check-only policy refresh: %+v, %v", refrozen, err)
+	}
+	frozenKey := store.GetEvalPublicationSettingsParams{EvalID: checksDraft.ID, OwnerUserID: owner}
+	frozen, err := q.GetEvalPublicationSettings(ctx, frozenKey)
+	var frozenChecks []ExpectedPublicationCheck
+	if err != nil || frozen.PolicyRevision != 3 || frozen.EvalRevision != refrozen.Revision ||
+		json.Unmarshal(frozen.ExpectedChecks, &frozenChecks) != nil || !slices.Equal(frozenChecks, wantChecks) {
+		t.Fatalf("frozen checks: %s at revision %d, %v", frozen.ExpectedChecks, frozen.PolicyRevision, err)
+	}
+	if _, err := svc.Confirm(ctx, owner, refrozen.ID, refrozen.Revision); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE evals SET status='completed', finished_at=now() WHERE id=$1`, checksDraft.ID)
 	src.draftRepo.Visibility = forge.RepositoryPrivate
 	runtime := publicationRuntime{Service: svc, credential: func(conn store.ForgeConnection) (forge.CodeHost, string, error) {
 		t.Fatalf("write reached credential loader for %v", conn.ID)
@@ -235,14 +261,14 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	if err != nil || !send || pending.Stage != pubRefPending {
 		t.Fatalf("enter pending ref send: %q, %v, %v", pending.Stage, send, err)
 	}
-	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 2, false); err != nil {
+	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 3, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	stale, send, err := runtime.advance(ctx, pending, true)
 	if err != nil || send || stale.ID != uuid.Nil {
 		t.Fatalf("stale send was not fenced: %+v, send=%v, err=%v", stale, send, err)
 	}
-	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 3, true); err != nil {
+	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 4, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	revoked := loadIntent(t, defaultDraft.ID)
@@ -297,8 +323,13 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 		})
 		exec(`UPDATE evals SET status='completed', finished_at=now() WHERE id=$1`, eval.ID)
 	}
-	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 4, false); err != nil {
+	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 5, false, []ExpectedPublicationCheck{}); err != nil {
 		t.Fatal(err)
+	}
+
+	after, err := q.GetEvalPublicationSettings(ctx, frozenKey)
+	if err != nil || after.PolicyRevision != 3 || string(after.ExpectedChecks) != string(frozen.ExpectedChecks) {
+		t.Fatalf("confirmed check evidence changed: %s at revision %d, %v", after.ExpectedChecks, after.PolicyRevision, err)
 	}
 
 	optedOutOverride := create("draft-pr")
@@ -711,5 +742,30 @@ func assertPublicationParentLockedFirst(t *testing.T, pool *pgxpool.Pool, repo, 
 	}
 	if _, err := tx.Exec(ctx, `SELECT id FROM evals WHERE id=$1 FOR UPDATE NOWAIT`, eval); err != nil {
 		t.Fatalf("runtime locked eval before the repository: %v", err)
+	}
+}
+
+func TestConfigurePublicationPolicyRejectsInvalidChecks(t *testing.T) {
+	// An invalid policy must be rejected before reaching storage.
+	svc := &Service{}
+	for _, tc := range []struct {
+		name   string
+		checks []ExpectedPublicationCheck
+	}{
+		{"app ID", []ExpectedPublicationCheck{{AppID: 0, Name: "test"}}},
+		{"blank", []ExpectedPublicationCheck{{AppID: 1, Name: " "}}},
+		{"newline", []ExpectedPublicationCheck{{AppID: 1, Name: "test\ncheck"}}},
+		{"ANSI", []ExpectedPublicationCheck{{AppID: 1, Name: "test\x1b[2J"}}},
+		{"bidi", []ExpectedPublicationCheck{{AppID: 1, Name: "test\u202e"}}},
+		{"line separator", []ExpectedPublicationCheck{{AppID: 1, Name: "test\u2028check"}}},
+		{"long Unicode name", []ExpectedPublicationCheck{{AppID: 1, Name: strings.Repeat("é", 128)}}},
+		{"duplicate", []ExpectedPublicationCheck{{AppID: 1, Name: "test"}, {AppID: 1, Name: "test"}}},
+		{"too many", make([]ExpectedPublicationCheck, 17)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := svc.ConfigurePublicationPolicy(t.Context(), uuid.New(), uuid.New(), 0, true, tc.checks); !errors.Is(err, ErrInvalidRequest) {
+				t.Fatalf("error = %v, want ErrInvalidRequest", err)
+			}
+		})
 	}
 }

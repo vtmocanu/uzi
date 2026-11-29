@@ -216,8 +216,9 @@ func (h *Handler) configureEvalPublicationPolicy(w http.ResponseWriter, r *http.
 		return
 	}
 	var req struct {
-		Revision       *int64 `json:"revision"`
-		DraftPREnabled *bool  `json:"draft_pr_enabled"`
+		Revision       *int64                             `json:"revision"`
+		DraftPREnabled *bool                              `json:"draft_pr_enabled"`
+		ExpectedChecks []evalsvc.ExpectedPublicationCheck `json:"expected_checks"`
 	}
 	if err := httpx.DecodeJSONStrict(r, &req); err != nil {
 		httpx.RespondDecodeError(w, err, "invalid eval publication policy")
@@ -228,7 +229,7 @@ func (h *Handler) configureEvalPublicationPolicy(w http.ResponseWriter, r *http.
 		return
 	}
 	user, _ := mw.UserFromContext(r.Context())
-	policy, err := h.evalSvc.ConfigurePublicationPolicy(r.Context(), user.ID, repo, *req.Revision, *req.DraftPREnabled)
+	policy, err := h.evalSvc.ConfigurePublicationPolicy(r.Context(), user.ID, repo, *req.Revision, *req.DraftPREnabled, req.ExpectedChecks)
 	if err != nil {
 		writeEvalError(w, err)
 		return

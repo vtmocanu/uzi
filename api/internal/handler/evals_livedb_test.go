@@ -102,6 +102,29 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 	}
 	assertStatus(t, bearerReqBody(router, http.MethodPut, policyPath, ownerToken, policyBody), http.StatusConflict)
 	assertStatus(t, bearerReqBody(router, http.MethodPut, policyPath, ownerToken, `{"draft_pr_enabled":true}`), http.StatusBadRequest)
+	for _, tc := range []struct {
+		request string
+		status  int
+		checks  string
+	}{
+		{`{"revision":1,"draft_pr_enabled":true,"expected_checks":[{"app_id":8,"name":"checks / test"}]}`, http.StatusOK, `[{"app_id":8,"name":"checks / test"}]`},
+		{`{"revision":2,"draft_pr_enabled":false}`, http.StatusOK, `[{"app_id":8,"name":"checks / test"}]`},
+		{`{"revision":3,"draft_pr_enabled":true,"expected_checks":[{"app_id":8,"name":"bad\u202ename"}]}`, http.StatusBadRequest, ""},
+		{`{"revision":3,"draft_pr_enabled":true,"expected_checks":[]}`, http.StatusOK, `[]`},
+	} {
+		rec := bearerReqBody(router, http.MethodPut, policyPath, ownerToken, tc.request)
+		assertStatus(t, rec, tc.status)
+		if tc.checks != "" {
+			rec := bearerReq(router, http.MethodGet, policyPath, ownerToken)
+			assertStatus(t, rec, http.StatusOK)
+			var saved struct {
+				Checks json.RawMessage `json:"expected_checks"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &saved); err != nil || string(saved.Checks) != tc.checks {
+				t.Fatalf("saved checks = %s, want %s (%v)", saved.Checks, tc.checks, err)
+			}
+		}
+	}
 	for _, rec := range []*httptest.ResponseRecorder{
 		cookieReq(t, router, http.MethodGet, evalPath, ownerJWT, ""),
 		cookieReq(t, router, http.MethodPost, confirmPath, ownerJWT, confirmBody),

@@ -1,11 +1,16 @@
 package evalsvc
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"math"
 	"reflect"
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -13,6 +18,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/store"
+	"github.com/vtmocanu/uzi/api/internal/termsafe"
 )
 
 const (
@@ -23,10 +29,59 @@ const (
 
 var ErrPublicationPolicyConflict = errors.New("eval_publication_policy_conflict")
 
+const (
+	maxPublicationChecks         = 16
+	maxPublicationCheckNameBytes = 255
+)
+
+type ExpectedPublicationCheck struct {
+	AppID int64  `json:"app_id"`
+	Name  string `json:"name"`
+}
+
 type PublicationPolicy struct {
-	RepoID         uuid.UUID `json:"repo_id"`
-	Revision       int64     `json:"revision"`
-	DraftPREnabled bool      `json:"draft_pr_enabled"`
+	RepoID         uuid.UUID                  `json:"repo_id"`
+	Revision       int64                      `json:"revision"`
+	DraftPREnabled bool                       `json:"draft_pr_enabled"`
+	ExpectedChecks []ExpectedPublicationCheck `json:"expected_checks"`
+}
+
+func validPublicationCheck(check ExpectedPublicationCheck) bool {
+	return check.AppID > 0 && len(check.Name) <= maxPublicationCheckNameBytes &&
+		strings.TrimSpace(check.Name) != "" && safePublicationText(check.Name)
+}
+
+func safePublicationText(text string) bool {
+	return utf8.ValidString(text) && strings.IndexFunc(text, func(r rune) bool {
+		return termsafe.Unsafe(r) || unicode.In(r, unicode.Zl, unicode.Zp)
+	}) < 0
+}
+
+func canonicalPublicationChecks(checks []ExpectedPublicationCheck) ([]ExpectedPublicationCheck, error) {
+	if len(checks) > maxPublicationChecks {
+		return nil, ErrInvalidRequest
+	}
+	canonical := append(make([]ExpectedPublicationCheck, 0, len(checks)), checks...)
+	slices.SortFunc(canonical, func(a, b ExpectedPublicationCheck) int {
+		if a.AppID != b.AppID {
+			return cmp.Compare(a.AppID, b.AppID)
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+	for i, check := range canonical {
+		if !validPublicationCheck(check) || (i > 0 && check == canonical[i-1]) {
+			return nil, ErrInvalidRequest
+		}
+	}
+	return canonical, nil
+}
+
+func readExpectedPublicationChecks(raw []byte) ([]ExpectedPublicationCheck, error) {
+	var checks []ExpectedPublicationCheck
+	if err := json.Unmarshal(raw, &checks); err != nil {
+		return nil, err
+	}
+	return canonicalPublicationChecks(checks)
 }
 
 type PublicationDisclosure struct {
@@ -42,7 +97,7 @@ type PublicationDisclosure struct {
 	MaxDrafts             int32                      `json:"max_drafts"`
 	AutomationNotice      string                     `json:"automation_notice,omitempty"`
 	ReviewLifetimeSeconds int                        `json:"review_lifetime_seconds,omitempty"`
-	ExpectedChecks        []string                   `json:"expected_checks"`
+	ExpectedChecks        []ExpectedPublicationCheck `json:"expected_checks"`
 }
 
 func (s *Service) GetPublicationPolicy(ctx context.Context, owner, repo uuid.UUID) (PublicationPolicy, error) {
@@ -51,7 +106,11 @@ func (s *Service) GetPublicationPolicy(ctx context.Context, owner, repo uuid.UUI
 
 func readPublicationPolicy(ctx context.Context, q *store.Queries, owner, repo uuid.UUID) (PublicationPolicy, error) {
 	policy, err := q.GetEvalPublicationPolicy(ctx, store.GetEvalPublicationPolicyParams{OwnerUserID: owner, RepoID: repo})
-	return PublicationPolicy{RepoID: repo, Revision: policy.Revision, DraftPREnabled: policy.DraftPrEnabled}, mapNotFound(err)
+	if err != nil {
+		return PublicationPolicy{}, mapNotFound(err)
+	}
+	checks, err := readExpectedPublicationChecks(policy.ExpectedChecks)
+	return PublicationPolicy{RepoID: repo, Revision: policy.Revision, DraftPREnabled: policy.DraftPrEnabled, ExpectedChecks: checks}, err
 }
 
 // Read under the owner fence shared with ConfigurePublicationPolicy. An explicit
@@ -74,9 +133,21 @@ func publicationPolicyAllows(ctx context.Context, q *store.Queries, eval store.E
 	return admission.RequestedPublication == publishDraftPR, nil
 }
 
-func (s *Service) ConfigurePublicationPolicy(ctx context.Context, owner, repo uuid.UUID, revision int64, enabled bool) (PublicationPolicy, error) {
+func (s *Service) ConfigurePublicationPolicy(ctx context.Context, owner, repo uuid.UUID, revision int64, enabled bool, checks []ExpectedPublicationCheck) (PublicationPolicy, error) {
 	if revision < 0 || revision == math.MaxInt64 {
 		return PublicationPolicy{}, ErrInvalidRequest
+	}
+	var rawChecks []byte
+	if checks != nil {
+		canonical, err := canonicalPublicationChecks(checks)
+		if err != nil {
+			return PublicationPolicy{}, err
+		}
+		rawChecks, err = json.Marshal(canonical)
+		if err != nil {
+			return PublicationPolicy{}, err
+		}
+		checks = canonical
 	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -95,7 +166,7 @@ func (s *Service) ConfigurePublicationPolicy(ctx context.Context, owner, repo uu
 		return PublicationPolicy{}, ErrPublicationPolicyConflict
 	}
 	policy, err := q.SetEvalPublicationPolicy(ctx, store.SetEvalPublicationPolicyParams{
-		OwnerUserID: owner, RepoID: repo, ExpectedRevision: revision, DraftPrEnabled: enabled,
+		OwnerUserID: owner, RepoID: repo, ExpectedRevision: revision, DraftPrEnabled: enabled, ExpectedChecks: rawChecks,
 	})
 	if err != nil {
 		return PublicationPolicy{}, mapNotFound(err)
@@ -117,7 +188,10 @@ func (s *Service) ConfigurePublicationPolicy(ctx context.Context, owner, repo uu
 	if err := tx.Commit(ctx); err != nil {
 		return PublicationPolicy{}, err
 	}
-	return PublicationPolicy{RepoID: repo, Revision: policy.Revision, DraftPREnabled: policy.DraftPrEnabled}, nil
+	if checks == nil {
+		checks = current.ExpectedChecks
+	}
+	return PublicationPolicy{RepoID: repo, Revision: policy.Revision, DraftPREnabled: policy.DraftPrEnabled, ExpectedChecks: checks}, nil
 }
 
 type publicationObservation struct {
@@ -156,7 +230,7 @@ func (s *Service) observePublication(ctx context.Context, owner, repo uuid.UUID,
 		switch {
 		case errors.Is(err, forge.ErrUnsupported):
 			observed.reason = "draft_unsupported"
-		case err != nil || resolved.ID != scope.ForgeProjectID || resolved.Path == "" || resolved.TargetRef == "":
+		case err != nil || resolved.ID != scope.ForgeProjectID || !validPublicationRepoPath(resolved.Path) || !validPublicationTargetRef(resolved.TargetRef):
 			observed.reason = "draft_unavailable"
 		default:
 			switch resolved.Visibility {
@@ -208,7 +282,7 @@ func resolvePublication(ctx context.Context, q *store.Queries, owner, repo uuid.
 	}
 	disclosure := &PublicationDisclosure{
 		Mode: publishLocal, Reason: observed.reason, RepoID: repo, Repository: scope.PathWithNamespace,
-		PolicyRevision: policy.Revision, ExpectedChecks: []string{}, ImplicitBase: implicit,
+		PolicyRevision: policy.Revision, ExpectedChecks: []ExpectedPublicationCheck{}, ImplicitBase: implicit,
 	}
 	if observed.reason != "" {
 		return disclosure, nil
@@ -218,6 +292,7 @@ func resolvePublication(ctx context.Context, q *store.Queries, owner, repo uuid.
 		return disclosure, nil
 	}
 	disclosure.Mode = publishDraftPR
+	disclosure.ExpectedChecks = policy.ExpectedChecks
 	disclosure.Repository = observed.repository.Path
 	disclosure.Audience = observed.repository.Visibility
 	disclosure.TargetRef = observed.repository.TargetRef
@@ -232,10 +307,14 @@ func freezePublication(ctx context.Context, q *store.Queries, row store.Eval, di
 	if disclosure.Mode == publishLocal {
 		return nil
 	}
-	_, err := q.FreezeEvalPublicationSettings(ctx, store.FreezeEvalPublicationSettingsParams{
+	checks, err := json.Marshal(disclosure.ExpectedChecks)
+	if err != nil {
+		return err
+	}
+	_, err = q.FreezeEvalPublicationSettings(ctx, store.FreezeEvalPublicationSettingsParams{
 		EvalID: row.ID, OwnerUserID: row.OwnerUserID, EvalRevision: row.Revision,
 		PolicyRevision: disclosure.PolicyRevision, TargetRef: disclosure.TargetRef,
-		RepositoryVisibility: pgconv.TextOrNull(string(disclosure.Audience)), ExpectedChecks: []byte("[]"),
+		RepositoryVisibility: pgconv.TextOrNull(string(disclosure.Audience)), ExpectedChecks: checks,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrAdmissionChanged
