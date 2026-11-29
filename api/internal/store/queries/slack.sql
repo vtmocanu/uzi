@@ -398,3 +398,87 @@ UPDATE slack_run_messages
 SET question_id = @question_id, question_ts = @question_ts, updated_at = now()
 WHERE run_id = @run_id
 RETURNING *;
+
+-- name: ClaimSlackRunGate :one
+-- PRD #4847 m4: the ONE atomic claim every Slack gate decision (approve, direct reject, the
+-- Request-changes and Reject modals, the legacy reply) competes for. A compare-and-set on the
+-- anchor: gate_state moves from one of @allowed to 'submitting', fenced on the exact gate_ts and
+-- gate revision (a legacy NULL gate_revision reads as 0), and refused while a decision for this
+-- revision (or a lower one) is already recorded (gate_decided_revision). It records what was
+-- claimed, the state to restore, when, and the fresh @claim_id the winner passes to the service
+-- write as the verdict input's client_ref. No row returned = the claim was lost or refused.
+UPDATE slack_run_messages
+SET gate_state = 'submitting', gate_claim_prior_state = gate_state, gate_claim_kind = @kind::text,
+    gate_claim_id = @claim_id::uuid, gate_claimed_at = now(), updated_at = now()
+WHERE run_id = @run_id::uuid AND gate_ts = @gate_ts::text
+  AND COALESCE(gate_revision, 0) = @gate_revision::bigint
+  AND gate_state = ANY(@allowed::text[])
+  AND (gate_decided_revision IS NULL OR COALESCE(gate_revision, 0) > gate_decided_revision)
+RETURNING *;
+
+-- name: SettleSlackRunGateClaim :one
+-- The claim's verdict landed: record the decided revision and clear the gate anchor (gate_ts and
+-- gate_state, as a terminal resolve or a revise does) together with the claim columns. Fenced on
+-- the claim id, so only the claim's owner (or a reconciler that found its input) can settle;
+-- 0 rows (pgx.ErrNoRows) means the claim is no longer held and the caller must not edit Slack.
+UPDATE slack_run_messages
+SET gate_decided_revision = COALESCE(gate_revision, 0),
+    gate_ts = NULL, gate_state = NULL,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = @run_id::uuid AND gate_state = 'submitting' AND gate_claim_id = @claim_id::uuid
+RETURNING *;
+
+-- name: RestoreSlackRunGateClaim :one
+-- The claim's verdict provably did not land: put gate_state back to the state it was claimed
+-- from and drop the claim columns. Fenced on the claim id like SettleSlackRunGateClaim.
+UPDATE slack_run_messages
+SET gate_state = gate_claim_prior_state,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = @run_id::uuid AND gate_state = 'submitting' AND gate_claim_id = @claim_id::uuid
+RETURNING *;
+
+-- name: ClearSlackRunGateClaim :one
+-- The gate moved on under the claim (the run left awaiting_approval, or a newer revision exists):
+-- clear gate_ts and gate_state and the claim columns WITHOUT recording a decided revision, since
+-- no decision of this claim is known to have landed. Fenced on the claim id.
+UPDATE slack_run_messages
+SET gate_ts = NULL, gate_state = NULL,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = @run_id::uuid AND gate_state = 'submitting' AND gate_claim_id = @claim_id::uuid
+RETURNING *;
+
+-- name: SetSlackRunGateGenUnclaimed :one
+-- SetSlackRunGateGen for the notifier once claims exist: the same generation/revision guard
+-- (including the equal-generation higher-revision admission) PLUS a refusal while a claim holds
+-- the anchor ('submitting'), so a re-card can never overwrite a claim whose verdict may be in
+-- flight. Nulls the claim columns and never touches gate_decided_revision. Keep the guard
+-- equivalent to SetSlackRunGateGen.
+UPDATE slack_run_messages
+SET gate_ts = @gate_ts, gate_state = @gate_state, gate_generation = @gate_generation,
+    gate_revision = sqlc.narg(gate_revision)::bigint,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = @run_id
+  AND gate_state IS DISTINCT FROM 'submitting'
+  AND (gate_generation IS NULL OR gate_generation < @gate_generation
+       OR (gate_generation = @gate_generation
+           AND COALESCE(sqlc.narg(gate_revision)::bigint, 0) > COALESCE(gate_revision, 0)))
+RETURNING *;
+
+-- name: ClearSlackRunGateUnclaimed :one
+-- SetSlackRunGate's clear (NULL gate_ts and gate_state) for the notifier, refused while a claim
+-- holds the anchor, and nulling the claim columns. gate_decided_revision is never touched.
+UPDATE slack_run_messages
+SET gate_ts = NULL, gate_state = NULL,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = @run_id AND gate_state IS DISTINCT FROM 'submitting'
+RETURNING *;
+
+-- name: GetRunUserInputByClientRef :one
+-- The verdict input a Slack gate claim enqueued (PRD #4847 m4): run_user_inputs.client_ref is
+-- the claim id, unique per run by run_user_inputs_client_ref_key. Absent = the verdict did not land.
+SELECT * FROM run_user_inputs WHERE run_id = @run_id AND client_ref = @client_ref;

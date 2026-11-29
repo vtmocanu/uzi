@@ -9231,6 +9231,10 @@ func (s *Service) AdminRunOutcomesPerUser(ctx context.Context) ([]store.AdminRun
 
 // SubmitInputResult reports how a steering input was handled.
 type SubmitInputResult struct {
+	// AlreadyLanded is true when a Slack gate claim's verdict (SubmitInputOptions.ClientRef) had
+	// already been committed by an earlier attempt: the write hit the client_ref unique index and
+	// ID/CreatedAt name the existing input. It is a success; nothing new was written.
+	AlreadyLanded bool
 	// ServerSide is true when a cancel/reject was applied directly because no
 	// live poller would ever consume it.
 	ServerSide bool
