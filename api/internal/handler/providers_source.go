@@ -24,6 +24,7 @@ const (
 	reasonJudgePolicyChanged            = "judge_policy_changed"
 	reasonProviderBindingStale          = "provider_binding_stale"
 	reasonProviderDestinationNotAllowed = "provider_destination_not_allowed"
+	reasonProviderNotGranted            = "provider_not_granted"
 
 	providerSourceUnusableMessagePrefix    = "the provider cannot be the source: "
 	providerSourceUnusableRunMessagePrefix = "your source is a model provider that cannot serve a run: "
@@ -77,6 +78,9 @@ func writeProviderCreateRefusal(w http.ResponseWriter, err error) bool {
 	case errors.Is(err, workersvc.ErrProviderDestinationNotAllowed):
 		httpx.ErrorReason(w, http.StatusConflict,
 			"the provider's base URL is no longer on the operator allowlist", reasonProviderDestinationNotAllowed)
+	case errors.Is(err, workersvc.ErrProviderNotGranted):
+		httpx.ErrorReason(w, http.StatusConflict,
+			"you no longer have access to the model provider this run was bound to; ask an admin for access", reasonProviderNotGranted)
 	default:
 		return false
 	}

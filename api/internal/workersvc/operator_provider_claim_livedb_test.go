@@ -1304,11 +1304,11 @@ func TestOperatorCollidingIdentityIsStaleLiveDB(t *testing.T) {
 	})
 }
 
-// TestOperatorInheritStillRefusesAsStaleAndPromotionDecidesByOperatorArmLiveDB: the inherit decision is not
-// learned yet (m4) and keeps refusing an organization binding as stale, never accepting it through the
-// per-user-key tables; the promoter's hold decision (m3c) decides an intact organization binding by the
-// operator arm, which finds it intact.
-func TestOperatorInheritStillRefusesAsStaleAndPromotionDecidesByOperatorArmLiveDB(t *testing.T) {
+// TestOperatorInheritAcceptsAnIntactBindingAndPromotionDecidesByOperatorArmLiveDB: inherited creation
+// decides an intact, granted organization binding by the operator arm (PRD #4540 m4) and returns the
+// operator-mode source carrying the frozen custody id and key_rev, never through the per-user-key tables; the
+// promoter's hold decision (m3c) decides the same binding by the same arm and finds it intact.
+func TestOperatorInheritAcceptsAnIntactBindingAndPromotionDecidesByOperatorArmLiveDB(t *testing.T) {
 	f := newOpClaim(t)
 	f.d.grant()
 	run := mustRun(t, f.env, f.issue(t))
@@ -1318,8 +1318,12 @@ func TestOperatorInheritStillRefusesAsStaleAndPromotionDecidesByOperatorArmLiveD
 	}
 	defer func() { _ = tx.Rollback(f.env.ctx) }()
 	q := store.New(tx)
-	if _, err := f.svc.inheritProviderBinding(f.env.ctx, tx, q, run); !errors.Is(err, ErrProviderBindingStale) {
-		t.Fatalf("inheritProviderBinding err = %v, want provider_binding_stale", err)
+	got, err := f.svc.inheritProviderBinding(f.env.ctx, tx, q, run)
+	if err != nil {
+		t.Fatalf("inheritProviderBinding err = %v, want an intact organization binding accepted", err)
+	}
+	if !got.Operator || got.ProviderID != f.d.op || got.OperatorKeyID != f.d.custody || got.OperatorKeyRev != f.d.custRev || got.KeySecretID != uuid.Nil || got.KeyRev != 0 {
+		t.Fatalf("inherited source = %+v, want operator mode provider %s custody %s key_rev %d and no personal key", got, f.d.op, f.d.custody, f.d.custRev)
 	}
 	if reason, err := f.svc.providerHoldRefusal(f.env.ctx, q, run); err != nil || reason != "" {
 		t.Fatalf("providerHoldRefusal = (%q, %v), want an intact binding (empty)", reason, err)

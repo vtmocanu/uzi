@@ -39,6 +39,7 @@ const ALL_SCHEDULE_SKIP_REASONS: ScheduleSkipReason[] = [
   "provider_model_unmapped",
   "provider_binding_stale",
   "provider_destination_not_allowed",
+  "provider_not_granted",
   "credential_override_provider_source",
   "config_not_supported",
   "ci_green",

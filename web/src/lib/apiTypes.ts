@@ -2954,6 +2954,7 @@ export type ScheduleSkipReason =
   | "provider_model_unmapped"
   | "provider_binding_stale"
   | "provider_destination_not_allowed"
+  | "provider_not_granted"
   | "credential_override_provider_source"
   | "ci_green"
   | "ci_already_handled"

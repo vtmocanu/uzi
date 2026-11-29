@@ -106,6 +106,9 @@ const (
 	// claimFile is the one production file of the claim decisions (PRD #4540 M2 R5 (c), (d), (e)): the
 	// operator identity twins, the definition lock, the custody reads, the sealed-key sink and the grant check.
 	claimFile = "workersvc/provider_claim.go"
+	// inheritFile is the inherited creation's operator arm (PRD #4540 M2 R6, D19): the definition-row FOR SHARE
+	// twin, then the same identity, custody and grant statements the claim reads, in one creation transaction.
+	inheritFile = "workersvc/provider_source.go"
 
 	// sharedBothModes is the credential-mode predicate of every admin statement: a shared definition is
 	// per-user-key or organization-funded, and the admin catalogue, cap and edits cover both.
@@ -295,11 +298,11 @@ var visibilityTable = map[string]visEntry{
 	// at claim, pinned to the exact frozen id, provider and key_rev while enabled (rule (d)); the grant check
 	// is ONE statement, never two reads (rule (e)).
 	"GetOperatorProviderKeyIdentity": {class: classOperatorCustody, caller: claimDecision, exact: exactSQL["GetOperatorProviderKeyIdentity"],
-		must: []string{"WHERE provider_id = @provider_id;"}, callers: []string{claimFile}},
+		must: []string{"WHERE provider_id = @provider_id;"}, callers: []string{claimFile, inheritFile}},
 	"GetOperatorProviderKeyForClaim": {class: classOperatorCustody, caller: claimDecision, exact: exactSQL["GetOperatorProviderKeyForClaim"], ciphertext: true,
 		must: []string{"WHERE id = @id AND provider_id = @provider_id AND key_rev = @key_rev AND disabled_at IS NULL"}, callers: []string{claimFile}},
 	"GetOperatorBindingGrant": {class: classOperatorGrant, caller: claimDecision, exact: exactSQL["GetOperatorBindingGrant"],
-		must: []string{operatorClaimGrantRead}, callers: []string{claimFile}},
+		must: []string{operatorClaimGrantRead}, callers: []string{claimFile, inheritFile}},
 
 	// identity-only: keyed by an id the caller already holds under a prior visibility check
 	"InsertModelProviderRevision": {class: classIdentity, must: []string{"WHERE p.id = @provider_id"},
@@ -342,12 +345,18 @@ var visibilityTable = map[string]visEntry{
 	// strength of the original (FOR KEY SHARE OF r, and NOWAIT for the finisher). The originals keep their own
 	// predicate and miss an operator revision.
 	"GetOperatorBindingRevision": {class: classIdentity, must: []string{operatorRevisionTwinRead + " FOR KEY SHARE OF r;"},
-		callers: []string{claimFile}},
+		callers: []string{claimFile, inheritFile}},
 	"LockOperatorBindingRevisionForKeyShareNowait": {class: classIdentity, must: []string{operatorRevisionTwinRead + " FOR KEY SHARE OF r NOWAIT;"},
 		callers: []string{claimFile}},
 	"LockOperatorBindingDefinitionForShareNowait": {class: classIdentity, must: []string{
 		"SELECT p.id, p.current_revision, p.retired_at FROM model_providers p WHERE p.id = @id AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' FOR SHARE OF p NOWAIT;"},
 		callers: []string{claimFile}},
+	// The inherited creation's definition fence (PRD #4540 R6, D19): the same statement as the finisher's, FOR
+	// SHARE and scoped to the operator mode, but WITHOUT NOWAIT (creation holds no run lock, so it waits for an
+	// in-flight revoke) and with no grant term.
+	"LockOperatorBindingDefinitionForInherit": {class: classIdentity, must: []string{
+		"SELECT p.id, p.current_revision, p.retired_at FROM model_providers p WHERE p.id = @id AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' FOR SHARE OF p;"},
+		callers: []string{inheritFile}},
 	// The grantee's user row, locked after the definition (grantCallOrderPins): no row is 404 user_not_found.
 	"LockUserForGrant": {class: classIdentity, must: []string{"FROM users WHERE id = @user_id FOR KEY SHARE"},
 		callers: []string{handlerGrants}},
@@ -1350,6 +1359,9 @@ func TestOperatorCustodyPinFiresOnItsCanaries(t *testing.T) {
 		{"the NOWAIT revision twin weakens its lock", "LockOperatorBindingRevisionForKeyShareNowait", repl("FOR KEY SHARE OF r NOWAIT", "FOR SHARE OF r NOWAIT"), "lacks required text"},
 		{"the plain revision twin gains NOWAIT", "GetOperatorBindingRevision", repl("FOR KEY SHARE OF r;", "FOR KEY SHARE OF r NOWAIT;"), "lacks required text"},
 		{"the definition fence weakens to FOR KEY SHARE", "LockOperatorBindingDefinitionForShareNowait", repl("FOR SHARE OF p NOWAIT", "FOR KEY SHARE OF p NOWAIT"), "lacks required text"},
+		{"the inherit fence weakens to FOR KEY SHARE", "LockOperatorBindingDefinitionForInherit", repl("FOR SHARE OF p", "FOR KEY SHARE OF p"), "lacks required text"},
+		{"the inherit fence gains NOWAIT", "LockOperatorBindingDefinitionForInherit", repl("FOR SHARE OF p;", "FOR SHARE OF p NOWAIT;"), "lacks required text"},
+		{"the inherit fence loses the operator scope", "LockOperatorBindingDefinitionForInherit", repl("AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'", ""), "lacks required text"},
 		{"the definition fence loses NOWAIT", "LockOperatorBindingDefinitionForShareNowait", repl(" NOWAIT", ""), "lacks required text"},
 		{"the definition fence loses the operator scope", "LockOperatorBindingDefinitionForShareNowait", repl("AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'", ""), "lacks required text"},
 		{"the per-user-key revision read widens to the operator mode", "GetModelProviderRevisionForOwner", repl("p.credential_mode = 'per_user_key'", "p.credential_mode IN ('per_user_key', 'operator_key')"), exact},
