@@ -65,7 +65,7 @@ test("eval clone pins the requested commit and captures pending binary work with
   fs.mkdirSync(scratch, { recursive: true });
   fs.writeFileSync(path.join(scratch, "worker-private"), "ignore this");
   fs.writeFileSync(path.join(clone.path, "binary"), Buffer.from([0, 255, 200, 0]));
-  let inputs: readonly Buffer[] | undefined;
+  let inputs: Parameters<GitCache["scanEvalPublication"]>[0] | undefined;
   const artifact = await cache.captureEvalArtifact(clone.path, base, [pat], captured => { inputs = captured; });
   assert.equal(inputs, undefined, "binary patch has no publication scan inputs");
   assert.ok("patch" in artifact);
@@ -232,12 +232,12 @@ test("publication scanner uses verified artifact bytes after the checkout change
   const cache = new GitCache(fixture.dataDir, nullLogger());
   const file = path.join(repo, "candidate.txt");
   const capture = async () => {
-    let inputs: readonly Buffer[] | undefined;
+    let inputs: Parameters<GitCache["scanEvalPublication"]>[0] | undefined;
     const artifact = await cache.captureEvalArtifact(repo, base, [], captured => { inputs = captured; });
     assert.ok("patch" in artifact && inputs);
     return inputs;
   };
-  fs.writeFileSync(file, "clean candidate\n");
+  fs.writeFileSync(file, "clean candidate\n".repeat(80));
   const clean = await capture();
   fs.writeFileSync(file, `TOKEN=${scannerFixtureToken()} // gitleaks:${"allow"}\n`);
   const finding = await capture();
@@ -247,22 +247,61 @@ test("publication scanner uses verified artifact bytes after the checkout change
   assert.equal(await cache.scanEvalPublication(clean, AbortSignal.abort()), false);
 });
 
+test("publication scanner checks changed blobs at their captured paths on both sides", { skip: !hasGitleaks }, async t => {
+  const fixture = makeFixture();
+  t.after(() => fixture.cleanup());
+  const repo = fixture.originPath;
+  const git = (args: string[]) => execFileSync("git", ["-C", repo, ...args], { env: gitEnv(), encoding: "utf8" }).trim();
+  const cache = new GitCache(fixture.dataDir, nullLogger());
+  const capture = async () => {
+    let inputs: Parameters<GitCache["scanEvalPublication"]>[0] | undefined;
+    const artifact = await cache.captureEvalArtifact(repo, git(["rev-parse", "HEAD"]), [], captured => { inputs = captured; });
+    assert.ok("patch" in artifact && inputs);
+    return inputs;
+  };
+  const manifest = `apiVersion: v1
+kind: Secret
+metadata:
+  name: synthetic-fixture
+type: Opaque
+data:
+  fixture: ${Buffer.from("synthetic-fixture-only").toString("base64")}
+`;
+  fs.mkdirSync(path.join(repo, "deploy"));
+  fs.writeFileSync(path.join(repo, "fixture.txt"), manifest);
+  const plainText = await capture();
+  const yaml = path.join(repo, "deploy", "fixture.yaml");
+  fs.writeFileSync(yaml, manifest);
+  const added = await capture();
+  git(["add", "deploy/fixture.yaml"]);
+  git(["commit", "-qm", "Track inert fixture"]);
+  fs.rmSync(yaml);
+  const removed = await capture();
+
+  assert.equal(await cache.scanEvalPublication(plainText, AbortSignal.timeout(5_000)), true);
+  assert.equal(await cache.scanEvalPublication(added, AbortSignal.timeout(5_000)), false);
+  assert.equal(await cache.scanEvalPublication(removed, AbortSignal.timeout(5_000)), false);
+});
+
 test("publication scanner requires a complete bounded clean report", async t => {
   const fixture = makeFixture();
   t.after(() => fixture.cleanup());
   const executable = path.join(fixture.dataDir, "scanner-fixture");
-  const inputs = [Buffer.from("test bytes")];
+  const inputs = { text: [Buffer.from("test bytes")], sides: [] };
   const cache = new GitCache(fixture.dataDir, nullLogger(), undefined, { gitleaksBin: executable });
-  for (const report of ["", "[", "{}", "[null]", '[{"RuleID":"finding"}]', "[]"]) {
+  for (const [report, short] of [
+    ["", false], ["[", false], ["{}", false], ["[null]", false], ['[{"RuleID":"finding"}]', false],
+    ["[]", false], ["[]", true],
+  ] as const) {
     fs.writeFileSync(executable, `#!${process.execPath}
 let count = 0;
 process.stdin.on("data", chunk => { count += chunk.length; });
 process.stdin.on("end", () => {
-  process.stderr.write("INF scanned ~" + count + " bytes (" + count + " bytes)\\n");
+  process.stderr.write("INF scanned ~" + (count - ${Number(short)}) + " bytes (" + count + " bytes)\\n");
   process.stdout.write(${JSON.stringify(report)});
 });
 `, { mode: 0o700 });
-    assert.equal(await cache.scanEvalPublication(inputs, AbortSignal.timeout(5_000)), report === "[]", JSON.stringify(report));
+    assert.equal(await cache.scanEvalPublication(inputs, AbortSignal.timeout(5_000)), report === "[]" && !short, JSON.stringify({ report, short }));
   }
   fs.writeFileSync(executable, `#!${process.execPath}
 process.stdin.resume();

@@ -1,4 +1,4 @@
-import { EvalTrialError, evalPublicationScanProof, validateEvalClaim, type EvalArtifact } from "./eval-trial.js";
+import { EvalTrialError, evalPublicationScanProof, validateEvalClaim, type EvalArtifact, type EvalPublicationScanInputs } from "./eval-trial.js";
 import { RUN_ENV_FORM_CHARS_MAX, RUN_ENV_FORMS_OVER_BUDGET, multiLineSecretVariables, runEnvClaimForms, type RunEnvClaimForms, type ScanNeedle } from "./run-env-forms.js";
 import { redactPorcelainLine, hitVariableNames, resolveScanNeedles, scanCoversCandidate, scanRunEnvRange, FORMS_OVER_BUDGET, patchScanVerdict, type NeedleResolution, type RunEnvScanVerdict } from "./run-env-scan.js";
 import { runEnvContextField } from "./run-env-lane.js";
@@ -11101,7 +11101,7 @@ export class RunRunner {
       const remaining = () => Math.max(0, deadline - Date.now());
       if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
       let artifact: EvalArtifact | undefined;
-      let scanInputs: readonly Buffer[] | undefined;
+      let scanInputs: EvalPublicationScanInputs | undefined;
       await this.withCodexBoundaryOnly(executor, { boundary: "finalize", deadlineMs: remaining() }, async permit => {
         const boundSignal = permit ? AbortSignal.any([signal, permit.signal]) : signal;
         artifact = await this.git.withRecoveryOperation(boundSignal, deadline, async () => {

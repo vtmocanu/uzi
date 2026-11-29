@@ -1,4 +1,4 @@
-import { EVAL_ARTIFACT_LIMIT, type EvalArtifact } from "./eval-trial.js";
+import { EVAL_ARTIFACT_LIMIT, type EvalArtifact, type EvalPublicationScanInputs } from "./eval-trial.js";
 import type { PodEpochReclaimScope } from "../templates/pod-epoch-init.cjs";
 import { countPartialCause, mergePartialCauses, type PartialCause, type PartialCauses } from "./pod-epoch-partial-causes.js";
 import { TrustedExecutionRefusal } from "./trusted-execution-refusal.js";
@@ -10054,7 +10054,7 @@ export class GitCache {
 
   async captureEvalArtifact(
     clonePath: string, base: string, credentials: readonly string[],
-    onScanInputs?: (inputs: readonly Buffer[]) => void,
+    onScanInputs?: (inputs: EvalPublicationScanInputs) => void,
   ): Promise<EvalArtifact> {
     if (!SHA40_RE.test(base)) throw new Error("invalid eval base");
     const index = path.join(clonePath, ".git", `uzi-eval-index-${randomUUID()}`);
@@ -10092,7 +10092,8 @@ export class GitCache {
         if (raw.exceeded || raw.code !== 0) throw new Error("eval diff metadata unavailable");
         return this.parseRawDiffZ(raw.stdout.toString("latin1"));
       };
-      const changed = [...await diffBlobs(base, tree), ...await diffBlobs(tree, base)];
+      const sides = [await diffBlobs(base, tree), await diffBlobs(tree, base)];
+      const changed = sides.flat();
       const sizes = await this.wipBlobSizes(clonePath, changed.map(entry => entry.oid));
       let changedBytes = 0;
       for (const size of sizes.values()) {
@@ -10119,10 +10120,13 @@ export class GitCache {
       // Bound optional scan custody independently of the existing exact credential check.
       const scanBytes = changedBytes + patchSize + sizes.size + 1 +
         names.reduce((total, name) => total + name.length + 1, 0);
-      const scanInputs = onScanInputs && scanBytes <= EVAL_PUBLICATION_SCAN_MAX_BYTES &&
+      const snapshotBytes = changed.reduce((total, entry) => total + entry.path.length + 1 + sizes.get(entry.oid)!, 0);
+      const scanText = onScanInputs && scanBytes <= EVAL_PUBLICATION_SCAN_MAX_BYTES &&
+        snapshotBytes <= EVAL_PUBLICATION_SCAN_MAX_BYTES && changed.length <= pathLimit * 2 &&
         !patch.stdout.includes("\nGIT binary patch\n")
         ? [patch.stdout, ...names.map(name => Buffer.from(name, "latin1"))]
         : undefined;
+      const scanBodies = new Map<string, Buffer>();
       const containsCredential = (bytes: Buffer) =>
         credentials.some(value => value.length > 0 && bytes.includes(value));
       if (sizes.size > 0) {
@@ -10143,7 +10147,10 @@ export class GitCache {
           if (!objects.stdout.subarray(offset, start).equals(header) || objects.stdout[end] !== 10 ||
               createHash("sha1").update(`blob ${size}\0`).update(body).digest("hex") !== oid ||
               containsCredential(body)) throw new Error("eval changed blob scan refused");
-          scanInputs?.push(body);
+          if (scanText) {
+            scanText.push(body);
+            scanBodies.set(oid, body);
+          }
           offset = end + 1;
         }
         if (offset !== objects.stdout.length) throw new Error("eval changed blob scan refused");
@@ -10164,7 +10171,12 @@ export class GitCache {
       if (containsCredential(pack.stdout)) {
         throw new Error("eval artifact credential scan refused");
       }
-      if (scanInputs) onScanInputs?.(scanInputs);
+      if (scanText) onScanInputs?.({
+        text: scanText,
+        sides: sides.map(side => side.map(({ path: name, oid }) => ({
+          name: Buffer.from(name, "latin1"), body: scanBodies.get(oid)!,
+        }))),
+      });
       return { patch: patch.stdout, pack: pack.stdout, base, head, tree, neutral };
     } finally {
       await Promise.all([fs.rm(index, { force: true }), fs.rm(index + ".lock", { force: true }),
@@ -10173,45 +10185,86 @@ export class GitCache {
   }
 
   // Consume only worker-owned bytes from captureEvalArtifact, outside the Codex permit.
-  async scanEvalPublication(inputs: readonly Buffer[], signal: AbortSignal): Promise<boolean> {
+  async scanEvalPublication(inputs: EvalPublicationScanInputs, signal: AbortSignal): Promise<boolean> {
     if (signal.aborted || this.boundaryProcesses.getStore()) return false;
     try {
-      const size = inputs.reduce((total, bytes) => total + bytes.length + 1, 0);
-      if (size === 0 || size > EVAL_PUBLICATION_SCAN_MAX_BYTES) return false;
-      const decoder = new TextDecoder("utf-8", { fatal: true });
+      const size = inputs.text.reduce((total, bytes) => total + bytes.length + 1, 0);
+      if (size === 0 || size > EVAL_PUBLICATION_SCAN_MAX_BYTES || inputs.sides.length > 2) return false;
+      const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+      // eslint-disable-next-line no-control-regex -- control bytes indicate unsupported binary content.
+      const unsupported = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/u;
       const newline = Buffer.from("\n");
       const parts: Buffer[] = [];
-      for (const bytes of inputs) {
-        // Stdin mode covers text. A binary blob or non-UTF-8 path keeps the artifact local.
-        // eslint-disable-next-line no-control-regex -- control bytes indicate unsupported binary content.
-        if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/u.test(decoder.decode(bytes))) return false;
+      for (const bytes of inputs.text) {
+        if (unsupported.test(decoder.decode(bytes))) return false;
         parts.push(bytes, newline);
       }
       const input = Buffer.concat(parts, size);
-      if (signal.aborted) return false;
-      const pending = execFileAsync(resolveBoundaryExecutable(this.gitleaksBin), [
-        "stdin", "--ignore-gitleaks-allow", "--gitleaks-ignore-path", "/dev/null",
-        "--no-banner", "--no-color", "--redact", "--report-format", "json", "--report-path", "-",
-      ], {
-        cwd: "/", env: { GITLEAKS_CONFIG_TOML: "[extend]\nuseDefault = true\n" },
-        signal, killSignal: "SIGKILL", maxBuffer: SECRET_SCAN_REPORT_MAX_BYTES,
-      });
-      const closed = new Promise<void>(resolve => pending.child.once("close", () => resolve()));
-      let inputFailed = !pending.child.stdin;
-      pending.child.stdin?.on("error", () => { inputFailed = true; });
-      pending.child.stdin?.end(input);
+      signal.throwIfAborted();
+      const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "uzi-eval-scan-"));
       try {
-        const { stdout, stderr } = await pending;
-        const report: unknown = JSON.parse(stdout);
-        const scannedBytes = stderr.match(/\bscanned ~[^\n]* \((\d+) bytes\)/);
-        return !inputFailed && !signal.aborted && Number(scannedBytes?.[1]) === size &&
-          !/\b(err|error|fatal|wrn|warn)\b/i.test(stderr) &&
-          (report === null || (Array.isArray(report) && report.length === 0));
+        const config = path.join(scratch, "default.toml");
+        await fs.writeFile(config, "[extend]\nuseDefault = true\n", { flag: "wx", mode: 0o600 });
+        if (!await this.runEvalPublicationScanner(["stdin"], scratch, config, size, signal, input)) return false;
+
+        // Each side has its own root so a replacement can reuse a path, even
+        // across file/directory transitions. Only verified object bytes enter it.
+        let snapshotBytes = 0;
+        let pathComponents = 0;
+        for (const [index, side] of inputs.sides.entries()) {
+          if (side.length === 0) continue;
+          const root = path.join(scratch, String(index));
+          await fs.mkdir(root, { mode: 0o700 });
+          let bodyBytes = 0;
+          for (const { name, body } of side) {
+            signal.throwIfAborted();
+            snapshotBytes += name.length + 1 + body.length;
+            if (snapshotBytes > EVAL_PUBLICATION_SCAN_MAX_BYTES) return false;
+            const relative = decoder.decode(name);
+            const components = relative.split("/");
+            pathComponents += components.length;
+            // Gitleaks can discover a cwd ignore file even with an explicit ignore path.
+            if (pathComponents > EVAL_PATH_LIMIT * 2 || unsupported.test(relative) || /[\\\r\n\t]/.test(relative) ||
+                components.some(component => !component || component === "." || component === ".." ||
+                  [".git", ".gitleaksignore", ".gitleaks.toml"].includes(component.toLowerCase()))) return false;
+            const file = path.join(root, ...components);
+            await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+            await fs.writeFile(file, body, { flag: "wx", mode: 0o600 });
+            bodyBytes += body.length;
+          }
+          if (!await this.runEvalPublicationScanner(["dir", "."], root, config, bodyBytes, signal)) return false;
+        }
       } finally {
-        await closed;
+        await fs.rm(scratch, { recursive: true, force: true });
       }
+      return !signal.aborted;
     } catch {
       return false;
+    }
+  }
+
+  private async runEvalPublicationScanner(
+    mode: string[], cwd: string, config: string, expectedBytes: number, signal: AbortSignal, input?: Buffer,
+  ): Promise<boolean> {
+    signal.throwIfAborted();
+    const pending = execFileAsync(resolveBoundaryExecutable(this.gitleaksBin), [
+      ...mode, "--config", config, "--ignore-gitleaks-allow", "--gitleaks-ignore-path", "/dev/null",
+      "--no-banner", "--no-color", "--redact", "--report-format", "json", "--report-path", "-",
+    ], { cwd, env: {}, signal, killSignal: "SIGKILL", maxBuffer: SECRET_SCAN_REPORT_MAX_BYTES });
+    const closed = new Promise<void>(resolve => pending.child.once("close", () => resolve()));
+    let inputFailed = input !== undefined && !pending.child.stdin;
+    pending.child.stdin?.on("error", () => { inputFailed = true; });
+    pending.child.stdin?.end(input);
+    try {
+      const { stdout, stderr } = await pending;
+      const report: unknown = JSON.parse(stdout);
+      // The parenthetical size is rounded and switches units at 1000 bytes.
+      const counts = [...stderr.matchAll(/\bscanned ~(\d+) bytes \([^\r\n)]+\)/g)];
+      return !inputFailed && !signal.aborted && counts.length === 1 && Number(counts[0]?.[1]) === expectedBytes &&
+        !/\b(err|error|fatal|wrn|warn|skipp\w*)\b/i.test(stderr) &&
+        (report === null || (Array.isArray(report) && report.length === 0));
+    } finally {
+      await closed;
     }
   }
 

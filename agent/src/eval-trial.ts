@@ -7,6 +7,11 @@ export type EvalArtifact =
   | { patch: Buffer; pack: Buffer; base: string; head: string; tree: string; neutral: string }
   | { patchSize: number; packSize: number };
 
+export type EvalPublicationScanInputs = {
+  text: readonly Buffer[];
+  sides: readonly (readonly { name: Buffer; body: Buffer }[])[];
+};
+
 // Keep the JSON field order and hash byte arrays aligned with ArtifactUpload.validate.
 export function evalPublicationScanProof(runId: string, generation: number, artifact: Extract<EvalArtifact, { patch: Buffer }>): string {
   const digest = createHash("sha256").update(JSON.stringify({
