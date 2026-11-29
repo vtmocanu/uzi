@@ -379,7 +379,7 @@ type EffectiveRefusal =
   | "credential_override_harness_unsupported" | "credential_override_invalid"
   | "model_incompatible_with_harness" | "provider_source_unusable"
   | "provider_lane_unsupported" | "provider_model_unmapped" | "provider_binding_stale"
-  | "provider_destination_not_allowed" | "credential_override_provider_source";
+  | "provider_destination_not_allowed" | "credential_override_provider_source" | "provider_not_granted";
 /** PRD #4540 R7: `not_granted` comes with `provider_source_unusable` when the selected
  *  organization-funded provider is no longer shared with the caller. */
 type EffectiveRefusalDetail = "credential_disabled" | "codex_pool_unavailable" | "not_granted";
@@ -527,7 +527,8 @@ export interface StartPreview {
  *  (invalid_model, credential_override_lane_not_switchable) and fire-step (codex_override_conflict,
  *  codex_pool_unavailable) ones; the PRD #4320 provider refusals (provider_source_unusable,
  *  provider_lane_unsupported, provider_model_unmapped, provider_binding_stale,
- *  provider_destination_not_allowed, credential_override_provider_source) are in EffectiveRefusal
+ *  provider_destination_not_allowed, credential_override_provider_source) and the PRD #4540
+ *  inherited-binding provider_not_granted are in EffectiveRefusal
  *  and so in this union too. It mirrors handler/effective_settings_schedule.go and the
  *  scheduler's skip reasons it maps. */
 type ScheduleRefusal =

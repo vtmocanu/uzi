@@ -2299,9 +2299,9 @@ type Service struct {
 	// revoke, a rotation or an all-users change at exactly the split-read point. Nil in production.
 	operatorGrantCheckHook func(ctx context.Context)
 	// inheritAfterSecretLockHook is the test-only seam of inheritOperatorBinding (PRD #4540 R9, D25): it runs
-	// after the transaction's first statement (the secret lock, so the transaction already has its snapshot
-	// under a stricter isolation) and BEFORE the definition-row lock, the only point where a named-grant revoke
-	// can still commit. A test commits one here to prove the grant is read on a fresh READ COMMITTED snapshot.
+	// after the per-user secret lock (so the transaction has already taken a snapshot, which a stricter
+	// isolation would keep) and BEFORE the definition-row lock. A test commits a named-grant revoke here to
+	// prove the grant is read on a fresh READ COMMITTED snapshot.
 	// Nil in production.
 	inheritAfterSecretLockHook func(ctx context.Context)
 	// createBeforeCommitHook is a test-only seam in createRunAtomic: it runs with the created run
