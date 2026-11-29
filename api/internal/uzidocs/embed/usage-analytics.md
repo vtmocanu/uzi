@@ -70,7 +70,10 @@ bill. Capacity reports no dollars.
   names over 64 characters are `invalid tz`, a malformed repo UUID is
   `invalid repo`). Timezone names and repos that pass that syntax check are not
   checked against the database on this path, so they get the unfiltered-in-UTC
-  400. `split` and `breakdown` are validated after these checks. See [All-time view for all users](#all-time-view-for-all-users-snapshot).
+  400. For Spend (and Reliability's `breakdown`), `split` and `breakdown` are
+  validated after these checks; a `split` on Reliability, Capacity, Quality or
+  Flow, or a `breakdown` on Capacity, Quality or Flow, is not an allowed
+  parameter there and is rejected first as `invalid split` or `invalid breakdown`. See [All-time view for all users](#all-time-view-for-all-users-snapshot).
 - Repeated and empty parameters are invalid (`invalid <name>`). An unknown
   parameter is a 400 `unknown parameter`. A query string that does not parse
   (a bad percent-encoding or a `;`) is a 400 `invalid query`; it is never
@@ -98,6 +101,9 @@ bill. Capacity reports no dollars.
   analytics database work. Authentication runs earlier (bearer and cookie
   auth may read or update token metadata), so a busy request is not free of
   database access overall.
+- A stored admin all-users `window=all` request takes no admission slot, except
+  Capacity, which takes one for its live gauges (see
+  [All-time view for all users](#all-time-view-for-all-users-snapshot)).
 - An admitted request has an 8 second budget, enforced by a request deadline
   and `SET LOCAL statement_timeout = '8s'`. Hitting it also answers 503 with
   `Retry-After: 1`. Other database failures are a plain 500 with no detail.
@@ -338,7 +344,9 @@ available for all users` when `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is `0`.
 - **One snapshot.** The cohort and the latest-failure statements run in the
   same `REPEATABLE READ` transaction, so the whole response describes one
   database state. Admission is one request per caller for the `reliability`
-  section, as described in [Admission and timeouts](#admission-and-timeouts).
+  section, as described in [Admission and timeouts](#admission-and-timeouts). A
+  stored admin all-users all-time request takes no slot (see
+  [All-time view for all users](#all-time-view-for-all-users-snapshot)).
 
 ## Options
 
@@ -836,8 +844,11 @@ covers Spend, Reliability, Capacity, Quality and Flow, and is controlled by
   - None of these back off the other sections. A later due section still builds
     in the same pass while the shared budget has time left. A section cut off
     because an earlier section used the budget is not counted as a failure and
-    the next pass starts with it; a section whose own build exhausts the budget
-    is a failure.
+    the next pass starts with it, but only when an earlier section in the same
+    pass began building. Otherwise (it was the first section of the pass to
+    build, or nothing built before it) the timeout is a recorded failure. A
+    publish that hits the budget is always a recorded failure, since nothing was
+    published.
 - **Publication.** One transaction replaces a section's whole set. The failure
   model is an API process or connection failure while PostgreSQL survives
   (disconnects observed in operation): a single-statement reader sees a
@@ -852,8 +863,10 @@ covers Spend, Reliability, Capacity, Quality and Flow, and is controlled by
   sections and do not back off on a new replica's failures (extra build
   attempts, never wrong data). Spend only, since old replicas publish only
   Spend: an old replica's publish does not clear a failure count a new replica
-  recorded for Spend, so new replicas may keep serving the older Spend set
-  longer, or keep answering 503 pending after a user or repo delete. The
+  recorded for Spend, so the stored Spend set can stay older than one interval
+  (new replicas skip rebuilding Spend while that leftover failure backoff lasts,
+  and old replicas still publish Spend to the same shared table), or new
+  replicas keep answering 503 pending after a user or repo delete. The
   eligibility bound is that backoff, capped at 1 hour from the last failure.
   Recovery takes until a new replica later builds and successfully publishes
   Spend, which is the only thing that clears it and may come after the last old
@@ -876,7 +889,7 @@ covers Spend, Reliability, Capacity, Quality and Flow, and is controlled by
   immediately), for an explicit `SET CONSTRAINTS ... IMMEDIATE`, or for any
   future deferred trigger that takes locks of its own. A `REPEATABLE READ` or
   `SERIALIZABLE` user or repo delete fails closed with SQLSTATE `40001` and must
-  be retried. Causes of `40001` for such a deleter are a publish, another users
+  be retried. The analytics-specific causes of `40001` for such a deleter are a publish, another users
   or repos delete or a `TRUNCATE`, and, during a mixed-version roll, an old
   replica's failure record committed on the state row after its snapshot (the
   app's own deletes run `READ COMMITTED`).
@@ -919,8 +932,11 @@ therefore served from a precomputed snapshot (Spend: owner decision, 2026-11-27,
 [ADR-4700](../adr/4700-run-usage-model-folds.md)), and with
 `UZI_ANALYTICS_SNAPSHOT_INTERVAL` at `0` all five answer 400 `window all not
 available for all users` before any analytics database work (authentication
-runs first). Only Spend's live time was measured above; the live cost of the
-other four sections' all-time view for all users was not measured. All-time stays
+runs first). Only Spend's live time was measured above. Quality's all-users
+all-time scope was measured at statement level only (about 2.2 s median on one
+seed, see [Quality analytics](quality-analytics.md#performance-limit)); the
+Reliability, Capacity and Flow pages record no all-users all-time figure, and
+none of the four was measured end to end as a request. All-time stays
 available live for the owner route and for admin `user=<uuid>`; owner `all` Spend
 measured about 1.8 s (statement-level median, custom plan) on the same seed, and
 end-to-end request latency was not measured. The build time of the snapshot is

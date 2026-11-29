@@ -85,6 +85,8 @@ Same as [Spend](usage-analytics.md#admission-and-timeouts), with section key
 - An admitted request has an 8 second budget. Hitting the statement timeout
   also answers 503 with `Retry-After: 1`. Other database failures are a plain
   500 with no detail.
+- A stored admin all-users `window=all` request takes no admission slot (see
+  [All-time view for all users](usage-analytics.md#all-time-view-for-all-users-snapshot)).
 
 ## Clock and snapshot
 
@@ -342,7 +344,11 @@ caches (sequential requests, so they do not exercise admission):
 
 The all-users all-time scope was measured only at the statement level, with
 the statement timeout disabled and JIT on: about 2.2 s median on one synthetic
-seed (the `EXPLAIN ANALYZE` runs reached about 2.3 s). It is not offered, and that timing is an observation on this seed, not a
+seed (the `EXPLAIN ANALYZE` runs reached about 2.3 s). The request does not
+compute it live: while `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is not `0` it is served
+from the stored snapshot (see
+[All-time view for all users](usage-analytics.md#all-time-view-for-all-users-snapshot)),
+and with `0` it is a 400. That timing is an observation on this seed, not a
 bound on smaller windows or on HTTP latency. No index was added. With JIT on,
 a candidate index appeared to cut all-users 30d custom p95 by 23.5%; the cause
 is undetermined (an index-driven plan change or a different statistics
