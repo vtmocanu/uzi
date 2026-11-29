@@ -40,6 +40,8 @@ func (s *Service) Maintain(ctx context.Context) error {
 		ORDER BY e.created_at,e.id LIMIT $3`
 	const expiry = `SELECT e.id, e.owner_user_id, e.finished_at FROM evals e
 		WHERE e.finished_at < statement_timestamp() - interval '30 days'
+		AND EXISTS (SELECT 1 FROM eval_trials t WHERE t.eval_id = e.id
+			AND (t.patch IS NOT NULL OR t.neutral_pack IS NOT NULL))
 		AND (e.finished_at,e.id)>($1,$2)
 		ORDER BY e.finished_at,e.id LIMIT $3`
 	return errors.Join(

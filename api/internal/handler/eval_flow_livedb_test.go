@@ -46,21 +46,25 @@ func TestEvalWorkerFlowLiveDB(t *testing.T) {
 		{name: "neutral_artifact", status: "completed"},
 		{name: "question", status: "failed", reason: "needs_human: question"},
 		{name: "invalidated", status: "failed", reason: "configuration_invalidated"},
+		{name: "revoked_frozen_package", status: "failed", reason: "configuration_invalidated"},
+		{name: "delete_waits_behind_cancel", status: "cancelled"},
+		{name: "cancel_waits_behind_delete", status: "cancelled"},
 		{name: "usage_races_cancel", status: "cancelled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testEvalWorkerFlow(t, tc.status, tc.reason)
+			testEvalWorkerFlow(t, tc.name, tc.status, tc.reason)
 		})
 	}
 }
 
-func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
+func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason string) {
 	t.Helper()
 	fixture, _, pool := cliLiveDB(t)
 	ctx := t.Context()
 	forgeCalls := forgetest.NewRecorder(&evalFlowForge{})
+	wantForgeReads := 0
 	t.Cleanup(func() {
-		want := []string{"GetIssue(1, 42)", fmt.Sprintf("LookupCommit(1, %q)", evalFlowBase)}
+		want := slices.Repeat([]string{"GetIssue(1, 42)", fmt.Sprintf("LookupCommit(1, %q)", evalFlowBase)}, wantForgeReads)
 		if got := forgeCalls.Calls(); !slices.Equal(got, want) {
 			t.Errorf("forge calls = %v, want only %v", got, want)
 		}
@@ -141,9 +145,16 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 		}
 		return view
 	}
-	createBody := fmt.Sprintf(`{"repo_id":%q,"issue_iid":42,"base_sha":%q,"idempotency_key":"eval-flow",
-		"candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":2},{"label":"b","harness":"claude","model":"inherit","trials":1}],"spend_threshold_usd":5}`, repo, evalFlowBase)
-	draft := readEval(bearerReqBody(router, http.MethodPost, "/api/evals", ownerToken, createBody), http.StatusCreated)
+	createEval := func(key string) *httptest.ResponseRecorder {
+		wantForgeReads++
+		body := fmt.Sprintf(`{"repo_id":%q,"issue_iid":42,"base_sha":%q,"idempotency_key":%q,
+			"candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":2},{"label":"b","harness":"claude","model":"inherit","trials":1}],"spend_threshold_usd":5}`, repo, evalFlowBase, key)
+		return bearerReqBody(router, http.MethodPost, "/api/evals", ownerToken, body)
+	}
+	if scenario == "revoked_frozen_package" {
+		cliMustExec(t, pool, `INSERT INTO repo_tool_profiles(user_id,repo_id,packages) VALUES($1,$2,'["jq"]')`, owner, repo)
+	}
+	draft := readEval(createEval("eval-flow"), http.StatusCreated)
 	if draft.ID == uuid.Nil || draft.Status != "draft" || draft.Revision != 1 || draft.TrialID != nil ||
 		draft.AdmissionSummary.BaseSHA != evalFlowBase {
 		t.Fatalf("unexpected draft: %+v", draft)
@@ -158,6 +169,11 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 		t.Fatalf("unexpected confirmed eval: %+v", confirmed)
 	}
 
+	if scenario == "cli_control" {
+		proveEvalCLIControl(t, router, ownerToken, draft.ID)
+		return
+	}
+
 	register := func(capabilities string) {
 		t.Helper()
 		workerPost("/register", `{"version":"test","template":"base","protocol_capabilities":`+capabilities+`}`, http.StatusOK)
@@ -166,14 +182,34 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 	workerPost("/runs/claim", "", http.StatusNoContent)
 	register(`["eval_trial_v1","run_env_v1"]`)
 	if failureReason == "configuration_invalidated" {
-		cliMustExec(t, pool, `UPDATE evals SET trial_settings='{"version":1}' WHERE id=$1`, draft.ID)
-		workerPost("/runs/claim", "", http.StatusNoContent)
+		if confirmed.Trials[0].RunID == nil || confirmed.Trials[0].Status != "running" {
+			t.Fatalf("confirm did not admit a trial before invalidation: %+v", confirmed.Trials[0])
+		}
+		if scenario == "revoked_frozen_package" {
+			revokeEvalFlowPackage(t, pool, owner, repo, draft.ID)
+		} else {
+			cliMustExec(t, pool, `UPDATE evals SET trial_settings='{"version":1}' WHERE id=$1`, draft.ID)
+		}
+		if refused := workerPost("/runs/claim", "", http.StatusNoContent); refused.Body.Len() != 0 {
+			t.Fatalf("refused claim returned a payload: %s", refused.Body.String())
+		}
+		run, err := fixture.q.GetRunByID(ctx, *confirmed.Trials[0].RunID)
+		if err != nil || run.Status != "failed" || run.FailureReason.String != failureReason ||
+			!run.ClaimReleasedAt.Valid || run.ReleasedWorkerID != pgconv.UUID(workerID) {
+			t.Fatalf("refused claim settlement: status=%s reason=%q released=%v err=%v",
+				run.Status, run.FailureReason.String, run.ClaimReleasedAt.Valid, err)
+		}
 		restarted := evalsvc.New(pool, forges, fixture.wsvc)
 		after, err := restarted.Get(ctx, owner, draft.ID)
 		if err != nil || after.Status != "failed" || after.FailureReason != failureReason || len(after.Trials) != 3 ||
-			after.Trials[0].Status != "failed" || after.Trials[1].Status != "not_started" ||
-			after.Trials[1].RunID != nil {
+			after.Trials[0].Status != "failed" {
 			t.Fatalf("invalidated after restart = %+v, %v", after, err)
+		}
+		for _, trial := range after.Trials[1:] {
+			if trial.Status != "not_started" || trial.RunID != nil ||
+				trial.FailureReason == nil || *trial.FailureReason != failureReason {
+				t.Fatalf("remaining trial was not stopped: %+v", trial)
+			}
 		}
 		if err := restarted.Maintain(ctx); err != nil {
 			t.Fatal(err)
@@ -204,6 +240,12 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 		workerPost(runPath+"/state", fmt.Sprintf(`{"status":%q,"claim_generation":%d}`, state, claim.ClaimGeneration), want)
 	}
 	state("running", http.StatusOK)
+	if scenario == "delete_waits_behind_cancel" || scenario == "cancel_waits_behind_delete" {
+		proveEvalCancelDelete(t, pool, router, owner, ownerToken, evalPath, runID, workerID,
+			scenario == "cancel_waits_behind_delete")
+		workerPost("/runs/claim", "", http.StatusNoContent)
+		return
+	}
 	if terminalStatus == "cancelled" {
 		proveEvalUsageBeforeCancel(t, pool, router, evalPath, runPath, token, ownerToken)
 		return
@@ -340,9 +382,17 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 	workerPost(nextPath+"/messages", `{"claim_generation":1,"messages":[{"seq":1,"kind":"status","agent":"lead","payload":{"event":"result",
 		"modelUsage":{"sonnet":{"inputTokens":123,"outputTokens":17,"costUSD":3}}}}]}`, http.StatusNoContent)
 	uploadEvalFlowArtifact(t, router, nextID, token, next.ClaimGeneration)
-	if err := h.evalSvc.Maintain(ctx); err != nil {
-		t.Fatal(err)
+	cliMustExec(t, pool, "DELETE FROM repo_tool_profiles WHERE user_id=$1 AND repo_id=$2", owner, repo)
+	occupyingDraft := readEval(createEval("second-owner-slot"), http.StatusCreated)
+	if occupyingDraft.ID == uuid.Nil || occupyingDraft.ID == draft.ID || occupyingDraft.Status != "draft" {
+		t.Fatalf("second owner slot = %+v", occupyingDraft)
 	}
+	rejected := createEval("slot-after-spend-stop")
+	assertStatus(rejected, http.StatusBadRequest)
+	if !strings.Contains(rejected.Body.String(), "owner already has two non-terminal evals") {
+		t.Fatalf("create rejected for the wrong reason: %s", rejected.Body.String())
+	}
+	proveEvalMaintenancePastLockedOwner(t, h.evalSvc, pool, draft.ID)
 	workerPost("/runs/claim", "", http.StatusNoContent)
 	rec = bearerReq(router, http.MethodGet, evalPath+"/report", ownerToken)
 	assertStatus(rec, http.StatusOK)
@@ -352,8 +402,16 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 	}
 	if report.Status != "completed" || len(report.Counts) != 2 || report.Counts[0].Passes != 1 ||
 		report.Counts[1].Passes != 1 || len(report.Trials) != 3 || report.Trials[2].FailureReason == nil ||
-		*report.Trials[2].FailureReason != "spend_threshold" || report.Trials[2].RunID != nil {
+		*report.Trials[2].FailureReason != "spend_threshold" || report.Trials[2].Status != "not_started" || report.Trials[2].RunID != nil {
 		t.Fatalf("spend-controlled report = %+v", report)
+	}
+	replacement := readEval(createEval("slot-after-spend-stop"), http.StatusCreated)
+	if replacement.ID == uuid.Nil || replacement.ID == draft.ID || replacement.ID == occupyingDraft.ID || replacement.Status != "draft" {
+		t.Fatalf("unexpected draft admitted after spend stop: %+v", replacement)
+	}
+	stillDraft := readEval(bearerReq(router, http.MethodGet, "/api/evals/"+occupyingDraft.ID.String(), ownerToken), http.StatusOK)
+	if stillDraft.ID != occupyingDraft.ID || stillDraft.Status != "draft" {
+		t.Fatalf("spend stop changed the owner's second draft: %+v", stillDraft)
 	}
 }
 

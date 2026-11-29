@@ -46,6 +46,10 @@ func listTrialViews(ctx context.Context, db store.DBTX, row store.Eval) ([]Trial
 		var cost *string
 		err := r.Scan(&t.ID, &t.Candidate, &t.Ordinal, &runID, &t.Status, &t.FailureReason,
 			&t.QueueMS, &t.ActiveMS, &t.ElapsedMS, &t.LimitWaitCount, &t.CostStatus, &cost, &t.PatchSize)
+		if t.FailureReason != nil {
+			reason := publicTrialFailureReason(*t.FailureReason)
+			t.FailureReason = &reason
+		}
 		if runID.Valid {
 			id := uuid.UUID(runID.Bytes)
 			t.RunID = &id
@@ -56,6 +60,18 @@ func listTrialViews(ctx context.Context, db store.DBTX, row store.Eval) ([]Trial
 		}
 		return t, err
 	})
+}
+
+// Trial rows may contain internal diagnostics from claim refusals and older workers.
+func publicTrialFailureReason(reason string) string {
+	switch reason {
+	case "configuration_invalidated", "spend_threshold", "cancelled", ArtifactDiffTooLarge,
+		"wall_exceeded", "worker_lost", "needs_human: question", "needs_human: approval_blocked",
+		"artifact_capture", "eval_usage_unacknowledged", "eval_trial_failed":
+		return reason
+	default:
+		return "eval_trial_failed"
+	}
 }
 
 type EvalListItem struct {

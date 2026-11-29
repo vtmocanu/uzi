@@ -71,7 +71,7 @@ Acceptance: examples 2 and 3; cancel stops admission and cancels the active tria
 ### Landing obligations
 - `full agent suite: exact-head PR CI`.
 - Verify the strict packaged Codex conformance proof on the exact PR head. In the worker build environment, `task test:codex-m4` stopped while building the private-CA worker image. The root-directory group was `10001`, while the existing build assertion requires `0`. The failure reproduced with the unchanged base Dockerfile at `9b01869db`. Record the tested SHA and evidence that the packaged tests ran and passed. If PR path filters skip this leg, use the existing workflow dispatch or a compatible maintainer environment.
-- Full `test:api`, `test:web`, `gate:repo` pending exact-head PR CI.
+- Full `test:api`, `test:web` and `gate:repo` remain pending exact-head PR CI, along with executed evidence from both `test-api-store-it` producers.
 
 ## Implementation evidence
 
@@ -79,6 +79,7 @@ Acceptance: examples 2 and 3; cancel stops admission and cancels the active tria
 - Retention tests cover the storage ceiling, oldest-first eviction across finished evals, expiry before cleanup, and paginated cleanup that progresses past a locked owner. The independent worker and API forge-guard negative controls failed as expected when their respective guards were removed.
 - The bound legacy ephemeral worker could not claim. Reaping freed the slot, and the capable replacement claimed the trial.
 - The local `TestEvalWorkerFlowLiveDB` runtime was 4.42 seconds on the one-trial foundation and 6.10 seconds with the repeated-trial and restart cases on PostgreSQL 18. The expanded test covers two additional scenarios. CI critical-path, queue, rerun and cache effects remain unmeasured.
+- The PostgreSQL 18 repair checks also cover receipt replay after expiry and cap eviction, safe trial reasons, the spend-stop capacity release, progress past a contended owner, claim refusal after tool policy changes, and both cancel/delete orderings. A locally built CLI exercised control and human and JSON reports through the LiveDB-backed HTTP API.
 - The zero-forge-writes E2E phase remains owed as specified in Testing decisions. Exact-head CI and packaged Codex evidence remain landing checks. The local private-CA build stopped at the same Dockerfile step on the merged candidate and the pinned default-branch base.
 
 ## Decision Log

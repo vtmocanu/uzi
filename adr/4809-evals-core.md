@@ -1,6 +1,6 @@
 # ADR-4809: Eval trials pin their inputs and freeze artifacts without forge writes
 
-**Status**: Accepted design. Implementation and activation are pending.
+**Status**: Accepted and implemented. Landing verification and deployment activation are pending.
 
 **Date**: 2026-11-28
 
@@ -124,6 +124,11 @@ is reserved for legacy evals with `max_trials = 1`.
 `evals.failure_reason` is optional and can be set only when the eval is failed.
 
 ## Rollout and rollback
+
+The published eval branch initially used migration 00560. Default-branch 00560
+belongs to module user data. Before upgrading any persistent database that
+applied the branch's eval migration as 00560, require a tested reconciliation
+reviewed by a DBA.
 
 The [core migration](../api/internal/store/migrations/00561_evals_core.sql)
 widens both `runs_kind_check` and `runs_kind_shape` in one transactional

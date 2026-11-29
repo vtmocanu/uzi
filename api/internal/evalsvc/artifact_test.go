@@ -176,6 +176,136 @@ func TestEvalArtifactDuplicateReplayLiveDB(t *testing.T) {
 	}
 }
 
+func TestEvalArtifactReplayAfterRetentionLiveDB(t *testing.T) {
+	for _, mode := range []string{"expiry", "cap"} {
+		t.Run(mode, func(t *testing.T) {
+			req := testArtifact(t)
+			f := newArtifactFixture(t, req.BaseSHA, 0)
+			ctx := t.Context()
+			exec := func(sql string, args ...any) {
+				t.Helper()
+				if _, err := f.pool.Exec(ctx, sql, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			owner := f.worker.UserID
+			first, err := f.svc.IngestArtifact(ctx, f.worker, f.runID, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "expiry" {
+				exec("UPDATE evals SET finished_at=now()-interval '31 days' WHERE id=$1", f.evalID)
+				if _, err := f.svc.Patch(ctx, owner, f.evalID, f.trialID); !errors.Is(err, ErrNotFound) {
+					t.Fatalf("expired patch before pruning: %v", err)
+				}
+
+				// Hold the owner lock until both the retry and pruning have started.
+				lock, err := f.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = lock.Rollback(ctx) }()
+				if err := f.q.WithTx(lock).LockEvalOwner(ctx, owner); err != nil {
+					t.Fatal(err)
+				}
+				started := make(chan struct{}, 2)
+				replay := make(chan error, 1)
+				go func() {
+					started <- struct{}{}
+					got, err := f.svc.IngestArtifact(ctx, f.worker, f.runID, req)
+					if err == nil && got != first {
+						err = errors.New("concurrent replay changed the receipt")
+					}
+					replay <- err
+				}()
+				prune := make(chan error, 1)
+				go func() {
+					started <- struct{}{}
+					prune <- f.svc.Maintain(ctx)
+				}()
+				<-started
+				<-started
+				unlockErr := lock.Commit(ctx)
+				if err := errors.Join(unlockErr, <-replay, <-prune); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				exec(`UPDATE eval_trials SET finished_at=now()-interval '1 day' WHERE id=$1`, f.trialID)
+				exec(`WITH seeds AS (
+					INSERT INTO evals (owner_user_id,repo_id,idempotency_key,issue_iid,issue_title,issue_body,
+						issue_digest,base_sha,max_trials,admission_summary,status,finished_at)
+					SELECT e.owner_user_id,e.repo_id,'cap-'||n,e.issue_iid,e.issue_title,e.issue_body,
+						e.issue_digest,e.base_sha,1,'{}','completed',now()
+					FROM evals e CROSS JOIN generate_series(1,50) n WHERE e.id=$1
+					RETURNING id,base_sha
+				), candidates AS (
+					INSERT INTO eval_candidates (eval_id,label,harness,model,effort,trials)
+					SELECT id,'a','claude','sonnet','medium',1 FROM seeds RETURNING id,eval_id
+				)
+				INSERT INTO eval_trials (eval_id,candidate_id,ordinal,base_sha,status,finished_at,patch,patch_sha256,patch_size,neutral_pack)
+				SELECT s.id,c.id,1,s.base_sha,'completed',now(),repeat('x',2097152)::bytea,repeat('c',64),
+					2097152,repeat('x',2097152)::bytea
+				FROM seeds s JOIN candidates c ON c.eval_id=s.id`, f.evalID)
+				tx, err := f.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = tx.Rollback(ctx) }()
+				if err := f.q.WithTx(tx).LockEvalOwner(ctx, owner); err != nil {
+					t.Fatal(err)
+				}
+				if err := trimRetainedArtifacts(ctx, tx, owner); err != nil {
+					t.Fatal(err)
+				}
+				if err := tx.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := f.svc.IngestArtifact(ctx, f.worker, f.runID, req)
+			if err != nil || got != first {
+				t.Fatalf("replay after %s = %v, %v, want %v", mode, got, err, first)
+			}
+			var retainedMetadata bool
+			if err := f.pool.QueryRow(ctx, `SELECT patch IS NULL AND neutral_pack IS NULL AND artifacts_purged_at IS NOT NULL
+				AND artifact_receipt_id=$2 AND patch_size=$3 AND patch_sha256 IS NOT NULL AND artifact_digest IS NOT NULL
+				FROM eval_trials WHERE id=$1`, f.trialID, first.ID, int64(len(req.Patch))).Scan(&retainedMetadata); err != nil || !retainedMetadata {
+				t.Fatalf("purge did not preserve receipt metadata: %t, %v", retainedMetadata, err)
+			}
+			if _, err := f.svc.Patch(ctx, owner, f.evalID, f.trialID); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("patch became downloadable after replay: %v", err)
+			}
+			if mode == "expiry" {
+				tx, err := f.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = tx.Rollback(ctx) }()
+				if err := f.q.WithTx(tx).LockEvalOwner(ctx, owner); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.svc.Maintain(ctx); err != nil {
+					t.Fatalf("maintenance revisited a purged eval under owner lock: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestEvalPublicTrialFailureReasonLiveDB(t *testing.T) {
+	req := testArtifact(t)
+	f := newArtifactFixture(t, req.BaseSHA, 0)
+	ctx := t.Context()
+	if _, err := f.pool.Exec(ctx, "UPDATE eval_trials SET failure_reason=$2 WHERE id=$1",
+		f.trialID, "provider refusal: internal diagnostic"); err != nil {
+		t.Fatal(err)
+	}
+	view, err := f.svc.Get(ctx, f.worker.UserID, f.evalID)
+	if err != nil || len(view.Trials) != 1 || view.Trials[0].FailureReason == nil ||
+		*view.Trials[0].FailureReason != "eval_trial_failed" {
+		t.Fatalf("unsafe trial reason in owner view: %+v, %v", view.Trials, err)
+	}
+}
+
 func TestEvalArtifactDiffTooLargeSettlesLiveDB(t *testing.T) {
 	f := newArtifactFixture(t, testArtifact(t).BaseSHA, 0)
 	ctx := t.Context()
