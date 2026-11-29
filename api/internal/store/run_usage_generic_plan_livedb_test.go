@@ -48,7 +48,6 @@ import (
 // provides one), like TestUpsertRunUsageMergeLiveDB.
 func TestRunUsageGenericPlanLiveDB(t *testing.T) {
 	e := newGenericPlanEnv(t)
-	e.dropBaseSeed(t)
 	ctx, q := e.ctx, e.q
 	userID, targetID := e.userID, e.targetID
 
@@ -182,8 +181,15 @@ func newGenericPlanEnvWith(t *testing.T, withReliability bool) *genericPlanEnv {
 	t.Cleanup(pool.Close)
 	q := store.New(pool)
 
-	// One fresh user with a repo, the shape of a real Runs page owner.
+	// One fresh user with a repo, the shape of a real Runs page owner. The base seed's named
+	// users are chosen before anything is inserted, so their cleanup can be registered first:
+	// a setup failure after any of the inserts below still removes what was inserted, provided
+	// the test reaches its cleanup phase and each cleanup statement succeeds (see
+	// registerGenericPlanBaseCleanup for the failure model).
 	userID, connID, repoID := uuid.New(), uuid.New(), uuid.New()
+	otherUserID, spendOwnerID := uuid.New(), uuid.New()
+	seededUsers := []uuid.UUID{userID, otherUserID, spendOwnerID}
+	registerGenericPlanBaseCleanup(t, pool, seededUsers, userID)
 	mustExec(ctx, t, pool, `INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x')`,
 		userID, fmt.Sprintf("genericplan-%s@e2e", userID))
 	mustExec(ctx, t, pool,
@@ -199,7 +205,6 @@ func newGenericPlanEnvWith(t *testing.T, withReliability bool) *genericPlanEnv {
 	// user does NOT own, whatever else the shared LiveDB database carries when this runs:
 	// a user-scoped read that folds the whole table is then visible (see scopedBound).
 	const nRuns = 300
-	otherUserID := uuid.New()
 	mustExec(ctx, t, pool, `INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x')`,
 		otherUserID, fmt.Sprintf("genericplan-other-%s@e2e", otherUserID))
 	for _, owner := range []uuid.UUID{userID, otherUserID} {
@@ -266,7 +271,7 @@ func newGenericPlanEnvWith(t *testing.T, withReliability bool) *genericPlanEnv {
 	// the usage_model split and the primary_model breakdown have many groups and a
 	// runs × groups join is visible against 4 × count(runs). Two owners' worth of legs exist already (userID,
 	// otherUserID), so an unscoped fold of this owner's usage is visible against its own legs.
-	spendOwnerID, spendConnID, spendRepoID := uuid.New(), uuid.New(), uuid.New()
+	spendConnID, spendRepoID := uuid.New(), uuid.New()
 	mustExec(ctx, t, pool, `INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x')`,
 		spendOwnerID, fmt.Sprintf("genericplan-spend-%s@e2e", spendOwnerID))
 	mustExec(ctx, t, pool,
@@ -379,7 +384,7 @@ func newGenericPlanEnvWith(t *testing.T, withReliability bool) *genericPlanEnv {
 	}
 	t.Cleanup(conn.Release)
 	e := &genericPlanEnv{ctx: ctx, pool: pool, q: q, conn: conn, userID: userID, targetID: targetID, spendOwnerID: spendOwnerID, latest: latest,
-		relOwnerID: relOwnerID, seededUsers: []uuid.UUID{userID, otherUserID, spendOwnerID}, qualityOwnerID: qualityOwnerID}
+		relOwnerID: relOwnerID, seededUsers: seededUsers, qualityOwnerID: qualityOwnerID}
 	// Simple protocol throughout: these are session/utility statements, and the plan under
 	// test is the one the server-side PREPARE produces, not a pgx-cached one.
 	e.exec(t, `BEGIN ISOLATION LEVEL REPEATABLE READ`)
@@ -884,7 +889,6 @@ func sqlLiteral(t *testing.T, a any) string {
 // must produce the scoped run_usage offender, i.e. a plan that folds other users' usage.
 func TestAnalyticsSpendGenericPlanNegativeControlLiveDB(t *testing.T) {
 	e := newGenericPlanEnv(t)
-	e.dropBaseSeed(t)
 	const unscoped = `SELECT r.id, m.model, m.cost_usd
 	FROM runs r
 	LEFT JOIN run_usage_model_totals m ON m.run_id = r.id
@@ -911,7 +915,6 @@ func TestAnalyticsSpendGenericPlanNegativeControlLiveDB(t *testing.T) {
 // as an un-hashed read of merged_witness.
 func TestAnalyticsSpendWitnessNegativeControlLiveDB(t *testing.T) {
 	e := newGenericPlanEnv(t)
-	e.dropBaseSeed(t)
 	const inForm = "(c.repo_id, c.mr_iid) IN (SELECT mw.repo_id, mw.mr_iid FROM merged_witness mw)"
 	const existsForm = "EXISTS (SELECT 1 FROM merged_witness mw WHERE mw.repo_id = c.repo_id AND mw.mr_iid = c.mr_iid)"
 	if strings.Count(store.AnalyticsOwnerSpendSQL, inForm) != 1 {
@@ -1233,8 +1236,12 @@ type genericPlanLatest struct {
 	ownerFailedAt, allFailedAt time.Time
 }
 
-// seedGenericPlanLatestFailure seeds two users in the year 2098, which no other test uses, after
-// deleting what an earlier call left (they are matched by the genericplan-lf email prefix):
+// seedGenericPlanLatestFailure seeds two users in the year 2098, which no other test uses. Its
+// cleanup is registered before the first insert and deletes only the two users this call created
+// (their runs, repos, connections and the repo_removal_markers rows those deletes write), never a
+// prefix sweep, so another invocation's seed sharing the database is untouched. The statement it
+// serves is instance-wide, so rows a killed earlier process left in 2098 make that read fail
+// until the database is cleaned:
 //
 //	owner L: completed at 08:00 and exactly at the failure's instant (neither counts), a failed
 //	         run at 2098-01-01 10:00, then completed at 11:00 and 12:00 (both count): since 2;
@@ -1243,20 +1250,24 @@ type genericPlanLatest struct {
 //	         before it: since 3.
 func seedGenericPlanLatestFailure(ctx context.Context, t *testing.T, pool *pgxpool.Pool) genericPlanLatest {
 	t.Helper()
-	del := func() {
+	owner, m := uuid.New(), uuid.New()
+	users := []uuid.UUID{owner, m}
+	t.Cleanup(func() {
 		for _, q := range []string{
-			`DELETE FROM runs WHERE user_id IN (SELECT id FROM users WHERE email LIKE 'genericplan-lf-%@e2e')`,
-			`DELETE FROM users WHERE email LIKE 'genericplan-lf-%@e2e'`,
+			`DELETE FROM runs WHERE user_id = ANY($1)`,
+			`DELETE FROM repos WHERE connection_id IN (SELECT id FROM forge_connections WHERE user_id = ANY($1))`,
+			`DELETE FROM forge_connections WHERE user_id = ANY($1)`,
+			`DELETE FROM users WHERE id = ANY($1)`,
+			// Last, after the repo and connection deletes whose triggers (migration 00475) write it.
+			`DELETE FROM repo_removal_markers WHERE user_id = ANY($1)`,
 		} {
-			if _, err := pool.Exec(context.Background(), q); err != nil {
-				t.Fatalf("clear latest-failure seed: %v", err)
+			if _, err := pool.Exec(context.Background(), q, users); err != nil {
+				t.Errorf("cleanup latest-failure seed %q: %v", q, err)
 			}
 		}
-	}
-	del()
-	t.Cleanup(del)
-	mkUser := func(tag string) (user, repo uuid.UUID) {
-		user, conn, repo := uuid.New(), uuid.New(), uuid.New()
+	})
+	mkUser := func(tag string, user uuid.UUID) (repo uuid.UUID) {
+		conn, repo := uuid.New(), uuid.New()
 		mustExec(ctx, t, pool, `INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x')`, user, fmt.Sprintf("genericplan-lf-%s-%s@e2e", tag, user))
 		mustExec(ctx, t, pool,
 			`INSERT INTO forge_connections (id, user_id, forge_type, base_url, bot_username, bot_forge_user_id, token_ciphertext)
@@ -1264,7 +1275,7 @@ func seedGenericPlanLatestFailure(ctx context.Context, t *testing.T, pool *pgxpo
 		mustExec(ctx, t, pool,
 			`INSERT INTO repos (id, connection_id, forge_project_id, path_with_namespace, web_url, default_branch, enabled)
 			 VALUES ($1, $2, 1, $3, 'https://forge.e2e/g/lf', 'main', true)`, repo, conn, fmt.Sprintf("g/genericplan-lf-%s", repo))
-		return user, repo
+		return repo
 	}
 	var iid int64 = 5_000_000
 	ins := func(user, repo uuid.UUID, status, origin string, finished time.Time) uuid.UUID {
@@ -1281,13 +1292,13 @@ func seedGenericPlanLatestFailure(ctx context.Context, t *testing.T, pool *pgxpo
 	}
 	day := func(d, h int) time.Time { return time.Date(2098, 1, d, h, 0, 0, 0, time.UTC) }
 	var l genericPlanLatest
-	owner, ownerRepo := mkUser("owner")
+	ownerRepo := mkUser("owner", owner)
 	ins(owner, ownerRepo, "completed", "", day(1, 8))
 	l.ownerRun = ins(owner, ownerRepo, "failed", "agent_failure", day(1, 10))
 	ins(owner, ownerRepo, "completed", "", day(1, 10))
 	ins(owner, ownerRepo, "completed", "", day(1, 11))
 	ins(owner, ownerRepo, "completed", "", day(1, 12))
-	m, mRepo := mkUser("other")
+	mRepo := mkUser("other", m)
 	l.allRun = ins(m, mRepo, "failed", "run_timeout", day(2, 10))
 	ins(m, mRepo, "completed", "", day(2, 10))
 	ins(m, mRepo, "completed", "", day(2, 11))
@@ -1305,7 +1316,8 @@ func seedGenericPlanLatestFailure(ctx context.Context, t *testing.T, pool *pgxpo
 // fifth of them failed with the human-landable origin push_secret_blocked (half of those with an
 // available recovery capture of the same user, so the needs_landing EXISTS executes), some
 // agent_failure failures for the causes list, and four usage legs per run over 7 models. Its own
-// cleanup removes exactly these rows, and runs before the test's snapshot connection is rolled back.
+// cleanup removes exactly these rows and their repo_removal_markers; it is registered before the
+// snapshot connection is acquired, so it runs after that connection's ROLLBACK and release.
 func seedGenericPlanReliability(ctx context.Context, t *testing.T, pool *pgxpool.Pool) uuid.UUID {
 	t.Helper()
 	owner, conn := uuid.New(), uuid.New()
@@ -1326,6 +1338,9 @@ func seedGenericPlanReliability(ctx context.Context, t *testing.T, pool *pgxpool
 			{`DELETE FROM repos WHERE connection_id = $1`, conn},
 			{`DELETE FROM forge_connections WHERE id = $1`, conn},
 			{`DELETE FROM users WHERE id = $1`, owner},
+			// The repo and connection deletes' triggers (migration 00475) record a
+			// repo_removal_markers row per repo for this owner; that table has no foreign keys.
+			{`DELETE FROM repo_removal_markers WHERE user_id = $1`, owner},
 		} {
 			if _, err := pool.Exec(context.Background(), c.q, c.arg); err != nil {
 				t.Errorf("cleanup reliability seed %q: %v", c.q, err)
@@ -1380,11 +1395,18 @@ func seedGenericPlanReliability(ctx context.Context, t *testing.T, pool *pgxpool
 	return owner
 }
 
-// dropBaseSeed deletes exactly the rows newGenericPlanEnv inserted for this env (its named users,
-// the noise users tagged with e.userID, their runs, usage, judge review, repos and connections),
-// so a test that builds its own env does not grow the shared database. It is registered after
-// the env's own cleanups, so it runs first, while the snapshot connection only holds reads.
-func (e *genericPlanEnv) dropBaseSeed(t *testing.T) {
+// registerGenericPlanBaseCleanup registers the deletion of exactly the rows newGenericPlanEnv
+// inserts for one env: its named users (seeded), the noise users tagged with tag, their runs,
+// usage, judge review, repos and connections, and the repo_removal_markers rows that the repo
+// and forge-connection deletes write for those users (migration 00475's triggers; that table
+// has no foreign keys). newGenericPlanEnvWith calls it before its first insert, so a setup that
+// fails part way still removes what it inserted, provided the test reaches its cleanup phase and
+// each statement succeeds: a failed DELETE is reported with t.Errorf and the loop continues, so
+// the rows it covers can remain. A process killed before or during teardown (SIGKILL, a timeout
+// panic) leaves every row not yet deleted. Cleanups run last-in, first-out, so this one runs
+// after the snapshot ROLLBACK, conn.Release and the other seeds' cleanups, and just before
+// pool.Close.
+func registerGenericPlanBaseCleanup(t *testing.T, pool *pgxpool.Pool, seeded []uuid.UUID, tag uuid.UUID) {
 	t.Helper()
 	t.Cleanup(func() {
 		ctx := context.Background()
@@ -1397,9 +1419,14 @@ func (e *genericPlanEnv) dropBaseSeed(t *testing.T) {
 			`DELETE FROM forge_connections WHERE user_id IN ` + users,
 			`DELETE FROM users WHERE id IN ` + users,
 		} {
-			if _, err := e.pool.Exec(ctx, q, e.seededUsers, e.userID.String()); err != nil {
+			if _, err := pool.Exec(ctx, q, seeded, tag.String()); err != nil {
 				t.Errorf("cleanup base seed %q: %v", q, err)
 			}
+		}
+		// Last, after every delete that fires the 00475 triggers, so no marker is written again.
+		// Only the named users own connections; the noise users have none, so they have no markers.
+		if _, err := pool.Exec(ctx, `DELETE FROM repo_removal_markers WHERE user_id = ANY($1)`, seeded); err != nil {
+			t.Errorf("cleanup base seed removal markers: %v", err)
 		}
 	})
 }
@@ -1462,7 +1489,6 @@ func (e *genericPlanEnv) reliabilityArgs(t *testing.T, owner uuid.UUID, breakdow
 // fold out of the plan). The seed holds usage legs of other users, so an unscoped fold shows.
 func TestAnalyticsReliabilityGenericPlanLiveDB(t *testing.T) {
 	e := newGenericPlanEnvWith(t, true)
-	e.dropBaseSeed(t)
 	if e.relOwnLegs == 0 || e.relOwnLegs >= e.spendDenominator {
 		t.Fatalf("foreign usage missing: owner legs %d, table %d", e.relOwnLegs, e.spendDenominator)
 	}
@@ -1556,7 +1582,6 @@ func collectScans(root *planNode, relation string) []*planNode {
 // and the plan must have executed the count's scan of runs (alias r3), not skipped it.
 func TestAnalyticsLatestFailureGenericPlanLiveDB(t *testing.T) {
 	e := newGenericPlanEnv(t)
-	e.dropBaseSeed(t)
 	l := e.latest
 	cases := []struct {
 		name      string
@@ -1627,4 +1652,92 @@ func (e *genericPlanEnv) latestArgs(t *testing.T, owner uuid.UUID) string {
 		lits[i] = sqlLiteral(t, a)
 	}
 	return strings.Join(lits, ", ")
+}
+
+// TestGenericPlanSeedCleanupLiveDB is the issue #4854 regression test for the fixture's own
+// teardown. It builds a whole env (base, Quality, latest-failure and Reliability seeds) inside a
+// subtest, whose cleanups run before t.Run returns, then checks by exact key that each seed's
+// users, runs, forge connections and repo_removal_markers rows (written by the repo and
+// connection deletes, migration 00475) are gone, as are the base seed's noise users and the
+// usage of the captured runs (the judge target carries usage), and that a user another
+// invocation seeded under the latest-failure email prefix survived. Each table is queried
+// directly, never through a parent row a cascade may already have removed. It covers teardown
+// after a successful setup; the partial-setup path is not exercised here.
+func TestGenericPlanSeedCleanupLiveDB(t *testing.T) {
+	dsn := os.Getenv("UZI_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("UZI_TEST_DATABASE_URL not set; run via the store integration runner for live-DB coverage")
+	}
+	ctx := context.Background()
+	if err := store.Migrate(ctx, dsn); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	pool, err := store.OpenPool(ctx, dsn)
+	if err != nil {
+		t.Fatalf("open pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	// Another invocation's latest-failure user: no runs, so the instance-wide latest failure
+	// the seed's own test reads is unaffected.
+	foreign := uuid.New()
+	mustExec(ctx, t, pool, `INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x')`,
+		foreign, fmt.Sprintf("genericplan-lf-foreign-%s@e2e", foreign))
+	t.Cleanup(func() {
+		if _, err := pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, foreign); err != nil {
+			t.Errorf("cleanup foreign user: %v", err)
+		}
+	})
+
+	owners := map[string][]uuid.UUID{}
+	var runIDs []uuid.UUID
+	var tag uuid.UUID
+	if !t.Run("seed", func(t *testing.T) {
+		e := newGenericPlanEnvWith(t, true)
+		owners["base"] = append([]uuid.UUID(nil), e.seededUsers...)
+		owners["quality"] = []uuid.UUID{e.qualityOwnerID}
+		owners["latest-failure"] = []uuid.UUID{e.latest.ownerID, e.latest.allOwner}
+		owners["reliability"] = []uuid.UUID{e.relOwnerID}
+		runIDs = []uuid.UUID{e.targetID, e.latest.ownerRun, e.latest.allRun}
+		tag = e.userID
+	}) {
+		t.Fatalf("seed subtest failed")
+	}
+
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE id = $1`, foreign).Scan(&n); err != nil {
+		t.Fatalf("count foreign user: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("the other invocation's genericplan-lf- user was deleted by the latest-failure seed")
+	}
+	for _, seed := range []string{"base", "quality", "latest-failure", "reliability"} {
+		ids := owners[seed]
+		for _, c := range []struct{ table, q string }{
+			{"users", `SELECT count(*) FROM users WHERE id = ANY($1)`},
+			{"runs", `SELECT count(*) FROM runs WHERE user_id = ANY($1)`},
+			{"forge_connections", `SELECT count(*) FROM forge_connections WHERE user_id = ANY($1)`},
+			{"repo_removal_markers", `SELECT count(*) FROM repo_removal_markers WHERE user_id = ANY($1)`},
+		} {
+			if err := pool.QueryRow(ctx, c.q, ids).Scan(&n); err != nil {
+				t.Fatalf("count %s for the %s seed: %v", c.table, seed, err)
+			}
+			if n != 0 {
+				t.Errorf("%d %s rows of the %s seed remain after its cleanup", n, c.table, seed)
+			}
+		}
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM run_usage WHERE run_id = ANY($1)`, runIDs).Scan(&n); err != nil {
+		t.Fatalf("count run_usage: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("%d run_usage rows of the seeded runs remain after cleanup", n)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE email LIKE 'genericplan-noise-%-' || $1 || '@e2e'`,
+		tag.String()).Scan(&n); err != nil {
+		t.Fatalf("count noise users: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("%d noise users of the base seed remain after cleanup", n)
+	}
 }
