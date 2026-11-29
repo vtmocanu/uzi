@@ -605,6 +605,11 @@ var wantRouteMounts = []routeMount{
 	{"GET", "/api/evals/{id}", noLimiter},
 	{"POST", "/api/evals/{id}/confirm", noLimiter},
 	{"GET", "/api/evals/{id}/trials/{trial}/patch", noLimiter},
+	// Issue #4809 M2: owner-scoped local reads and state changes, no forge call or token spend.
+	{"GET", "/api/evals", noLimiter},
+	{"GET", "/api/evals/{id}/report", noLimiter},
+	{"POST", "/api/evals/{id}/cancel", noLimiter},
+	{"DELETE", "/api/evals/{id}", noLimiter},
 	{"GET", "/api/runs/", noLimiter},
 	{"GET", "/api/runs/{id}", noLimiter},
 	// PRD #1296 M2 owner recovery-archive routes. noLimiter — owner-scoped DB reads/writes

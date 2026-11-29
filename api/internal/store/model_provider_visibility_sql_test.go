@@ -220,8 +220,10 @@ var visibilityTable = map[string]visEntry{
 		callers: []string{"handler/providers.go"}},
 	// workersvc/cross_check_gate_reason.go (PRD #4574 M2 attestation) passes lead.UserID, the lead
 	// run's own owner, to re-derive the checker lane decision; it reads only the owner's selections.
+	// evalsvc/credential.go (#4809) passes the authenticated eval owner to find that owner's selected
+	// provider for a candidate, then reads it through the visibility-checked GetVisibleProviderForUse.
 	"GetUserProviderLaneSources": {class: classIdentity, must: []string{"WHERE id = $1"},
-		callers: []string{"workersvc/cross_check_gate_reason.go", "workersvc/harness_resolver.go"}},
+		callers: []string{"evalsvc/credential.go", "workersvc/cross_check_gate_reason.go", "workersvc/harness_resolver.go"}},
 	"GetUserJudgeLanePolicy": {class: classIdentity, must: []string{"WHERE id = $1"},
 		callers: []string{"workersvc/harness_resolver.go"}},
 }
