@@ -560,8 +560,11 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	// terminally, credential_unavailable, below); it never falls back to a vendor credential. Revocation
 	// applies at this claim only: a claim already delivered is never re-checked.
 	providerRefusal, _ := isProviderClaimRefusal(assemblyErr)
-	if providerRefusal == nil && assemblyErr == nil && payload != nil && providerBoundRun(locked) {
-		reason, rerr := s.lockedProviderRefusal(ctx, q, locked)
+	// PRD #4540 R9 (no bypass): the final decision runs whenever the payload carries a provider binding OR
+	// the locked row is bound, so a payload binding on an unbound or differently bound row, or a bound row
+	// whose payload carries none, is refused as stale instead of delivered unchecked.
+	if providerRefusal == nil && assemblyErr == nil && payload != nil && (providerBoundRun(locked) || payload.Secrets.Provider != nil) {
+		reason, rerr := s.lockedProviderRefusal(ctx, q, locked, payload.Secrets.Provider)
 		if rerr != nil {
 			return nil, "", rerr
 		}

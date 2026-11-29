@@ -90,6 +90,10 @@ const (
 	adminRead   = "admin list/get (cookie, or the admin-read token)"
 	adminKey    = "admin key write or Test (cookie + CSRF)"
 	adminGrant  = "admin grant write or read (cookie + CSRF; the read is admin-read)"
+	// claimDecision is the authority of the claim statements of an organization-funded binding: the run's
+	// own frozen binding, judged by the claim's preliminary decision (no lock) and the finisher's final
+	// decision (under the exact-claim run lock and the definition-row fence).
+	claimDecision = "claim decisions (the run's frozen binding; the final decision under the run lock and the definition fence)"
 
 	// The production files that may call a shared-admin or custody statement (PRD #4540 M2): the admin
 	// definition routes, the organization key routes and the admin Test.
@@ -98,6 +102,9 @@ const (
 	handlerProbe = "handler/providers_admin_probe.go"
 	// handlerGrants is the admin grant writers and the paged grant reader (PRD #4540 M2).
 	handlerGrants = "handler/providers_admin_grants.go"
+	// claimFile is the one production file of the claim decisions (PRD #4540 M2 R5 (c), (d), (e)): the
+	// operator identity twins, the definition lock, the custody reads, the sealed-key sink and the grant check.
+	claimFile = "workersvc/provider_claim.go"
 
 	// sharedBothModes is the credential-mode predicate of every admin statement: a shared definition is
 	// per-user-key or organization-funded, and the admin catalogue, cap and edits cover both.
@@ -113,6 +120,17 @@ const (
 	// user id.
 	grantCountSubquery = "(SELECT count(*) FROM model_provider_grants g WHERE g.provider_id = p.id)::bigint AS named_grant_count"
 )
+
+// operatorRevisionTwinRead is the common text of the two operator revision twins up to their lock clause: the
+// frozen revision by identity, scoped to an organization-funded definition, with no grant term.
+const operatorRevisionTwinRead = "SELECT r.provider_id, r.revision, r.protocol, r.base_url, r.auth_style, r.model_map, p.engine FROM model_provider_revisions r " +
+	"JOIN model_providers p ON p.id = r.provider_id WHERE r.provider_id = @provider_id AND r.revision = @revision " +
+	"AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'"
+
+// operatorClaimGrantRead is the claim's one-statement grant check (R5 (e), R9): all-users OR a named grant for
+// the run's owner, evaluated together so no split read can pair a stale flag with a fresh list.
+const operatorClaimGrantRead = "(p.operator_all_users OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid))::boolean AS granted " +
+	"FROM model_providers p WHERE p.id = @provider_id AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key';"
 
 // grantAwarePredicate is the exact R5 (a) visibility predicate of a grant-aware recipient statement, with
 // id the one caller-id expression of that statement: the per-user-key predicate, OR an organization-funded
@@ -271,6 +289,17 @@ var visibilityTable = map[string]visEntry{
 	"UpsertOperatorProviderKeyTestResult": {class: classOperatorCustody, caller: adminKey, exact: exactSQL["UpsertOperatorProviderKeyTestResult"],
 		must: []string{"ON CONFLICT (provider_id)"}, callers: []string{handlerProbe}},
 
+	// the claim decisions of an organization-funded binding (PRD #4540 M2 R8, R9). The ciphertext-free custody
+	// identity read serves the preliminary and the final decision; the sink is the ONE read of the sealed key
+	// at claim, pinned to the exact frozen id, provider and key_rev while enabled (rule (d)); the grant check
+	// is ONE statement, never two reads (rule (e)).
+	"GetOperatorProviderKeyIdentity": {class: classOperatorCustody, caller: claimDecision, exact: exactSQL["GetOperatorProviderKeyIdentity"],
+		must: []string{"WHERE provider_id = @provider_id;"}, callers: []string{claimFile}},
+	"GetOperatorProviderKeyForClaim": {class: classOperatorCustody, caller: claimDecision, exact: exactSQL["GetOperatorProviderKeyForClaim"], ciphertext: true,
+		must: []string{"WHERE id = @id AND provider_id = @provider_id AND key_rev = @key_rev AND disabled_at IS NULL"}, callers: []string{claimFile}},
+	"GetOperatorBindingGrant": {class: classOperatorGrant, caller: claimDecision, exact: exactSQL["GetOperatorBindingGrant"],
+		must: []string{operatorClaimGrantRead}, callers: []string{claimFile}},
+
 	// identity-only: keyed by an id the caller already holds under a prior visibility check
 	"InsertModelProviderRevision": {class: classIdentity, must: []string{"WHERE p.id = @provider_id"},
 		callers: []string{"handler/providers.go", "handler/providers_admin.go"}},
@@ -311,6 +340,17 @@ var visibilityTable = map[string]visEntry{
 		"WHERE u.id = @user_id::uuid", "JOIN model_providers p ON p.engine = @engine",
 		"AND (@engine::text = 'claude' OR p.owner_user_id = u.id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))"},
 		callers: []string{"workersvc/provider_source.go"}},
+	// The operator-mode identity twins of the two per-user-key revision reads and the final decision's definition
+	// fence (PRD #4540 R8, R9): by identity (a NULL owner, the operator mode), no grant term, and the lock
+	// strength of the original (FOR KEY SHARE OF r, and NOWAIT for the finisher). The originals keep their own
+	// predicate and miss an operator revision.
+	"GetOperatorBindingRevision": {class: classIdentity, must: []string{operatorRevisionTwinRead + " FOR KEY SHARE OF r;"},
+		callers: []string{claimFile}},
+	"LockOperatorBindingRevisionForKeyShareNowait": {class: classIdentity, must: []string{operatorRevisionTwinRead + " FOR KEY SHARE OF r NOWAIT;"},
+		callers: []string{claimFile}},
+	"LockOperatorBindingDefinitionForShareNowait": {class: classIdentity, must: []string{
+		"SELECT p.id, p.current_revision, p.retired_at FROM model_providers p WHERE p.id = @id AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' FOR SHARE OF p NOWAIT;"},
+		callers: []string{claimFile}},
 	// The grantee's user row, locked after the definition (grantCallOrderPins): no row is 404 user_not_found.
 	"LockUserForGrant": {class: classIdentity, must: []string{"FROM users WHERE id = @user_id FOR KEY SHARE"},
 		callers: []string{handlerGrants}},
@@ -818,7 +858,7 @@ func TestOperatorKeyAliasScanFiresOnAliasedImports(t *testing.T) {
 // operatorkey.Seal or Open.
 var operatorKeySealOpenCallers = map[string][]string{
 	"Seal": {handlerKey},
-	"Open": {handlerProbe},
+	"Open": {handlerProbe, claimFile},
 }
 
 // referencesOf returns, sorted, the files holding a selector expression that match want, resolved on
@@ -1295,6 +1335,28 @@ func TestOperatorCustodyPinFiresOnItsCanaries(t *testing.T) {
 		{"the resolver denial join drops the scope pair", "GetUserProviderSource", repl(" AND d.scope_owner_id = u.claude_provider_scope_id", ""), "claude part lacks d.scope_owner_id = u.claude_provider_scope_id"},
 		{"the resolver Codex join drops the scope pair", "GetUserProviderSource", repl(" AND p.scope_owner_id = u.codex_provider_scope_id", ""), "codex part lacks p.scope_owner_id = u.codex_provider_scope_id"},
 		{"the resolver reads the sealed key", "GetUserProviderSource", repl("cust.disabled_at AS operator_key_disabled_at", "cust.ciphertext AS operator_key_disabled_at"), "the recipient read reaches the sealed key, its setter or the Test evidence"},
+		// PRD #4540 M2 R5 (c)-(e), R8, R9: the claim decisions of an organization-funded binding.
+		{"the claim sink admits a disabled key", "GetOperatorProviderKeyForClaim", repl("AND disabled_at IS NULL", "AND disabled_at IS NULL OR disabled_at IS NOT NULL"), exact},
+		{"the claim sink drops the provider_id bind", "GetOperatorProviderKeyForClaim", repl(" AND provider_id = @provider_id", ""), "lacks required text"},
+		{"the claim sink drops the row id bind", "GetOperatorProviderKeyForClaim", repl("WHERE id = @id AND ", "WHERE "), "lacks required text"},
+		{"the claim sink drops the key_rev bind", "GetOperatorProviderKeyForClaim", repl(" AND key_rev = @key_rev", ""), "lacks required text"},
+		{"the custody identity read projects the sealed key", "GetOperatorProviderKeyIdentity", repl("SELECT id, key_rev", "SELECT id, ciphertext, key_rev"), "names the sealed key"},
+		{"the custody identity read drops the provider bind", "GetOperatorProviderKeyIdentity", repl("WHERE provider_id = @provider_id", "WHERE true"), "lacks required text"},
+		{"the claim grant read drops the all-users half", "GetOperatorBindingGrant", repl("p.operator_all_users OR ", ""), "lacks required text"},
+		{"the claim grant read drops the named-grant half", "GetOperatorBindingGrant", repl(" OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid)", ""), "lacks required text"},
+		{"the claim grant read is split into two projected facts", "GetOperatorBindingGrant", repl("(p.operator_all_users OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid))::boolean AS granted", "p.operator_all_users AS granted, EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid) AS named"), "lacks required text"},
+		{"the claim grant read compares the grant to another user", "GetOperatorBindingGrant", repl("g.user_id = @user_id::uuid", "g.user_id = p.owner_user_id"), "lacks required text"},
+		{"the claim grant read loses the operator scope", "GetOperatorBindingGrant", repl(" AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'", ""), "lacks required text"},
+		{"the revision twin gains a grant term", "GetOperatorBindingRevision", repl("AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'", "AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id)"), "names the grants table outside classOperatorGrant"},
+		{"the revision twin widens to the per-user-key mode", "GetOperatorBindingRevision", repl("p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'", "p.credential_mode IN ('per_user_key', 'operator_key')"), "lacks required text"},
+		{"the NOWAIT revision twin loses NOWAIT", "LockOperatorBindingRevisionForKeyShareNowait", repl(" NOWAIT", ""), "lacks required text"},
+		{"the NOWAIT revision twin weakens its lock", "LockOperatorBindingRevisionForKeyShareNowait", repl("FOR KEY SHARE OF r NOWAIT", "FOR SHARE OF r NOWAIT"), "lacks required text"},
+		{"the plain revision twin gains NOWAIT", "GetOperatorBindingRevision", repl("FOR KEY SHARE OF r;", "FOR KEY SHARE OF r NOWAIT;"), "lacks required text"},
+		{"the definition fence weakens to FOR KEY SHARE", "LockOperatorBindingDefinitionForShareNowait", repl("FOR SHARE OF p NOWAIT", "FOR KEY SHARE OF p NOWAIT"), "lacks required text"},
+		{"the definition fence loses NOWAIT", "LockOperatorBindingDefinitionForShareNowait", repl(" NOWAIT", ""), "lacks required text"},
+		{"the definition fence loses the operator scope", "LockOperatorBindingDefinitionForShareNowait", repl("AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'", ""), "lacks required text"},
+		{"the per-user-key revision read widens to the operator mode", "GetModelProviderRevisionForOwner", repl("p.credential_mode = 'per_user_key'", "p.credential_mode IN ('per_user_key', 'operator_key')"), exact},
+		{"the per-user-key NOWAIT revision read widens to the operator mode", "LockProviderBindingRevisionForKeyShareNowait", repl("p.credential_mode = 'per_user_key'", "p.credential_mode IN ('per_user_key', 'operator_key')"), exact},
 	}
 	for _, c := range cases {
 		got := strings.Join(visibilityViolations(fileWith(t, c.stmt, c.edit), visibilityTable), "\n")

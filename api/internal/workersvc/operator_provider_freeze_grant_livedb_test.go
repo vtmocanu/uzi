@@ -173,8 +173,8 @@ func TestOperatorGrantedRecipientFreezesOperatorBindingLiveDB(t *testing.T) {
 	}
 	fx.wantOperatorBound(mustRun(t, fx.env, task.ID))
 
-	// What the claim does with an operator-bound run in this unit: the M1 fence stays, so the claim
-	// treats the frozen mode as an unknown binding (stale) until the mode-aware claim lands.
+	// frozenProviderKeyID is the per-user-key reader: it never accepts an operator-bound run (the claim
+	// dispatches on the frozen mode first and reads the organization key from custody, never user_secrets).
 	if _, ok := frozenProviderKeyID(mustRun(t, fx.env, run.ID)); ok {
 		t.Fatal("frozenProviderKeyID accepted an operator-bound run: the claim would open the wrong table")
 	}

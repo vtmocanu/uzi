@@ -61,4 +61,9 @@ var exactSQL = map[string]string{
 	"LockOperatorProviderForEvidence":     `SELECT p.id, p.current_revision FROM model_providers p WHERE p.id = @id AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND p.current_revision = @revision AND p.retired_at IS NULL FOR SHARE OF p;`,
 	"LockOperatorProviderKeyForEvidence":  `SELECT k.id, k.key_rev FROM model_provider_operator_keys k WHERE k.id = @key_id AND k.provider_id = @provider_id AND k.key_rev = @key_rev AND k.disabled_at IS NULL FOR SHARE;`,
 	"UpsertOperatorProviderKeyTestResult": `INSERT INTO model_provider_operator_key_test_results (provider_id, revision, key_id, key_rev, auth_result, tool_result, probed_at, probed_by) VALUES (@provider_id, @revision, @key_id, @key_rev, @auth_result, @tool_result, now(), @probed_by) ON CONFLICT (provider_id) DO UPDATE SET revision = EXCLUDED.revision, key_id = EXCLUDED.key_id, key_rev = EXCLUDED.key_rev, auth_result = EXCLUDED.auth_result, tool_result = EXCLUDED.tool_result, probed_at = EXCLUDED.probed_at, probed_by = EXCLUDED.probed_by;`,
+	// the claim decisions of an organization-funded binding (PRD #4540 M2 R8, R9): the custody identity read, the
+	// one sealed-key read at claim and the one-statement grant check
+	"GetOperatorProviderKeyIdentity": `SELECT id, key_rev, disabled_at FROM model_provider_operator_keys WHERE provider_id = @provider_id;`,
+	"GetOperatorProviderKeyForClaim": `SELECT ciphertext, key_rev FROM model_provider_operator_keys WHERE id = @id AND provider_id = @provider_id AND key_rev = @key_rev AND disabled_at IS NULL;`,
+	"GetOperatorBindingGrant":        `SELECT (p.operator_all_users OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid))::boolean AS granted FROM model_providers p WHERE p.id = @provider_id AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key';`,
 }
