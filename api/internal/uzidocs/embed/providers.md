@@ -185,8 +185,8 @@ unless the provider is yours (or an [admin-shared definition](#admin-shared-prov
   encodings such as base64 are not detected), so this guards against accidental
   publication only, not a malicious or prompt-injected job; see the linked section.
 - **Other lanes that cannot use a provider refuse.** The Codex checker lane runs on a selected
-  Codex source. Without one, a Codex checker is refused for an owner with a Claude source or a
-  provider-bound lead (#4762). A Claude checker is refused under a provider-bound lead or for an
+  Codex source. Without one, a Codex checker runs on your vendor Codex credential, even for an
+  owner with a Claude source or a lead bound to a provider (#4762). A Claude checker is refused under a provider-bound lead or for an
   owner with a Claude source. Refusals use `provider_lane_unsupported`, including for that
   owner's runs that use an Anthropic token. A plan
   cross-check whose checker would be refused sends the plan to the human plan gate instead; for a
@@ -323,14 +323,25 @@ unavailable with no verdict (`provider_source_unusable` internally; no new publi
 
 - **Which rows stay refused.** These keep `provider_lane_unsupported` (plan: human plan gate;
   code: checker unavailable): a Claude checker when the lead is bound to a provider or your Claude
-  source is selected; a Codex checker when you have no Codex source and either the lead is bound to
-  a provider or a Claude source is selected (a vendor Claude lead with a vendor Codex checker, and
-  a Claude-provider lead with a vendor Codex checker, stay refused while a Claude source is
-  selected); and Codex-lead checks for an owner who has both sources, until the Claude checker lane
-  ships with #4322 M2.
+  source is selected; and Codex-lead checks for an owner who has both sources, until the Claude
+  checker lane ships with #4322 M2. A Codex checker with no Codex source is not refused: it runs
+  on your vendor Codex credential (#4762), so a vendor Claude lead under a selected Claude source,
+  and a Claude-provider lead, both get a vendor Codex checker. A selected but unusable Codex source
+  is still refused, with no vendor fallback.
+- **A vendor Codex checker sends content to OpenAI.** With a Codex checker on your vendor
+  credential, the lead's plan and diff go to vendor OpenAI even when you selected a Claude provider
+  source: the Claude source governs only Claude lanes. A Claude-provider lead's content is sent
+  the same way. If that is not acceptable, leave cross-check off, or select a Codex provider so
+  the checker runs there.
+- **Enabling cross-check.** An owner with a usable Claude source, no Codex source and a usable
+  vendor Codex credential can enable plan and code cross-check (it was refused before #4762). Their
+  Codex-lead checks, which need a Claude checker, are still refused and go to the human plan gate or
+  end as checker unavailable.
 - **The same model cannot check itself.** When either side is bound to a provider, the claim
-  compares the lead's model with the checker's model and gateway host; a match, or evidence that
-  cannot be resolved, makes the check unavailable. See
+  compares the lead's model with the checker's model; a match, or evidence that
+  cannot be resolved, makes the check unavailable. The gateway host is compared only when both
+  sides are bound to a provider; a lead on a Claude provider with a vendor Codex checker is
+  compared by model id alone. See
   [the same-model guard](./cross-check.md#the-same-model-guard) for the inputs and limits.
 - **Worker capability.** Only a worker advertising `codex_provider_checker_v1`, together with the
   Codex provider capabilities, can claim or be placed a provider checker. At the code stage the
@@ -353,8 +364,9 @@ unavailable with no verdict (`provider_source_unusable` internally; no new publi
 
 - **Cross-check, held rows.** The rows listed under
   [Cross-check on a Codex provider](#cross-check-on-a-codex-provider) stay refused with
-  `provider_lane_unsupported`, and a Codex provider lead's check on a Claude checker waits for
-  #4322 M2.
+  `provider_lane_unsupported` (a Claude checker under a provider-bound lead or a Claude source,
+  and Codex-lead checks for an owner with both sources), and a Codex provider lead's check on a
+  Claude checker waits for #4322 M2.
 - **Jobs and chat** are Claude-only and unchanged by a Codex source. A Codex source does not
   affect them. A job follows your **Claude** source (see
   [Use a provider as your Claude source](#use-a-provider-as-your-claude-source)).

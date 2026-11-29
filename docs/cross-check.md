@@ -122,8 +122,9 @@ It is off by default and requires a usable credential for each family: for
 each of Claude and Codex, a selected, usable [model provider](./providers.md)
 source counts, a selected but unusable source refuses the setting even when
 you also hold that family's vendor credential, and with no source selected the
-vendor credential is checked as before. An owner with a Claude source and no
-Codex source is still refused. The setting applies to new eligible runs, not existing runs. On an auto-approved
+vendor credential is checked as before. An owner with a usable Claude source, no
+Codex source and a usable vendor Codex credential can enable it (#4762), but
+their Codex-lead checks, which need a Claude checker, are still refused. The setting applies to new eligible runs, not existing runs. On an auto-approved
 run it covers issue, prompt, self-improvement, CI fix and merge request rework
 plans that reach the auto-approval gate. On a run that is not auto-approved it
 covers issue, prompt and CI fix plans, checked before your review (see
@@ -625,17 +626,20 @@ A Claude lead's plan or code checker runs on your selected, usable Codex
 one, frozen when the checker is created, with no vendor fallback. A selected
 Codex source that is unusable makes the check unavailable instead of spending
 your vendor Codex credential: the plan takes the human gate and the code stage
-records the checker as unavailable with no verdict. Rows that stay refused, and
-the worker capability this needs, are listed on the providers page. Two
-consequences to know:
+records the checker as unavailable with no verdict. With no Codex source, the
+Codex checker runs on your vendor Codex credential, including for a lead bound
+to a Claude provider and for an owner with a Claude source (#4762); that sends
+the lead's plan and diff to vendor OpenAI even when you selected a Claude
+provider source. Rows that stay refused, and the worker capability this needs,
+are listed on the providers page. Two consequences to know:
 
 - A Claude checker is refused while you have a Claude source or a
   provider-bound lead, and a Codex lead's check is refused for an owner who has
   both sources, until the Claude checker lane ships with #4322 M2. An owner with
   both sources who enables cross-check therefore sees Codex-lead checks end as
-  checker unavailable (the plan goes to the human gate). A Claude source with a
-  vendor Codex checker (no Codex source) stays refused too; that follow-up is
-  tracked in #4762.
+  checker unavailable (the plan goes to the human gate). The same holds for an
+  owner with a Claude source and no Codex source, whose Codex-lead checks need
+  a Claude checker.
 - Gateway models are mapped, so a different checker family does not prove a
   different model. On an auto-approved run, an unavailable check sends the plan
   to the human gate. If your Codex gateway maps its model to the same target as
@@ -658,11 +662,14 @@ models before delivering any credential:
   the lead's reported configuration for the check's own generation and phase
   (the highest-numbered record).
 - **Checker side.** The checker's resolved model, through its provider's frozen
-  map, and the gateway host.
+  map, and the gateway host. A vendor Codex checker (no Codex source) is its
+  resolved model id alone, with no host.
 - **Comparison.** Exact string equality on model IDs. The same ID is the same
-  model; two provider-bound sides also need the same gateway host to match. If
-  either side cannot be resolved, the check is unavailable. A check with no
-  provider on either side reads nothing extra.
+  model; two provider-bound sides also need the same gateway host to match; with only
+  one provider-bound side (a Claude-provider lead and a vendor Codex checker)
+  the model ID alone decides. If either side cannot be resolved, the check is
+  unavailable. A check with no provider on either side (a vendor Claude lead and
+  a vendor Codex checker) reads nothing extra.
 - **Result.** A match or an unresolved side decides the check unavailable
   (plan: human gate; code: no verdict), and no credential is delivered. The
   reason is not shown beyond that; no new gate reason exists.

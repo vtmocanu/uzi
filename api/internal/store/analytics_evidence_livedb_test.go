@@ -54,6 +54,25 @@ import (
 //	UZI_EVIDENCE_SPEND=0    skip the Spend/options phase (and its candidate indexes)
 //	UZI_EVIDENCE_RELIABILITY=0  skip the Reliability phase (issue #4685 m3)
 //	UZI_EVIDENCE_REL_INDEX=0    skip the runs_terminal_end_idx before/after step
+//	UZI_EVIDENCE_QUALITY_SEED=  1 adds the Quality seed extension (evSeedQuality) on a fresh seed;
+//	                        0 (explicit) never adds it, and then the retained seed must carry no
+//	                        Quality rows and no Quality workload may be selected; unset is auto (the
+//	                        Spend phase is on and a quality- workload is selected). The knob only
+//	                        affects fresh seeding (RESEED=0 skips seeding). Evidence recorded while
+//	                        the extension ran unconditionally (from #4730 until #4747) used the
+//	                        extended seed; earlier legacy timings stay valid for their original
+//	                        seed, and a direct comparison needs matching seed and JIT settings.
+//	                        Auto mode now gives the legacy population for a narrow
+//	                        UZI_EVIDENCE_ONLY, for UZI_EVIDENCE_SPEND=0 and for Flow reseeds. The
+//	                        HTTP recipe for TestQualityHTTPEvidenceLiveDB is
+//	                        UZI_EVIDENCE_QUALITY_SEED=1 UZI_EVIDENCE_SPEND=0
+//	                        UZI_EVIDENCE_RELIABILITY=0 UZI_EVIDENCE_KEEP=1 (the Reliability
+//	                        phase rewrites fail_origin, which the Quality statements read).
+//
+// Quality workloads run with jit = off like production (store.RunAnalyticsSnapshot); the store
+// Quality table recorded in PRD #4730 was JIT-on and is
+// not directly comparable. Every seed() logs one "QUALITY POPULATIONS:" line right after seeding
+// or reuse.
 
 const (
 	evNowRFC = "2026-11-20T12:00:00Z"
@@ -163,8 +182,18 @@ var evSeed = []string{
 }
 
 // evSeedQuality extends the #4684 seed for the #4730 Quality statements (milestone 3). It runs
-// after evSeed on the same connection and never touches what evSeed generated except for one
-// UPDATE that adds merge witnesses. Stated distributions (the seed logs the measured values):
+// after evSeed on the same connection, and only when seed(withQuality) asks for it (#4747). It
+// changes the legacy population, so a Spend, Capacity or Reliability measurement taken on an
+// extended seed is not comparable to one taken on the base seed. Exactly what it does:
+//   - SELECT setseed(0.4730) on the seeding connection;
+//   - inserts mr_rework runs (a delivery kind counted in runs, so the Spend, Capacity and
+//     Reliability populations change);
+//   - UPDATEs about 45% of the unmerged PR-carrying non-rework runs to mr_state = 'merged';
+//   - runs VACUUM (ANALYZE) on runs;
+//   - inserts cross_checks (plan and code), run_reviews and judge_skips;
+//   - ANALYZEs cross_checks, run_reviews, judge_skips and runs.
+//
+// Stated distributions (the seed logs the measured values):
 //   - mr_rework runs: per PR (one row per (repo, mr_iid), owned by the PR's first run's owner)
 //     0 reworks 55%, 1 reworks 25%, 2 reworks 12%, 3-5 reworks 8%; 12% of reworks are created
 //     before the PR's first run (out of window for window-seeded PRs), 25% have trigger_source
@@ -178,8 +207,10 @@ var evSeed = []string{
 //     leads created 30-60 days ago are decided inside the last 30 days; plan_md, planning_diff
 //     and findings are TOASTed text (8 KB, 6 KB on 30% and up to 12 findings of 288 bytes);
 //   - code cross-checks: 35% of the leads carry exactly one code attempt: completed 72%, failed
-//     20%, pending 8% (leads younger than 10 days only); 60% of the completed ones carry findings
-//     (1-15 of ~400 bytes, 1.5% over 64 KB); guidance, repo-instruction and code_context texts are
+//     20%, pending 8% (leads younger than 10 days only); about half of the completed ones carry findings
+//     (1-15 of ~400 bytes; 1.5% of the completed ones with findings are over 64 KB of text
+//     (octet_length(findings::text)), the stored size is smaller because the repeated text
+//     compresses); guidance, repo-instruction and code_context texts are
 //     TOASTed; 10% of the leads created 30-60 days ago are decided inside the last 30 days;
 //   - run_reviews: 60% of the judge-eligible (issue, ci_fix) completed/failed runs, 15% of them
 //     failed; judge_skips: another 5% of the eligible runs.
@@ -230,7 +261,7 @@ var evSeedQuality = []string{
 	        f.created + interval '1 hour', f.created,
 	        CASE WHEN f.v <> 'pending' AND f.h % 100 >= 96 THEN f.created + interval '1 minute' END,
 	        true, 2, true
-	 FROM (SELECT g.*, GREATEST(g.created0, LEAST(g.decided0, TIMESTAMPTZ '` + evNowRFC + `' - interval '1 second')) AS decided,
+	 FROM (SELECT g.*, GREATEST(LEAST(g.created0, TIMESTAMPTZ '` + evNowRFC + `' - interval '1 minute'), LEAST(g.decided0, TIMESTAMPTZ '` + evNowRFC + `' - interval '1 second')) AS decided,
 	              LEAST(g.created0, TIMESTAMPTZ '` + evNowRFC + `' - interval '1 minute') AS created
 	       FROM (SELECT l.id, k, n, l.hr, h, b.blob,
 	                    l.created_at + k * interval '40 minutes' AS created0,
@@ -254,7 +285,7 @@ var evSeedQuality = []string{
 	        CASE WHEN f.o = 'failed' THEN (ARRAY['model_error', 'timed_out', 'superseded', 'malformed'])[1 + f.h % 4] END,
 	        CASE WHEN f.o <> 'completed' OR f.h % 100 < 40 THEN CASE WHEN f.o = 'completed' THEN '[]'::jsonb END
 	             ELSE (SELECT jsonb_agg(jsonb_build_object('id', 'f' || g, 'severity', 'medium', 'text', repeat(md5(g::text || f.h::text), 12)))
-	                   FROM generate_series(1, CASE WHEN f.h % 1000 < 15 THEN 200 ELSE 1 + f.h % 15 END) g) END,
+	                   FROM generate_series(1, CASE WHEN (f.h / 1000) % 1000 < 15 THEN 200 ELSE 1 + f.h % 15 END) g) END,
 	        CASE WHEN f.o = 'pending' THEN NULL ELSE f.decided END, f.created + interval '1 hour', f.created,
 	        CASE WHEN f.o <> 'pending' AND f.h % 100 >= 97 THEN f.created + interval '1 minute' END,
 	        CASE WHEN f.h % 100 < 3 THEN NULL WHEN f.harness = 'claude' THEN 'codex' ELSE 'claude' END,
@@ -305,6 +336,10 @@ type evWorkload struct {
 	rawRun func(ctx context.Context, c *pgxpool.Conn) error
 	// idx marks the workloads re-measured with the runs_terminal_end_idx candidate.
 	idx bool
+	// jitOff runs this workload's EXPLAINs and timings with jit = off, like production
+	// (store.RunAnalyticsSnapshot). The Quality workloads set it; the legacy Spend workloads keep the
+	// server default so their figures stay comparable with earlier evidence.
+	jitOff bool
 }
 
 type evHarness struct {
@@ -320,7 +355,11 @@ type evHarness struct {
 	modes    []string
 	// jitOff mirrors the production snapshot (store.RunAnalyticsSnapshot sets jit = off) for the
 	// Reliability phase; the Spend phase keeps the server default so its figures stay comparable.
+	// The Quality workloads switch jit off per workload (evWorkload.jitOff), whatever this says.
 	jitOff bool
+	// qualitySeededThisRun is set by seed() when this run generated the Quality extension, so the
+	// oversized-findings guard asserts only on fixtures this revision produced (#4747 F1).
+	qualitySeededThisRun bool
 	// Optional observers (nil for the Spend harness): onPlan sees every EXPLAIN measure takes,
 	// onTiming every timing it records.
 	onPlan   func(w evWorkload, mode string, st evStmt, p *evPlan)
@@ -414,8 +453,12 @@ func TestAnalyticsPlanEvidenceLiveDB(t *testing.T) {
 		})
 	}
 
-	h.seed()
+	// The Quality extension changes the legacy population, so it is seeded only when asked for or
+	// when a Quality workload will run (#4747). spendOn is needed before seeding for that decision.
 	spendOn := os.Getenv("UZI_EVIDENCE_SPEND") != "0"
+	knob := evQualitySeedKnob(t)
+	qualitySelected := evQualitySelected(spendOn)
+	h.seed(knob == "1" || (knob == "" && qualitySelected), qualitySelected)
 	if spendOn && os.Getenv("UZI_EVIDENCE_RESEED") == "0" {
 		// The seed carries no human-landable origin, so one means an earlier run's Reliability
 		// landable-origin step already rewrote this retained seed.
@@ -487,8 +530,55 @@ var evIndexes = []struct{ name, ddl string }{
 	{"evid_cc_decided_idx", `CREATE INDEX evid_cc_decided_idx ON cross_checks (decided_at)`},
 }
 
-func (h *evHarness) seed() {
+// evQualityWorkloadSpecs lists the Quality workloads once, so workloads() and evQualitySelected
+// (the seed decision) use the same names. topOwner picks the owner-shaped statement (the top owner)
+// over the all-scope one.
+var evQualityWorkloadSpecs = []struct {
+	name     string
+	topOwner bool
+	win      analytics.Window
+}{
+	{"quality-owner-30d", true, analytics.Window30d},
+	{"quality-owner-window-all", true, analytics.WindowAll},
+	{"quality-admin-all-users-30d", false, analytics.Window30d},
+	{"quality-admin-user-30d", true, analytics.Window30d},
+	{"quality-admin-all-users-window-all", false, analytics.WindowAll},
+}
+
+// evQualitySeedKnob returns UZI_EVIDENCE_QUALITY_SEED as "1", "0" or "" (unset) and fails the test
+// on any other value.
+func evQualitySeedKnob(t testing.TB) string {
+	t.Helper()
+	v := os.Getenv("UZI_EVIDENCE_QUALITY_SEED")
+	switch v {
+	case "", "0", "1":
+		return v
+	}
+	t.Fatalf("UZI_EVIDENCE_QUALITY_SEED=%q: want 1, 0 or unset", v)
+	return ""
+}
+
+// evQualitySelected reports whether the run will measure a Quality workload: the Spend phase is on
+// and some Quality workload name passes UZI_EVIDENCE_ONLY.
+func evQualitySelected(spendOn bool) bool {
+	if !spendOn {
+		return false
+	}
+	for _, q := range evQualityWorkloadSpecs {
+		if evNameSelected(q.name) {
+			return true
+		}
+	}
+	return false
+}
+
+// seed (re)builds the legacy seed and, only when withQuality, the Quality extension (evSeedQuality).
+// qualitySelected says a Quality workload will be measured; it drives the shape logging and the
+// checks that the seed does or does not carry the Quality populations (#4747).
+func (h *evHarness) seed(withQuality, qualitySelected bool) {
 	h.t.Helper()
+	knob := evQualitySeedKnob(h.t)
+	decision := "reused (RESEED=0)"
 	if os.Getenv("UZI_EVIDENCE_RESEED") != "0" {
 		start := time.Now()
 		for _, s := range evSeed {
@@ -496,12 +586,53 @@ func (h *evHarness) seed() {
 		}
 		h.seedCapacity()
 		h.logf("seed (Spend base and Capacity) took %s", time.Since(start).Round(time.Second))
-		start = time.Now()
-		for _, s := range evSeedQuality {
-			h.simple(s)
+		decision = "extension not seeded"
+		if withQuality {
+			start = time.Now()
+			for _, s := range evSeedQuality {
+				h.simple(s)
+			}
+			h.logf("seed (Quality extension) took %s", time.Since(start).Round(time.Second))
+			decision = "extension seeded this run"
 		}
-		h.logf("seed (Quality extension) took %s", time.Since(start).Round(time.Second))
 	}
+	var nRework, nPlan, nCode, nReviews, nSkips int64
+	var mergedShare pgtype.Text
+	h.scalar(`SELECT (SELECT count(*) FROM runs WHERE kind = 'mr_rework'),
+	                 (SELECT count(*) FROM cross_checks WHERE stage = 'plan'),
+	                 (SELECT count(*) FROM cross_checks WHERE stage = 'code'),
+	                 (SELECT count(*) FROM run_reviews), (SELECT count(*) FROM judge_skips),
+	                 (SELECT round(100.0 * count(*) FILTER (WHERE mr_state = 'merged') / nullif(count(mr_iid), 0), 1)::text FROM runs)`,
+		&nRework, &nPlan, &nCode, &nReviews, &nSkips, &mergedShare)
+	merged := "NULL"
+	if mergedShare.Valid {
+		merged = mergedShare.String
+	}
+	knobLabel := knob
+	if knobLabel == "" {
+		knobLabel = "unset"
+	}
+	anyQuality := nRework+nPlan+nCode+nReviews+nSkips > 0
+	line := fmt.Sprintf("QUALITY POPULATIONS: mr_rework=%d plan_cross_checks=%d code_cross_checks=%d run_reviews=%d judge_skips=%d merged_share_of_mr=%s%% UZI_EVIDENCE_QUALITY_SEED=%s seed: %s",
+		nRework, nPlan, nCode, nReviews, nSkips, merged, knobLabel, decision)
+	if anyQuality && !qualitySelected && knob != "1" {
+		line += "; retained seed carries the Quality extension; legacy workloads measure the extended population"
+	}
+	h.logf("%s", line)
+	if knob == "0" && (anyQuality || qualitySelected) {
+		var populated []string
+		for _, p := range []struct {
+			name string
+			n    int64
+		}{{"mr_rework runs", nRework}, {"plan cross_checks", nPlan}, {"code cross_checks", nCode}, {"run_reviews", nReviews}, {"judge_skips", nSkips}} {
+			if p.n > 0 {
+				populated = append(populated, fmt.Sprintf("%s=%d", p.name, p.n))
+			}
+		}
+		h.t.Fatalf("UZI_EVIDENCE_QUALITY_SEED=0 but the seed carries Quality populations %v or Quality workloads are selected (%v); Quality measurement needs the extension (reseed)",
+			populated, qualitySelected)
+	}
+	h.qualitySeededThisRun = withQuality && decision == "extension seeded this run"
 	var nRuns, nUsage, nRepos, nUsers, nRunRepos int64
 	h.scalar(`SELECT (SELECT count(*) FROM runs), (SELECT count(*) FROM run_usage), (SELECT count(*) FROM repos),
 	                 (SELECT count(*) FROM users WHERE email LIKE 'evid-%'), (SELECT count(DISTINCT repo_id) FROM runs)`,
@@ -527,7 +658,21 @@ func (h *evHarness) seed() {
 	h.logf("%s", h.shape(`SELECT 'runs without usage (non-chat)', count(*) FROM runs r WHERE kind <> 'chat' AND NOT EXISTS (SELECT 1 FROM run_usage u WHERE u.run_id = r.id)`))
 	h.logf("%s", h.shape(`SELECT 'session_cumulative legs', count(*) FROM run_usage WHERE usage_basis = 'session_cumulative'`))
 	h.logCapacityShape()
-	h.qualityShape()
+	if qualitySelected || knob == "1" {
+		h.qualityShape()
+		var missing []string
+		for _, p := range []struct {
+			name string
+			n    int64
+		}{{"mr_rework runs", nRework}, {"plan cross_checks", nPlan}, {"code cross_checks", nCode}, {"run_reviews", nReviews}, {"judge_skips", nSkips}} {
+			if p.n == 0 {
+				missing = append(missing, p.name)
+			}
+		}
+		if len(missing) > 0 {
+			h.t.Fatalf("the seed lacks the Quality extension populations %v; reseed with UZI_EVIDENCE_QUALITY_SEED=1", missing)
+		}
+	}
 }
 
 // qualityShape logs the measured #4730 seed: row counts, the 30d range selectivity, the fan-out
@@ -555,22 +700,22 @@ func (h *evHarness) qualityShape() {
 		{"overall", "true"},
 		{"largest owner", "user_id = (SELECT id FROM users WHERE email = 'evid-0001@e2e')"},
 	} {
-		h.logf("%s", h.shape(`SELECT '30d range selectivity of runs (`+scope.label+`)', round(100.0 * count(*) FILTER (WHERE created_at >= `+win+` AND created_at < `+upper+`) / count(*), 2) || '% of ' || count(*) || ' runs ('
+		h.logf("%s", h.shape(`SELECT '30d range selectivity of runs (`+scope.label+`)', round(100.0 * count(*) FILTER (WHERE created_at >= `+win+` AND created_at < `+upper+`) / nullif(count(*), 0), 2) || '% of ' || count(*) || ' runs ('
 	        || count(*) FILTER (WHERE created_at >= `+win+`) || ' in window)' FROM runs WHERE `+scope.pred))
 		h.logf("%s", h.shape(`SELECT 'rw_seed cohort 30d (`+scope.label+`)', count(*) || ' PRs from ' || sum(c) || ' delivery runs' FROM
 	        (SELECT repo_id, mr_iid, count(*) AS c FROM runs WHERE created_at >= `+win+` AND created_at < `+upper+`
 	         AND kind = ANY(ARRAY['issue','mr_rework','ci_fix','prompt','self_improve','task','job']) AND mr_iid IS NOT NULL AND repo_id IS NOT NULL AND `+scope.pred+`
 	         GROUP BY repo_id, mr_iid) x`))
 	}
-	h.logf("%s", h.shape(`SELECT 'PRs (distinct repo,mr) / witnessed share', count(*) || ' / ' || round(100.0 * count(*) FILTER (WHERE w) / count(*), 1) || '%' FROM
+	h.logf("%s", h.shape(`SELECT 'PRs (distinct repo,mr) / witnessed share', count(*) || ' / ' || round(100.0 * count(*) FILTER (WHERE w) / nullif(count(*), 0), 1) || '%' FROM
 	    (SELECT repo_id, mr_iid, bool_or(mr_state = 'merged') AS w FROM runs WHERE mr_iid IS NOT NULL AND repo_id IS NOT NULL GROUP BY repo_id, mr_iid) x`))
 	h.logf("%s", h.shape(`SELECT 'reworks per PR (0 / 1 / 2 / 3+)', string_agg(g || '=' || c, ' ' ORDER BY g) FROM
 	    (SELECT CASE WHEN n >= 3 THEN '3+' ELSE n::text END AS g, count(*) AS c FROM
 	       (SELECT p.repo_id, p.mr_iid, count(w.id) AS n FROM (SELECT DISTINCT repo_id, mr_iid FROM runs WHERE mr_iid IS NOT NULL AND repo_id IS NOT NULL AND kind <> 'mr_rework') p
 	        LEFT JOIN runs w ON w.kind = 'mr_rework' AND w.repo_id = p.repo_id AND w.mr_iid = p.mr_iid GROUP BY p.repo_id, p.mr_iid) y GROUP BY 1) x`))
-	h.logf("%s", h.shape(`SELECT 'reworks: manual / created before the 30d window / unverified link', round(100.0 * count(*) FILTER (WHERE r.trigger_source = 'manual') / count(*), 1) || '% / '
-	    || round(100.0 * count(*) FILTER (WHERE r.created_at < `+win+`) / count(*), 1) || '% / '
-	    || round(100.0 * count(*) FILTER (WHERE t.repo_id IS DISTINCT FROM r.repo_id OR t.mr_iid IS DISTINCT FROM r.mr_iid OR t.user_id IS DISTINCT FROM r.user_id) / count(*), 1) || '%'
+	h.logf("%s", h.shape(`SELECT 'reworks: manual / created before the 30d window / unverified link', round(100.0 * count(*) FILTER (WHERE r.trigger_source = 'manual') / nullif(count(*), 0), 1) || '% / '
+	    || round(100.0 * count(*) FILTER (WHERE r.created_at < `+win+`) / nullif(count(*), 0), 1) || '% / '
+	    || round(100.0 * count(*) FILTER (WHERE t.repo_id IS DISTINCT FROM r.repo_id OR t.mr_iid IS DISTINCT FROM r.mr_iid OR t.user_id IS DISTINCT FROM r.user_id) / nullif(count(*), 0), 1) || '%'
 	    FROM runs r LEFT JOIN runs t ON t.id = r.target_run_id WHERE r.kind = 'mr_rework'`))
 	h.logf("%s", h.shape(`SELECT 'plan attempts per lead (1 / 2 / 3 rounds), leads with plan checks', string_agg(n || '=' || c, ' ' ORDER BY n) || ' of ' || (SELECT count(*) FROM runs WHERE kind IN ('issue','task','self_improve','prompt','ci_fix')) || ' delivery leads' FROM
 	    (SELECT n, count(*) AS c FROM (SELECT lead_run_id, count(*) AS n FROM cross_checks WHERE stage = 'plan' GROUP BY lead_run_id) y GROUP BY n) x`))
@@ -580,8 +725,20 @@ func (h *evHarness) qualityShape() {
 	h.logf("%s", h.shape(`SELECT 'cross_checks decided in 30d window (plan / code), of which lead created before window', count(*) FILTER (WHERE cc.stage = 'plan') || ' / ' || count(*) FILTER (WHERE cc.stage = 'code')
 	    || ', older leads ' || count(*) FILTER (WHERE l.created_at < `+win+`)
 	    FROM cross_checks cc JOIN runs l ON l.id = cc.lead_run_id WHERE cc.decided_at >= `+win+` AND cc.decided_at < `+upper+``))
+	// #4747 F1 guard: the oversized code-findings fixture must exist (it was unreachable before).
+	// About 1.5% of the completed code attempts with findings are oversized, so a seed this revision
+	// generated with at least 1000 such attempts and none oversized means the selector is dead again.
+	// On a retained seed (RESEED=0) the count is informational: an older revision may have made it.
+	var oversized, withFindings int64
+	h.scalar(`SELECT count(*) FILTER (WHERE octet_length(findings::text) > 65536),
+	                 count(*) FILTER (WHERE CASE WHEN jsonb_typeof(findings) = 'array' THEN jsonb_array_length(findings) > 0 ELSE false END)
+	          FROM cross_checks WHERE stage = 'code'`, &oversized, &withFindings)
+	h.logf("  code cross_checks with findings over 64 KB of text: %d of %d with findings", oversized, withFindings)
+	if h.qualitySeededThisRun && oversized == 0 && withFindings >= 1000 {
+		h.t.Errorf("no code cross_check carries findings over 64 KB of text among %d with findings; the oversized fixture is unreachable", withFindings)
+	}
 	h.logf("%s", h.shape(`SELECT 'pending attempts (plan / code)', count(*) FILTER (WHERE stage = 'plan' AND verdict = 'pending') || ' / ' || count(*) FILTER (WHERE stage = 'code' AND outcome = 'pending') FROM cross_checks`))
-	h.logf("%s", h.shape(`SELECT 'judge-eligible targets / reviewed / failed reviews / skips', t.n || ' / ' || t.rev || ' (' || round(100.0 * t.rev / t.n, 1) || '%) / ' || t.fl || ' / ' || t.sk FROM
+	h.logf("%s", h.shape(`SELECT 'judge-eligible targets / reviewed / failed reviews / skips', t.n || ' / ' || t.rev || ' (' || round(100.0 * t.rev / nullif(t.n, 0), 1) || '%) / ' || t.fl || ' / ' || t.sk FROM
 	    (SELECT count(*) AS n, count(rv.id) AS rev, count(rv.id) FILTER (WHERE rv.status = 'failed') AS fl, count(js.target_run_id) AS sk
 	     FROM runs r LEFT JOIN run_reviews rv ON rv.target_run_id = r.id LEFT JOIN judge_skips js ON js.target_run_id = r.id
 	     WHERE r.kind IN ('issue', 'ci_fix') AND r.status IN ('completed', 'failed')) t`))
@@ -589,9 +746,15 @@ func (h *evHarness) qualityShape() {
 }
 
 func (h *evHarness) shape(sql string) string {
-	var label, val string
+	var label, val pgtype.Text
 	h.scalar("SELECT a::text, b::text FROM ("+sql+") x(a, b)", &label, &val)
-	return fmt.Sprintf("  %s: %s", label, val)
+	render := func(t pgtype.Text) string {
+		if !t.Valid {
+			return "NULL"
+		}
+		return t.String
+	}
+	return fmt.Sprintf("  %s: %s", render(label), render(val))
 }
 
 func (h *evHarness) logDisk(label string) {
@@ -692,6 +855,20 @@ func (h *evHarness) spendWorkloadWith(name string, owner uuid.UUID, win analytic
 	return w
 }
 
+// qualityWorkloads builds every Quality workload named in evQualityWorkloadSpecs.
+func (h *evHarness) qualityWorkloads() []evWorkload {
+	h.t.Helper()
+	out := make([]evWorkload, 0, len(evQualityWorkloadSpecs))
+	for _, q := range evQualityWorkloadSpecs {
+		owner := uuid.Nil
+		if q.topOwner {
+			owner = h.topOwner
+		}
+		out = append(out, h.qualityWorkload(q.name, owner, q.win))
+	}
+	return out
+}
+
 // qualityWorkload is the #4730 Quality statement for owner (owner-shaped, which is also what the
 // admin route runs for a selected user) or, for owner == uuid.Nil, the all-scope statement, with
 // every kind and no repo or harness filter, exactly as the handler builds it.
@@ -735,7 +912,9 @@ func (h *evHarness) qualityWorkload(name string, owner uuid.UUID, win analytics.
 		Kinds: kinds, DeliveryKinds: runkind.Delivery(), AlwaysSkipOrigins: always, PrestartOrigins: prestart, JudgeKinds: judge,
 		PlanLeadKinds: planLead, CodeLeadKinds: codeLead,
 	}
-	w := evWorkload{name: name}
+	// Production runs the snapshot with jit = off (store.RunAnalyticsSnapshot), so these workloads do
+	// too; measure and timeWorkload apply it for this workload only.
+	w := evWorkload{name: name, jitOff: true}
 	if owner != uuid.Nil {
 		w.stmts = []evStmt{{name: "AnalyticsOwnerQuality", sql: store.AnalyticsOwnerQualitySQL}}
 		w.run = func(ctx context.Context, q *store.Queries) error {
@@ -755,11 +934,8 @@ func (h *evHarness) qualityWorkload(name string, owner uuid.UUID, win analytics.
 }
 
 const (
-	evSQLOwnerRepoOptions = `SELECT r.id, r.path_with_namespace FROM repos r JOIN forge_connections c ON c.id = r.connection_id
-		WHERE c.user_id = $1::uuid ORDER BY r.path_with_namespace COLLATE "C", r.id LIMIT 201`
-	evSQLAllRepoOptions = `SELECT r.id, r.path_with_namespace FROM repos r ORDER BY r.path_with_namespace COLLATE "C", r.id LIMIT 201`
-	evSQLUserOptions    = `SELECT u.id, u.email FROM users u ORDER BY u.email COLLATE "C", u.id LIMIT 201`
-	evSQLOwnerHistory   = `SELECT MIN(r.created_at)::timestamptz FROM runs r WHERE r.user_id = $1::uuid
+	evSQLUserOptions  = `SELECT u.id, u.email FROM users u ORDER BY u.email COLLATE "C", u.id LIMIT 201`
+	evSQLOwnerHistory = `SELECT MIN(r.created_at)::timestamptz FROM runs r WHERE r.user_id = $1::uuid
 		AND ($2::uuid IS NULL OR r.repo_id = $2::uuid) AND ($3::text IS NULL OR r.harness = $3::text) AND r.kind = ANY($4::text[])`
 	evSQLAllHistory = `SELECT MIN(r.created_at)::timestamptz FROM runs r
 		WHERE ($1::uuid IS NULL OR r.repo_id = $1::uuid) AND ($2::text IS NULL OR r.harness = $2::text) AND r.kind = ANY($3::text[])`
@@ -772,7 +948,7 @@ func (h *evHarness) optionWorkloads() []evWorkload {
 		{
 			name: "owner options",
 			stmts: []evStmt{
-				{"AnalyticsOwnerRepoOptions", evSQLOwnerRepoOptions, owner},
+				{"AnalyticsOwnerRepoOptions", store.AnalyticsOwnerRepoOptionsSQL, owner},
 				{"AnalyticsOwnerHistoryStart", evSQLOwnerHistory, owner + ", NULL::uuid, NULL::text, " + kinds},
 			},
 			run: func(ctx context.Context, q *store.Queries) error {
@@ -786,7 +962,7 @@ func (h *evHarness) optionWorkloads() []evWorkload {
 		{
 			name: "admin options",
 			stmts: []evStmt{
-				{"AnalyticsAllRepoOptions", evSQLAllRepoOptions, ""},
+				{"AnalyticsAllRepoOptions", store.AnalyticsAllRepoOptionsSQL, ""},
 				{"AnalyticsUserOptions", evSQLUserOptions, ""},
 				{"AnalyticsAllHistoryStart", evSQLAllHistory, "NULL::uuid, NULL::text, " + kinds},
 			},
@@ -823,13 +999,7 @@ func (h *evHarness) workloads() []evWorkload {
 	// Issue #4730: the Quality statements. The admin route's user=<uuid> request runs the same
 	// owner-shaped statement as the owner route; it is listed under its own name so the table
 	// carries the four scopes the HTTP evidence covers.
-	all = append(all,
-		h.qualityWorkload("quality-owner-30d", h.topOwner, analytics.Window30d),
-		h.qualityWorkload("quality-owner-window-all", h.topOwner, analytics.WindowAll),
-		h.qualityWorkload("quality-admin-all-users-30d", uuid.Nil, analytics.Window30d),
-		h.qualityWorkload("quality-admin-user-30d", h.topOwner, analytics.Window30d),
-		h.qualityWorkload("quality-admin-all-users-window-all", uuid.Nil, analytics.WindowAll),
-	)
+	all = append(all, h.qualityWorkloads()...)
 	all = append(all, h.optionWorkloads()...)
 	all = append(all, h.capacityWorkloads()...)
 	return evOnly(all)
@@ -869,20 +1039,35 @@ type evTiming struct {
 	median, p95, max time.Duration
 	n                int
 	reduced          bool
+	// jit and pid are the measuring connection's jit setting (after the SETs) and backend pid.
+	jit string
+	pid int64
 }
 
 func (h *evHarness) measure(phase string, w evWorkload, modes []string, fullPlans bool, idxNames ...string) {
 	h.t.Helper()
 	phase = os.Getenv("UZI_EVIDENCE_LABEL") + phase
 	h.logf("\n==== [%s] %s ====", phase, w.name)
+	// A jit-off workload (Quality) switches jit off on the EXPLAIN connection for its EXPLAINs only
+	// and restores the pre value; when the harness already runs jit off (Reliability phase) nothing
+	// is touched, so its own SET jit = off stays in force.
+	switchJit := w.jitOff && !h.jitOff
+	var preJit string
+	if switchJit {
+		h.scalar(`SELECT current_setting('jit')`, &preJit)
+		h.simple("SET jit = off")
+	}
 	for _, mode := range []string{"custom", "generic"} {
 		for _, st := range w.stmts {
+			var jit string
+			var pid int64
+			h.scalar(`SELECT current_setting('jit'), pg_backend_pid()`, &jit, &pid)
 			p := h.explain(mode, st)
 			if h.onPlan != nil {
 				h.onPlan(w, mode, st, p)
 			}
-			h.logf("-- EXPLAIN %s plan_cache_mode=%s (generic_plans=%d custom_plans=%d): exec=%.1fms planning=%.1fms temp_written_blocks=%d temp_read_blocks=%d disk_sorts=%d jit_ms=%.1f jit_funcs=%.0f shared_hit=%d shared_read=%d",
-				st.name, mode, p.generic, p.custom, p.execMs, p.planMs, p.tempW, p.tempR, p.sortDisk, p.jitMs, p.jitFuncs, p.sharedHit, p.sharedRead)
+			h.logf("-- EXPLAIN %s plan_cache_mode=%s (generic_plans=%d custom_plans=%d): exec=%.1fms planning=%.1fms temp_written_blocks=%d temp_read_blocks=%d disk_sorts=%d jit_ms=%.1f jit_funcs=%.0f shared_hit=%d shared_read=%d jit=%s pid=%d",
+				st.name, mode, p.generic, p.custom, p.execMs, p.planMs, p.tempW, p.tempR, p.sortDisk, p.jitMs, p.jitFuncs, p.sharedHit, p.sharedRead, jit, pid)
 			for _, n := range idxNames {
 				h.logf("   uses %s: %v", n, p.usesIndex(n))
 			}
@@ -902,13 +1087,21 @@ func (h *evHarness) measure(phase string, w evWorkload, modes []string, fullPlan
 			}
 		}
 	}
+	if switchJit {
+		h.simple("RESET jit")
+		var post string
+		h.scalar(`SELECT current_setting('jit')`, &post)
+		if post != preJit {
+			h.t.Fatalf("%s: jit is %q after RESET jit, was %q before the Quality EXPLAINs", w.name, post, preJit)
+		}
+	}
 	for _, mode := range modes {
 		tm := h.timeWorkload(w, mode)
 		if h.onTiming != nil {
 			h.onTiming(phase, w, mode, tm)
 		}
-		h.logf("TIMING %s %s mode=%s n=%d reduced=%v median=%.1fms p95=%.1fms max=%.1fms",
-			phase, w.name, mode, tm.n, tm.reduced, ms(tm.median), ms(tm.p95), ms(tm.max))
+		h.logf("TIMING %s %s mode=%s n=%d reduced=%v median=%.1fms p95=%.1fms max=%.1fms jit=%s pid=%d",
+			phase, w.name, mode, tm.n, tm.reduced, ms(tm.median), ms(tm.p95), ms(tm.max), tm.jit, tm.pid)
 	}
 }
 
@@ -920,9 +1113,50 @@ func (h *evHarness) timeWorkload(w evWorkload, mode string) evTiming {
 	if err != nil {
 		h.t.Fatalf("acquire: %v", err)
 	}
-	defer c.Release()
+	// One deferred func owns the connection from here on: it restores the session and releases the
+	// connection, or discards it (Hijack + Close) and fails the test when the restore cannot be
+	// proven. It runs on every exit path, including a Fatalf below, and calls exactly one of
+	// Release or Hijack.
+	var preJit, prePCM string
+	var prePid int64
+	captured := false
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var problem string
+		if !captured {
+			problem = "the pre-timing session settings were never captured"
+		} else {
+			// RESET ALL clears plan_cache_mode, statement_timeout and jit (it leaves pgx's
+			// client-side statement cache valid, unlike DISCARD ALL).
+			if _, err := c.Exec(rctx, `RESET ALL`, pgx.QueryExecModeSimpleProtocol); err != nil {
+				problem = fmt.Sprintf("RESET ALL: %v", err)
+			} else {
+				var postJit, postPCM string
+				var postPid int64
+				if err := c.QueryRow(rctx, `SELECT current_setting('jit'), current_setting('plan_cache_mode'), pg_backend_pid()`, pgx.QueryExecModeSimpleProtocol).Scan(&postJit, &postPCM, &postPid); err != nil {
+					problem = fmt.Sprintf("read restored settings: %v", err)
+				} else if postJit != preJit || postPCM != prePCM || postPid != prePid {
+					problem = fmt.Sprintf("restored jit=%s plan_cache_mode=%s pid=%d, want jit=%s plan_cache_mode=%s pid=%d", postJit, postPCM, postPid, preJit, prePCM, prePid)
+				} else {
+					h.logf("   restored jit=%s plan_cache_mode=%s pid=%d", postJit, postPCM, postPid)
+				}
+			}
+		}
+		if problem != "" {
+			h.t.Errorf("%s: timing connection not restored (%s); discarding it", w.name, problem)
+			pc := c.Hijack()
+			_ = pc.Close(rctx)
+			return
+		}
+		c.Release()
+	}()
+	if err := c.QueryRow(h.ctx, `SELECT current_setting('jit'), current_setting('plan_cache_mode'), pg_backend_pid()`, pgx.QueryExecModeSimpleProtocol).Scan(&preJit, &prePCM, &prePid); err != nil {
+		h.t.Fatalf("read session settings: %v", err)
+	}
+	captured = true
 	stmts := []string{`SET statement_timeout = 0`, fmt.Sprintf("SET plan_cache_mode = force_%s_plan", mode)}
-	if h.jitOff {
+	if h.jitOff || w.jitOff {
 		stmts = append(stmts, `SET jit = off`)
 	}
 	for _, s := range stmts {
@@ -930,16 +1164,16 @@ func (h *evHarness) timeWorkload(w evWorkload, mode string) evTiming {
 			h.t.Fatalf("%s: %v", s, err)
 		}
 	}
-	// The connection returns to the pool; RESET ALL clears plan_cache_mode and statement_timeout
-	// (it leaves pgx's client-side statement cache valid, unlike DISCARD ALL).
-	defer func() { _, _ = c.Exec(context.Background(), `RESET ALL`, pgx.QueryExecModeSimpleProtocol) }()
+	tm := evTiming{}
+	if err := c.QueryRow(h.ctx, `SELECT current_setting('jit'), pg_backend_pid()`, pgx.QueryExecModeSimpleProtocol).Scan(&tm.jit, &tm.pid); err != nil {
+		h.t.Fatalf("read timing session settings: %v", err)
+	}
 	q := store.New(c)
 	run := w.run
 	if w.rawRun != nil {
 		run = func(ctx context.Context, _ *store.Queries) error { return w.rawRun(ctx, c) }
 	}
 	warm, n := 3, h.runs
-	tm := evTiming{}
 	for i := 0; i < warm; i++ {
 		start := time.Now()
 		if err := run(h.ctx, q); err != nil {

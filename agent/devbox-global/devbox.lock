@@ -119,16 +119,16 @@
         }
       }
     },
-    "github:NixOS/nixpkgs/6dadaf4375be35033e1c84395adbd53ff5fded96#go_1_27": {
-      "last_modified": "2026-11-04T21:12:09Z",
-      "resolved": "github:NixOS/nixpkgs/6dadaf4375be35033e1c84395adbd53ff5fded96?lastModified=1793826729&narHash=sha256-D5H7H%2BqMoTGI%2FjJtxKP4u7BdjkFnUyhOovTrf3pTOr0%3D#go_1_27",
-      "version": "1.27.3",
+    "github:NixOS/nixpkgs/332be32d7d0c4a8958a51915e145e99171b16107#go_1_27": {
+      "last_modified": "2026-11-23T13:34:36Z",
+      "resolved": "github:NixOS/nixpkgs/332be32d7d0c4a8958a51915e145e99171b16107?lastModified=1795440876&narHash=sha256-GW51Kwk3zVCD7%2FXRciUxdV0DIG%2B1RueWLbfdng2Y5Ss%3D#go_1_27",
+      "version": "1.27.4",
       "systems": {
         "aarch64-linux": {
           "outputs": [
             {
               "name": "out",
-              "path": "/nix/store/0940szmkaskjshd3z0gp2m2kfxcnc424-go-1.27.3",
+              "path": "/nix/store/aaa80c8sj82cqbjr0k185w3d793fk97z-go-1.27.4",
               "default": true
             }
           ]
@@ -137,7 +137,7 @@
           "outputs": [
             {
               "name": "out",
-              "path": "/nix/store/1fng2iqlx5y8rqvhjp9203mymzyny6cz-go-1.27.3",
+              "path": "/nix/store/94mdpmz6bvm0mib9db3b2shbf4dlzlzf-go-1.27.4",
               "default": true
             }
           ]

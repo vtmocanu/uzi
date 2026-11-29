@@ -1398,16 +1398,13 @@ function validateModelSettingsBody(body: Record<string, unknown>): ModelSettings
 // (PRD #4574 M2): each half follows its lane decision. A selected usable provider source makes
 // the engine usable (even with no vendor credential); a selected but unusable source refuses
 // (even when the vendor credential is usable); with no selected source the vendor credential
-// decides. The Codex half is stricter: with no selected Codex source, any selected Claude source
-// (usable or not) refuses regardless of the vendor Codex credential (the server's
-// checkerLaneDecision returns Refused for a Claude source without a Codex source).
+// decides. Since #4762 there is no stricter Codex-half rule: a selected Claude source with no
+// Codex source no longer refuses the Codex half, the vendor Codex credential decides (the Claude
+// half is unchanged, so an unusable or missing Claude side still refuses).
 function bothHarnessesUsable(): boolean {
   const half = (engine: "claude" | "codex", vendorUsable: boolean): boolean => {
     const source = mockSelectedSourceState(engine);
-    if (source === "none") {
-      if (engine === "codex" && mockSelectedSourceState("claude") !== "none") return false;
-      return vendorUsable;
-    }
+    if (source === "none") return vendorUsable;
     return source === "usable";
   };
   return half("claude", hasAnthropicToken(secrets)) &&

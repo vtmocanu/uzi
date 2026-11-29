@@ -16,6 +16,10 @@ stop rather than forcing.
 - **Convention: squash** for every PR (the commit carries the PR title and `(#PR)`, which is
   what the release CHANGELOG cites). Add `--delete-branch`. `merge.sh --method merge` exists
   for the rare case that wants a merge commit.
+- **Stacked PRs: retarget before merging their base.** Deleting a branch that open PRs use
+  as their base closes them, and GitHub refuses to reopen them. `merge.sh` refuses with exit
+  16 (`STACKED_BASE`) and names them: run `gh pr edit N --base main` for each, then re-run.
+  `--no-delete-branch` skips the check only when the repo's automatic branch deletion is off.
 - **The PR author is the bot account** (e.g. `vtmocanu-uzi`), distinct from your `gh`
   identity, so a human review from you satisfies the review rule — it is not a self-review.
 - **Renovate PRs are the exception: Renovate authors as the repo owner.** GitHub forbids self-approval, and a granted approval is dismissed by the next

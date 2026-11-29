@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,6 +38,7 @@ type fakeSession struct {
 	recheck   *store.AnalyticsPrecomputeState // what the session's own status read sees, when set
 	buildErr  error
 	publish   error
+	publishBy map[string]error // per-section publish error, wins over publish
 	panicIn   bool
 	closes    int
 	publishes int
@@ -50,10 +54,18 @@ func (s *fakeSession) RunBuild(ctx context.Context, fn func(ctx context.Context,
 	return fn(ctx, nil, 7)
 }
 
-func (s *fakeSession) Publish(_ context.Context, _ string, counter int64, _ time.Time, docs []store.AnalyticsPrecomputedDoc) error {
+func (s *fakeSession) Publish(_ context.Context, section string, counter int64, _ time.Time, docs []store.AnalyticsPrecomputedDoc) error {
 	s.publishes++
 	s.counter = counter
-	s.published = docs
+	// Deep copy: keys and document bytes, so a later mutation by the builder cannot change what
+	// the test inspects.
+	s.published = make([]store.AnalyticsPrecomputedDoc, len(docs))
+	for i, d := range docs {
+		s.published[i] = store.AnalyticsPrecomputedDoc{Key: d.Key, Document: append([]byte(nil), d.Document...)}
+	}
+	if err, ok := s.publishBy[section]; ok {
+		return err
+	}
 	return s.publish
 }
 
@@ -199,25 +211,409 @@ func TestPassAfterStopLaunchesNothing(t *testing.T) {
 	}
 }
 
+const bound = 5 * time.Second
+
+// gate is a channel closed at most once, so a cleanup can release it whatever the test did.
+type gate struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (g *gate) open() { g.once.Do(func() { close(g.ch) }) }
+
+// harness owns the gates and helper goroutines of one concurrency test. Its cleanup is registered
+// first, so it runs last: it releases every gate, stops the scheduler and joins the helpers, each
+// under a bound.
+type harness struct {
+	t     *testing.T
+	s     *Scheduler
+	gates []*gate
+	wg    sync.WaitGroup
+}
+
+func newHarness(t *testing.T, s *Scheduler) *harness {
+	t.Helper()
+	h := &harness{t: t, s: s}
+	t.Cleanup(h.cleanup)
+	return h
+}
+
+func (h *harness) gate() *gate {
+	g := &gate{ch: make(chan struct{})}
+	h.gates = append(h.gates, g)
+	return g
+}
+
+// spawn runs f as a helper goroutine the cleanup joins.
+func (h *harness) spawn(f func()) {
+	h.wg.Add(1)
+	go func() { defer h.wg.Done(); f() }()
+}
+
+// await reports whether ch closed within the bound.
+func (h *harness) await(ch <-chan struct{}, what string) bool {
+	h.t.Helper()
+	select {
+	case <-ch:
+		return true
+	case <-time.After(bound):
+		h.t.Errorf("timed out waiting for %s", what)
+		return false
+	}
+}
+
+// spawnTracked runs f as a helper goroutine (joined by the cleanup) and returns its goroutine id,
+// read from its own stack header, so awaitParkedAt can find exactly that goroutine.
+func spawnTracked(h *harness, f func()) string {
+	h.t.Helper()
+	idc := make(chan string, 1)
+	h.spawn(func() {
+		buf := make([]byte, 64)
+		buf = buf[:runtime.Stack(buf, false)]
+		line, _, _ := strings.Cut(string(buf), "\n")
+		fields := strings.Fields(line) // "goroutine N [running]:"
+		id := ""
+		if len(fields) >= 2 && fields[0] == "goroutine" {
+			id = fields[1]
+		}
+		idc <- id
+		f()
+	})
+	select {
+	case id := <-idc:
+		if id == "" {
+			h.t.Errorf("could not read the helper goroutine id")
+		}
+		return id
+	case <-time.After(bound):
+		h.t.Errorf("timed out waiting for the helper goroutine to report its id")
+		return ""
+	}
+}
+
+func symbolOf(fn any) string { return runtime.FuncForPC(reflect.ValueOf(fn).Pointer()).Name() }
+
+// awaitParkedAt reports whether goroutine id parks in state (a runtime wait reason such as
+// "sync.Mutex.Lock" or "chan receive") with method ("Stop" or "Pass") as the first frame outside
+// the runtime and sync packages, within the bound.
+func awaitParkedAt(h *harness, id, method, state string) bool {
+	h.t.Helper()
+	if id == "" {
+		return false // spawnTracked already reported why
+	}
+	var want string
+	switch method {
+	case "Stop":
+		want = symbolOf((*Scheduler).Stop)
+	case "Pass":
+		want = symbolOf((*Scheduler).Pass)
+	default:
+		h.t.Errorf("awaitParkedAt: unknown method %q", method)
+		return false
+	}
+	prefix := "goroutine " + id + " [" + state
+	last := "goroutine not found"
+	deadline := time.Now().Add(bound)
+	for {
+		buf := make([]byte, 1<<16)
+		for {
+			n := runtime.Stack(buf, true)
+			if n < len(buf) {
+				buf = buf[:n]
+				break
+			}
+			buf = make([]byte, 2*len(buf))
+		}
+		for _, block := range strings.Split(string(buf), "\n\n") {
+			block = strings.TrimLeft(block, "\n")
+			header, rest, _ := strings.Cut(block, "\n")
+			if !strings.HasPrefix(header, prefix) {
+				continue
+			}
+			last = "parked in " + header + " but with no frame of " + want
+			for _, ln := range strings.Split(rest, "\n") {
+				if ln == "" || ln[0] == '\t' || strings.HasPrefix(ln, "created by ") {
+					continue
+				}
+				i := strings.LastIndex(ln, "(")
+				if i < 0 {
+					continue
+				}
+				name := ln[:i]
+				if strings.HasPrefix(name, "runtime.") || strings.HasPrefix(name, "sync.") || strings.HasPrefix(name, "internal/sync.") {
+					continue
+				}
+				if name == want {
+					return true
+				}
+				last = "parked in " + header + " first at " + name
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			h.t.Errorf("goroutine %s never parked in %s at %s (%s)", id, state, method, last)
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// sameTimes compares two timestamp lists element-wise with Equal.
+func sameTimes(got, want []time.Time) bool {
+	return slices.EqualFunc(got, want, time.Time.Equal)
+}
+
+func closed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func (h *harness) cleanup() {
+	for _, g := range h.gates {
+		g.open()
+	}
+	stopped := make(chan struct{})
+	go func() { h.s.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(bound):
+		h.t.Errorf("Stop did not return during cleanup")
+	}
+	joined := make(chan struct{})
+	go func() { h.wg.Wait(); close(joined) }()
+	select {
+	case <-joined:
+	case <-time.After(bound):
+		h.t.Errorf("helper goroutines did not exit during cleanup")
+	}
+}
+
+// numberedBuilds makes e's builder number its calls from 1: call n closes started[n] and then
+// waits for release[n] when that gate exists. Calls past len(started) neither signal nor block.
+type numberedBuilds struct {
+	n       atomic.Int32
+	started []chan struct{}
+	release []*gate
+}
+
+func newNumberedBuilds(h *harness, e *env, count int) *numberedBuilds {
+	b := &numberedBuilds{}
+	for i := 0; i < count; i++ {
+		b.started = append(b.started, make(chan struct{}))
+		b.release = append(b.release, h.gate())
+	}
+	e.build = func(context.Context) error {
+		n := int(b.n.Add(1))
+		if n > count {
+			return nil
+		}
+		close(b.started[n-1])
+		<-b.release[n-1].ch
+		return nil
+	}
+	return b
+}
+
 func TestStopWaitsForARunningBuild(t *testing.T) {
 	e, s := newEnv(t)
-	release, started := make(chan struct{}), make(chan struct{})
-	e.build = func(ctx context.Context) error { close(started); <-release; return nil }
+	h := newHarness(t, s)
+	b := newNumberedBuilds(h, e, 1)
 	if _, err := s.Pass(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	<-started
-	done := make(chan struct{})
-	go func() { s.Stop(); close(done) }()
-	select {
-	case <-done:
-		t.Fatal("Stop returned while a build was running")
-	case <-time.After(50 * time.Millisecond):
+	if !h.await(b.started[0], "the build to start") {
+		return
 	}
-	close(release)
-	<-done
+	stopDone := make(chan struct{})
+	stopID := spawnTracked(h, func() { s.Stop(); close(stopDone) })
+	// Stop sets the flag before it joins the build; the flag alone does not show it is waiting, the
+	// awaitParkedAt check below does.
+	deadline := time.Now().Add(bound)
+	for {
+		// TryLock, so a regression that holds the mutex cannot hang the poll past its deadline.
+		if s.mu.TryLock() {
+			set := s.stopped
+			s.mu.Unlock()
+			if set {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Stop never set the stopped flag")
+		}
+		runtime.Gosched()
+	}
+	// With the build still unreleased, Stop must be parked on the build's done channel.
+	if !awaitParkedAt(h, stopID, "Stop", "chan receive") {
+		return
+	}
+	if closed(stopDone) {
+		t.Fatal("Stop returned while a build was running")
+	}
+	b.release[0].open()
+	if !h.await(stopDone, "Stop to return after the build finished") {
+		return
+	}
 	if e.sess.publishes != 1 || e.sess.closes != 1 {
 		t.Fatalf("publishes %d closes %d, want 1 and 1", e.sess.publishes, e.sess.closes)
+	}
+	e.clock.add(interval)
+	if cycle(t, s, e) {
+		t.Fatal("Pass launched a build after Stop")
+	}
+}
+
+// The build reports itself finished (done closed, running cleared) inside the same critical
+// section, before any caller released by it can run.
+func TestCompletionClosesDoneInsideCriticalSection(t *testing.T) {
+	e, s := newEnv(t)
+	h := newHarness(t, s)
+	b := newNumberedBuilds(h, e, 2)
+	b.release[1].open()
+	entered, hold := make(chan struct{}), h.gate()
+	var calls atomic.Int32
+	var doneA <-chan struct{}
+	s.d.inCompletion = func() {
+		if calls.Add(1) != 1 {
+			return
+		}
+		if !closed(doneA) {
+			t.Error("done was not closed inside the completion section")
+		}
+		if s.mu.TryLock() {
+			s.mu.Unlock()
+			t.Error("s.mu was not held inside the completion section")
+		}
+		close(entered)
+		<-hold.ch
+	}
+	if _, err := s.Pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	doneA = s.done
+	s.mu.Unlock()
+	if !h.await(b.started[0], "build A to start") {
+		return
+	}
+	b.release[0].open()
+	if !h.await(entered, "build A to reach its completion section") {
+		return
+	}
+	passDone := make(chan struct{})
+	passID := spawnTracked(h, func() { _, _ = s.Pass(context.Background()); close(passDone) })
+	// The hook holds s.mu, so the spawned Pass must be parked on it and cannot have started build B.
+	if !awaitParkedAt(h, passID, "Pass", "sync.Mutex.Lock") {
+		return
+	}
+	if closed(b.started[1]) {
+		t.Error("build B started while the completion section still held s.mu")
+	}
+	hold.open()
+	h.await(passDone, "Pass to return after the completion section")
+	h.await(b.started[1], "build B to start")
+}
+
+// Stop called while build A is paused inside its completion section must not return until the
+// section ends: Stop takes s.mu, which the section holds.
+func TestStopWaitsForTheCompletionSection(t *testing.T) {
+	e, s := newEnv(t)
+	h := newHarness(t, s)
+	b := newNumberedBuilds(h, e, 1)
+	entered, hold := make(chan struct{}), h.gate()
+	var calls atomic.Int32
+	var doneA <-chan struct{}
+	s.d.inCompletion = func() {
+		if calls.Add(1) != 1 {
+			return
+		}
+		if !closed(doneA) {
+			t.Error("done was not closed inside the completion section")
+		}
+		if s.mu.TryLock() {
+			s.mu.Unlock()
+			t.Error("s.mu was not held inside the completion section")
+		}
+		close(entered)
+		<-hold.ch
+	}
+	stopCalled := make(chan struct{})
+	var once sync.Once
+	s.d.stopCalled = func() { once.Do(func() { close(stopCalled) }) }
+	if _, err := s.Pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	doneA = s.done
+	s.mu.Unlock()
+	if !h.await(b.started[0], "build A to start") {
+		return
+	}
+	b.release[0].open()
+	if !h.await(entered, "build A to reach its completion section") {
+		return
+	}
+	stopDone := make(chan struct{})
+	stopID := spawnTracked(h, func() { s.Stop(); close(stopDone) })
+	if !h.await(stopCalled, "Stop to be called") {
+		return
+	}
+	if !awaitParkedAt(h, stopID, "Stop", "sync.Mutex.Lock") {
+		return
+	}
+	if closed(stopDone) {
+		t.Fatal("Stop returned while build A was still inside its completion section")
+	}
+	hold.open()
+	h.await(stopDone, "Stop to return after the completion section")
+}
+
+// Wait returns when the build active at its call is finished, even though a new build starts
+// the moment the first one exits.
+func TestWaitIgnoresABuildStartedAfterItSelectedTheActiveOne(t *testing.T) {
+	e, s := newEnv(t)
+	h := newHarness(t, s)
+	b := newNumberedBuilds(h, e, 2)
+	selected, waitDone := make(chan struct{}), make(chan struct{})
+	waitGate := h.gate()
+	s.d.waitSelected = func() { close(selected); <-waitGate.ch }
+	var exits atomic.Int32
+	s.d.afterBuildExit = func() {
+		if exits.Add(1) != 1 {
+			return
+		}
+		_, _ = s.Pass(context.Background()) // starts build B
+	}
+	if _, err := s.Pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !h.await(b.started[0], "build A to start") {
+		return
+	}
+	h.spawn(func() { s.Wait(); close(waitDone) })
+	if !h.await(selected, "Wait to select build A") {
+		return
+	}
+	b.release[0].open()
+	// Build B starts and stays blocked (release[1] unopened) while Wait is still held after its
+	// selection; only then is Wait let go.
+	if !h.await(b.started[1], "build B to start") {
+		return
+	}
+	waitGate.open()
+	if !h.await(waitDone, "Wait to return while build B is still running") {
+		return
+	}
+	// Wait returned while build B (the second check) is still running and its done is still open.
+	s.mu.Lock()
+	running, checks, doneB := s.running, s.checks, s.done
+	s.mu.Unlock()
+	if checks != 2 || !running || closed(doneB) {
+		t.Fatalf("build B must still be running when Wait returns: checks %d running %v done closed %v", checks, running, closed(doneB))
 	}
 }
 
@@ -243,8 +639,155 @@ func TestShutdownCancelsRunningBuild(t *testing.T) {
 	if e.sess.publishes != 0 || e.sess.closes != 1 {
 		t.Fatalf("publishes %d closes %d", e.sess.publishes, e.sess.closes)
 	}
+	// Move past every backoff the cancelled build left behind, so only the cancelled process
+	// context can be what stops this Pass.
+	e.clock.add(2 * time.Hour)
 	if cycle(t, s, e) {
 		t.Fatal("Pass started a build after shutdown")
+	}
+}
+
+// With several sections the next attempt waits for the latest delay any outcome asked for. In
+// production the shared failure row would make section 2 defer after section 1 failed; here the
+// fake status ignores it so both sections run and the aggregation is what is under test.
+func TestNextAttemptWaitsForTheLatestDelayAcrossSections(t *testing.T) {
+	for name, first := range map[string]struct {
+		buildErr error
+		publish  error
+		recorded []time.Time
+	}{
+		"failed build":       {buildErr: errors.New("boom"), recorded: []time.Time{t0}},
+		"unresolved publish": {publish: fmt.Errorf("%w: lost ack", store.ErrAnalyticsPrecomputePublishUnresolved)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, base := newEnv(t)
+			docs := func() ([]store.AnalyticsPrecomputedDoc, error) {
+				return []store.AnalyticsPrecomputedDoc{{Key: "a", Document: []byte(`{}`)}}, nil
+			}
+			s := newScheduler(interval, []Section{
+				{Name: "s1", Keys: []string{"a"}, Build: func(context.Context, *store.AnalyticsSnapshot, time.Time) ([]store.AnalyticsPrecomputedDoc, error) {
+					if first.buildErr != nil {
+						return nil, first.buildErr
+					}
+					return docs()
+				}},
+				{Name: "s2", Keys: []string{"a"}, Build: func(context.Context, *store.AnalyticsSnapshot, time.Time) ([]store.AnalyticsPrecomputedDoc, error) {
+					e.clock.add(10 * time.Minute)
+					return docs()
+				}},
+			}, base.d)
+			newHarness(t, s)
+			e.sess.publishBy = map[string]error{"s2": store.ErrAnalyticsPrecomputedInvalidated}
+			if first.publish != nil {
+				e.sess.publishBy["s1"] = first.publish
+			}
+			if !cycle(t, s, e) {
+				t.Fatal("no build started")
+			}
+			if !sameTimes(e.recorded, first.recorded) {
+				t.Fatalf("recorded %v, want %v", e.recorded, first.recorded)
+			}
+			s.mu.Lock()
+			failures, invalidations := s.failures, s.invalidations
+			s.mu.Unlock()
+			if failures != 1 || invalidations != 1 {
+				t.Fatalf("failures %d invalidations %d, want 1 and 1", failures, invalidations)
+			}
+			// s1 asked for t0+5m (failure backoff), s2 for t0+10m+1m (invalidation): the later wins.
+			e.clock.set(t0.Add(11*time.Minute - time.Second))
+			if cycle(t, s, e) {
+				t.Fatal("Pass before the latest delay started a build")
+			}
+			e.clock.set(t0.Add(11 * time.Minute))
+			if !cycle(t, s, e) {
+				t.Fatal("Pass at the latest delay did not start a build")
+			}
+		})
+	}
+}
+
+// The mirror of the test above: the invalidation is observed first and the failure later, so the
+// failure deadline is the later one and a run that was both failed and invalidated counts both.
+func TestNextAttemptWaitsForTheFailureDelayWhenItIsTheLaterOne(t *testing.T) {
+	e, base := newEnv(t)
+	docs := func() ([]store.AnalyticsPrecomputedDoc, error) {
+		return []store.AnalyticsPrecomputedDoc{{Key: "a", Document: []byte(`{}`)}}, nil
+	}
+	s := newScheduler(interval, []Section{
+		{Name: "s1", Keys: []string{"a"}, Build: func(context.Context, *store.AnalyticsSnapshot, time.Time) ([]store.AnalyticsPrecomputedDoc, error) {
+			return docs()
+		}},
+		{Name: "s2", Keys: []string{"a"}, Build: func(context.Context, *store.AnalyticsSnapshot, time.Time) ([]store.AnalyticsPrecomputedDoc, error) {
+			e.clock.add(10 * time.Minute)
+			return nil, errors.New("boom")
+		}},
+	}, base.d)
+	newHarness(t, s)
+	e.sess.publishBy = map[string]error{"s1": store.ErrAnalyticsPrecomputedInvalidated}
+	if !cycle(t, s, e) {
+		t.Fatal("no build started")
+	}
+	if want := []time.Time{t0.Add(10 * time.Minute)}; !sameTimes(e.recorded, want) {
+		t.Fatalf("recorded %v, want %v", e.recorded, want)
+	}
+	s.mu.Lock()
+	failures, invalidations := s.failures, s.invalidations
+	s.mu.Unlock()
+	if failures != 1 || invalidations != 1 {
+		t.Fatalf("failures %d invalidations %d, want 1 and 1", failures, invalidations)
+	}
+	// s1 asked for t0+1m (invalidation), s2 for t0+10m+5m (failure backoff): the later wins.
+	e.clock.set(t0.Add(15*time.Minute - time.Second))
+	if cycle(t, s, e) {
+		t.Fatal("Pass before the failure delay started a build")
+	}
+	e.clock.set(t0.Add(15 * time.Minute))
+	if !cycle(t, s, e) {
+		t.Fatal("Pass at the failure delay did not start a build")
+	}
+}
+
+// A busy lock in a later section counts even when an earlier section failed: section 1 fails at t0
+// (deadline t0+5m); section 2 observes the busy lock at t0+10m (deadline t0+11m), the later one.
+func TestBusyLockInALaterSectionCountsAlongsideAnEarlierFailure(t *testing.T) {
+	e, base := newEnv(t)
+	d := base.d
+	d.status = func(_ context.Context, section string, _ []string) (store.AnalyticsPrecomputeState, error) {
+		e.statuses.Add(1)
+		if section == "s2" {
+			e.clock.add(10 * time.Minute)
+		}
+		return e.state, nil
+	}
+	var opens int
+	d.open = func(context.Context) (session, bool, error) {
+		opens++
+		if opens == 1 {
+			return e.sess, true, nil
+		}
+		return nil, false, nil
+	}
+	build := func(context.Context, *store.AnalyticsSnapshot, time.Time) ([]store.AnalyticsPrecomputedDoc, error) {
+		return nil, errors.New("boom")
+	}
+	s := newScheduler(interval, []Section{
+		{Name: "s1", Keys: []string{"a"}, Build: build},
+		{Name: "s2", Keys: []string{"a"}, Build: build},
+	}, d)
+	newHarness(t, s)
+	if !cycle(t, s, e) {
+		t.Fatal("no build started")
+	}
+	if want := []time.Time{t0}; opens != 2 || !sameTimes(e.recorded, want) {
+		t.Fatalf("opens %d recorded %v, want 2 opens and the one failure of section 1 at %v", opens, e.recorded, want)
+	}
+	e.clock.set(t0.Add(11*time.Minute - time.Second))
+	if cycle(t, s, e) {
+		t.Fatal("Pass before the busy deadline (t0+10m+1m) started a build")
+	}
+	e.clock.set(t0.Add(11 * time.Minute))
+	if !cycle(t, s, e) {
+		t.Fatal("Pass at the busy deadline did not start a build")
 	}
 }
 
@@ -402,8 +945,18 @@ func TestBuildTriggers(t *testing.T) {
 			if e.builds != 1 || e.sess.publishes != 1 {
 				t.Fatalf("builds %d publishes %d, want 1 and 1", e.builds, e.sess.publishes)
 			}
-			if e.sess.counter != 7 || len(e.sess.published) != 2 {
-				t.Fatalf("published counter %d docs %d", e.sess.counter, len(e.sess.published))
+			if e.sess.counter != 7 {
+				t.Fatalf("published counter %d, want 7", e.sess.counter)
+			}
+			want := []store.AnalyticsPrecomputedDoc{{Key: "a", Document: []byte(`{"a":1}`)}, {Key: "b", Document: []byte(`{"b":1}`)}}
+			got := e.sess.published
+			if len(got) != len(want) {
+				t.Fatalf("published %d docs, want %d", len(got), len(want))
+			}
+			for i := range want {
+				if got[i].Key != want[i].Key || !bytes.Equal(got[i].Document, want[i].Document) {
+					t.Fatalf("published[%d] = %q %q, want %q %q", i, got[i].Key, got[i].Document, want[i].Key, want[i].Document)
+				}
 			}
 		})
 	}

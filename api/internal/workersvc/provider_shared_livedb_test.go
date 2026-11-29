@@ -10,10 +10,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/capability"
+	"github.com/vtmocanu/uzi/api/internal/pgerror"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -418,8 +418,7 @@ func TestSharedProviderDeleteStalesBoundRunsLiveDB(t *testing.T) {
 	runID := pf.run(t)
 
 	_, err := pf.env.q.DeleteSharedModelProvider(pf.env.ctx, pf.provider)
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+	if !pgerror.IsRestrictViolation(err, "users_claude_provider_fkey") {
 		t.Fatalf("delete while selected = %v, want a foreign-key violation", err)
 	}
 	selectClaudeSource(t, pf.env, pf.userID, uuid.Nil)

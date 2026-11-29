@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -12,11 +11,11 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/capability"
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/pgerror"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -152,8 +151,7 @@ VALUES($1,$2,$3,$4,$5,'ident',$6,$7,'available',now()+interval '7 days',604800)`
 					waitBlocked(releasePID, writerPID)
 					if binding == "delete" {
 						err := mutate()
-						var pe *pgconn.PgError
-						if !errors.As(err, &pe) || pe.Code != "23503" {
+						if !pgerror.IsRestrictViolation(err, "recovery_custody_holds_live_run_id_fkey") {
 							t.Fatalf("open custody must refuse deletion with FK violation: %v", err)
 						}
 						current, err := e.q.GetCompletedPublicationHold(ctx, hp)
@@ -189,8 +187,7 @@ VALUES($1,$2,$3,$4,$5,'ident',$6,$7,'available',now()+interval '7 days',604800)`
 					}
 					result := <-done
 					if result.err != nil {
-						var pe *pgconn.PgError
-						if binding != "delete" || !errors.As(result.err, &pe) || pe.Code != "23503" {
+						if binding != "delete" || !pgerror.IsRestrictViolation(result.err, "recovery_custody_holds_live_run_id_fkey") {
 							t.Fatal(result.err)
 						}
 						if err := writer.Rollback(ctx); err != nil {

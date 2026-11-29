@@ -42,13 +42,14 @@ func TestCheckerLaneDecisionTable(t *testing.T) {
 		engine                         Harness
 	}
 	want := map[key]checkerLaneKind{
-		// Codex checker: a selected Codex source is always Provider; else a bound lead or a Claude source refuses.
+		// Codex checker: a selected Codex source is always Provider; otherwise Vendor, whatever the lead or a
+		// selected Claude source (CV/XV and CP/XV run vendor, #4762); a Codex checker is never Refused.
 		{false, false, false, HarnessCodex}: V,
-		{false, true, false, HarnessCodex}:  R,
+		{false, true, false, HarnessCodex}:  V,
 		{false, false, true, HarnessCodex}:  P,
 		{false, true, true, HarnessCodex}:   P,
-		{true, false, false, HarnessCodex}:  R,
-		{true, true, false, HarnessCodex}:   R,
+		{true, false, false, HarnessCodex}:  V,
+		{true, true, false, HarnessCodex}:   V,
 		{true, false, true, HarnessCodex}:   P,
 		{true, true, true, HarnessCodex}:    P,
 		// Claude checker: today's rule; a Codex source is irrelevant.
@@ -158,10 +159,14 @@ func TestCheckerLaneNoTransactionArms(t *testing.T) {
 			resolvedErr: errProviderCreateRequiresTx, atomicErr: errProviderCreateRequiresTx},
 		{name: "provider decision, bound lead", build: func() *checkerLaneFake { return codexVendor().withCodex(true) }, explicit: laneHarness(HarnessCodex), leadBound: true,
 			resolvedErr: errProviderCreateRequiresTx, atomicErr: errProviderCreateRequiresTx},
-		{name: "refused: claude source, codex checker", build: func() *checkerLaneFake { return codexVendor().withClaude(true) }, explicit: laneHarness(HarnessCodex),
-			resolvedErr: ErrProviderLaneUnsupported, atomicErr: ErrProviderLaneUnsupported},
-		{name: "refused: bound lead, codex checker, no codex source", build: codexVendor, explicit: laneHarness(HarnessCodex), leadBound: true,
-			resolvedErr: ErrProviderLaneUnsupported, atomicErr: ErrProviderLaneUnsupported},
+		// CV/XV and CP/XV (#4762): a Codex checker with no Codex source is Vendor under a selected Claude
+		// source, a provider-bound lead or both, with the same outcomes as the plain vendor Codex checker.
+		{name: "vendor codex checker, claude source selected", build: func() *checkerLaneFake { return codexVendor().withClaude(true) }, explicit: laneHarness(HarnessCodex),
+			resolvedErr: errNoCredentialForHarness, atomicErr: errCodexCreateRequiresTx},
+		{name: "vendor codex checker, bound lead, no codex source", build: codexVendor, explicit: laneHarness(HarnessCodex), leadBound: true,
+			resolvedErr: errNoCredentialForHarness, atomicErr: errCodexCreateRequiresTx},
+		{name: "vendor codex checker, bound lead and claude source", build: func() *checkerLaneFake { return codexVendor().withClaude(true) }, explicit: laneHarness(HarnessCodex), leadBound: true,
+			resolvedErr: errNoCredentialForHarness, atomicErr: errCodexCreateRequiresTx},
 		{name: "refused: bound lead, claude checker", build: codexVendor, explicit: laneHarness(HarnessClaude), leadBound: true,
 			resolvedErr: ErrProviderLaneUnsupported, atomicErr: ErrProviderLaneUnsupported},
 		{name: "refused: claude source, claude checker", build: func() *checkerLaneFake { return codexVendor().withClaude(true) }, explicit: laneHarness(HarnessClaude),
@@ -237,10 +242,13 @@ func TestBothHarnessesUsableFollowsTheLaneDecision(t *testing.T) {
 		{"unusable claude source beats a vendor anthropic token", func() *checkerLaneFake {
 			return (&checkerLaneFake{poolFakeStore: poolFakeStore{hasAnthropic: true}}).withCodex(true).withClaude(false)
 		}, false},
-		{"usable claude source with no codex source stays refused despite vendor codex", func() *checkerLaneFake {
+		{"usable claude source with no codex source and a vendor codex credential is usable", func() *checkerLaneFake {
 			return (&checkerLaneFake{poolFakeStore: vendorCodex}).withClaude(true)
+		}, true},
+		{"usable claude source, no codex source, no vendor codex", func() *checkerLaneFake {
+			return (&checkerLaneFake{}).withClaude(true)
 		}, false},
-		{"unusable claude source with no codex source stays refused", func() *checkerLaneFake {
+		{"unusable claude source with no codex source is refused by the claude half", func() *checkerLaneFake {
 			return (&checkerLaneFake{poolFakeStore: vendorCodex}).withClaude(false)
 		}, false},
 		{"vendor/vendor, both usable", func() *checkerLaneFake {

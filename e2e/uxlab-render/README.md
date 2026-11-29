@@ -43,10 +43,10 @@ bash e2e/uxlab-render/run.sh matrix
 bash e2e/uxlab-render/run.sh local
 ```
 
-The lead must first supply an image/toolchain with Go >= 1.27.3, matching
-`api/go.mod`'s patched toolchain. Every setup command uses
+The replay's minimum is Go 1.27.3. For a new candidate, supply the version
+declared in that candidate's `api/go.mod` toolchain directive. Every setup command uses
 `GOTOOLCHAIN=local`, prints its actual Go path/version and fails if too old.
-The current worker Go 1.26.8 cannot provide this proof (#3305).
+The original worker's Go 1.26.8 could not provide this proof (#3305).
 The explicit #3305 fixture workaround mounts the optional full distribution
 read-only at /usr/local/lib/uxlab-go. A trusted root preparation wrapper requires
 /opt/uzi-toolchain to be an existing symlink. It creates a fixture-owned profile

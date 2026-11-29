@@ -16,6 +16,7 @@ import (
 	"github.com/pressly/goose/v3"
 	"github.com/vtmocanu/uzi/api/internal/capability"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/pgerror"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -268,7 +269,9 @@ func TestCheckpointCoordinatesAncestorConcurrencyLiveDB(t *testing.T) {
 						// Cascading then-fix deletion reaches the child's live
 						// custody FK and must refuse the whole parent delete.
 						_, err := env.pool.Exec(env.ctx, mutation, root)
-						requireCoordinateSQLState(t, err, "23503")
+						if !pgerror.IsRestrictViolation(err, "recovery_custody_holds_live_run_id_fkey") {
+							t.Fatalf("parent deletion must be refused by live custody: %v", err)
+						}
 						if mustRun(t, env, child).ID != child || mustRun(t, env, root).ID != root {
 							t.Fatal("refused cascade removed lineage")
 						}

@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/vtmocanu/uzi/api/internal/pgerror"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -150,8 +151,8 @@ func TestSharedCodexScopeConstraintNegativesLiveDB(t *testing.T) {
 	}
 	if _, err := pool.Exec(ctx, `DELETE FROM model_providers WHERE id = $1`, sc); err == nil {
 		t.Errorf("deleting a selected shared Codex definition succeeded; users_codex_provider_fkey is ON DELETE RESTRICT")
-	} else {
-		wantViolation(t, "deleting a selected shared Codex definition", err, "23503", "users_codex_provider_fkey")
+	} else if !pgerror.IsRestrictViolation(err, "users_codex_provider_fkey") {
+		t.Errorf("deleting a selected shared Codex definition: want users_codex_provider_fkey RESTRICT violation, got %v", err)
 	}
 	// The database does NOT enforce the engine of a shared source: it accepts a Codex source on a shared
 	// Claude definition and a Claude source on a shared Codex definition (nil scope both ways). The

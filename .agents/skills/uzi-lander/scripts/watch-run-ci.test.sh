@@ -407,6 +407,17 @@ set -e
 [ "$rc" -eq 3 ] || fail "non-hex SHA did not fail with exit 3, rc=$rc: $(cat "$WORK/invalid.out")"
 [ ! -s "$CALLS" ] || fail "non-hex SHA called GitHub before local validation: $(cat "$CALLS")"
 
+# A repository passed positionally reads as a run id; name the mistake instead of the
+# misleading "--sha and <run-id> are exclusive".
+: > "$CALLS"
+set +e
+bash "$SCRIPT" test/repo --sha deadbeef --interval 0 --max-ticks 2 > "$WORK/posrepo.out" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 3 ] || fail "positional OWNER/REPO did not fail with exit 3, rc=$rc: $(cat "$WORK/posrepo.out")"
+grep -q -- 'must be a numeric Actions run id' "$WORK/posrepo.out" || fail "positional OWNER/REPO not named: $(cat "$WORK/posrepo.out")"
+[ ! -s "$CALLS" ] || fail "positional OWNER/REPO called GitHub: $(cat "$CALLS")"
+
 : > "$CALLS"; rm -f "$LIST_COUNT" "$VIEW_COUNT"
 MODE=transient; export MODE
 set +e

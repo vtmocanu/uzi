@@ -300,7 +300,7 @@ RESET_CLIENT_MODE=native task test:reset-recovery-tables:live
 RESET_MUTATIONS=1 task test:reset-recovery-tables:live
 ```
 
-The live task requires a responding Docker daemon and may pull `postgres:17`
+The live task requires a responding Docker daemon and may pull `postgres:18.7`
 (`UZI_STORE_IT_PG_IMAGE` overrides it). Docker-client mode is deterministic and
 uses a loopback DSN; native mode requires host `psql` and fails explicitly if
 absent, with no fallback. It creates unique `rrt-live-*` containers and two owned

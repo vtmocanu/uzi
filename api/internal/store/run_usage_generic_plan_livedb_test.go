@@ -48,6 +48,7 @@ import (
 // provides one), like TestUpsertRunUsageMergeLiveDB.
 func TestRunUsageGenericPlanLiveDB(t *testing.T) {
 	e := newGenericPlanEnv(t)
+	e.dropBaseSeed(t)
 	ctx, q := e.ctx, e.q
 	userID, targetID := e.userID, e.targetID
 
@@ -297,6 +298,24 @@ func newGenericPlanEnvWith(t *testing.T, withReliability bool) *genericPlanEnv {
 	qualityOwnerID, qualityConnID, qualityRepoID := uuid.New(), uuid.New(), uuid.New()
 	mustExec(ctx, t, pool, `INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x')`,
 		qualityOwnerID, fmt.Sprintf("genericplan-quality-%s@e2e", qualityOwnerID))
+	// Issue #4747: remove this invocation's Quality owner when the test ends, so a reused LiveDB
+	// database does not accumulate it. Deleting the user cascades to its forge connection, repo,
+	// runs (mr_rework target links included), cross_checks, run_reviews and judge_skips. Only this
+	// owner is deleted, never a prefix sweep, so a concurrent invocation's fixture is untouched.
+	// Registered after the pool cleanup, so it runs before pool.Close and after the snapshot
+	// ROLLBACK below (cleanups run last-in, first-out). A killed process leaves its rows behind.
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := pool.Exec(cctx, `DELETE FROM users WHERE id = $1`, qualityOwnerID); err != nil {
+			t.Errorf("cleanup Quality owner %s: %v", qualityOwnerID, err)
+		}
+		// The forge-connection delete's trigger (migration 00475) records a repo_removal_markers row for this
+		// owner; that table has no foreign keys, so remove it by the same exact owner id.
+		if _, err := pool.Exec(cctx, `DELETE FROM repo_removal_markers WHERE user_id = $1`, qualityOwnerID); err != nil {
+			t.Errorf("cleanup Quality owner %s removal marker: %v", qualityOwnerID, err)
+		}
+	})
 	mustExec(ctx, t, pool,
 		`INSERT INTO forge_connections (id, user_id, forge_type, base_url, bot_username, bot_forge_user_id, token_ciphertext)
 		 VALUES ($1, $2, 'gitlab', 'https://forge.e2e', 'bot', 1, $3)`, qualityConnID, qualityOwnerID, []byte{0x1})
@@ -865,6 +884,7 @@ func sqlLiteral(t *testing.T, a any) string {
 // must produce the scoped run_usage offender, i.e. a plan that folds other users' usage.
 func TestAnalyticsSpendGenericPlanNegativeControlLiveDB(t *testing.T) {
 	e := newGenericPlanEnv(t)
+	e.dropBaseSeed(t)
 	const unscoped = `SELECT r.id, m.model, m.cost_usd
 	FROM runs r
 	LEFT JOIN run_usage_model_totals m ON m.run_id = r.id
@@ -891,6 +911,7 @@ func TestAnalyticsSpendGenericPlanNegativeControlLiveDB(t *testing.T) {
 // as an un-hashed read of merged_witness.
 func TestAnalyticsSpendWitnessNegativeControlLiveDB(t *testing.T) {
 	e := newGenericPlanEnv(t)
+	e.dropBaseSeed(t)
 	const inForm = "(c.repo_id, c.mr_iid) IN (SELECT mw.repo_id, mw.mr_iid FROM merged_witness mw)"
 	const existsForm = "EXISTS (SELECT 1 FROM merged_witness mw WHERE mw.repo_id = c.repo_id AND mw.mr_iid = c.mr_iid)"
 	if strings.Count(store.AnalyticsOwnerSpendSQL, inForm) != 1 {

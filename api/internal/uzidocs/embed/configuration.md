@@ -23,7 +23,7 @@ All **deployment** configuration is via environment variables, set in `.env` (co
 | `OAUTH_RATE_LIMIT_MAX` / `OAUTH_RATE_LIMIT_WINDOW` | `60` / `1m` | Budget of the OAuth token endpoint (`/api/oauth/token`, and `/api/oauth/revoke` when it ships). Applied per client IP on every request, so failed client authentication spends it, and again per client (the product's id) once the client has authenticated, so one product's retry storm cannot starve another's. The per-client budget is one bucket per product shared by all of that product's users, so raise it for a busy multi-user product. Over it, a 429 `temporarily_unavailable` with `Retry-After`. See [Registering an OAuth client](./oauth-clients.md). |
 | `TRUSTED_PROXIES` | *(empty)* | CIDRs whose direct connections are trusted to speak for a real client via `X-Forwarded-For`. Only requests whose `RemoteAddr` falls in one of these ranges get their `X-Forwarded-For` honored; everyone else's is ignored. **Empty (the default) never trusts `X-Forwarded-For`, and that is correct for compose** — see [auth-design.md](auth-design.md). Set it **only** if you front uzi with your own reverse proxy, and set it to *that proxy's address*, narrowly: a hand-typed CIDR also covers the `agent` container, which shares the network and runs untrusted code by design. |
 | `DATABASE_URL` | set by compose | pgx connection string, built from `POSTGRES_*` and the `db` service name. Not meant to be set directly when using compose. |
-| `DB_MAX_CONNS` | `20` | Maximum pgx pool connections per api replica. Precedence: a valid `DB_MAX_CONNS`; else a `pool_max_conns` in `DATABASE_URL` (URL query or keyword/value form, or a pg service file it references); else `20`. Independent of CPU count: it replaces pgx's `max(4, NumCPU)` default. Budget api replicas × `DB_MAX_CONNS` against Postgres `max_connections` (100 by default, for example under the cnpg mode). See [Database connection memory and sizing](#database-connection-memory-and-sizing-issue-4591) for the per-connection memory side. Must be a positive 32-bit integer; zero, a negative number, trailing junk or overflow logs one boot warning naming the key and falls through to the `DATABASE_URL` value, then `20`. An invalid `pool_max_conns` inside `DATABASE_URL` still fails boot. The effective size and its source (`env`, `dsn` or `default`) are logged once at boot (`db pool sized`). |
+| `DB_MAX_CONNS` | `20` | Maximum pgx pool connections per api replica. Precedence: a valid `DB_MAX_CONNS`; else a `pool_max_conns` in `DATABASE_URL` (URL query or keyword/value form, or a pg service file it references); else `20`. Independent of CPU count: it replaces pgx's `max(4, NumCPU)` default. Budget api replicas × `DB_MAX_CONNS` against Postgres `max_connections` (100 by default, for example under the cnpg mode). See [Database connection memory and sizing](#database-connection-memory-and-sizing-issue-4591) for the per-connection memory side. A few background jobs hold a dedicated PostgreSQL session that is detached from the pool, so it is not counted against this limit; see [Sessions outside the pool](#sessions-outside-the-pool-db_max_conns) before sizing `max_connections`. Must be a positive 32-bit integer; zero, a negative number, trailing junk or overflow logs one boot warning naming the key and falls through to the `DATABASE_URL` value, then `20`. An invalid `pool_max_conns` inside `DATABASE_URL` still fails boot. The effective size and its source (`env`, `dsn` or `default`) are logged once at boot (`db pool sized`). |
 | `JWT_SECRET_FILE` | — (optional) | Path to a file that holds `JWT_SECRET`, for a mounted Docker or Kubernetes secret. Set this or `JWT_SECRET`, never both: the API refuses to start when both are set. The API removes one trailing newline from the file and applies the same checks as to `JWT_SECRET`. A missing or unreadable file stops the start. |
 | `UZI_SECRET_KEY_FILE` | — (optional) | Path to a file that holds `UZI_SECRET_KEY` (the base64 key). Same rules as `JWT_SECRET_FILE`: one of the two forms only, one trailing newline removed, the same boot checks as `UZI_SECRET_KEY`. |
 | `DATABASE_URL_FILE` | — (optional) | Path to a file that holds the complete `DATABASE_URL` connection string, not the password alone. Same rules as `JWT_SECRET_FILE`: one of the two forms only, one trailing newline removed. |
@@ -1350,7 +1350,7 @@ The per-profile tables are in [provider usage history](provider-usage-history.md
 
 - Each sweeper tick spends at most a 2 s client budget. A cross-replica session advisory try-lock lets a second replica skip the tick.
 - Each tick deletes at most 1000 rows per table, oldest first, and the starting table rotates between ticks.
-- Each batch runs with a 300 ms statement timeout and a 200 ms lock timeout. On a statement timeout the table's batch halves (floor 50 rows) and grows back after a success. After 5 consecutive timeouts on a table, a warning names it.
+- Each batch runs with a 300 ms statement timeout and a 200 ms lock timeout. On a statement timeout the table's batch halves (floor 50 rows) and the size that timed out is remembered: the batch then grows back below that size for 20 successful ticks before it probes upward again. A warning names the table after 5 consecutive timeouts, and also when it keeps deleting full batches below the maximum (every 20th), which means a backlog may be growing.
 - A table whose 50-row batch still exceeds 300 ms makes no progress, and the warning names it.
 - The first enable drains at most 1000 rows per table per tick. With full batches, that outpaces the stated sample workload of about 1000 rows per minute per table only while `SWEEP_INTERVAL` (default `15s`) is under 60 s. That is a theoretical ceiling: actual drain depends on the cadence, the committed batch sizes and failed ticks.
 
@@ -1367,6 +1367,7 @@ Migrations 00555 to 00558 add four btree indexes: `pr_history_events (observed_a
 - **Building the index by hand first does not help.** The migration drops and rebuilds a same-named index that no migration recorded.
 - **Recovery** from an interrupted build is to restart the API: the migration is re-run from its `DROP INDEX`.
 - **Exactly one migrating API process per database**, on every deployment path. The migration relies on a single migrator, and two at once can drop each other's build. For the chart that means `api.replicaCount: 1` during the upgrade, which the chart does not enforce; for Docker Compose, one stack per database.
+- **Decision (#4788): the existing concurrent builds stay on the boot path.** This covers only the 23 migrations, from 00208 to 00558, that run `CREATE INDEX CONCURRENTLY` (or `CREATE UNIQUE INDEX CONCURRENTLY`) in SQL. It is not a rule for future migrations. Goose runs at boot before the API serves, and moving builds off that path would need a new background-migration mechanism with its own ordering, recovery and readiness semantics. The limits above still apply: one migrating API per database stays an operator prerequisite the chart does not enforce, and raising `api.startupProbe.failureThreshold` only lengthens the startup window. A build waiting on a long-running transaction continues once that transaction ends (find it in `pg_stat_activity`); if the startup probe killed the pod or the build failed meanwhile, restart the API, which re-runs the migration from its `DROP INDEX`. A unique build that fails on duplicate keys fails again on every retry until the duplicates are resolved.
 - **Direct database connection.** The retention pass holds one pinned connection for its session advisory lock, so a direct connection to PostgreSQL is assumed, with no transaction-mode pooler between the API and the database.
 
 ### Long-held snapshots slow retention
@@ -1514,6 +1515,58 @@ The estimate assumes every pool connection has been opened and used; pgxpool ope
 lazily and closes idle ones after 30 minutes. The chart's api Deployment uses `Recreate`, so
 a rollout adds no overlapping pool. Figures come from PostgreSQL 17.12 with a small synthetic
 fixture and 100 ms sampling; CNPG may run a different major version.
+
+### Sessions outside the pool (`DB_MAX_CONNS`)
+
+`DB_MAX_CONNS` caps the connections the pgx pool counts. A few jobs need a session of their
+own, because they hold session-level settings or a session advisory lock for their whole run.
+They take a connection from the pool and then *hijack* it (`pgxpool` `Hijack()`). A hijacked
+connection leaves the pool's accounting at the moment of the hijack, not when PostgreSQL
+retires the backend, so the pool slot is free again while the backend still exists. Each
+backend detached at the same time is therefore one PostgreSQL connection **beyond**
+`DB_MAX_CONNS`, per api replica.
+
+The detached-session holders (the non-test `Hijack()` call sites):
+
+- **Analytics snapshot build** (`api/internal/store/analytics_precomputed.go`, started by the
+  scheduler in `api/internal/analyticsprecompute`). Only runs when
+  `UZI_ANALYTICS_SNAPSHOT_INTERVAL` (see [All-time Spend for all users](usage-analytics.md#all-time-spend-for-all-users-snapshot)) is not `0`. At most one per api
+  process (a pass is single-flight), held for the build and bounded by a 10 minute build
+  context; its cleanup runs under its own close timeout. A pass that loses the try-lock closes
+  its session immediately.
+- **History retention pass** (`api/internal/store/history_retention.go`).
+- **Worker capacity sample pass** (`api/internal/store/worker_capacity_sample_lock.go`).
+  These two run as sweeper passes (`api/cmd/server/main.go`), and the sweeper runs its passes
+  one after another, so at most one of them is open per process. Either can overlap a
+  snapshot build.
+- **Checkpoint retention** (`api/internal/workersvc/checkpoint_retention.go`) is the odd one
+  out. It holds a normal, counted pool lease for its locked section and returns it to the
+  pool after a false try-lock or a proven unlock. It hijacks and closes the connection only
+  when the lock state is uncertain (a failed try-lock, or an unlock that errors or reports the
+  lock was not held), so its backend leaves the accounting only during that teardown. Concurrent retention operations are bounded in the
+  application by a per-service semaphore of 2 (`retentionSem` in
+  `api/internal/workersvc/service.go`), held through cleanup.
+
+Three limits are different things and should not be read as one:
+
+- *Application-side concurrency*: how many of the sessions above can be open at once (the
+  bounds listed per holder).
+- *Cleanup deadlines*: how long the api waits when it closes a session (the close timeouts).
+- *Server-side backend lifetime*: a `Close` that returns does not prove PostgreSQL has retired
+  the backend. It ends when the server observes the disconnect, so a backend can briefly
+  outlive the api's own bookkeeping.
+
+Budget against PostgreSQL `max_connections` starting from api replicas × `DB_MAX_CONNS`, then
+add, per api replica, headroom for each backend that can be detached at the same time, using
+the per-holder bounds above: at most one snapshot build (only while
+`UZI_ANALYTICS_SNAPSHOT_INTERVAL` is not 0), at most one of the two sweeper passes, and up to
+two checkpoint-retention teardowns. Also leave a margin for backends PostgreSQL has not yet
+retired after the api closed them (see server-side backend lifetime above).
+
+Isolation: session settings and session advisory locks never return to the pool. The three
+detach-first holders (snapshot build, history retention, worker capacity sample) close their
+connection on every close and failed-open path, and checkpoint retention returns a lease to
+the pool only after a false try-lock or a proven unlock.
 
 ## Current Codex worker baseline
 

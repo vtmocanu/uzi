@@ -101,34 +101,72 @@ func providerOwnerLead(t *testing.T, f crossCheckContentionFixture) {
 	}
 }
 
-// TestProviderOwnerCrossCheckSubmitFailsClosedLiveDB: a provider-sourced owner whose lead is a vendor
-// run gets no checker child from the real plan and code submit entrypoints. The plan stage reports
-// ErrCrossCheckUnavailable (the lead's human gate); the code stage records the checker_unavailable
-// failure. Neither creates a child run.
+// TestProviderOwnerCrossCheckSubmitFailsClosedLiveDB: a provider-sourced owner (a selected Claude
+// source) whose lead is a vendor run (CV/XV) gets an unbound vendor Codex checker child from the real
+// plan and code submit entrypoints (#4762: the Codex checker is Vendor, not Refused). The control
+// disables the owner's vendor Codex credentials, and the stage then still fails closed: the plan stage
+// reports ErrCrossCheckUnavailable (the lead's human gate), the code stage records the
+// checker_unavailable failure, and neither creates a child run.
 func TestProviderOwnerCrossCheckSubmitFailsClosedLiveDB(t *testing.T) {
-	t.Run("plan", func(t *testing.T) {
-		f, w := admissionCheckerBase(t, "plan")
-		providerOwnerLead(t, f)
-		before := f.env.countRunsForUser(t, f.userID)
-		cc, err := f.svc.SubmitPlanCrossCheck(f.env.ctx, w, f.lead, 1, f.candidate)
-		if !errors.Is(err, ErrCrossCheckUnavailable) || cc.CheckerRunID.Valid {
-			t.Fatalf("plan submit: checker=%v err=%v, want ErrCrossCheckUnavailable and no child", cc.CheckerRunID, err)
+	disableVendorCodex := func(f crossCheckContentionFixture) {
+		f.env.exec(`UPDATE user_secrets SET disabled_at = now() WHERE user_id = $1 AND kind IN ('codex_auth','openai_api_key')`, f.userID)
+	}
+	wantVendorChild := func(t *testing.T, f crossCheckContentionFixture, cc store.CrossCheck, err error, before int) {
+		t.Helper()
+		if err != nil || !cc.CheckerRunID.Valid {
+			t.Fatalf("submit: checker=%v err=%v, want a vendor checker child", cc.CheckerRunID.Valid, err)
 		}
-		if got := f.env.countRunsForUser(t, f.userID); got != before {
-			t.Fatalf("a refused plan checker left %d run(s)", got-before)
+		if got := f.env.countRunsForUser(t, f.userID); got != before+1 {
+			t.Fatalf("runs = %d, want %d", got, before+1)
 		}
-	})
-	t.Run("code", func(t *testing.T) {
-		f, w := admissionCheckerBase(t, "code")
-		providerOwnerLead(t, f)
-		before := f.env.countRunsForUser(t, f.userID)
-		cc, err := f.svc.SubmitCodeCrossCheck(f.env.ctx, w, f.lead, 1, strings.Repeat("a", 40), strings.Repeat("b", 40))
-		if err != nil || cc.CheckerRunID.Valid || cc.Outcome.String != "failed" || cc.ReasonClass.String != "checker_unavailable" {
-			t.Fatalf("code submit: checker=%v outcome=%q reason=%q err=%v, want the recorded checker_unavailable failure and no child",
-				cc.CheckerRunID, cc.Outcome.String, cc.ReasonClass.String, err)
+		child := mustRun(t, f.env, uuid.UUID(cc.CheckerRunID.Bytes))
+		if child.Harness != "codex" || bindingOfRun(child) != (bindingParams{}) || !child.CodexSecretID.Valid {
+			t.Fatalf("child harness %s binding %+v codex secret %v, want an unbound vendor Codex child", child.Harness, bindingOfRun(child), child.CodexSecretID.Valid)
 		}
-		if got := f.env.countRunsForUser(t, f.userID); got != before {
-			t.Fatalf("a refused code checker left %d run(s)", got-before)
+	}
+	for _, withVendor := range []bool{true, false} {
+		name := "vendor codex usable"
+		if !withVendor {
+			name = "no vendor codex"
 		}
-	})
+		t.Run(name+"/plan", func(t *testing.T) {
+			f, w := admissionCheckerBase(t, "plan")
+			providerOwnerLead(t, f)
+			if !withVendor {
+				disableVendorCodex(f)
+			}
+			before := f.env.countRunsForUser(t, f.userID)
+			cc, err := f.svc.SubmitPlanCrossCheck(f.env.ctx, w, f.lead, 1, f.candidate)
+			if withVendor {
+				wantVendorChild(t, f, cc, err, before)
+				return
+			}
+			if !errors.Is(err, ErrCrossCheckUnavailable) || cc.CheckerRunID.Valid {
+				t.Fatalf("plan submit: checker=%v err=%v, want ErrCrossCheckUnavailable and no child", cc.CheckerRunID, err)
+			}
+			if got := f.env.countRunsForUser(t, f.userID); got != before {
+				t.Fatalf("a refused plan checker left %d run(s)", got-before)
+			}
+		})
+		t.Run(name+"/code", func(t *testing.T) {
+			f, w := admissionCheckerBase(t, "code")
+			providerOwnerLead(t, f)
+			if !withVendor {
+				disableVendorCodex(f)
+			}
+			before := f.env.countRunsForUser(t, f.userID)
+			cc, err := f.svc.SubmitCodeCrossCheck(f.env.ctx, w, f.lead, 1, strings.Repeat("a", 40), strings.Repeat("b", 40))
+			if withVendor {
+				wantVendorChild(t, f, cc, err, before)
+				return
+			}
+			if err != nil || cc.CheckerRunID.Valid || cc.Outcome.String != "failed" || cc.ReasonClass.String != "checker_unavailable" {
+				t.Fatalf("code submit: checker=%v outcome=%q reason=%q err=%v, want the recorded checker_unavailable failure and no child",
+					cc.CheckerRunID, cc.Outcome.String, cc.ReasonClass.String, err)
+			}
+			if got := f.env.countRunsForUser(t, f.userID); got != before {
+				t.Fatalf("a refused code checker left %d run(s)", got-before)
+			}
+		})
+	}
 }

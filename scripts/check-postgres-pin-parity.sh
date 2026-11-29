@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
 # Guard: CI tests the Postgres the stack ships.
 #
-#   check-postgres-pin-parity.sh [compose ci store-it deploy-compose chart m3b-server m3b-lifecycle]
+#   check-postgres-pin-parity.sh [compose ci store-it deploy-compose chart m3b-server m3b-lifecycle reset reset-live reset-test rollups]
 #     defaults are the corresponding repository files below.
 #
 # 1. ci.yml's workflow-level UZI_CI_PG_IMAGE (both LiveDB jobs) pins the same tag AND digest as
 #    both compose files, the chart simple-mode default and both packaged-proof
 #    defaults. CI pulls through mirror.gcr.io; normalize that repository alias to
 #    the same tag+digest. Renovate groups all six pins (#2622, #4275).
-# 2. Every floating `postgres:<tag>` reference in ci.yml and run-store-it.sh (any
-#    UZI_STORE_IT_PG_IMAGE or docker-pull-fallback.sh argument, the script's
-#    default) uses the pinned tag. Renovate does not manage floating tags, so a major
-#    bump of the pins must carry them by hand; this makes that bump's PR red until it does.
+# 2. The floating references in ci.yml, run-store-it.sh, the reset scripts and the
+#    rollup benchmark use the same tag. A Renovate regex manager updates these
+#    tag-only defaults in the same group as the digest pins.
 #
 # Exit: 0 = consistent; 1 = a pin or floating tag differs; 2 = a pin is missing,
 # duplicated or malformed (instrument broken: a reworded image line must not read as
@@ -27,6 +26,10 @@ deploy_compose=${4:-deploy/compose/compose.yaml}
 chart=${5:-deploy/chart/values.yaml}
 m3b_server=${6:-e2e/codex-m3b/testserver.sh}
 m3b_lifecycle=${7:-e2e/codex-m3b/run-lifecycle.sh}
+reset=${8:-e2e/reset-recovery-tables.sh}
+reset_live=${9:-e2e/reset-recovery-tables.live.test.sh}
+reset_test=${10:-e2e/reset-recovery-tables.test.sh}
+rollups=${11:-scripts/measure-run-message-rollups.sh}
 
 valid_pin() {
   [[ $1 =~ ^[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$ ]]
@@ -138,9 +141,12 @@ same_pin "$m3b_lifecycle" "$lifecycle_default"
 tag=${compose_pin%%@*}
 # Floating references: `postgres:<tag>` starting a name, i.e. at line start or after a
 # space, `/`, quote, `=`, `(` or `:`, or after the `:-` of a shell default
-# (`${X:-postgres:17}`). So `mirror.gcr.io/library/postgres:` counts and
+# (`${X:-postgres:18.7}`). So `mirror.gcr.io/library/postgres:` counts and
 # `my-postgres:` does not.
 drift=$(awk -v want="$tag" '
+  /^[ \t]*#/ { next }
+  FILENAME != ARGV[1] && FILENAME != ARGV[2] &&
+    $0 !~ /^(PGIMAGE|IMAGE|POSTGRES_TEST_IMAGE)=/ { next }
   {
     s = $0; off = 0
     while (match(s, /postgres:[A-Za-z0-9._-]+/)) {
@@ -153,11 +159,11 @@ drift=$(awk -v want="$tag" '
       off += RSTART + RLENGTH - 1
       s = substr(s, RSTART + RLENGTH)
     }
-  }' "$ci" "$storeit")
+  }' "$ci" "$storeit" "$reset" "$reset_live" "$reset_test" "$rollups")
 if [ -n "$drift" ]; then
   echo "check-postgres-pin-parity: floating postgres references differ from the pinned tag $tag:" >&2
   printf '  %s\n' "$drift" >&2
-  echo "Renovate does not manage floating tags; update them with the pin." >&2
+  echo "Update the floating defaults with the pin (renovate.json groups them as \"postgres\")." >&2
   exit 1
 fi
 echo "check-postgres-pin-parity: OK ($compose_pin)"

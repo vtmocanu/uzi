@@ -30,8 +30,8 @@ var (
 	// credential or to the other engine. 409 provider_source_unusable.
 	ErrProviderSourceUnusable = errors.New("provider_source_unusable")
 	// ErrProviderLaneUnsupported: a Refused cross-check lane (PRD #4574 M2 checkerLaneDecision: a Claude
-	// checker under a provider-bound lead or a Claude source, or a Codex checker with no Codex source
-	// under either) and isolated (egress-profile, i.e. site-list job) runs; a Codex checker under a
+	// checker under a provider-bound lead or a Claude source; a Codex checker is never refused since
+	// #4762, it is vendor without a Codex source) and isolated (egress-profile, i.e. site-list job) runs; a Codex checker under a
 	// selected Codex source is provider-bound (PRD #4574 M2), as are a Claude judge (PRD #4322 M1a), a Codex
 	// judge (PRD #4574 M1) and a Claude job without a site list (M1b), while a
 	// site-list job under a selected Claude source is refused, usable or not. 409 provider_lane_unsupported.

@@ -16,7 +16,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
@@ -25,6 +24,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/pgerror"
 	"github.com/vtmocanu/uzi/api/internal/privcheck"
 	"github.com/vtmocanu/uzi/api/internal/provisionsvc"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -1130,8 +1130,7 @@ func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
 const prerequisiteRestrictConstraint = "recovery_prerequisite_closures_live_run_id_fkey"
 
 func isPrerequisiteRestrict(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == prerequisiteRestrictConstraint
+	return pgerror.IsRestrictViolation(err, prerequisiteRestrictConstraint)
 }
 
 // writePrerequisiteConflict also covers a marker committed after the pre-count.
@@ -1154,11 +1153,10 @@ const salvageRefListCap = 5
 // handlers match it by name so only a salvage restriction maps to the salvage 409.
 const salvageRestrictConstraint = "run_salvage_live_run_id_fkey"
 
-// isSalvageRestrict reports whether err is the foreign-key violation (23503) raised when a
+// isSalvageRestrict reports whether err is the RESTRICT violation raised when a
 // delete cascades onto a run that a live salvage row still points at.
 func isSalvageRestrict(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == salvageRestrictConstraint
+	return pgerror.IsRestrictViolation(err, salvageRestrictConstraint)
 }
 
 // salvageConflictRow is one live salvage row a removal 409 names: the run, its salvage state
@@ -1171,7 +1169,7 @@ type salvageConflictRow struct {
 }
 
 // writeRepoSalvageConflict writes the repo-removal salvage 409 (owner-scoped). count < 0
-// means the caller hit the 23503 race and has no count yet, so it is re-read here.
+// means the caller hit the RESTRICT race and has no count yet, so it is re-read here.
 func (h *Handler) writeRepoSalvageConflict(ctx context.Context, w http.ResponseWriter, repoID, userID uuid.UUID, count int64) {
 	if count < 0 {
 		n, err := h.q.CountLiveSalvageForRepo(ctx, store.CountLiveSalvageForRepoParams{RepoID: repoID, UserID: userID})
@@ -1264,11 +1262,10 @@ const heldRefListCap = 5
 // handlers match it by name so only a held restriction maps to the held 409.
 const heldRestrictConstraint = "run_held_publications_live_run_id_fkey"
 
-// isHeldRestrict reports whether err is the foreign-key violation (23503) raised when a delete
+// isHeldRestrict reports whether err is the RESTRICT violation raised when a delete
 // cascades onto a run that a live held publication still points at.
 func isHeldRestrict(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == heldRestrictConstraint
+	return pgerror.IsRestrictViolation(err, heldRestrictConstraint)
 }
 
 // heldConflictRow is one live held publication a removal 409 names.
@@ -1356,11 +1353,10 @@ const terminalRefListCap = 5
 // The handlers match it by name so only a terminal restriction maps to the terminal 409.
 const terminalRestrictConstraint = "run_terminal_preservations_live_run_id_fkey"
 
-// isTerminalRestrict reports whether err is the foreign-key violation (23503) raised when a delete
+// isTerminalRestrict reports whether err is the RESTRICT violation raised when a delete
 // cascades onto a run that a pointer-bearing terminal preservation still points at.
 func isTerminalRestrict(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == terminalRestrictConstraint
+	return pgerror.IsRestrictViolation(err, terminalRestrictConstraint)
 }
 
 // terminalConflictRow is one pointer-bearing terminal preservation a removal 409 names.

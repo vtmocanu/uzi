@@ -18,6 +18,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
+	"github.com/vtmocanu/uzi/api/internal/pgerror"
 	"github.com/vtmocanu/uzi/api/internal/providers"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -175,6 +176,12 @@ func isPGUnique(err error, constraint string) bool {
 func isPGForeignKeyViolation(err error, constraint string) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == constraint
+}
+
+// isProviderSourceRestrict classifies deletion of a provider still selected by a user.
+func isProviderSourceRestrict(err error) bool {
+	return pgerror.IsRestrictViolation(err, "users_claude_provider_fkey") ||
+		pgerror.IsRestrictViolation(err, "users_codex_provider_fkey")
 }
 
 // writeProviderError maps the sentinel errors of a provider transaction to responses. It reports
@@ -608,7 +615,7 @@ func (h *Handler) DeleteMyProvider(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		if isPGForeignKeyViolation(err, "users_claude_provider_fkey") || isPGForeignKeyViolation(err, "users_codex_provider_fkey") {
+		if isProviderSourceRestrict(err) {
 			httpx.ErrorReason(w, http.StatusConflict,
 				"the provider is selected as a source; choose another source before deleting it", reasonProviderInUseAsSource)
 			return

@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,7 +18,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/analytics"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
@@ -32,8 +35,16 @@ import (
 //	  go test -tags analyticsevidence -count=1 -v -timeout 50m \
 //	  -run TestAnalyticsFlowPlanEvidenceLiveDB ./internal/store
 //
+// Statement measurements (EXPLAIN on the pinned connection and the timing connections) run with
+// jit = off, like the request snapshot (store.RunAnalyticsSnapshot), and the run fails when
+// either connection reports a jit setting other than off.
+//
 // UZI_EVIDENCE_INDEXES here selects Flow candidates (flIndexes); it defaults to none, and
 // "1,2,3" runs every candidate set.
+//
+// The store seed's Quality extension (evSeedQuality) is added here only with
+// UZI_EVIDENCE_QUALITY_SEED=1; Flow measures no Quality workload, so the default is the legacy
+// population. On reuse (UZI_EVIDENCE_RESEED=0) seed() is skipped, so the knob has no effect there.
 //
 // The run FAILS (t.Errorf, evidence still logged) when any Flow plan, custom or generic,
 // contains a node on run_messages, a Seq Scan on run_user_inputs or run_gate_presentations,
@@ -52,12 +63,23 @@ var flSeed = []string{
 	`UPDATE runs SET status = 'completed', finished_at = created_at + interval '45 minutes',
 	                 status_since = created_at + interval '45 minutes'
 	 WHERE status = 'queued' AND created_at < TIMESTAMPTZ '` + evNowRFC + `' - interval '2 days'`,
-	// ~25% of the runs of the last 2 days sit in one of the 8 waiting states.
+	// ~25% of the runs of the last 2 days sit in one of the 8 waiting states. A self_improve run
+	// joins them only as the first such candidate of its repo with no other non-terminal
+	// self_improve run: uq_runs_one_active_self_improve (migration 00158) admits one per repo, and
+	// the hash pick over the base seed's random run ids can put two candidates in one repo.
 	`UPDATE runs SET status = (ARRAY['queued','awaiting_approval','awaiting_input','awaiting_followup','paused','limit_wait','pool_wait','recovery_wait'])[1 + (hashtext(id::text)::bigint & 2147483647) % 8],
 	                 finished_at = NULL, status_since = created_at + interval '1 minute'
 	 WHERE kind IN ('issue','task','self_improve','ci_fix','prompt')
 	   AND created_at >= TIMESTAMPTZ '` + evNowRFC + `' - interval '2 days'
-	   AND (hashtext(id::text)::bigint & 2147483647) % 100 < 25`,
+	   AND (hashtext(id::text)::bigint & 2147483647) % 100 < 25
+	   AND (kind <> 'self_improve' OR id IN (
+	        SELECT DISTINCT ON (c.repo_id) c.id FROM runs c
+	        WHERE c.kind = 'self_improve'
+	          AND c.created_at >= TIMESTAMPTZ '` + evNowRFC + `' - interval '2 days'
+	          AND (hashtext(c.id::text)::bigint & 2147483647) % 100 < 25
+	          AND NOT EXISTS (SELECT 1 FROM runs o WHERE o.kind = 'self_improve' AND o.repo_id = c.repo_id
+	                            AND o.status NOT IN ('completed', 'failed', 'cancelled'))
+	        ORDER BY c.repo_id, c.id))`,
 	// Per-run plan gate shape. Issue/self_improve: 70% human gate (1 revision 60%, 2 28%, 3 12%),
 	// 10% auto-approve, 10% seeded plan, 10% none; plan_rejected failures carry one rejected gate.
 	`CREATE TEMP TABLE ev_cls AS
@@ -214,7 +236,7 @@ func flLiteral(t *testing.T, a any) string {
 
 // flowWorkload builds one Flow workload over the owner statement (owner != uuid.Nil) or the
 // all-scope statement, with bounds from analytics.ComputeBounds at the harness's fixed now.
-func (h *evHarness) flowWorkload(name string, owner uuid.UUID, win analytics.Window) flWorkload {
+func (h *evHarness) flowWorkload(rec *flRecorder, name string, owner uuid.UUID, win analytics.Window) flWorkload {
 	h.t.Helper()
 	kinds := runkind.All()
 	var hist pgtype.Timestamptz
@@ -249,18 +271,39 @@ func (h *evHarness) flowWorkload(name string, owner uuid.UUID, win analytics.Win
 	capture := &capturingDBTX{}
 	cq := store.New(capture)
 	w := evWorkload{name: name}
+	// The Flow workloads set rawRun, not run, to reach the timing connection: on the first call
+	// after a recorder reset (the untimed warm-up) they read SHOW jit on that connection, so jit
+	// is checked once per timing connection and flRecorder.timing fails the run unless it is off.
+	// The shared doc comment for evWorkload.rawRun is deliberately not edited for this.
+	checkJit := func(ctx context.Context, c *pgxpool.Conn) error {
+		if rec.timingChecked {
+			return nil
+		}
+		var v string
+		if err := c.QueryRow(ctx, "SHOW jit", pgx.QueryExecModeSimpleProtocol).Scan(&v); err != nil {
+			return fmt.Errorf("SHOW jit on timing connection: %w", err)
+		}
+		rec.timingJit, rec.timingChecked = v, true
+		return nil
+	}
 	if owner != uuid.Nil {
 		_, _ = cq.AnalyticsOwnerFlow(h.ctx, ownerP)
 		w.stmts = []evStmt{{name: "AnalyticsOwnerFlow", sql: store.AnalyticsOwnerFlowSQL}}
-		w.run = func(ctx context.Context, q *store.Queries) error {
-			_, err := q.AnalyticsOwnerFlow(ctx, ownerP)
+		w.rawRun = func(ctx context.Context, c *pgxpool.Conn) error {
+			if err := checkJit(ctx, c); err != nil {
+				return err
+			}
+			_, err := store.New(c).AnalyticsOwnerFlow(ctx, ownerP)
 			return err
 		}
 	} else {
 		_, _ = cq.AnalyticsAllFlow(h.ctx, allP)
 		w.stmts = []evStmt{{name: "AnalyticsAllFlow", sql: store.AnalyticsAllFlowSQL}}
-		w.run = func(ctx context.Context, q *store.Queries) error {
-			_, err := q.AnalyticsAllFlow(ctx, allP)
+		w.rawRun = func(ctx context.Context, c *pgxpool.Conn) error {
+			if err := checkJit(ctx, c); err != nil {
+				return err
+			}
+			_, err := store.New(c).AnalyticsAllFlow(ctx, allP)
 			return err
 		}
 	}
@@ -348,7 +391,7 @@ func (h *evHarness) flowRequest(owner uuid.UUID, win analytics.Window) func(ctx 
 	}
 }
 
-func (h *evHarness) flowWorkloads() []flWorkload {
+func (h *evHarness) flowWorkloads(rec *flRecorder) []flWorkload {
 	var median uuid.UUID
 	h.scalar(`SELECT user_id FROM (SELECT user_id, row_number() OVER (ORDER BY count(*) DESC, user_id) rk FROM runs GROUP BY user_id) x WHERE rk = 100`, &median)
 	var all []flWorkload
@@ -357,14 +400,14 @@ func (h *evHarness) flowWorkloads() []flWorkload {
 		id    uuid.UUID
 	}{{"top", h.topOwner}, {"median", median}} {
 		for _, win := range []analytics.Window{analytics.Window7d, analytics.Window30d, analytics.Window90d, analytics.WindowAll} {
-			all = append(all, h.flowWorkload("owner-"+o.label+"-"+string(win), o.id, win))
+			all = append(all, h.flowWorkload(rec, "owner-"+o.label+"-"+string(win), o.id, win))
 		}
 	}
 	// The admin route refuses all-users window=all; admin selected-user runs the owner statement.
 	all = append(all,
-		h.flowWorkload("admin-all-30d", uuid.Nil, analytics.Window30d),
-		h.flowWorkload("admin-all-90d", uuid.Nil, analytics.Window90d),
-		h.flowWorkload("admin-user-all (top owner; owner statement)", h.topOwner, analytics.WindowAll),
+		h.flowWorkload(rec, "admin-all-30d", uuid.Nil, analytics.Window30d),
+		h.flowWorkload(rec, "admin-all-90d", uuid.Nil, analytics.Window90d),
+		h.flowWorkload(rec, "admin-user-all (top owner; owner statement)", h.topOwner, analytics.WindowAll),
 	)
 	only := os.Getenv("UZI_EVIDENCE_ONLY")
 	if only == "" {
@@ -403,6 +446,10 @@ type flRecorder struct {
 	requestRows []string
 	// partial is non-empty when UZI_EVIDENCE_ONLY selected a subset of the workloads.
 	partial string
+	// timingJit and timingChecked hold the jit setting read on the timing connection by the first
+	// (untimed warm-up) call of a workload's timed run; timing consumes and resets them.
+	timingJit     string
+	timingChecked bool
 }
 
 type flRow struct {
@@ -423,27 +470,127 @@ func flLabels(p *evPlan, sub string) []string {
 // flInputIndex is the only index a Flow plan may use to reach run_user_inputs.
 const flInputIndex = "idx_run_user_inputs_run_id"
 
-// flInputScanProblems checks EVERY plan node that touches run_user_inputs: it must be an Index
-// Scan or Index Only Scan on flInputIndex whose Index Cond references run_id, or a Bitmap Heap
-// Scan fed by a Bitmap Index Scan on flInputIndex with such a condition. An index that merely
-// appears elsewhere in the plan does not satisfy another node.
-func flInputScanProblems(n map[string]any) []string {
-	var out []string
-	condOK := func(m map[string]any) bool {
-		return evStr(m, "Index Name") == flInputIndex && strings.Contains(evStr(m, "Index Cond"), "run_id")
-	}
-	var bitmapOK func(m map[string]any) bool
-	bitmapOK = func(m map[string]any) bool {
-		if evStr(m, "Node Type") == "Bitmap Index Scan" && condOK(m) {
-			return true
-		}
-		for _, k := range evKids(m) {
-			if bitmapOK(k) {
-				return true
+// flRunIDQual matches an index qual conjunct whose left operand is the run_id column (bare or
+// qualified) followed by a comparison operator. PostgreSQL prints index quals with the index key
+// on the left, so `(id = r.run_id)` does not match.
+var flRunIDQual = regexp.MustCompile(`^(?:[A-Za-z_][A-Za-z0-9_]*\.)?run_id\s*(?:=|<>|!=|<=|>=|<|>)`)
+
+// flStripParens removes balanced parentheses that wrap the whole string.
+func flStripParens(s string) string {
+	s = strings.TrimSpace(s)
+	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
+		depth := 0
+		wraps := true
+		for i := 0; i < len(s); i++ {
+			switch s[i] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 && i < len(s)-1 {
+					wraps = false
+				}
+			}
+			if !wraps {
+				break
 			}
 		}
+		if !wraps {
+			break
+		}
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
+// flSplitAnd splits s on top-level " AND " (outside parentheses and single-quoted strings).
+func flSplitAnd(s string) []string {
+	var parts []string
+	depth, start := 0, 0
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '\'':
+			inQuote = !inQuote
+		case inQuote:
+		case s[i] == '(':
+			depth++
+		case s[i] == ')':
+			depth--
+		case depth == 0 && strings.HasPrefix(s[i:], " AND "):
+			parts = append(parts, s[start:i])
+			start = i + len(" AND ")
+			i += len(" AND ") - 1
+		}
+	}
+	return append(parts, s[start:])
+}
+
+// flInputIndexCondOK reports whether m is on flInputIndex and at least one top-level conjunct of
+// its Index Cond has run_id as the left operand of a comparison.
+func flInputIndexCondOK(m map[string]any) bool {
+	if evStr(m, "Index Name") != flInputIndex {
 		return false
 	}
+	for _, c := range flSplitAnd(flStripParens(evStr(m, "Index Cond"))) {
+		if flRunIDQual.MatchString(flStripParens(c)) {
+			return true
+		}
+	}
+	return false
+}
+
+// flBitmapInputOK validates one node of a Bitmap Heap Scan's bitmap input and counts its index
+// leaves. A valid node is a BitmapOr or BitmapAnd with at least one member (the children whose
+// Parent Relationship is "Member"), all valid, or a Bitmap Index Scan passing
+// flInputIndexCondOK. Any other node type is rejected, so a mixed-index BitmapAnd is rejected on
+// purpose: flInputIndex is the only index a Flow plan may use for run_user_inputs.
+func flBitmapInputOK(m map[string]any, leaves *int) bool {
+	switch evStr(m, "Node Type") {
+	case "Bitmap Index Scan":
+		if !flInputIndexCondOK(m) {
+			return false
+		}
+		*leaves++
+		return true
+	case "BitmapOr", "BitmapAnd":
+		members := 0
+		for _, k := range evKids(m) {
+			if evStr(k, "Parent Relationship") != "Member" {
+				continue
+			}
+			members++
+			if !flBitmapInputOK(k, leaves) {
+				return false
+			}
+		}
+		return members > 0
+	}
+	return false
+}
+
+// flInputScanProblems checks EVERY plan node that touches run_user_inputs: it must be an Index
+// Scan or Index Only Scan on flInputIndex whose Index Cond has run_id as the left operand of a
+// comparison, or a Bitmap Heap Scan whose bitmap input (its "Outer" children; InitPlan and
+// SubPlan children are not bitmap input) is made only of valid BitmapOr/BitmapAnd nodes and
+// Bitmap Index Scans on flInputIndex with such a condition, with at least one index leaf. An
+// index that merely appears elsewhere in the plan does not satisfy another node.
+func flInputScanProblems(n map[string]any) []string {
+	var out []string
+	bitmapOK := func(m map[string]any) bool {
+		inputs, leaves := 0, 0
+		for _, k := range evKids(m) {
+			if evStr(k, "Parent Relationship") != "Outer" {
+				continue
+			}
+			inputs++
+			if !flBitmapInputOK(k, &leaves) {
+				return false
+			}
+		}
+		return inputs > 0 && leaves > 0
+	}
+	condOK := flInputIndexCondOK
 	var walk func(m map[string]any)
 	walk = func(m map[string]any) {
 		nt := evStr(m, "Node Type")
@@ -456,7 +603,7 @@ func flInputScanProblems(n map[string]any) []string {
 				ok = bitmapOK(m)
 			}
 			if !ok {
-				out = append(out, fmt.Sprintf("run_user_inputs node %q (index %q, cond %q) is not an index scan on %s with run_id in its Index Cond",
+				out = append(out, fmt.Sprintf("run_user_inputs node %q (index %q, cond %q) is not an index scan on %s with run_id as the left operand of its Index Cond",
 					nt, evStr(m, "Index Name"), evStr(m, "Index Cond"), flInputIndex))
 			}
 		}
@@ -471,6 +618,12 @@ func flInputScanProblems(n map[string]any) []string {
 func (r *flRecorder) plan(w evWorkload, mode string, st evStmt, p *evPlan) {
 	h := r.h
 	ctx := fmt.Sprintf("%s %s plan_cache_mode=%s", st.name, w.name, mode)
+	var jit string
+	h.scalar(`SHOW jit`, &jit)
+	if jit != "off" {
+		h.t.Errorf("jit on pinned EXPLAIN connection: %s mode=%s jit=%q", ctx, mode, jit)
+		h.logf("!!!! jit on pinned EXPLAIN connection: %s mode=%s jit=%q", ctx, mode, jit)
+	}
 	for label := range p.scans {
 		switch {
 		case strings.Contains(label, "run_messages"):
@@ -518,6 +671,13 @@ func (r *flRecorder) plan(w evWorkload, mode string, st evStmt, p *evPlan) {
 }
 
 func (r *flRecorder) timing(phase string, w evWorkload, mode string, tm evTiming) {
+	if mode != "request" {
+		if !(r.timingChecked && r.timingJit == "off") {
+			r.h.t.Errorf("jit on timing connection: [%s] %s mode=%s jit=%q checked=%v", phase, w.name, mode, r.timingJit, r.timingChecked)
+			r.h.logf("!!!! jit on timing connection: [%s] %s mode=%s jit=%q checked=%v", phase, w.name, mode, r.timingJit, r.timingChecked)
+		}
+		r.timingJit, r.timingChecked = "", false
+	}
 	r.rows = append(r.rows, flRow{phase, w.name, mode, tm})
 	seen := false
 	for _, p := range r.phases {
@@ -638,13 +798,22 @@ func TestAnalyticsFlowPlanEvidenceLiveDB(t *testing.T) {
 	}
 
 	if os.Getenv("UZI_EVIDENCE_RESEED") != "0" {
-		h.seed()
+		h.seed(evQualitySeedKnob(t) == "1", false)
 	} else {
 		h.scalar(`SELECT id FROM users WHERE email = 'evid-0001@e2e'`, &h.topOwner)
 	}
 	h.flowSeed()
-	workloads := h.flowWorkloads()
+	var serverJit string
+	h.scalar(`SHOW jit`, &serverJit)
+	// SHOW jit reports the pinned session's effective setting before the override (server,
+	// database, role or startup-option default, whichever applies); the per-connection checks in
+	// flRecorder verify the settings the measurements actually ran with.
+	h.logf("server default jit=%s (pinned session's effective setting before SET jit = off)", serverJit)
+	h.jitOff = true
+	h.simple(`SET jit = off`)
+	h.logf("Flow statement measurements run with jit = off, as store.RunAnalyticsSnapshot does")
 	rec := &flRecorder{h: h}
+	workloads := h.flowWorkloads(rec)
 	if only := os.Getenv("UZI_EVIDENCE_ONLY"); only != "" {
 		names := make([]string, len(workloads))
 		for i, w := range workloads {

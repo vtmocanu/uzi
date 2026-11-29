@@ -4,16 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/pgerror"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -84,8 +83,7 @@ func TestQueuedCustodyWorkerDeletionGuardsLiveDB(t *testing.T) {
 			}
 			if mode == "current_claim_hold" {
 				_, err := c.env.q.DeleteWorkerForUser(c.env.ctx, store.DeleteWorkerForUserParams{ID: c.workerID, UserID: c.userID})
-				var pgErr *pgconn.PgError
-				if !errors.As(err, &pgErr) || pgErr.Code != "23503" || !strings.Contains(pgErr.ConstraintName, "live_worker_id") {
+				if !pgerror.IsRestrictViolation(err, "recovery_custody_holds_live_worker_id_fkey") {
 					t.Fatalf("the actual current-generation custody FK must backstop deletion: %v", err)
 				}
 			}
