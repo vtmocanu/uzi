@@ -63,7 +63,7 @@ Acceptance examples:
     - a submission arriving while the same user's lane runs an operation that outlasts the full 3 s window is ACKed busy at admission, within the window, exactly once;
     - a queued button press whose trigger expired opens no modal.
 
-  If a running submission's deadline passes, the guard ACKs empty and the handler posts an ephemeral "This may not have been recorded. Check the thread before trying again." to the verified DM. A retry is safe:
+  If a running submission's deadline passes, the guard ACKs empty and the closed modal's outcome is reported to the verified owner in the anchor DM. A definite refusal that loses the race with the guard posts "Your form wasn't sent: <field errors>". "This may not have been recorded. Check the thread before trying again." is reserved for uncertain outcomes, which close the modal themselves (D30). A retry is safe:
   - for answers, the receipt (module 2) makes it single-shot;
   - for gate decisions, the left claim and its reconciliation (module 3) decide it.
 - **`private_metadata`.** `{v:1, kind, run_id, channel_id, message_ts, question_id | gate_ts + gate_revision}`, at most 512 bytes; anything larger or unparsable is refused. It is a routing hint only. Every submission:
@@ -111,7 +111,7 @@ Acceptance examples:
 ### 3. Plan feedback and reject modals
 
 - **Buttons open modals.** "Request changes" (`slack_gate_request_changes`) and "Reject" (`slack_gate_reject`) open a modal, and no longer enter `revise_pending` / `reject_pending`.
-  - Request changes (`callback_id: uzi_revise`): required feedback (max_length 4000) and an optional milestone select built from the candidate milestones (up to 50). A chosen milestone is prepended to the feedback as `Milestone M3: …`. Fresh Request-changes and Reject presses never enter `revise_pending` / `reject_pending`.
+  - Request changes (`callback_id: uzi_revise`): required feedback (max_length 3000 client-side, Slack's maximum for a plain_text_input; 4000 is still enforced server-side, D25) and an optional milestone select built from the candidate milestones (up to 50). A chosen milestone is prepended to the feedback as `Milestone M3: …`. Fresh Request-changes and Reject presses never enter `revise_pending` / `reject_pending`.
   - Reject (`callback_id: uzi_reject`): an optional reason input (block id `reason`, max_length 2000). It is a real input block, so a busy or failed submission has a field-error target.
   - Field errors always name a real input `block_id`: `feedback` / `reason` for gate modals, and the first question's `q0_choice` or `q0_text` for "busy" on the Answer modal.
   - Reject's modal reason is optional; the no-reason button (`slack_gate_reject_noreason`) remains only on legacy reject-pending cards.
@@ -254,6 +254,8 @@ Landing obligations (not milestones):
 | D26 | (R10) Text pipeline: normalize model fields (strip control runes except `\n`, strip Cf) before assembly, then scrub, mrkdwn, truncate | Hidden control runes cannot reach a label, button or field | Normalizing after truncation |
 | D27 | (R11) Modal shapes are pinned in goldens | A view change is a visible diff | Asserting on fragments |
 | D28 | (R12) Gate thread replies: an open-gate reply gets the new nudge copy; legacy pending replies compete for the claim and then submit; the legacy revise loser gets the loser text, not the nudge | A reply is never a silent verdict, and a lost race is reported as one | One nudge for every loser |
+| D29 | The Request-changes input's client `max_length` is 3000, Slack's maximum for a `plain_text_input` (AI-synced 2026-11-29) | A larger value makes `views.open` fail; the server-side bound of 4000 runes (D25) is unchanged and still enforced on the submission | A client `max_length` of 4000 (the modal would not open) |
+| D30 | A definite refusal that loses the race to the ACK guard posts "Your form wasn't sent: <field errors>" to the verified owner in the anchor DM; "This may not have been recorded…" is reserved for uncertain outcomes, which close the modal themselves (AI-synced 2026-11-29) | A refusal is definite, so saying the outcome is unknown would be wrong and would send the user to check a thread for nothing | One "may not have been recorded" notice for every late outcome |
 
 ### Accepted edges
 
