@@ -482,6 +482,8 @@ func TestReconcileSlackGateClaimLiveDB(t *testing.T) {
 		for _, upd := range []string{
 			`UPDATE runs SET status = 'cancelled' WHERE id = $1`,
 			`UPDATE runs SET status = 'failed' WHERE id = $1`,
+			// plan_rejected at a later revision: not this claim's gate, so it moved on.
+			`UPDATE runs SET status = 'failed', stop_kind = 'plan_rejected', fail_origin = 'plan_rejected', gate_revision = gate_revision + 1 WHERE id = $1`,
 		} {
 			run, claim := setup(t, "reject", "open")
 			f.exec(upd, run)
