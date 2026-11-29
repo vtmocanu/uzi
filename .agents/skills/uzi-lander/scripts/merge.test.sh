@@ -110,6 +110,8 @@ fi
 # (CS_MODE alert|broken), issue comments (COMMENTS_FILE) and reviews (none). Default: clear.
 if [ "\${1:-}" = api ]; then
   case "\$*" in
+    # The repository's automatic head-branch deletion: AUTO_DELETE (default false), AUTO_DELETE_FAIL=1 = unreadable.
+    *'--jq .delete_branch_on_merge'*) [ "\${AUTO_DELETE_FAIL:-0}" = 1 ] && exit 1; echo "\${AUTO_DELETE:-false}"; exit 0 ;;
     *'/commits/deadbee '*) [ "\${EXPECT_AMBIGUOUS:-0}" = 1 ] && exit 1; echo '$HEAD'; exit 0 ;;
     *'/commits/abcdef0 '*) echo 'abcdef0123456789abcdef0123456789abcdef01'; exit 0 ;;
     *'/contents/.github/workflows/'*)
@@ -451,6 +453,15 @@ merge_run stacked_keep
 grep -q -- '--match-head-commit' "$WORK/merge.log" 2>/dev/null || fail "--no-delete-branch did not merge: $(cat "$WORK/m.stacked_keep")"
 ! grep -q -- '--delete-branch' "$WORK/merge.log" || fail "--no-delete-branch still deleted the branch"
 [ ! -e "$WORK/list.log" ] || fail "--no-delete-branch still listed stacked PRs"
+# Automatic deletion on (or unreadable) still deletes the branch: --no-delete-branch keeps the guard.
+for mode in on unreadable; do
+  if [ "$mode" = on ]; then export AUTO_DELETE=true; else export AUTO_DELETE_FAIL=1; fi
+  rm -f "$WORK/merge.log"
+  merge_run "stacked_auto_$mode"
+  [ "$rc" -eq 16 ] || fail "--no-delete-branch with automatic deletion $mode returned rc=$rc, want 16: $(cat "$WORK/m.stacked_auto_$mode")"
+  [ ! -e "$WORK/merge.log" ] || fail "--no-delete-branch with automatic deletion $mode merged over a stacked base"
+  unset AUTO_DELETE AUTO_DELETE_FAIL
+done
 MERGE_ARGS=(--expect-head deadbee); unset STACKED_JSON; STACKED_FAIL=1; export STACKED_FAIL
 merge_run stacked_unknown
 [ "$rc" -eq 2 ] || fail "unreadable stacked list returned rc=$rc, want 2: $(cat "$WORK/m.stacked_unknown")"

@@ -494,7 +494,7 @@ For a queued sweep issue without a run ID, use the watcher's `watch-issue.sh` at
    Exit 13 (`MIGRATION_COLLISION`): an added/renamed/copied migration is at or below the live base head: renumber with `land-prep.sh`, then get fresh exact-head CI and review. Unreadable PR files or base migrations: exit 2. The check shares takeover's parser; a base move outside the lander lock after the snapshot remains a race.
    Exit 14 (`ACTIVE_HELPER`): wait or cancel with terminal/custody verification. Exit 4: ownership unreadable. Neither permits out-of-band merge.
    Exit 15 (`CHANGELOG_FRAGMENTS_UNCITED`): 2+ added fragments, no headline cites the PR or a same-repo issue this merge closes; add `#PR` to one.
-   Exit 16 (`STACKED_BASE`): open PRs use the head branch as their base, and deleting it would close them for good; retarget each (`gh pr edit N --base main`) and re-run. Pass `--no-delete-branch` only to keep the branch.
+   Exit 16 (`STACKED_BASE`): open PRs use the head branch as their base, and deleting it would close them for good; retarget each (`gh pr edit N --base main`) and re-run. `--no-delete-branch` skips the check only when the repo's automatic branch deletion is off.
    It refuses on a moved head, an active helper, red, pending or no passing required checks, a
    git conflict, or (exit 5) any unresolved thread, open code-scanning alert or
    unacknowledged comment, or (exit 10) a `chore(release):` commit's CI that a merge would still supersede on
