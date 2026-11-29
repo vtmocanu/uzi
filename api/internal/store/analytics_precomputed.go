@@ -36,7 +36,9 @@ import (
 //     order is state row, then docs, then the section-failure row; the 00559 trigger never touches
 //     the failure table. A failure record only reads the state row (no row lock), so it never waits on
 //     a deleter; it may wait on a publisher's uncommitted delete of its own section row, and a
-//     publisher never waits on it. Since new replicas' failure records no longer write the state row,
+//     publisher's reset may wait for one in-flight failure-record statement on that row; neither
+//     can deadlock, because the failure record takes no other lock. Since new replicas' failure
+//     records no longer write the state row,
 //     the remaining causes of SQLSTATE 40001 for a REPEATABLE READ or SERIALIZABLE users/repos deleter
 //     are a publish, another users/repos delete or TRUNCATE, and (only during a mixed-version roll) an
 //     old replica's failure record, each committed on the state row after the deleter's snapshot; it

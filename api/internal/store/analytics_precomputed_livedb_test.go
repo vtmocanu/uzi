@@ -1748,7 +1748,7 @@ func TestAnalyticsPrecomputePhaseObservationLiveDB(t *testing.T) {
 		s.hooks.rollbackFault = func() error { *evs = append(*evs, event{kind: "rollback"}); return deadline }
 		s.hooks.extraBuildSettings = []string{"SET LOCAL jit = 'not-a-bool'"}
 		err := s.RunBuildObserved(e.ctx, obs, noFn(t))
-		if err == nil || len(*evs) != 2 || (*evs)[0].kind != "observe" || (*evs)[0].phase != AnalyticsBuildPhaseBegin || (*evs)[0].err == nil || errors.Is((*evs)[0].err, deadline) || (*evs)[1].kind != "rollback" {
+		if err == nil || len(*evs) != 2 || (*evs)[0].kind != "observe" || (*evs)[0].phase != AnalyticsBuildPhaseBegin || apSQLState((*evs)[0].err) != "22023" || errors.Is((*evs)[0].err, deadline) || (*evs)[1].kind != "rollback" {
 			t.Fatalf("err = %v, events = %+v, want observe(begin, the SET LOCAL error) then the rollback", err, *evs)
 		}
 		if !errors.Is(err, deadline) {

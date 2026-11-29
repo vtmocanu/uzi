@@ -11,7 +11,9 @@ SET LOCAL lock_timeout = '5s';
 -- LOCK ORDER. Publisher: state row (guarded UPDATE) -> docs rows -> section-failure row. A failure
 -- record touches only the section-failure row and only reads the state row (no row lock), so it never
 -- waits on a deleter. It may wait on a publisher's uncommitted delete of its own section row, and a
--- publisher never waits on it. The 00559 trigger never touches this table.
+-- publisher's reset may wait for one in-flight failure-record statement on that row; neither can
+-- deadlock, because the failure record takes no other lock. The 00559 trigger never touches this
+-- table.
 --
 -- Since new replicas' failure records no longer write the state row, the remaining causes of SQLSTATE
 -- 40001 for a REPEATABLE READ or SERIALIZABLE users/repos deleter at COMMIT are a publish, another
