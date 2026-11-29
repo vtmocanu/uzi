@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -16,6 +17,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/runquestion"
 	"github.com/vtmocanu/uzi/api/internal/store"
+	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
 // Question answering from Slack (PRD #4847 module 2): the card's option and "Answer…" buttons
@@ -41,7 +43,7 @@ const (
 	answerInvalidText   = "That answer is too long or invalid, shorten it and try again."
 	answerUncertainText = "This may not have been recorded. Check the thread before trying again."
 	answerFailedText    = "Couldn't record your answer, try again or answer from uzi."
-	answerTooManyText   = "Too many questions for Slack, answer in uzi"
+	answerTooManyText   = "Too many questions for Slack, answer in uzi."
 	answerWrongDMText   = "That question isn't in your DM with uzi."
 	answerTempText      = "Couldn't check that question, try again."
 )
@@ -86,6 +88,7 @@ type QuestionActions struct {
 
 	opener ModalOpener
 	cards  QuestionCardPublisher
+	now    func() time.Time // the interactive clock; nil = time.Now (tests inject)
 }
 
 // NewQuestionActions builds the handler. base resolves the instance's public URL for the
@@ -134,8 +137,12 @@ func (q *QuestionActions) verify(ctx context.Context, slackID string, runID uuid
 	v.user = user
 
 	run, err := q.svc.GetRun(ctx, user.ID, runID)
-	if err != nil {
+	if errors.Is(err, workersvc.ErrRunNotFound) || errors.Is(err, pgx.ErrNoRows) {
 		return v, answerNotYoursText
+	}
+	if err != nil {
+		q.logf("load run", err)
+		return v, answerTempText
 	}
 	v.run = run
 
@@ -247,7 +254,10 @@ func (q *QuestionActions) HandleBlockAction(ctx context.Context, a BlockAction) 
 		QuestionID: v.payload.QuestionID, Mode: AnswerRequired, Label: label,
 	})
 	if err != nil {
-		q.reportSubmitFailure(wctx, err, slackID, v)
+		// wctx is dead when the commit failed on its deadline: notices get a fresh context.
+		nctx, ncancel := writeContext(ctx)
+		defer ncancel()
+		q.reportSubmitFailure(nctx, err, slackID, v)
 		return
 	}
 	q.refreshCard(runID)
@@ -260,7 +270,7 @@ func (q *QuestionActions) openAnswerModal(ctx context.Context, a BlockAction, v 
 		if q.base != nil {
 			if base, _ := q.base(ctx); base != "" {
 				if u := runURL(base, v.run.ID); u != "" {
-					text += ": " + u
+					text = strings.TrimSuffix(text, ".") + ": " + u
 				}
 			}
 		}
@@ -308,13 +318,16 @@ func (q *QuestionActions) reportSubmitFailure(ctx context.Context, err error, sl
 // noticeUncertain posts the "may not have been recorded" notice, but only when the actor still
 // resolves to the same confirmed user and their DM is still the anchor's channel: the notice
 // is a message to a person, and it must not go to a channel or a user the world has moved off.
+// It runs on a context the caller made fresh when the work's own context may be dead.
 func (q *QuestionActions) noticeUncertain(ctx context.Context, slackID string, v verified) {
 	user, err := q.store.GetConfirmedUserBySlackID(ctx, pgconv.Text(slackID))
 	if err != nil || user.ID != v.user.ID {
 		return
 	}
 	dm, err := q.poster.OpenDM(ctx, slackID)
-	if err != nil || dm == "" || dm != v.anchor.ChannelID {
+	// A verification that failed before the anchor was loaded has no channel to compare: the
+	// user's own DM is then the only place the notice may go.
+	if err != nil || dm == "" || (v.anchor.ChannelID != "" && dm != v.anchor.ChannelID) {
 		return
 	}
 	q.ephemeral(ctx, dm, slackID, answerUncertainText)

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/vtmocanu/uzi/api/internal/runquestion"
 	"github.com/vtmocanu/uzi/api/internal/store"
+	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
 var updateGoldens = flag.Bool("update-goldens", false, "rewrite the question card and modal golden files")
@@ -431,6 +433,10 @@ func (a BlockAction) runIDFromValue() string {
 // Two presses of the one-click buttons with both handlers past their receipt read: the first is
 // accepted, the second reaches the submit and is refused by its single-shot insert, so exactly
 // one answer is recorded and the loser reads "Already submitted".
+//
+// This unit test covers the error-to-notice mapping only (coupledSubmitter models the insert).
+// That the answer is single-shot is enforced by workersvc, and proven against a real database
+// by the m2 LiveDB test TestAnswerRacingRequiredSubmitsOneWinnerLiveDB.
 func TestQuestionPressRaceYieldsOneAnswer(t *testing.T) {
 	e := newQEnv(t, qShapes()["single"])
 	cs := &coupledSubmitter{fakeSubmitter: e.sub, st: e.st} // receipt not visible to the pre-read
@@ -558,7 +564,8 @@ func TestQuestionPressRefusals(t *testing.T) {
 		want  string
 	}{
 		{"unlinked", func(e *qEnv, _ *BlockAction) { e.st.userErr = pgx.ErrNoRows }, answerUnlinkedText},
-		{"not the owner", func(e *qEnv, _ *BlockAction) { e.sub.runErr = errors.New("no row") }, answerNotYoursText},
+		{"not the owner", func(e *qEnv, _ *BlockAction) { e.sub.runErr = workersvc.ErrRunNotFound }, answerNotYoursText},
+		{"run lookup fails", func(e *qEnv, _ *BlockAction) { e.sub.runErr = errors.New("db down") }, answerTempText},
 		{"press from another channel", func(_ *qEnv, a *BlockAction) { a.ChannelID = "D9" }, answerReplacedText},
 		{"DM is not the anchor channel", func(e *qEnv, _ *BlockAction) { e.poster.dmChannel = "D2" }, answerWrongDMText},
 		{"press on an older card", func(_ *qEnv, a *BlockAction) { a.MessageTS = "1699999999.000001" }, answerReplacedText},
@@ -641,7 +648,7 @@ func TestQuestionAnswerPressWithTooManyQuestionsPointsToUzi(t *testing.T) {
 		t.Fatal("no modal for more than 10 questions")
 	}
 	got := e.lastEphemeral(t)
-	if !strings.HasPrefix(got, answerTooManyText) || !strings.Contains(got, "https://uzi.example/runs/"+e.runID.String()) {
+	if !strings.HasPrefix(got, strings.TrimSuffix(answerTooManyText, ".")) || !strings.Contains(got, "https://uzi.example/runs/"+e.runID.String()) {
 		t.Fatalf("ephemeral = %q", got)
 	}
 }
@@ -903,7 +910,8 @@ func TestAnswerModalMetadataAndBindingChecks(t *testing.T) {
 		"another card ts":     {meta: func(e *qEnv) string { return e.meta(t, func(m *ViewMetadata) { m.MessageTS = "1.2" }) }, want: answerReplacedText},
 		"another root ts":     {meta: func(e *qEnv) string { return e.meta(t, func(m *ViewMetadata) { m.RootTS = "1.2" }) }, want: answerReplacedText},
 		"another question":    {meta: func(e *qEnv) string { return e.meta(t, func(m *ViewMetadata) { m.QuestionID = "q-0" }) }, want: answerMovedOnText},
-		"not the owner":       {setup: func(e *qEnv) { e.sub.runErr = errors.New("no row") }, want: answerNotYoursText},
+		"not the owner":       {setup: func(e *qEnv) { e.sub.runErr = workersvc.ErrRunNotFound }, want: answerNotYoursText},
+		"run lookup fails":    {setup: func(e *qEnv) { e.sub.runErr = errors.New("db down") }, want: answerTempText},
 		"unlinked":            {setup: func(e *qEnv) { e.st.userErr = pgx.ErrNoRows }, want: answerUnlinkedText},
 		"wrong DM":            {setup: func(e *qEnv) { e.poster.dmChannel = "D2" }, want: answerWrongDMText},
 		"already submitted":   {setup: func(e *qEnv) { e.st.receipt = &store.AnswerSubmissionReceipt{QuestionID: "q-1"} }, want: "Already submitted"},
@@ -952,5 +960,187 @@ func TestAnswerModalAnswersUseStoredLabelsAndNoReceiptLabel(t *testing.T) {
 	e.submit(t, e.meta(t, nil), vals("q0_choice", forged, "q0_text", textVal("")))
 	if len(e.sub.answers) != 1 || e.sub.answers[0].answers[0] != "dev; prod" || e.sub.answers[0].opts.Label != "" {
 		t.Fatalf("answers = %+v", e.sub.answers)
+	}
+}
+
+// ---- m3 rework ----
+
+// ctxSubmitter and ctxPoster record the contexts the handler used for the write and the notice.
+type ctxSubmitter struct {
+	*fakeSubmitter
+	submitCtx context.Context
+}
+
+func (c *ctxSubmitter) SubmitAnswers(ctx context.Context, u, r uuid.UUID, q string, a []string, o AnswerOptions) error {
+	c.submitCtx = ctx
+	return c.fakeSubmitter.SubmitAnswers(ctx, u, r, q, a, o)
+}
+
+type ctxPoster struct {
+	*fakePoster
+	ephCtx []context.Context
+}
+
+func (c *ctxPoster) PostEphemeral(ctx context.Context, ch, u, text string) error {
+	c.ephCtx = append(c.ephCtx, ctx)
+	return c.fakePoster.PostEphemeral(ctx, ch, u, text)
+}
+
+// N1: the write context can be dead when the commit failed on its own deadline, so a notice
+// posted after the submit must not ride it.
+func TestQuestionNoticesAfterSubmitUseAFreshContext(t *testing.T) {
+	for _, uncertain := range []bool{false, true} {
+		for _, viaModal := range []bool{false, true} {
+			if viaModal && !uncertain {
+				continue // a modal's plain refusal is a field error, not a notice
+			}
+			t.Run("uncertain="+strconv.FormatBool(uncertain)+"/modal="+strconv.FormatBool(viaModal), func(t *testing.T) {
+				e := newQEnv(t, qShapes()["single"])
+				cs := &ctxSubmitter{fakeSubmitter: e.sub}
+				cp := &ctxPoster{fakePoster: e.poster}
+				e.qa = NewQuestionActions(e.st, cs, cp, fixedBase, NewLimiter(), nil)
+				e.sub.answerErr = errors.New("db down")
+				if uncertain {
+					e.sub.answerErr = ErrAnswerUncertain
+				}
+				if viaModal {
+					e.submit(t, e.meta(t, nil), vals("q0_choice", choice("0"), "q0_text", textVal("")))
+				} else {
+					e.press(t, "slack_q_option_0")
+				}
+				if cs.submitCtx == nil || len(cp.ephCtx) == 0 {
+					t.Fatalf("submit ctx=%v notices=%d", cs.submitCtx, len(cp.ephCtx))
+				}
+				for _, c := range cp.ephCtx {
+					if c == cs.submitCtx {
+						t.Fatal("the notice reused the write context")
+					}
+				}
+			})
+		}
+	}
+}
+
+// B1: a refusal that outlasts the submission's deadline cannot ride the (already sent) ACK, so
+// the submitter is told on a fresh context; within the deadline it is the field error alone.
+func TestAnswerModalLateRefusalPostsNotice(t *testing.T) {
+	refusals := map[string]func(*qEnv){
+		"stale":             func(e *qEnv) { e.sub.answerErr = ErrAnswerStale },
+		"already submitted": func(e *qEnv) { e.sub.answerErr = ErrAnswerAlreadySubmitted },
+		"card replaced":     func(e *qEnv) { e.sub.answerErr = ErrAnswerCardReplaced },
+		"invalid":           func(e *qEnv) { e.sub.answerErr = ErrAnswerInvalid },
+		"default error":     func(e *qEnv) { e.sub.answerErr = errors.New("db down") },
+		"pre-verify temp":   func(e *qEnv) { e.sub.runErr = errors.New("db down") },
+	}
+	for name, setup := range refusals {
+		for _, late := range []bool{true, false} {
+			t.Run(name+"/late="+strconv.FormatBool(late), func(t *testing.T) {
+				e := newQEnv(t, qShapes()["single"])
+				clk := newFakeClock()
+				e.qa.now = clk.clock().now
+				setup(e)
+				received := clk.Now()
+				clk.Advance(interactiveBudget - time.Millisecond)
+				if late {
+					clk.Advance(2 * time.Millisecond)
+				}
+				resp := e.qa.HandleViewSubmission(context.Background(), ViewSubmission{
+					SlackUserID: "Uauth", CallbackID: "uzi_answer", PrivateMetadata: e.meta(t, nil), ReceivedAt: received,
+					Values: vals("q0_choice", choice("0"), "q0_text", textVal("")),
+				})
+				if resp.ResponseAction != "errors" {
+					t.Fatalf("the field error is still returned: %+v", resp)
+				}
+				if !late {
+					if len(e.poster.ephemerals) != 0 {
+						t.Fatalf("within the deadline the ACK carries the error: %+v", e.poster.ephemerals)
+					}
+					return
+				}
+				if len(e.poster.ephemerals) != 1 || e.poster.ephemerals[0].text != answerUncertainText || e.poster.ephemerals[0].channel != "D1" {
+					t.Fatalf("late refusal must post the notice: %+v", e.poster.ephemerals)
+				}
+			})
+		}
+	}
+}
+
+// A late refusal still re-verifies the actor: a re-linked user gets nothing.
+func TestAnswerModalLateRefusalSuppressedWhenActorChanged(t *testing.T) {
+	e := newQEnv(t, qShapes()["single"])
+	e.qa = NewQuestionActions(&flippingStore{fakeQStore: e.st}, e.sub, e.poster, fixedBase, NewLimiter(), nil)
+	clk := newFakeClock()
+	e.qa.now = clk.clock().now
+	e.sub.answerErr = ErrAnswerStale
+	received := clk.Now()
+	clk.Advance(interactiveBudget + time.Second)
+	e.qa.HandleViewSubmission(context.Background(), ViewSubmission{
+		SlackUserID: "Uauth", CallbackID: "uzi_answer", PrivateMetadata: e.meta(t, nil), ReceivedAt: received,
+		Values: vals("q0_choice", choice("0"), "q0_text", textVal("")),
+	})
+	if len(e.poster.ephemerals) != 0 {
+		t.Fatalf("no notice may go to a re-linked actor: %+v", e.poster.ephemerals)
+	}
+}
+
+// A late success has nothing to add: the modal already closed and the answer is recorded.
+func TestAnswerModalLateSuccessPostsNothing(t *testing.T) {
+	e := newQEnv(t, qShapes()["single"])
+	clk := newFakeClock()
+	e.qa.now = clk.clock().now
+	received := clk.Now()
+	clk.Advance(interactiveBudget + time.Second)
+	resp := e.qa.HandleViewSubmission(context.Background(), ViewSubmission{
+		SlackUserID: "Uauth", CallbackID: "uzi_answer", PrivateMetadata: e.meta(t, nil), ReceivedAt: received,
+		Values: vals("q0_choice", choice("0"), "q0_text", textVal("")),
+	})
+	if !resp.isEmpty() || len(e.poster.ephemerals) != 0 {
+		t.Fatalf("resp=%+v eph=%+v", resp, e.poster.ephemerals)
+	}
+}
+
+// N2: a model text made only of control or format runes normalizes to nothing; no Slack text
+// object may be empty (views.open and chat.postMessage reject them).
+func TestQuestionTextOfOnlyFormatRunesFallsBack(t *testing.T) {
+	zw := "\u200b\u200b"
+	p := runquestion.Payload{QuestionID: "q-1", Questions: []runquestion.Item{{
+		Header: zw, Question: zw + "\x07", Options: []runquestion.Option{{Label: zw}, {Label: "Real"}},
+	}}}
+	if got := optionLabels(p.Questions[0]); len(got) != 1 || got[0] != "Real" {
+		t.Fatalf("a format-only label is treated as empty: %q", got)
+	}
+	var walk func(v any, path string)
+	walk = func(v any, path string) {
+		switch x := v.(type) {
+		case map[string]any:
+			if typ, ok := x["type"].(string); ok && (typ == "plain_text" || typ == "mrkdwn") {
+				if s, _ := x["text"].(string); strings.TrimSpace(s) == "" {
+					t.Errorf("empty text object at %s: %v", path, x)
+				}
+			}
+			for k, c := range x {
+				walk(c, path+"."+k)
+			}
+		case []any:
+			for i, c := range x {
+				walk(c, path+"["+strconv.Itoa(i)+"]")
+			}
+		}
+	}
+	for name, v := range map[string]any{
+		"card":  questionThreadBlocks(uuid.New(), p, ""),
+		"modal": answerModalView(p, "{}"),
+	} {
+		raw, _ := json.Marshal(v)
+		if !strings.Contains(string(raw), noQuestionText) {
+			t.Errorf("%s lacks the fallback text: %s", name, raw)
+		}
+		var tree any
+		_ = json.Unmarshal(raw, &tree)
+		walk(tree, name)
+	}
+	// Only the real label becomes a button and a modal option.
+	if got := actionButtons(questionThreadBlocks(uuid.New(), p, "")); len(got) != 2 || got[0].Text.Text != "Real" {
+		t.Errorf("buttons = %+v", got)
 	}
 }
