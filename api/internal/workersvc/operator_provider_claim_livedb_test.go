@@ -160,6 +160,7 @@ func TestOperatorGrantedClaimDeliversOrgKeyLiveDB(t *testing.T) {
 			t.Fatalf("ClaimChat = (delivered=%t, %v), want the chat", payload != nil, err)
 		}
 		wantOrgBinding(t, payload.Secrets.Provider, payload.Secrets.AnthropicOAuthToken, f.d)
+		wantUserKeyWireShape(t, payload.Secrets.Provider, f.d.custody)
 		if n := sinkReads(f.trace); n != 1 {
 			t.Fatalf("sealed-key reads = %d, want exactly one open", n)
 		}
@@ -188,6 +189,7 @@ func TestOperatorGrantedClaimDeliversOrgKeyLiveDB(t *testing.T) {
 			t.Fatalf("Claim = (delivered=%t, %v), want the organization judge", payload != nil, err)
 		}
 		wantOrgBinding(t, payload.Secrets.Provider, payload.Secrets.AnthropicOAuthToken, d)
+		wantUserKeyWireShape(t, payload.Secrets.Provider, d.custody)
 		if n := sinkReads(trace); n != 1 {
 			t.Fatalf("sealed-key reads = %d, want exactly one open", n)
 		}
@@ -206,6 +208,7 @@ func TestOperatorGrantedClaimDeliversOrgKeyLiveDB(t *testing.T) {
 			t.Fatalf("Claim = (delivered=%t, %v), want the organization job", payload != nil, err)
 		}
 		wantOrgBinding(t, payload.Secrets.Provider, payload.Secrets.AnthropicOAuthToken, d)
+		wantUserKeyWireShape(t, payload.Secrets.Provider, d.custody)
 		if n := sinkReads(trace); n != 1 {
 			t.Fatalf("sealed-key reads = %d, want exactly one open", n)
 		}
