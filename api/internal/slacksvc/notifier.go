@@ -50,6 +50,10 @@ type NotifierStore interface {
 	// surface (PRD #25 M4, cross-surface idempotency). It is refused (no row) while a claim holds
 	// the anchor (PRD #4847): a claimed decision is reconciled first, never overwritten.
 	ClearSlackRunGateUnclaimed(ctx context.Context, runID uuid.UUID) (store.SlackRunMessage, error)
+	// ClearSlackRunGateObserved is ClearSlackRunGateUnclaimed fenced on the observed gate_ts and
+	// gate_state: no row = the anchor moved (re-carded, re-claimed, state changed) and nothing
+	// was cleared. Never touches gate_decided_revision.
+	ClearSlackRunGateObserved(ctx context.Context, arg store.ClearSlackRunGateObservedParams) (store.SlackRunMessage, error)
 	// SetSlackRunGateGenUnclaimed records a FRESH gate anchor together with its plan generation
 	// (PRD #41 Decision 10d), generation-guarded so a slow drain can't clobber a newer gate, and
 	// refused while a claim holds the anchor. No row = the write was refused.

@@ -343,3 +343,73 @@ func TestSlackGateUnclaimedNotifierWritesLiveDB(t *testing.T) {
 		sgcWantNoClaimColumns(t, cleared)
 	})
 }
+
+func TestClearSlackRunGateObservedLiveDB(t *testing.T) {
+	fx := newWPFixture(t)
+	obs := func(id uuid.UUID, ts, state string) store.ClearSlackRunGateObservedParams {
+		return store.ClearSlackRunGateObservedParams{
+			RunID: id, GateTs: pgtype.Text{String: ts, Valid: true}, GateState: pgtype.Text{String: state, Valid: true},
+		}
+	}
+
+	t.Run("clears on a match, claim columns null, decided revision kept", func(t *testing.T) {
+		id := sgrAnchor(t, fx, 1)
+		if _, err := sgrWrite(fx, id, "g1", 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		_, claim, _ := sgcClaim(fx, id, "g1", 1, "approve", "open")
+		if _, err := fx.q.SettleSlackRunGateClaim(fx.ctx, store.SettleSlackRunGateClaimParams{RunID: id, ClaimID: claim}); err != nil {
+			t.Fatal(err)
+		}
+		// A settled anchor holds no gate; a fresh card at the next revision is the one observed.
+		if _, err := sgrWrite(fx, id, "g2", 2, 2); err != nil {
+			t.Fatal(err)
+		}
+		cleared, err := fx.q.ClearSlackRunGateObserved(fx.ctx, obs(id, "g2", "open"))
+		if err != nil {
+			t.Fatalf("clear on a match: %v", err)
+		}
+		if cleared.GateTs.Valid || cleared.GateState.Valid || sgcDecided(cleared) != 1 {
+			t.Fatalf("cleared = %+v, want no gate and decided revision 1 kept", cleared)
+		}
+		sgcWantNoClaimColumns(t, cleared)
+	})
+
+	t.Run("refuses a different gate_ts", func(t *testing.T) {
+		id := sgrAnchor(t, fx, 1)
+		if _, err := sgrWrite(fx, id, "g2", 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fx.q.ClearSlackRunGateObserved(fx.ctx, obs(id, "g1", "open")); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("clear of another gate_ts = %v, want no rows", err)
+		}
+		if m := sgrStored(t, fx, id); m.GateTs.String != "g2" {
+			t.Fatalf("anchor = %+v, want g2 untouched", m)
+		}
+	})
+
+	t.Run("refuses a submitting anchor", func(t *testing.T) {
+		id := sgrAnchor(t, fx, 1)
+		if _, err := sgrWrite(fx, id, "g1", 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		_, claim, _ := sgcClaim(fx, id, "g1", 1, "approve", "open")
+		if _, err := fx.q.ClearSlackRunGateObserved(fx.ctx, obs(id, "g1", "submitting")); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("clear over a claim = %v, want no rows", err)
+		}
+		sgcWantClaimed(t, fx, id, claim, "approve", "open")
+	})
+
+	t.Run("refuses a changed state", func(t *testing.T) {
+		id := sgrAnchor(t, fx, 1)
+		if _, err := sgrWrite(fx, id, "g1", 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fx.q.ClearSlackRunGateObserved(fx.ctx, obs(id, "g1", "decided")); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("clear with a stale observed state = %v, want no rows", err)
+		}
+		if m := sgrStored(t, fx, id); m.GateTs.String != "g1" || m.GateState.String != "open" {
+			t.Fatalf("anchor = %+v, want untouched", m)
+		}
+	})
+}

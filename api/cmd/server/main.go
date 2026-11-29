@@ -2033,9 +2033,18 @@ func (g gateSubmitter) ClaimGate(ctx context.Context, req slacksvc.GateClaimRequ
 // SubmitClaimedGate writes the claimed verdict through the service's transactional gate path,
 // fenced by SlackGatePrecondition and correlated by the claim id as the input's client_ref.
 func (g gateSubmitter) SubmitClaimedGate(ctx context.Context, req slacksvc.GateSubmitRequest) error {
+	return submitClaimedGate(ctx, req, g.svc.SubmitInputWithOptions)
+}
+
+// claimedGateSubmitFunc is workersvc.Service.SubmitInputWithOptions, the seam a test fakes.
+type claimedGateSubmitFunc func(ctx context.Context, userID, runID uuid.UUID, kind, body string, sel *workersvc.AgentSelection, opts workersvc.SubmitInputOptions) (workersvc.SubmitInputResult, error)
+
+// submitClaimedGate builds the claimed write's options (Precondition bound to the anchor
+// coordinates and claim, ClientRef == claim id) and submits through submit.
+func submitClaimedGate(ctx context.Context, req slacksvc.GateSubmitRequest, submit claimedGateSubmitFunc) error {
 	opts := workersvc.SubmitInputOptions{
 		ExpectedGateRevision: req.ExpectedGateRevision,
-		Precondition:         workersvc.SlackGatePrecondition(req.GateTS, req.GateRevision, req.ClaimID),
+		Precondition:         workersvc.SlackGatePrecondition(req.ChannelID, req.RootTS, req.GateTS, req.GateRevision, req.ClaimID),
 		ClientRef:            req.ClaimID,
 	}
 	var (
@@ -2056,7 +2065,7 @@ func (g gateSubmitter) SubmitClaimedGate(ctx context.Context, req slacksvc.GateS
 	if kind == "approve_plan" {
 		body = ""
 	}
-	_, err := g.svc.SubmitInputWithOptions(ctx, req.UserID, req.RunID, kind, body, sel, opts)
+	_, err := submit(ctx, req.UserID, req.RunID, kind, body, sel, opts)
 	return translateClaimedGateErr(err)
 }
 
@@ -2136,6 +2145,8 @@ func translateClaimedGateErr(err error) error {
 	case errors.Is(err, workersvc.ErrInvalidSelection):
 		return notWritten(slacksvc.ErrSelectionRejected)
 	case errors.Is(err, workersvc.ErrRunTerminal), errors.Is(err, workersvc.ErrRunNotFound),
+		// Transaction setup (BEGIN, SET LOCAL, the initial run lock) failed before any write.
+		errors.Is(err, workersvc.ErrGateTxNotStarted),
 		errors.Is(err, workersvc.ErrCapabilityUnmet), errors.Is(err, workersvc.ErrReconciliationRequired),
 		errors.Is(err, workersvc.ErrSemanticGateMismatch), errors.Is(err, workersvc.ErrGateClaimNotApplicable),
 		// The plan's milestones moved under the approve: refused before COMMIT while the run can

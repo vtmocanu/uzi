@@ -225,6 +225,7 @@ func (d *gateDecider) decide(ctx context.Context, dec gateDecision) gateResult {
 	sctx, scancel := writeContext(ctx)
 	err = d.claimer.SubmitClaimedGate(sctx, GateSubmitRequest{
 		UserID: dec.UserID, RunID: anchor.RunID, Kind: dec.Kind, Body: dec.Text, Source: dec.Source,
+		ChannelID: anchor.ChannelID, RootTS: anchor.RootTs,
 		GateTS: anchor.GateTs.String, GateRevision: rev, ClaimID: claimID,
 		ExpectedGateRevision: anchorGateRevision(anchor),
 	})

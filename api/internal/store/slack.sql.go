@@ -117,6 +117,55 @@ func (q *Queries) ClearSlackRunGateClaim(ctx context.Context, arg ClearSlackRunG
 	return i, err
 }
 
+const clearSlackRunGateObserved = `-- name: ClearSlackRunGateObserved :one
+UPDATE slack_run_messages
+SET gate_ts = NULL, gate_state = NULL,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = $1
+  AND gate_ts = $2
+  AND gate_state IS NOT DISTINCT FROM $3
+  AND gate_state IS DISTINCT FROM 'submitting'
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+`
+
+type ClearSlackRunGateObservedParams struct {
+	RunID     uuid.UUID   `json:"run_id"`
+	GateTs    pgtype.Text `json:"gate_ts"`
+	GateState pgtype.Text `json:"gate_state"`
+}
+
+// ClearSlackRunGateUnclaimed fenced on the gate the caller OBSERVED: clears only while the anchor
+// still holds the same gate_ts and the same gate_state (NULL-safe) and no claim holds it, so a
+// close edit on a card that was re-carded or re-claimed meanwhile never clears the newer gate.
+// No row = refused. Nulls the claim columns; gate_decided_revision is never touched.
+func (q *Queries) ClearSlackRunGateObserved(ctx context.Context, arg ClearSlackRunGateObservedParams) (SlackRunMessage, error) {
+	row := q.db.QueryRow(ctx, clearSlackRunGateObserved, arg.RunID, arg.GateTs, arg.GateState)
+	var i SlackRunMessage
+	err := row.Scan(
+		&i.RunID,
+		&i.ChannelID,
+		&i.RootTs,
+		&i.GateTs,
+		&i.GateState,
+		&i.UpdatedAt,
+		&i.GateGeneration,
+		&i.QuestionID,
+		&i.QuestionTs,
+		&i.MilestonesNotifiedCompleted,
+		&i.StatusTs,
+		&i.LimitPausedAt,
+		&i.ParkKind,
+		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
+	)
+	return i, err
+}
+
 const clearSlackRunGateUnclaimed = `-- name: ClearSlackRunGateUnclaimed :one
 UPDATE slack_run_messages
 SET gate_ts = NULL, gate_state = NULL,

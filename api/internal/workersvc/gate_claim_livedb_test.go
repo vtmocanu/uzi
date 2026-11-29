@@ -53,8 +53,9 @@ func (f *gateFix) gcSubmit(run uuid.UUID, kind string, claim uuid.UUID, ts strin
 	if kind == "approve_plan" {
 		sel = &AgentSelection{Source: AgentSourceOwn, Exclusions: []string{}}
 	}
+	// The coordinates gcAnchor seeds, so a deleted anchor is still addressed.
 	return f.svc.SubmitInputWithOptions(f.ctx, f.userID, run, kind, "because", sel, SubmitInputOptions{
-		ExpectedGateRevision: &rev, Precondition: SlackGatePrecondition(ts, rev, claim), ClientRef: claim,
+		ExpectedGateRevision: &rev, Precondition: SlackGatePrecondition("D-"+run.String(), "root-"+run.String(), ts, rev, claim), ClientRef: claim,
 	})
 }
 
@@ -228,8 +229,9 @@ func TestGateClaimClientRefAndPreconditionLiveDB(t *testing.T) {
 		f.gcAnchor(other, "g1", "open", 0, 1)
 		claim = f.gcClaim(other, "g1", 0, "reject", "open")
 		var mismatch *GateRevisionMismatchError
+		oa := f.gcAnchorRow(other)
 		if _, err := f.svc.SubmitInputWithOptions(f.ctx, f.userID, other, "reject_plan", "x", nil, SubmitInputOptions{
-			Precondition: SlackGatePrecondition("g1", 0, claim), ClientRef: claim,
+			Precondition: SlackGatePrecondition(oa.ChannelID, oa.RootTs, "g1", 0, claim), ClientRef: claim,
 		}); !errors.As(err, &mismatch) {
 			t.Fatalf("legacy anchor on a revision-1 run = %v, want a revision mismatch", err)
 		}
@@ -351,8 +353,9 @@ func TestGateClaimServerSideRejectFanOutRunsAfterCommitLiveDB(t *testing.T) {
 	svc.SetTxBeginner(f.pool)
 	bc := &gateBcast{}
 	svc.SetBroadcaster(bc)
+	ra := f.gcAnchorRow(run)
 	res, err := svc.SubmitInputWithOptions(f.ctx, f.userID, run, "reject_plan", "no", nil, SubmitInputOptions{
-		Precondition: SlackGatePrecondition("g1", 1, claim), ClientRef: claim,
+		Precondition: SlackGatePrecondition(ra.ChannelID, ra.RootTs, "g1", 1, claim), ClientRef: claim,
 	})
 	if err != nil || !res.ServerSide {
 		t.Fatalf("a failing fan-out step must not fail the committed reject: %+v, %v", res, err)
@@ -464,34 +467,40 @@ func TestReconcileSlackGateClaimLiveDB(t *testing.T) {
 		}
 	})
 
-	t.Run("a reject claim on a server-side-rejected run settles as rejected", func(t *testing.T) {
+	t.Run("a reject claim on a server-side-rejected run waits for its writer, then is cleared", func(t *testing.T) {
 		// A server-side reject writes no input: the run goes failed/plan_rejected at the claimed
-		// revision. Reconcile (the notifier's terminal event, racing the writer's settle, or after
-		// a lost COMMIT result) settles the claim as a reject, at any age, so the card says
-		// "Plan rejected", never "no longer open".
+		// revision. A young reject claim is left to its own writer (Pending, claim intact); once
+		// 30 s old it is cleared as a moved-on gate. The reconciler never settles without a
+		// client_ref input, so no decided revision is recorded.
 		run, claim := setup(t, "reject", "open")
 		f.exec(`UPDATE runs SET status = 'failed', stop_kind = 'plan_rejected', fail_origin = 'plan_rejected' WHERE id = $1`, run)
+		if r := reconcile(t, run, claim); r.Outcome != GateReconcilePending {
+			t.Fatalf("young reject claim on a plan_rejected run = %+v, want pending", r)
+		}
+		if m := f.gcAnchorRow(run); m.GateState.String != "submitting" || !m.GateClaimID.Valid || uuid.UUID(m.GateClaimID.Bytes) != claim {
+			t.Fatalf("pending left the claim changed: %+v", m)
+		}
+		f.gcBackdate(run)
 		r := reconcile(t, run, claim)
-		if r.Outcome != GateReconcileSettled || r.InputKind != "reject_plan" || r.ClaimKind != "reject" {
-			t.Fatalf("young reject claim on a plan_rejected run = %+v, want settled as reject_plan", r)
+		if r.Outcome != GateReconcileCleared {
+			t.Fatalf("old reject claim on a plan_rejected run = %+v, want cleared", r)
 		}
-		if m := f.gcAnchorRow(run); m.GateTs.Valid || m.GateState.Valid || m.GateClaimID.Valid || !m.GateDecidedRevision.Valid || m.GateDecidedRevision.Int64 != 1 {
-			t.Fatalf("anchor = %+v", m)
+		if m := f.gcAnchorRow(run); m.GateTs.Valid || m.GateState.Valid || m.GateClaimID.Valid || m.GateDecidedRevision.Valid {
+			t.Fatalf("anchor = %+v, want cleared with no decided revision", m)
 		}
-		// Any other terminal run is a gate that moved on: cleared at once, young or not.
-		for _, upd := range []string{
-			`UPDATE runs SET status = 'cancelled' WHERE id = $1`,
-			`UPDATE runs SET status = 'failed' WHERE id = $1`,
-			// plan_rejected at a later revision: not this claim's gate, so it moved on.
-			`UPDATE runs SET status = 'failed', stop_kind = 'plan_rejected', fail_origin = 'plan_rejected', gate_revision = gate_revision + 1 WHERE id = $1`,
-		} {
-			run, claim := setup(t, "reject", "open")
-			f.exec(upd, run)
-			if r := reconcile(t, run, claim); r.Outcome != GateReconcileCleared {
-				t.Fatalf("%s: young reject claim = %+v, want cleared", upd, r)
-			}
+		// Other terminal statuses at the claimed revision wait the same way.
+		run, claim = setup(t, "reject", "open")
+		f.exec(`UPDATE runs SET status = 'cancelled' WHERE id = $1`, run)
+		if r := reconcile(t, run, claim); r.Outcome != GateReconcilePending {
+			t.Fatalf("young reject claim on a cancelled run = %+v, want pending", r)
 		}
-		// A plan_rejected run settles only a reject claim: an approve claim is cleared.
+		// A terminal run at a later revision is not this claim's gate: cleared at once.
+		run, claim = setup(t, "reject", "open")
+		f.exec(`UPDATE runs SET status = 'failed', stop_kind = 'plan_rejected', fail_origin = 'plan_rejected', gate_revision = gate_revision + 1 WHERE id = $1`, run)
+		if r := reconcile(t, run, claim); r.Outcome != GateReconcileCleared {
+			t.Fatalf("plan_rejected at a later revision = %+v, want cleared", r)
+		}
+		// Only a reject claim waits: an approve claim on a terminal run is cleared at once.
 		run, claim = setup(t, "approve", "open")
 		f.exec(`UPDATE runs SET status = 'failed', stop_kind = 'plan_rejected', fail_origin = 'plan_rejected' WHERE id = $1`, run)
 		if r := reconcile(t, run, claim); r.Outcome != GateReconcileCleared {
@@ -627,6 +636,48 @@ func TestGateClaimRefusesCrossCheckRunLiveDB(t *testing.T) {
 			var revises int
 			if err := f.pool.QueryRow(f.ctx, `SELECT revise_count FROM runs WHERE id = $1`, run).Scan(&revises); err != nil || revises != 0 {
 				t.Fatalf("revise_count = %d (%v), want 0", revises, err)
+			}
+		})
+	}
+}
+
+// The precondition binds the anchor's channel and root message too: a claim written against
+// another channel or root is refused under the lock with no input written.
+func TestGateClaimPreconditionBindsAnchorCoordinatesLiveDB(t *testing.T) {
+	f := newGateFix(t, 3)
+	f.liveWorker()
+	for name, coords := range map[string][2]string{
+		"channel mismatch": {"D-other", ""},
+		"root mismatch":    {"", "root-other"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			run := f.gatedRun()
+			f.gcAnchor(run, "g1", "open", 1, 1)
+			claim := f.gcClaim(run, "g1", 1, "reject", "open")
+			a := f.gcAnchorRow(run)
+			ch, root := a.ChannelID, a.RootTs
+			if coords[0] != "" {
+				ch = coords[0]
+			}
+			if coords[1] != "" {
+				root = coords[1]
+			}
+			rev := int64(1)
+			_, err := f.svc.SubmitInputWithOptions(f.ctx, f.userID, run, "reject_plan", "x", nil, SubmitInputOptions{
+				ExpectedGateRevision: &rev, Precondition: SlackGatePrecondition(ch, root, "g1", 1, claim), ClientRef: claim,
+			})
+			if !errors.Is(err, ErrGateClaimLost) {
+				t.Fatalf("err = %v, want ErrGateClaimLost", err)
+			}
+			if got := f.gcInputs(run); len(got) != 0 {
+				t.Fatalf("refusal left inputs %v", got)
+			}
+			if m := f.gcAnchorRow(run); m.GateState.String != "submitting" {
+				t.Fatalf("anchor = %+v, want the claim untouched", m)
+			}
+			// The matching coordinates land.
+			if _, err := f.gcSubmit(run, "reject_plan", claim, "g1", 1); err != nil {
+				t.Fatalf("matching coordinates: %v", err)
 			}
 		})
 	}

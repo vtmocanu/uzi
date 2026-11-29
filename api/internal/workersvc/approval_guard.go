@@ -49,16 +49,19 @@ func (s *Service) admitApproval(ctx context.Context, owner, runID uuid.UUID, bod
 	}
 	// Keep the transaction opener local: the bound facade must never open a nested transaction.
 	opener := &Service{txBeginner: beginner}
+	claimed := opts.claimedGate()
 	tx, err := opener.beginReadCommitted(ctx)
 	if err != nil {
+		if claimed {
+			err = gateTxNotStarted(err)
+		}
 		return SubmitInputResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	claimed := opts.claimedGate()
 	if claimed {
 		// Bound the waits before taking any lock; SET LOCAL ends with the transaction.
 		if err := setClaimedGateTimeouts(ctx, tx); err != nil {
-			return SubmitInputResult{}, err
+			return SubmitInputResult{}, gateTxNotStarted(err)
 		}
 	}
 	q := approvalQueries(tx)
@@ -67,6 +70,9 @@ func (s *Service) admitApproval(ctx context.Context, owner, runID uuid.UUID, bod
 		return SubmitInputResult{}, ErrRunNotFound
 	}
 	if err != nil {
+		if claimed {
+			err = gateTxNotStarted(err)
+		}
 		return SubmitInputResult{}, err
 	}
 	if run.UserID != owner {
