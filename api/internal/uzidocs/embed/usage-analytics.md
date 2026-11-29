@@ -904,7 +904,7 @@ Code: `api/internal/handler/analytics_precomputed.go` (serving, builder),
 `api/internal/analyticsprecompute/scheduler.go` (scheduler),
 `api/internal/store/analytics_precomputed.go` and migrations
 `00559_analytics_precomputed_docs.sql` (storage, triggers, lock) and
-`00561_analytics_precomputed_section_failures.sql` (per-section failure state).
+`00562_analytics_precomputed_section_failures.sql` (per-section failure state).
 
 ## Spend performance limit
 

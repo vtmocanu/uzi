@@ -1372,7 +1372,7 @@ func TestAnalyticsPrecomputeStatusHelpersLiveDB(t *testing.T) {
 	}
 }
 
-// Issue #4837: failure state is per section (migration 00561).
+// Issue #4837: failure state is per section (migration 00562).
 
 func (e apEnv) sectionStatus(t *testing.T, section string, keys ...string) AnalyticsPrecomputeState {
 	t.Helper()
