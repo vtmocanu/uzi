@@ -18,7 +18,8 @@ import (
 )
 
 // TestResumeRunNowRefusesProviderHoldsLiveDB (PRD #4320 module 5, D9): the owner's Resume of a run
-// held on provider_binding_stale or provider_destination_not_allowed is a 409 naming the reason and
+// held on provider_binding_stale or provider_destination_not_allowed is a 409 (provider_not_granted, the
+// owner-resumable sibling, resumes: PRD #4540 M2) naming the reason and
 // the way out, and changes nothing. A budget_exhausted hold with budget left resumes in the same
 // fixture, so the refusal is the hold.
 //
@@ -102,5 +103,15 @@ func TestResumeRunNowRefusesProviderHoldsLiveDB(t *testing.T) {
 	ctl := newHold("budget_exhausted")
 	if rec := call(ctl); rec.Code != http.StatusOK {
 		t.Fatalf("control code = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	// PRD #4540 M2: provider_not_granted is owner-resumable (no refusal arm), so Resume re-queues it and
+	// the next claim decides again.
+	granted := newHold("provider_not_granted")
+	if rec := call(granted); rec.Code != http.StatusOK {
+		t.Fatalf("provider_not_granted: code = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM runs WHERE id = $1`, granted).Scan(&status); err != nil || status == "paused" {
+		t.Fatalf("provider_not_granted: status=%q err=%v, want the run left paused", status, err)
 	}
 }
