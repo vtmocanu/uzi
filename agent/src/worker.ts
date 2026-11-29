@@ -1,4 +1,4 @@
-import { EVAL_GRADE_PROVIDER_CAPABILITY } from "./eval-grade-contract.js";
+import { EVAL_GRADE_PAIRWISE_CAPABILITY, EVAL_GRADE_PROVIDER_CAPABILITY } from "./eval-grade-contract.js";
 import { policyOwnershipGeneration } from "./policy-resolve.js";
 import { freshResumeCapabilities } from "./fresh-resume.js";
 import { TASK_CHECKPOINT_COORDINATES_CAPABILITY } from "./checkpoint-coordinates.js";
@@ -1046,7 +1046,7 @@ export class Worker {
           "job_files_v1",
           // This image isolates eval trial delivery and uploads artifacts to the API.
           "eval_trial_v1",
-          ...(this.executeEvalGrade ? ["eval_grade_v1", EVAL_GRADE_PROVIDER_CAPABILITY] : []),
+          ...(this.executeEvalGrade ? ["eval_grade_v1", EVAL_GRADE_PAIRWISE_CAPABILITY, EVAL_GRADE_PROVIDER_CAPABILITY] : []),
           // PRD #2149 M1: claims requiring a plan cross-check park at the human gate
           // until the checker arrives in M2. The server only offers them to workers
           // that advertise this fail-closed gate.

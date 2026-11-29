@@ -3,9 +3,16 @@ import path from "node:path";
 import type { WorkerClient } from "./client.js";
 import type { ClaudeCrossCheck } from "./claude-cross-check.js";
 import type { CodexCrossCheck } from "./codex/cross-check.js";
+import type { CodexAdviceHarnessFactory } from "./codex/codex-executor.js";
+import { createCodexProviderExecutionAuthority, selectCodexBinding } from "./codex/select.js";
+import type { AdviceUsageSnapshot } from "./harness.js";
+import { runReadOnlyModelPass } from "./model-pass.js";
+import { resolveCodexProviderModelSlot } from "./provider-binding.js";
+import type { SdkQueryFn } from "./sdk-executor.js";
+import { makeTextRedactor, redactStrings } from "./redact.js";
 import type { GitCache } from "./git.js";
 import type { Logger } from "./log.js";
-import { EVAL_GRADE_RESULT_LIMIT, InvalidEvalGradeResult, type EvalGradeClaim } from "./eval-grade-contract.js";
+import { EVAL_GRADE_RESULT_LIMIT, EVAL_PAIRWISE_BRIEF, InvalidEvalGradeResult, validatePairwiseResult, type EvalGradeClaim } from "./eval-grade-contract.js";
 import { EvalGradeArtifactMismatch, reconstructEvalGradeTree } from "./eval-grade-tree.js";
 import { RunResidueBlockedError, assertResidueQuarantineOpen, latchResidueQuarantine } from "./residue-quarantine.js";
 import { rmHomeTree } from "./rmtree.js";
@@ -13,13 +20,18 @@ import { uidSplitActive } from "./runner-uid.js";
 
 const MAX_GRADE_MS = 10 * 60_000;
 
-function unknown(reason: "artifact_mismatch" | "reviewer_unavailable"): string {
-  return JSON.stringify({ rubric_version: 1, verdict: "unknown", reason });
+type GradeFailure = "artifact_mismatch" | "reviewer_unavailable";
+
+function unknown(reason: GradeFailure, mode = "single"): string {
+  return mode === "pairwise"
+    ? JSON.stringify({ rubric_version: 1, preference: "unknown", reason })
+    : JSON.stringify({ rubric_version: 1, verdict: "unknown", reason });
 }
 
-/** Execute one grade and post one generation-fenced result. Dispatch and terminal state belong to the caller. */
-export async function runEvalGrade(claim: EvalGradeClaim, options: {
-  client: Pick<WorkerClient, "fetchEvalGradeInput" | "postEvalGradeResult">;
+interface EvalGradeOptions {
+  client: Pick<WorkerClient, "fetchEvalGradeInput" | "postEvalGradeResult"> &
+    Partial<Pick<WorkerClient, "releaseEvalGradeCodex">>;
+  pairwise?: { queryFn: SdkQueryFn; buildCodex: CodexAdviceHarnessFactory };
   git: GitCache;
   claude: Pick<ClaudeCrossCheck, "runGrade">;
   codex: Pick<CodexCrossCheck, "runGrade">;
@@ -28,33 +40,42 @@ export async function runEvalGrade(claim: EvalGradeClaim, options: {
   deadline: number;
   signal: AbortSignal;
   postUsage: (payload: Record<string, unknown>) => Promise<void>;
-}): Promise<void> {
+}
+
+/** Execute one grade and post one generation-fenced result. Dispatch and terminal state belong to the caller. */
+export async function runEvalGrade(claim: EvalGradeClaim, options: EvalGradeOptions): Promise<void> {
   const generation = claim.claim_generation;
   const repoUrl = claim.repo?.clone_url;
-  if (claim.kind !== "eval_grade" || claim.eval_grade?.mode !== "single" || !repoUrl || claim.secrets.forge_pat ||
+  const mode = claim.eval_grade?.mode;
+  if (claim.kind !== "eval_grade" || (mode !== "single" && mode !== "pairwise") || !repoUrl || claim.secrets.forge_pat ||
       !Number.isSafeInteger(generation) || generation === undefined || generation < 1) {
     throw new Error("invalid eval grade claim");
   }
-  const deadline = Math.min(options.deadline, Date.parse(claim.eval_grade.wall_deadline_at), Date.now() + MAX_GRADE_MS);
+  const deadline = Math.min(options.deadline, Date.parse(claim.eval_grade!.wall_deadline_at), Date.now() + MAX_GRADE_MS);
   if (!Number.isFinite(deadline) || deadline <= Date.now()) throw new Error("eval grade deadline expired");
   const signal = AbortSignal.any([options.signal, AbortSignal.timeout(Math.max(0, deadline - Date.now()))]);
   signal.throwIfAborted();
   assertResidueQuarantineOpen("claim");
   const { run_id: id, secrets } = claim;
-  const harness = claim.eval_grade.harness;
+  const harness = claim.eval_grade!.harness;
   const provider = secrets.provider;
   const checker = secrets.codex || (provider && (provider.engine !== harness || secrets.anthropic_oauth_token))
     ? undefined
     : harness === "codex" && !secrets.anthropic_oauth_token ? options.codex
     : harness === "claude" && (provider || secrets.anthropic_oauth_token) ? options.claude : undefined;
-  if (!checker) {
-    await options.client.postEvalGradeResult(id, generation, unknown("reviewer_unavailable"), signal);
+  if (!checker || (mode === "pairwise" && !options.pairwise)) {
+    await options.client.postEvalGradeResult(id, generation, unknown("reviewer_unavailable", mode), signal);
     return;
   }
 
   const input = await options.client.fetchEvalGradeInput(id, generation, signal);
+  if ((input.mode ?? "single") !== mode) throw new Error("eval grade input mode mismatch");
   await fs.mkdir(options.homeRoot, { recursive: true });
   const directory = await fs.mkdtemp(path.resolve(options.homeRoot, "uzi-eval-grade-"));
+  if (input.mode === "pairwise") {
+    await runPairwiseGrade(claim, options, input, directory, repoUrl, generation, deadline, signal);
+    return;
+  }
   let safeToRemove = true;
   let result: string;
   try {
@@ -93,4 +114,95 @@ export async function runEvalGrade(claim: EvalGradeClaim, options: {
     if (safeToRemove) await rmHomeTree(directory);
   }
   await options.client.postEvalGradeResult(id, generation, result, signal);
+}
+
+
+type PairwiseInput = Extract<Awaited<ReturnType<WorkerClient["fetchEvalGradeInput"]>>, { mode: "pairwise" }>;
+
+async function runPairwiseGrade(claim: EvalGradeClaim, options: EvalGradeOptions, input: PairwiseInput,
+  directory: string, repoUrl: string, generation: number, deadline: number, signal: AbortSignal): Promise<void> {
+  let result: string;
+  try {
+    // Verify both frozen trees before releasing Codex credentials or starting a model.
+    for (const artifact of input.artifacts) {
+      const artifactDir = await fs.mkdtemp(path.join(directory, "proposal-"));
+      await reconstructEvalGradeTree(options.git, { ...artifact, repoUrl,
+        fetchPat: claim.secrets.forge_fetch_pat, username: claim.secrets.forge_username },
+      artifactDir, deadline, signal);
+      await rmHomeTree(artifactDir);
+    }
+    signal.throwIfAborted();
+    assertResidueQuarantineOpen("provider_turn");
+    result = await compareVerifiedPair(claim, options, input.prompt, generation, deadline, signal);
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof RunResidueBlockedError) throw error;
+    result = error instanceof EvalGradeArtifactMismatch ? unknown("artifact_mismatch", "pairwise")
+      : error instanceof InvalidEvalGradeResult ? "{}" : unknown("reviewer_unavailable", "pairwise");
+  } finally {
+    await rmHomeTree(directory);
+  }
+  await options.client.postEvalGradeResult(claim.run_id, generation, result, signal);
+}
+
+async function compareVerifiedPair(claim: EvalGradeClaim, options: EvalGradeOptions,
+  prompt: string, generation: number, deadline: number, signal: AbortSignal): Promise<string> {
+  const { queryFn, buildCodex } = options.pairwise!;
+  const grade = claim.eval_grade!;
+  const token = claim.secrets.anthropic_oauth_token;
+  let provider = claim.secrets.provider;
+  const model = claim.config?.default_model;
+  if (!model) throw new Error("missing eval pairwise model");
+  let codex: Parameters<typeof runReadOnlyModelPass>[0]["codex"];
+  let nativeToken: string | undefined;
+  if (grade.harness === "codex") {
+    const capability = grade.codex_capability;
+    const authMode = grade.codex_auth_mode;
+    let binding;
+    let buildHarness = buildCodex;
+    if (provider?.engine === "codex") {
+      if (capability || authMode) throw new Error("mixed eval grade authority");
+      binding = createCodexProviderExecutionAuthority(provider);
+      provider = binding.providerBinding;
+      resolveCodexProviderModelSlot(model, provider.model_map, true);
+    } else {
+      if (!capability || (authMode !== "api_key" && authMode !== "subscription") || !options.client.releaseEvalGradeCodex) {
+        throw new Error("missing native eval grade authority");
+      }
+      const released = await options.client.releaseEvalGradeCodex(claim.run_id, capability, authMode, signal);
+      signal.throwIfAborted();
+      const selection = selectCodexBinding({ codex: { ...released, capability } });
+      if (selection.kind !== "codex") throw new Error("invalid eval grade release");
+      binding = selection.binding;
+      nativeToken = binding.accessToken;
+      buildHarness = params => buildCodex({ ...params, releasedEvalGrade: true });
+    }
+    codex = { runId: claim.run_id, claimGeneration: generation, binding, buildHarness, refresh: "deny" };
+  } else if (grade.codex_capability || grade.codex_auth_mode) {
+    throw new Error("unexpected Codex eval grade authority");
+  }
+
+  const scrub = makeTextRedactor([token, nativeToken, grade.codex_capability]);
+  let usage: AdviceUsageSnapshot | undefined;
+  let succeeded = false;
+  try {
+    signal.throwIfAborted();
+    assertResidueQuarantineOpen("provider_turn");
+    const result = await runReadOnlyModelPass({
+      token, provider, model, effort: claim.config?.default_effort, codex,
+      systemPrompt: EVAL_PAIRWISE_BRIEF, prompt, homeRoot: options.homeRoot, homePrefix: "uzi-eval-grade-",
+      label: "eval_grade", timeoutMs: Math.max(1, deadline - Date.now()), maxOutputTokens: 512, signal,
+      denyReason: "Pairwise eval grading uses no tools", log: options.log, queryFn,
+      onUsage: snapshot => { usage = redactStrings(snapshot, scrub); },
+    });
+    if (result !== scrub(result)) throw new InvalidEvalGradeResult();
+    const validated = validatePairwiseResult(result);
+    succeeded = true;
+    return validated;
+  } finally {
+    if (usage) {
+      await options.postUsage({ event: "init", model: scrub(model), harness: grade.harness });
+      await options.postUsage({ event: "result", subtype: "eval_grade", is_error: !succeeded, modelUsage: usage });
+    }
+  }
 }

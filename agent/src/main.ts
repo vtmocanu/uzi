@@ -1246,6 +1246,7 @@ async function mainBody(): Promise<void> {
     let tail = Promise.resolve();
     await runEvalGrade(claim, {
       client, git, claude: gradeClaude, codex: gradeCodex, log, homeRoot: sdkHomeRoot,
+      pairwise: { queryFn: defaultQueryFn, buildCodex: codexAdviceHarnessFactory },
       deadline: Date.parse(claim.eval_grade?.wall_deadline_at ?? ""), signal,
       postUsage(payload) {
         const frame = { kind: "status" as const, agent: "eval-grader", seq: ++seq, payload };

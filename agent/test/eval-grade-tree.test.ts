@@ -8,8 +8,10 @@ import { reconstructEvalGradeTree } from "../src/eval-grade-tree.js";
 import { ClaudeCrossCheck } from "../src/claude-cross-check.js";
 import { WorkerClient } from "../src/client.js";
 import { runEvalGrade } from "../src/eval-grade.js";
+import type { AdviceRequest } from "../src/harness.js";
+import type { CodexAdviceHarnessBuildParams } from "../src/codex/codex-executor.js";
 import type { SdkQueryFn } from "../src/sdk-executor.js";
-import { decodeEvalGradeInput, EVAL_GRADE_BRIEF, type EvalGradeClaim } from "../src/eval-grade-contract.js";
+import { decodeEvalGradeInput, EVAL_GRADE_BRIEF, EVAL_PAIRWISE_BRIEF, validatePairwiseResult, type EvalGradeClaim } from "../src/eval-grade-contract.js";
 import { GitCache, gitEnv } from "../src/git.js";
 import { makeFixture } from "./fixture-repo.js";
 import { latchResidueQuarantine, resetResidueQuarantineForTests } from "../src/residue-quarantine.js";
@@ -293,4 +295,109 @@ test("accepts the bounded binary delta Git generated from a pinned base", async 
   const checkout = await reconstructEvalGradeTree(cache, { repoUrl: fixture.originPath, baseSha, treeSha, patch },
     directory, Date.now() + 10_000, new AbortController().signal);
   assert.deepEqual(await fs.readFile(path.join(checkout, "binary")), data);
+});
+
+
+for (const engine of ["claude", "codex"] as const) test(`pairwise ${engine} uses the pinned provider after both isolated reconstructions`, async t => {
+  const { fixture, git, cache, baseSha, directory } = await setup(t);
+  const artifacts = [];
+  for (const text of ["A much longer proposed replacement for the first trial.", "The second trial replaces the line independently."]) {
+    await fs.writeFile(path.join(fixture.originPath, "README.md"), text + "\n");
+    git("add", "README.md");
+    artifacts.push({ base_sha: baseSha, tree_sha: git("write-tree").toString().trim(),
+      patch: git("diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "--full-index", baseSha).toString("base64") });
+  }
+  const bare = await cache.ensureEvalBase(fixture.originPath, baseSha);
+  const before = execFileSync("git", ["-C", bare, "count-objects", "-v"]);
+  const endpoint = "https://reviewer.invalid";
+  const credential = "pairwise-test-binding";
+  const claim = {
+    kind: "eval_grade", run_id: "pair-run", claim_generation: 1,
+    repo: { clone_url: fixture.originPath },
+    config: { default_model: engine === "claude" ? "sonnet" : "default" },
+    eval_grade: { mode: "pairwise", harness: engine, wall_deadline_at: new Date(Date.now() + 15_000).toISOString() },
+    secrets: { forge_pat: "", provider: { engine, provider_id: "pair-reviewer", revision: 3, base_url: endpoint,
+      protocol: engine === "claude" ? "anthropic_messages" : "openai_responses", auth_style: "bearer", credential,
+      model_map: engine === "claude"
+        ? { haiku: { model: "test-haiku" }, sonnet: { model: "test-sonnet" }, opus: { model: "test-opus" } }
+        : { default: { model: "test-codex" } },
+    } },
+    issue_description: "This unfrozen identity must stay out of the comparison",
+  } as EvalGradeClaim;
+  const resultText = '{"rubric_version":1,"preference":"Y"}';
+  let prompt = "Frozen task and blinded proposals";
+  let calls = 0;
+  const results: unknown[] = [];
+  let ordered = artifacts;
+  const queryFn = (async function* (request) {
+    assert.equal(engine, "claude");
+    calls++;
+    assert.notEqual(typeof request.prompt, "string");
+    for await (const frame of request.prompt) assert.deepEqual(frame, {
+      type: "user", message: { role: "user", content: prompt }, parent_tool_use_id: null,
+    });
+    assert.equal(request.options!.systemPrompt, EVAL_PAIRWISE_BRIEF);
+    assert.deepEqual(request.options!.tools, []);
+    assert.equal(request.options!.env!.ANTHROPIC_BASE_URL, endpoint);
+    assert.equal(request.options!.env!.ANTHROPIC_AUTH_TOKEN, credential);
+    yield { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: resultText }] } };
+    yield { type: "result", subtype: "success", is_error: false };
+  }) as SdkQueryFn;
+  const run = () => runEvalGrade(claim, {
+    client: {
+      fetchEvalGradeInput: async () => decodeEvalGradeInput({ mode: "pairwise", artifacts: ordered, prompt }),
+      postEvalGradeResult: async (_id, gen, result) => {
+        assert.equal(gen, 1);
+        results.push(JSON.parse(result));
+      },
+      releaseEvalGradeCodex: async () => assert.fail("provider must not release native credentials"),
+    },
+    pairwise: {
+      queryFn,
+      buildCodex: async (params: CodexAdviceHarnessBuildParams) => {
+        assert.equal(engine, "codex");
+        assert.equal(params.refresh, "deny");
+        assert.equal(params.binding.authMode, "provider");
+        assert.equal(params.binding.providerBinding.base_url, endpoint);
+        assert.equal(Object.isFrozen(params.binding.providerBinding), true);
+        return { run: async (request: AdviceRequest) => {
+          calls++;
+          assert.equal(request.prompt, prompt);
+          assert.equal(request.systemPrompt, EVAL_PAIRWISE_BRIEF);
+          assert.deepEqual(request.output, { kind: "text" });
+          return { text: resultText };
+        } } as never;
+      },
+    },
+    claude: { runGrade: async () => assert.fail("pairwise must not launch the single-grade checker") },
+    codex: { runGrade: async () => assert.fail("pairwise must not launch the single-grade checker") },
+    git: cache, log: nullLogger(), homeRoot: directory, signal: new AbortController().signal,
+    deadline: Date.now() + 15_000, postUsage: async () => {},
+  });
+  await run();
+  assert.equal(calls, 1, JSON.stringify(results));
+  assert.deepEqual(results.at(-1), JSON.parse(resultText));
+  const corrupted = { ...artifacts[1]!, tree_sha: "f".repeat(40) };
+  for (const order of [[artifacts[0]!, corrupted], [corrupted, artifacts[0]!]]) {
+    ordered = order;
+    prompt = "Frozen task with the proposals in this order";
+    await run();
+    assert.equal(calls, 1, "a mismatch on either side must suppress the model call");
+    assert.deepEqual(results.at(-1), { rubric_version: 1, preference: "unknown", reason: "artifact_mismatch" });
+  }
+  assert.deepEqual(await fs.readdir(directory), []);
+  assert.deepEqual(execFileSync("git", ["-C", bare, "count-objects", "-v"]), before);
+});
+
+test("pairwise input and result preserve UTF-8 and original rubric-version limits", () => {
+  const artifact = { base_sha: "a".repeat(40), tree_sha: "b".repeat(40), patch: "eA==" };
+  const body = { mode: "pairwise", artifacts: [artifact, artifact],
+    prompt: "a".repeat(512 * 1024 - Buffer.byteLength(EVAL_PAIRWISE_BRIEF) - 2) + "é" };
+  assert.equal(decodeEvalGradeInput(body).mode, "pairwise");
+  assert.throws(() => decodeEvalGradeInput({ ...body, prompt: body.prompt + "x" }));
+  assert.throws(() => decodeEvalGradeInput({ ...body, artifacts: [artifact] }));
+  assert.equal(validatePairwiseResult('{"preference":"tie","rubric_version":1}'), '{"rubric_version":1,"preference":"tie"}');
+  for (const version of ["1.0", "1e0", "1.0000000000000001", '1e0,"rubric_version":1', '1,"rubric_version":1']) {
+    assert.throws(() => validatePairwiseResult(`{"rubric_version":${version},"preference":"X"}`), /malformed/);
+  }
 });

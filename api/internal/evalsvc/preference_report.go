@@ -37,8 +37,8 @@ type PreferenceTally struct {
 	Outcomes  map[string]int `json:"outcomes"`
 }
 
-func (s *Service) reportPreferences(ctx context.Context, owner uuid.UUID, report *Report) error {
-	rows, err := s.q.ListEvalPreferences(ctx, store.ListEvalPreferencesParams{EvalID: report.ID, OwnerID: owner})
+func reportPreferences(ctx context.Context, q *store.Queries, owner uuid.UUID, report *Report) error {
+	rows, err := q.ListEvalPreferences(ctx, store.ListEvalPreferencesParams{EvalID: report.ID, OwnerID: owner})
 	if err != nil {
 		return err
 	}

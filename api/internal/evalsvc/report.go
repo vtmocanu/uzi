@@ -168,7 +168,16 @@ type GradeReport struct {
 }
 
 func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, error) {
-	view, err := s.Get(ctx, owner, id)
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return Report{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"); err != nil {
+		return Report{}, err
+	}
+	q := s.q.WithTx(tx)
+	view, err := s.getView(ctx, tx, q, owner, id)
 	if err != nil {
 		return Report{}, err
 	}
@@ -176,11 +185,11 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 	grading := view.AdmissionSummary.Grading != nil
 	results := make(map[uuid.UUID]trialGradeResults)
 	if grading {
-		grades, err := s.q.ListEvalGradings(ctx, store.ListEvalGradingsParams{EvalID: id, OwnerID: owner})
+		grades, err := q.ListEvalGradings(ctx, store.ListEvalGradingsParams{EvalID: id, OwnerID: owner})
 		if err != nil {
 			return Report{}, err
 		}
-		identities, err := s.q.ListEvalGradeIdentities(ctx, store.ListEvalGradeIdentitiesParams{EvalID: id, OwnerID: owner})
+		identities, err := q.ListEvalGradeIdentities(ctx, store.ListEvalGradeIdentitiesParams{EvalID: id, OwnerID: owner})
 		if err != nil {
 			return Report{}, err
 		}
@@ -222,7 +231,7 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 		}
 	}
 	if grading && view.AdmissionSummary.Grading.MaxPairwiseRuns > 0 {
-		if err := s.reportPreferences(ctx, owner, &report); err != nil {
+		if err := reportPreferences(ctx, q, owner, &report); err != nil {
 			return Report{}, err
 		}
 	}

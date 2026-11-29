@@ -31,7 +31,7 @@ CREATE TABLE eval_preferences (
     run_id uuid UNIQUE REFERENCES eval_gradings(run_id) ON DELETE CASCADE,
     skip_reason text CHECK (skip_reason IN (
         'missing_trial', 'trial_failed', 'trial_ungraded', 'artifact_mismatch',
-        'diff_exceeds_budget', 'reviewer_unavailable', 'spend_threshold'
+        'diff_exceeds_budget', 'reviewer_unavailable', 'spend_threshold', 'cancelled'
     )),
     PRIMARY KEY (eval_id, ordinal, reviewer, comparison_order),
     CHECK ((run_id IS NULL) <> (skip_reason IS NULL)),

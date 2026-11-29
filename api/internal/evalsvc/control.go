@@ -164,6 +164,14 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 		WHERE eval_id=$1 AND status='not_started' AND failure_reason IS NULL`, id); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(ctx, `INSERT INTO eval_preferences
+		(eval_id, ordinal, reviewer, comparison_order, x_trial_id, y_trial_id, skip_reason)
+		SELECT eval_id, ordinal, reviewer, comparison_order, x_trial_id, y_trial_id, 'cancelled'
+		FROM eval_expected_preferences WHERE eval_id=$1
+		ON CONFLICT (eval_id, ordinal, reviewer, comparison_order) DO NOTHING`, id); err != nil {
+		return err
+	}
+
 	for _, run := range runs {
 		if run.Kind == runkind.EvalGrade {
 			if err := closeGradeWithoutResult(ctx, tx, q, run, grades[run.ID], "cancelled"); err != nil {

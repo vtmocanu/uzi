@@ -268,12 +268,11 @@ var resolvedGradeModel = regexp.MustCompile(`^[a-zA-Z0-9._:/@-]{1,256}$`)
 
 func decodeGradeForMode(mode string, raw []byte) (any, string) {
 	if mode == "pairwise" {
-		payload, model := unwrapGradeSubmission(raw)
-		result, err := evalgrade.DecodePairwiseResult(payload)
+		result, err := evalgrade.DecodePairwiseResult(raw)
 		if err != nil {
 			return evalgrade.UnknownPreference("malformed_result"), ""
 		}
-		return result, observedGradeModel(model, result.Reason)
+		return result, ""
 	}
 	result, model, err := decodeGradeSubmission(raw)
 	if err != nil {

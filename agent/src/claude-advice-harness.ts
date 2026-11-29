@@ -246,6 +246,7 @@ export class ClaudeAdviceHarness implements AdviceHarness {
       verbatimPrompts: true,
       settings: claudeSdkSettings(),
       systemPrompt: request.systemPrompt,
+      ...(request.label === "eval_grade" ? { tools: [] } : {}),
       permissionMode: "bypassPermissions",
       allowDangerouslySkipPermissions: true,
       includePartialMessages: false,
