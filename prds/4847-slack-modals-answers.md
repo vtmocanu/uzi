@@ -156,7 +156,7 @@ Acceptance examples:
 
 ### Resource bounds (untrusted input: Slack payloads)
 
-- The shared flood limiter runs first for every press, open and submission.
+- The shared flood limiter runs first for every modal-opening press, question button and view submission (Approve and Reject without reason are not newly limited; see module 1).
 - Text is bounded by `max_length` in the view and re-checked in runes on the server. `private_metadata` is capped at 512 bytes. Option indexes are range-checked against the stored payload.
 - At most 8 user lanes run at once, each with a queue of 16, and there is no goroutine per envelope. There is at most one `views.open` per press.
 - Nothing is persisted before a submission is verified. The receipt is written in the same transaction as the input it guards.

@@ -38,8 +38,8 @@ type GateStore interface {
 type PlanGateSubmitter interface {
 	// GateClaimer is the claim seam every gate verdict goes through (PRD #4847 module 3): the
 	// handlers claim the anchor, write the verdict with SubmitClaimedGate and settle or restore
-	// the claim. SubmitInput and SubmitApproval below stay for non-verdict inputs and legacy
-	// callers; no Slack gate verdict uses them.
+	// the claim. SubmitInput below carries non-verdict inputs; SubmitApproval has no Slack
+	// caller left. No Slack gate verdict uses either.
 	GateClaimer
 	GetRun(ctx context.Context, userID, runID uuid.UUID) (store.Run, error)
 	// SubmitInput enqueues a steering input. expectedGateRevision (PRD #1795 M5) is the plan-gate
