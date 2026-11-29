@@ -1982,6 +1982,13 @@ it("provider Codex grade uses the frozen gateway without a vendor release and re
  assert.equal(cleaned, true);
  assert.deepEqual(refused.specs, []);
  assert.equal(refused.releases, 0);
+ cleaned = false;
+ await assert.rejects(refused.checker.runGrade({
+  ...grade, config: { default_model: "missing-slot" },
+ }, "Frozen proposal", "/checkout", "/owned", signal, async () => {}, () => { cleaned = true; }));
+ assert.equal(cleaned, true);
+ assert.deepEqual(refused.specs, []);
+ assert.equal(refused.releases, 0);
 });
 
 it("classifies a streamed grade larger than the result budget as malformed", async () => {

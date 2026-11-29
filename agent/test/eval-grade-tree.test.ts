@@ -113,14 +113,13 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
     assert.equal(options!.env!.ANTHROPIC_API_KEY, provider ? key : undefined);
     assert.equal(options!.env!.CLAUDE_CODE_OAUTH_TOKEN, provider ? undefined : "fixture-claude-token");
     assert.equal(options!.model, "sonnet");
-    assert.deepEqual(options!.outputFormat?.schema.properties &&
-      Object.keys(options!.outputFormat.schema.properties), ["rubric_version", "criteria", "verdict", "findings"]);
+    assert.equal(options!.outputFormat, undefined);
     yield { type: "system", subtype: "init", session_id: "grade", model: observedModel, tools: ["Read", "Grep", "Glob"],
       mcp_servers: [], plugins: [], agents: ["claude", "general-purpose", "statusline-setup"], skills: ["doctor"] };
     const modelUsage = provider ? { [key]: { inputTokens: 3, costUSD: 2 } } : undefined;
     if (rubricVersionToken) {
       const text = JSON.stringify(grade).replace('"rubric_version":1', `"rubric_version":${rubricVersionToken}`);
-      yield { type: "result", subtype: "success", is_error: false, result: text, modelUsage };
+      yield { type: "result", subtype: "success", is_error: false, result: text, structured_output: JSON.parse(text), modelUsage };
     } else if (roundedScore) {
       const text = JSON.stringify(grade).replace('"score":4', '"score":4.0000000000000001');
       yield { type: "result", subtype: "success", is_error: false, result: text, modelUsage };
@@ -132,7 +131,7 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
       const escaped = JSON.stringify({ ...grade, findings: [key] }).replace(key, "\\u0066" + key.slice(1));
       yield { type: "result", subtype: "success", is_error: false, result: escaped, modelUsage };
     } else {
-      yield { type: "result", subtype: "success", is_error: false, structured_output: malformed ? { verdict: "approve" } : grade, modelUsage };
+      yield { type: "result", subtype: "success", is_error: false, result: JSON.stringify(malformed ? { verdict: "approve" } : grade), modelUsage };
     }
   }) as SdkQueryFn;
   const claude = new ClaudeCrossCheck(log, { secretPaths: ["/run/secrets"], queryFn });
@@ -180,15 +179,15 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
     await run();
     assert.equal(calls, 5);
     assert.deepEqual(results.at(-1), {}, "fractional source must remain malformed after decoding");
-    for (const token of ["1.0", "1.0000000000000001", "1e0"]) {
+    for (const token of ["1.0", "1.0000000000000001", "1e0", '1e0,"rubric_version":1']) {
       rubricVersionToken = token;
       await run();
       assert.deepEqual(results.at(-1), {}, `rubric_version source token ${token} must remain malformed`);
     }
-    assert.equal(calls, 8);
+    assert.equal(calls, 9);
     claim.secrets.anthropic_oauth_token = "contradictory-credential";
     await run();
-    assert.equal(calls, 8);
+    assert.equal(calls, 9);
     assert.deepEqual(results.at(-1), { rubric_version: 1, verdict: "unknown", reason: "reviewer_unavailable" });
   }
   assert.deepEqual(await fs.readdir(directory), []);

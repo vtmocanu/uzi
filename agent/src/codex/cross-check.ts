@@ -446,6 +446,7 @@ export class CodexCrossCheck {
    try {
     providerSlot = resolveCodexProviderModelSlot(logicalModel, providerMap as ClaimCodexProviderBinding["model_map"], modelPinned);
    } catch (err) {
+    if (grading) confirmNativeCleanup?.();
     if (err instanceof ProviderModelUnmappedError) throw new CrossCheckCheckerUnavailableError();
     throw err;
    }

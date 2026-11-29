@@ -20,7 +20,7 @@
 
 import { claudeSdkSettings } from "./sdk-plugin-policy.js";
 import path from "node:path";
-import { EVAL_GRADE_BRIEF, EVAL_GRADE_RESULT_LIMIT, EVAL_GRADE_SCHEMA, InvalidEvalGradeResult, validateEvalGradeResult } from "./eval-grade-contract.js";
+import { EVAL_GRADE_BRIEF, EVAL_GRADE_RESULT_LIMIT, InvalidEvalGradeResult, validateEvalGradeResult } from "./eval-grade-contract.js";
 import { extractToolPaths } from "./guardrails.js";
 import { CODE_COVERAGE_LIMITS } from "./code-cross-check-coverage.js";
 import type { ActivitySettle, CheckActivityRecorder } from "./cross-check-activity.js";
@@ -505,9 +505,11 @@ export class ClaudeCrossCheck {
     let iterator: AsyncIterator<unknown> | undefined;
     let readersStopped = false;
     let queryStarted = false;
-    const schema = grading ? EVAL_GRADE_SCHEMA : code ? CODE_VERDICT_SCHEMA : PLAN_VERDICT_SCHEMA;
-    const surface = checkerSurface(true);
-    const budget = grading || code ? new CodeToolBudget(abort, STRUCTURED_OUTPUT_CARRIER) : undefined;
+    // Grading needs the original JSON tokens. The SDK's structured output
+    // has already decoded numbers and discarded duplicate members.
+    const schema = grading ? undefined : code ? CODE_VERDICT_SCHEMA : PLAN_VERDICT_SCHEMA;
+    const surface = checkerSurface(!grading);
+    const budget = grading || code ? new CodeToolBudget(abort, grading ? undefined : STRUCTURED_OUTPUT_CARRIER) : undefined;
     const mapper = activity ? new ActivityMapper(activity, checkout, budget) : undefined;
     let usageInit = false;
     let resultPosted = false;
@@ -597,7 +599,7 @@ export class ClaudeCrossCheck {
         throw new Error("cross-check model error");
       }
       const structured = resultFrame["structured_output"];
-      const text = structured !== undefined ? JSON.stringify(structured) : resultFrame["result"];
+      const text = !grading && structured !== undefined ? JSON.stringify(structured) : resultFrame["result"];
       if (typeof text !== "string" || Buffer.byteLength(text) > (grading ? EVAL_GRADE_RESULT_LIMIT : code ? CODE_COVERAGE_LIMITS.verdictBytes : MAX_VERDICT_BYTES)) {
         if (grading) throw new InvalidEvalGradeResult();
         throw new CrossCheckMalformedError("cross-check requires one bounded complete verdict", "result_cap");
