@@ -95,6 +95,8 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
   let malformed = false;
   let leaksKey = false;
   let duplicateFinding = false;
+  let roundedScore = false;
+  let rubricVersionToken: string | undefined;
   const usage: Record<string, unknown>[] = [];
   const key = "fixture-gateway-credential";
   const observedModel = provider ? "gateway/reviewer" : "sonnet";
@@ -116,7 +118,13 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
     yield { type: "system", subtype: "init", session_id: "grade", model: observedModel, tools: ["Read", "Grep", "Glob"],
       mcp_servers: [], plugins: [], agents: ["claude", "general-purpose", "statusline-setup"], skills: ["doctor"] };
     const modelUsage = provider ? { [key]: { inputTokens: 3, costUSD: 2 } } : undefined;
-    if (duplicateFinding) {
+    if (rubricVersionToken) {
+      const text = JSON.stringify(grade).replace('"rubric_version":1', `"rubric_version":${rubricVersionToken}`);
+      yield { type: "result", subtype: "success", is_error: false, result: text, modelUsage };
+    } else if (roundedScore) {
+      const text = JSON.stringify(grade).replace('"score":4', '"score":4.0000000000000001');
+      yield { type: "result", subtype: "success", is_error: false, result: text, modelUsage };
+    } else if (duplicateFinding) {
       const text = JSON.stringify(grade).replace('"findings":[]',
         `"findings":["\\u0066${key.slice(1)}"],"findings":[]`);
       yield { type: "result", subtype: "success", is_error: false, result: text, modelUsage };
@@ -168,9 +176,19 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
     assert.equal(calls, 4);
     assert.deepEqual(results.at(-1), { resolved_model: observedModel, result: grade });
     assert.ok(!resultBodies.at(-1)!.includes("\\u0066" + key.slice(1)), "discarded duplicate-member bytes must never be uploaded");
+    roundedScore = true;
+    await run();
+    assert.equal(calls, 5);
+    assert.deepEqual(results.at(-1), {}, "fractional source must remain malformed after decoding");
+    for (const token of ["1.0", "1.0000000000000001", "1e0"]) {
+      rubricVersionToken = token;
+      await run();
+      assert.deepEqual(results.at(-1), {}, `rubric_version source token ${token} must remain malformed`);
+    }
+    assert.equal(calls, 8);
     claim.secrets.anthropic_oauth_token = "contradictory-credential";
     await run();
-    assert.equal(calls, 4);
+    assert.equal(calls, 8);
     assert.deepEqual(results.at(-1), { rubric_version: 1, verdict: "unknown", reason: "reviewer_unavailable" });
   }
   assert.deepEqual(await fs.readdir(directory), []);

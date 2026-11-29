@@ -66,7 +66,17 @@ export function validateEvalGradeResult(text: string, scrub?: TextRedactor): str
   const fail = (): never => { throw new InvalidEvalGradeResult(); };
   if (Buffer.byteLength(text) > EVAL_GRADE_RESULT_LIMIT) fail();
   let value: unknown;
-  try { value = JSON.parse(text); } catch { fail(); }
+  try {
+    // Preserve the integer wire contract before canonicalization can hide
+    // rounding by the JavaScript number parser.
+    value = JSON.parse(text, (key, data: unknown, context?: { source: string }) => {
+      if (key === "score" && typeof data === "number" && !/^[1-5]$/.test(context?.source ?? "")) fail();
+      if (key === "rubric_version" && context?.source !== "1") fail();
+      return data;
+    });
+  } catch {
+    fail();
+  }
   const record = (data: unknown): Record<string, unknown> => {
     if (!data || typeof data !== "object" || Array.isArray(data)) return fail();
     return data as Record<string, unknown>;
