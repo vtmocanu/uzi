@@ -45,6 +45,11 @@ var foldIIDNext = time.Now().UnixNano() % 1_000_000_000
 func newFoldEnv(t *testing.T) *foldEnv {
 	t.Helper()
 	ctx, pool := openAnalyticsViewsDB(t)
+	return newFoldEnvOn(t, ctx, pool)
+}
+
+func newFoldEnvOn(t *testing.T, ctx context.Context, pool *pgxpool.Pool) *foldEnv {
+	t.Helper()
 	userID, repoID := seedAnalyticsViewsUser(ctx, t, pool, "fold")
 	var connID uuid.UUID
 	if err := pool.QueryRow(ctx, `SELECT connection_id FROM repos WHERE id = $1`, repoID).Scan(&connID); err != nil {
