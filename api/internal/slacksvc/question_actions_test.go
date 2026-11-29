@@ -1021,82 +1021,78 @@ func TestQuestionNoticesAfterSubmitUseAFreshContext(t *testing.T) {
 	}
 }
 
-// B1: a refusal that outlasts the submission's deadline cannot ride the (already sent) ACK, so
-// the submitter is told on a fresh context; within the deadline it is the field error alone.
-func TestAnswerModalLateRefusalPostsNotice(t *testing.T) {
-	refusals := map[string]func(*qEnv){
-		"stale":             func(e *qEnv) { e.sub.answerErr = ErrAnswerStale },
-		"already submitted": func(e *qEnv) { e.sub.answerErr = ErrAnswerAlreadySubmitted },
-		"card replaced":     func(e *qEnv) { e.sub.answerErr = ErrAnswerCardReplaced },
-		"invalid":           func(e *qEnv) { e.sub.answerErr = ErrAnswerInvalid },
-		"default error":     func(e *qEnv) { e.sub.answerErr = errors.New("db down") },
-		"pre-verify temp":   func(e *qEnv) { e.sub.runErr = errors.New("db down") },
-	}
-	for name, setup := range refusals {
-		for _, late := range []bool{true, false} {
-			t.Run(name+"/late="+strconv.FormatBool(late), func(t *testing.T) {
-				e := newQEnv(t, qShapes()["single"])
-				clk := newFakeClock()
-				e.qa.now = clk.clock().now
-				setup(e)
-				received := clk.Now()
-				clk.Advance(interactiveBudget - time.Millisecond)
-				if late {
-					clk.Advance(2 * time.Millisecond)
-				}
-				resp := e.qa.HandleViewSubmission(context.Background(), ViewSubmission{
-					SlackUserID: "Uauth", CallbackID: "uzi_answer", PrivateMetadata: e.meta(t, nil), ReceivedAt: received,
-					Values: vals("q0_choice", choice("0"), "q0_text", textVal("")),
-				})
-				if resp.ResponseAction != "errors" {
-					t.Fatalf("the field error is still returned: %+v", resp)
-				}
-				if !late {
-					if len(e.poster.ephemerals) != 0 {
-						t.Fatalf("within the deadline the ACK carries the error: %+v", e.poster.ephemerals)
-					}
-					return
-				}
-				if len(e.poster.ephemerals) != 1 || e.poster.ephemerals[0].text != answerUncertainText || e.poster.ephemerals[0].channel != "D1" {
-					t.Fatalf("late refusal must post the notice: %+v", e.poster.ephemerals)
-				}
-			})
-		}
-	}
-}
-
-// A late refusal still re-verifies the actor: a re-linked user gets nothing.
-func TestAnswerModalLateRefusalSuppressedWhenActorChanged(t *testing.T) {
+// B1: lateness is decided by the transport (see TestLateRefusal* in interactive_test.go), never
+// by the handler: a refusal returns its field error and posts nothing itself.
+func TestAnswerModalRefusalPostsNoNoticeItself(t *testing.T) {
 	e := newQEnv(t, qShapes()["single"])
-	e.qa = NewQuestionActions(&flippingStore{fakeQStore: e.st}, e.sub, e.poster, fixedBase, NewLimiter(), nil)
-	clk := newFakeClock()
-	e.qa.now = clk.clock().now
 	e.sub.answerErr = ErrAnswerStale
-	received := clk.Now()
-	clk.Advance(interactiveBudget + time.Second)
-	e.qa.HandleViewSubmission(context.Background(), ViewSubmission{
-		SlackUserID: "Uauth", CallbackID: "uzi_answer", PrivateMetadata: e.meta(t, nil), ReceivedAt: received,
-		Values: vals("q0_choice", choice("0"), "q0_text", textVal("")),
-	})
-	if len(e.poster.ephemerals) != 0 {
-		t.Fatalf("no notice may go to a re-linked actor: %+v", e.poster.ephemerals)
-	}
-}
-
-// A late success has nothing to add: the modal already closed and the answer is recorded.
-func TestAnswerModalLateSuccessPostsNothing(t *testing.T) {
-	e := newQEnv(t, qShapes()["single"])
-	clk := newFakeClock()
-	e.qa.now = clk.clock().now
-	received := clk.Now()
-	clk.Advance(interactiveBudget + time.Second)
 	resp := e.qa.HandleViewSubmission(context.Background(), ViewSubmission{
-		SlackUserID: "Uauth", CallbackID: "uzi_answer", PrivateMetadata: e.meta(t, nil), ReceivedAt: received,
-		Values: vals("q0_choice", choice("0"), "q0_text", textVal("")),
+		SlackUserID: "Uauth", CallbackID: "uzi_answer", PrivateMetadata: e.meta(t, nil),
+		ReceivedAt: time.Unix(1_000, 0), // long past its deadline on the wall clock
+		Values:     vals("q0_choice", choice("0"), "q0_text", textVal("")),
 	})
-	if !resp.isEmpty() || len(e.poster.ephemerals) != 0 {
+	if resp.ResponseAction != "errors" || len(e.poster.ephemerals) != 0 {
 		t.Fatalf("resp=%+v eph=%+v", resp, e.poster.ephemerals)
 	}
+}
+
+// The late notice re-verifies the actor and the DM on a fresh context.
+func TestNotifyLateRefusalPostsNoticeToVerifiedDM(t *testing.T) {
+	e := newQEnv(t, qShapes()["single"])
+	e.qa.NotifyLateRefusal(context.Background(), ViewSubmission{SlackUserID: "Uauth", CallbackID: "uzi_answer", PrivateMetadata: e.meta(t, nil)})
+	if len(e.poster.ephemerals) != 1 || e.poster.ephemerals[0].text != answerUncertainText || e.poster.ephemerals[0].channel != "D1" {
+		t.Fatalf("late refusal must post the notice: %+v", e.poster.ephemerals)
+	}
+}
+
+func TestNotifyLateRefusalSuppressed(t *testing.T) {
+	for name, setup := range map[string]func(*qEnv){
+		"actor re-linked": func(e *qEnv) {
+			e.qa = NewQuestionActions(&flippingStore{fakeQStore: e.st}, e.sub, e.poster, fixedBase, NewLimiter(), nil)
+		},
+		"unlinked":     func(e *qEnv) { e.st.userErr = pgx.ErrNoRows },
+		"DM moved off": func(e *qEnv) { e.poster.dmChannel = "D2" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newQEnv(t, qShapes()["single"])
+			setup(e)
+			e.qa.NotifyLateRefusal(context.Background(), ViewSubmission{SlackUserID: "Uauth", CallbackID: "uzi_answer", PrivateMetadata: e.meta(t, nil)})
+			if len(e.poster.ephemerals) != 0 {
+				t.Fatalf("no notice may go out: %+v", e.poster.ephemerals)
+			}
+		})
+	}
+}
+
+// The answer sent to the run is the model's raw label (after TrimSpace); normalization decides
+// emptiness and display only.
+func TestSubmittedLabelIsTheRawLabel(t *testing.T) {
+	zwj := "\U0001F468" + string(rune(0x200d)) + "\U0001F4BB dev" // man technologist joined by a ZWJ, then a word
+	shy := "co" + string(rune(0xad)) + "operate"
+	build := func(multi bool) runquestion.Payload {
+		return runquestion.Payload{QuestionID: "q-1", Questions: []runquestion.Item{{
+			Question: "Pick", MultiSelect: multi, Options: opts(string(rune(0x200b))+string(rune(0x200b)), " "+zwj+" ", shy),
+		}}}
+	}
+	t.Run("modal", func(t *testing.T) {
+		e := newQEnv(t, build(true))
+		e.submit(t, e.meta(t, nil), vals("q0_choice", choice("0", "1"), "q0_text", textVal("")))
+		if len(e.sub.answers) != 1 || len(e.sub.answers[0].answers) != 1 || e.sub.answers[0].answers[0] != zwj+"; "+shy {
+			t.Fatalf("answers = %+v", e.sub.answers)
+		}
+	})
+	t.Run("button", func(t *testing.T) {
+		e := newQEnv(t, build(false))
+		e.press(t, "slack_q_option_0")
+		if len(e.sub.answers) != 1 || e.sub.answers[0].answers[0] != zwj || e.sub.answers[0].opts.Label != zwj {
+			t.Fatalf("answers = %+v", e.sub.answers)
+		}
+	})
+	t.Run("only-ZWSP label is still empty", func(t *testing.T) {
+		if got := optionLabels(build(false).Questions[0]); len(got) != 2 {
+			t.Fatalf("labels = %q, want the ZWSP-only option dropped", got)
+		}
+	})
 }
 
 // N2: a model text made only of control or format runes normalizes to nothing; no Slack text

@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -88,7 +87,6 @@ type QuestionActions struct {
 
 	opener ModalOpener
 	cards  QuestionCardPublisher
-	now    func() time.Time // the interactive clock; nil = time.Now (tests inject)
 }
 
 // NewQuestionActions builds the handler. base resolves the instance's public URL for the
@@ -110,6 +108,8 @@ func (q *QuestionActions) SetQuestionCardPublisher(p QuestionCardPublisher) { q.
 var (
 	_ InboundHandler = (*QuestionActions)(nil)
 	_ ViewHandler    = (*QuestionActions)(nil)
+
+	_ LateRefusalNotifier = (*QuestionActions)(nil)
 )
 
 // verified is everything the verification proved, for the effect that follows it.

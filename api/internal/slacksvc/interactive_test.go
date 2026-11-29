@@ -756,6 +756,86 @@ func TestBlockedSubmissionGuardAcksEmptyOnceAndWriteStillCompletes(t *testing.T)
 	}
 }
 
+// notifyingViews is a view handler that never looks at a clock: lateness is the transport's
+// call, reported through NotifyLateRefusal.
+type notifyingViews struct {
+	funcViews
+	mu       sync.Mutex
+	notified int
+	ctxErr   error
+}
+
+func (n *notifyingViews) NotifyLateRefusal(ctx context.Context, _ ViewSubmission) {
+	n.mu.Lock()
+	n.notified++
+	n.ctxErr = ctx.Err()
+	n.mu.Unlock()
+}
+
+func (n *notifyingViews) count() int { n.mu.Lock(); defer n.mu.Unlock(); return n.notified }
+
+// runLateRefusalCase drives one submission whose handler returns resp. The guard is fired
+// first when guardFirst, via the fake clock, before the handler is released.
+func runLateRefusalCase(t *testing.T, resp ViewResponse, guardFirst bool) (*fakeAcker, *notifyingViews) {
+	t.Helper()
+	clk := newFakeClock()
+	ic := clk.clock()
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	views := &notifyingViews{funcViews: func(context.Context, ViewSubmission) ViewResponse {
+		started <- struct{}{}
+		<-release
+		return resp
+	}}
+	i := &Interactive{clk: &ic, Views: views, Mux: InboundMux{funcInbound(func(context.Context, BlockAction) {})}}
+	d := newDeps(t, i)
+	releaseOnCleanup(t, release)
+	ack := &fakeAcker{}
+	handleInteractive(context.Background(), ack, d, req("sub"), submitCB("U1", callbackRevise, "feedback"))
+	<-started
+	if guardFirst {
+		clk.Advance(interactiveBudget)
+	}
+	close(release)
+	eventually(t, "lane retired", func() bool { return lanesIdle(d) })
+	return ack, views
+}
+
+// B1 (b): the guard fires before the handler's refusal is sent. The refusal is dropped, so the
+// handler is asked to tell the submitter: exactly one notice, and no second ACK.
+func TestLateRefusalAfterGuardNotifiesOnce(t *testing.T) {
+	ack, views := runLateRefusalCase(t, ViewErrors("feedback", "nope"), true)
+	if ack.count("sub") != 1 || len(ack.snapshot()[0].payload) != 0 {
+		t.Fatalf("want the one empty guard ACK: %+v", ack.snapshot())
+	}
+	if views.count() != 1 {
+		t.Fatalf("notices = %d, want 1", views.count())
+	}
+	if views.ctxErr != nil {
+		t.Fatalf("the notice context must be fresh, got %v", views.ctxErr)
+	}
+}
+
+// A refusal that wins the race rides the ACK as its field errors and needs no notice.
+func TestRefusalBeforeGuardCarriesErrorsAndNoNotice(t *testing.T) {
+	ack, views := runLateRefusalCase(t, ViewErrors("feedback", "nope"), false)
+	snap := ack.snapshot()
+	if len(snap) != 1 || answerAckErrors(t, snap[0])["feedback"] != "nope" {
+		t.Fatalf("want one errors ACK: %+v", snap)
+	}
+	if views.count() != 0 {
+		t.Fatalf("notices = %d, want 0", views.count())
+	}
+}
+
+// An empty (success or uncertain) response that loses to the guard has nothing to add.
+func TestLateEmptyResponseNoNotice(t *testing.T) {
+	ack, views := runLateRefusalCase(t, ViewResponse{}, true)
+	if ack.count("sub") != 1 || views.count() != 0 {
+		t.Fatalf("acks=%+v notices=%d", ack.snapshot(), views.count())
+	}
+}
+
 // A handler panic still ACKs the submission (empty) and leaves the lane usable.
 func TestSubmissionHandlerPanicStillAcks(t *testing.T) {
 	i := &Interactive{Views: funcViews(func(context.Context, ViewSubmission) ViewResponse { panic("boom") })}
