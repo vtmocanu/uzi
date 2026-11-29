@@ -533,11 +533,16 @@ LIMIT 200;
 -- whether or not anything was done for it), and return what the caller needs to mark them. Two
 -- sweepers (or a restart overlap) never claim the same row (FOR UPDATE SKIP LOCKED).
 --
--- The claim drives from a bounded candidate set (cand), never from a scan of runs: the live runs
--- (the terminal set is apitypes.IsTerminalRunStatus, the predicate of runs_user_nonterminal_idx)
--- plus the anchors that can need work while their run is terminal (an invalidated delivery, a
--- pending gate close, an open gate, a carded card not yet final). Everything else is a settled
--- terminal row with nothing to do.
+-- The claim drives from slack_run_messages (m2, one row per anchored run), never from a scan of
+-- runs: the work predicate in WHERE is the live runs (an ARRAY(...) over runs_user_nonterminal_idx;
+-- the terminal set is apitypes.IsTerminalRunStatus) OR the anchors that can need work while their
+-- run is terminal (an invalidated delivery, a pending gate close, an open gate, a carded card not
+-- yet final). The three anchor-side terms mirror the partial index
+-- slack_run_messages_sweep_work_idx (migration 00561), so a terminal-heavy table is never scanned.
+-- The run row is fetched per anchor by primary key through the lateral subquery r. OFFSET 0 IS
+-- LOAD-BEARING: it keeps the planner from flattening r into the join, where the generic plan
+-- (plan_cache_mode=auto after five executions) drives from a Seq Scan of runs estimated at one
+-- row. Everything else is a settled terminal row with nothing to do.
 --
 -- Rows of the kinds in @excluded_kinds (chat, cross_check, judge, self_improve, passed from
 -- internal/runkind), repo-less runs and runs whose owner is not deliverable (the
@@ -556,20 +561,13 @@ LIMIT 200;
 --   status_changed the rendered `status|health` differs from the run's (as opposed to telemetry-only
 --                 drift: a newer last_seq or the 10-minute re-check), so the caller marks at status
 --                 priority only for a real change.
-WITH cand AS (
-    SELECT r0.id AS run_id FROM runs r0
-    WHERE r0.status NOT IN ('completed', 'failed', 'cancelled')
-    UNION
-    SELECT m0.run_id FROM slack_run_messages m0
-    WHERE m0.delivery_invalidated_at IS NOT NULL
-       OR m0.gate_close_pending
-       OR (m0.gate_ts IS NOT NULL AND m0.gate_ts <> '')
-       OR (m0.card_final_at IS NULL AND m0.card_fingerprint IS NOT NULL)
-), picked AS MATERIALIZED (
+WITH picked AS MATERIALIZED (
     SELECT m2.run_id, r.status::text AS status, f.invalidated, f.needs_card, f.needs_thread, f.status_changed
-    FROM cand
-    JOIN slack_run_messages m2 ON m2.run_id = cand.run_id
-    JOIN runs r ON r.id = m2.run_id
+    FROM slack_run_messages m2
+    CROSS JOIN LATERAL (
+        SELECT r1.id, r1.user_id, r1.repo_id, r1.kind, r1.status, r1.health, r1.last_seq, r1.gate_revision
+        FROM runs r1 WHERE r1.id = m2.run_id OFFSET 0
+    ) r
     JOIN users u ON u.id = r.user_id
                 AND u.is_active = true AND u.slack_notify = true
                 AND u.slack_link_confirmed_at IS NOT NULL AND u.slack_resolved_id IS NOT NULL
@@ -600,7 +598,14 @@ WITH cand AS (
                     AND lq.id IS DISTINCT FROM m2.question_id)) AS needs_thread,
                (m2.card_rendered_status IS DISTINCT FROM (r.status || '|' || r.health)) AS status_changed
     ) f
-    WHERE r.repo_id IS NOT NULL
+    WHERE (m2.run_id = ANY (ARRAY(SELECT r0.id FROM runs r0
+                                  WHERE r0.status NOT IN ('completed', 'failed', 'cancelled')))
+           OR m2.delivery_invalidated_at IS NOT NULL
+           OR (m2.card_fingerprint IS NOT NULL
+               AND (m2.gate_close_pending
+                    OR (m2.gate_ts IS NOT NULL AND m2.gate_ts <> '')
+                    OR m2.card_final_at IS NULL)))
+      AND r.repo_id IS NOT NULL
       AND r.kind <> ALL(@excluded_kinds::text[])
       AND NOT (r.status IN ('completed', 'failed', 'cancelled')
                AND m2.card_fingerprint IS NULL AND m2.delivery_invalidated_at IS NULL)

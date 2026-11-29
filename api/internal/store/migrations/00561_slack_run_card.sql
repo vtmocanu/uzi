@@ -24,8 +24,18 @@ ALTER TABLE slack_run_messages
     ADD COLUMN delivery_invalidated_at timestamptz,
     ADD COLUMN gate_close_pending      boolean NOT NULL DEFAULT false;
 
+-- The card reconcile sweep's work set (ClaimSlackCardSweep): the anchors that can need work while
+-- their run is terminal. Partial, so it holds only the open work, not every settled anchor. A
+-- plain (not CONCURRENTLY) build: the table holds one row per anchored run and the lock_timeout
+-- above bounds the wait for the lock.
+CREATE INDEX slack_run_messages_sweep_work_idx ON slack_run_messages (run_id)
+    WHERE delivery_invalidated_at IS NOT NULL
+       OR (card_fingerprint IS NOT NULL
+           AND (gate_close_pending OR (gate_ts IS NOT NULL AND gate_ts <> '') OR card_final_at IS NULL));
+
 -- +goose Down
 SET LOCAL lock_timeout = '5s';
+DROP INDEX IF EXISTS slack_run_messages_sweep_work_idx;
 ALTER TABLE slack_run_messages
     DROP COLUMN IF EXISTS gate_close_pending,
     DROP COLUMN IF EXISTS delivery_invalidated_at,

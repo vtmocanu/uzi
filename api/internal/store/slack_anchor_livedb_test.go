@@ -556,7 +556,10 @@ func swClaimWith(fx *wpFixture, q *store.Queries) map[uuid.UUID]store.ClaimSlack
 // swTx opens a transaction on its own pool connection, in which every anchor that is not this
 // fixture's is deleted (the delete is rolled back, and its row locks make a concurrent claim skip
 // those rows), so a cap or ordering assertion sees only the fixture's anchors. The returned
-// Queries run on the transaction; it is rolled back at cleanup.
+// Queries run on the transaction; it is rolled back at cleanup. The DELETE takes a row lock on every
+// foreign anchor that lasts until that rollback: a claim in another session (a parallel test, a
+// running api) skips them under FOR UPDATE SKIP LOCKED, and a writer to one of them waits, so the
+// transaction must stay short and always end in the cleanup rollback.
 func swTx(fx *wpFixture) *store.Queries {
 	fx.t.Helper()
 	tx, err := fx.pool.Begin(fx.ctx)
@@ -946,11 +949,14 @@ type sweepPlanRows struct {
 // TestClaimSlackCardSweepPlanLiveDB: the claim runs every 60 seconds and must never read the whole
 // runs table. Over a runs table that is mostly terminal (tens of thousands of terminal runs, a few
 // hundred live ones, the rows interleaved in one INSERT so heap order carries no signal), the
-// EXPLAIN of the claim under both a custom and a generic plan has no Seq Scan on runs: runs is
-// reached through the bounded candidate set (the live runs by their partial index, anchors by
-// run_id). The whole seed, its ANALYZE and the EXPLAINs run inside one transaction that is rolled
-// back, so nothing is left behind (deleting that many runs through their unindexed foreign keys
-// would take minutes).
+// EXPLAIN of the claim under a custom plan, a generic plan and the auto mode after six executions
+// (where the cache has switched to the generic plan) has no Seq Scan on runs or on
+// slack_run_messages: the claim drives from the anchors' partial work index and the live runs,
+// and fetches each run by primary key. About 15 percent of the terminal anchors are legacy
+// never-carded rows and some carry an open gate_ts, the skew that once inflated a candidate set.
+// The whole seed, its ANALYZE and the EXPLAINs run inside one transaction that is rolled back, so
+// nothing is left behind (deleting that many runs through their unindexed foreign keys would take
+// minutes).
 func TestClaimSlackCardSweepPlanLiveDB(t *testing.T) {
 	const total = 40000
 	fx := swFixture(t)
@@ -981,79 +987,155 @@ func TestClaimSlackCardSweepPlanLiveDB(t *testing.T) {
 		            ELSE (ARRAY['completed', 'failed', 'cancelled'])[1 + n % 3] END,
 		       'issue', now() - n * interval '1 minute', now() - n * interval '1 minute'
 		FROM generate_series(1, $4::int) n ORDER BY (n * 7919) % 1009, n`, owners, fx.repoID, fx.iid+1000, total)
-	mustExecTx(fx.ctx, t, tx, `INSERT INTO slack_run_messages (run_id, channel_id, root_ts, card_fingerprint, card_seq, card_rendered_status, card_final_at, card_checked_at, updated_at)
-		SELECT r.id, 'D-' || r.id, 'root-' || r.id, 'fp', r.last_seq, r.status || '|' || r.health,
-		       CASE WHEN r.status IN ('completed', 'failed', 'cancelled') THEN now() END, now(), now()
-		FROM runs r WHERE r.user_id = ANY($1::uuid[])`, owners)
+	// Anchors of every run. Terminal runs: about 15 percent never carded (every card field NULL, a
+	// legacy anchor), about 1 percent carded and final with a gate_ts still set; the rest carded and
+	// final. Live runs carry a live card.
+	mustExecTx(fx.ctx, t, tx, `INSERT INTO slack_run_messages (run_id, channel_id, root_ts, gate_ts, card_fingerprint, card_seq, card_rendered_status, card_final_at, card_checked_at, updated_at)
+		SELECT r.id, 'D-' || r.id, 'root-' || r.id,
+		       CASE WHEN t.terminal AND t.h = 15 THEN 'gate-' || r.id END,
+		       CASE WHEN t.terminal AND t.h < 15 THEN NULL ELSE 'fp' END,
+		       CASE WHEN t.terminal AND t.h < 15 THEN NULL ELSE r.last_seq END,
+		       CASE WHEN t.terminal AND t.h < 15 THEN NULL ELSE r.status || '|' || r.health END,
+		       CASE WHEN t.terminal AND t.h >= 15 THEN now() END,
+		       CASE WHEN t.terminal AND t.h < 15 THEN NULL ELSE now() END, now()
+		FROM runs r
+		CROSS JOIN LATERAL (SELECT r.status IN ('completed', 'failed', 'cancelled') AS terminal,
+		                           abs(hashtext(r.id::text)) % 100 AS h) t
+		WHERE r.user_id = ANY($1::uuid[])`, owners)
 	for _, tbl := range []string{"runs", "slack_run_messages", "users", "repos"} {
 		mustExecTx(fx.ctx, t, tx, "ANALYZE "+tbl)
 	}
 
-	for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
-		t.Run(mode, func(t *testing.T) {
-			simple := func(sql string) {
-				t.Helper()
-				if _, err := tx.Exec(fx.ctx, sql, pgx.QueryExecModeSimpleProtocol); err != nil {
-					t.Fatalf("exec %q: %v", sql, err)
-				}
-			}
-			simple("DEALLOCATE ALL")
-			simple("SET LOCAL plan_cache_mode = " + mode)
-			simple("PREPARE sweep_claim_plan AS " + store.ClaimSlackCardSweepSQL)
-			var raw []byte
-			if err := tx.QueryRow(fx.ctx, `EXPLAIN (FORMAT JSON) EXECUTE sweep_claim_plan(ARRAY['chat', 'cross_check', 'judge', 'self_improve']::text[])`,
-				pgx.QueryExecModeSimpleProtocol).Scan(&raw); err != nil {
-				t.Fatalf("EXPLAIN EXECUTE: %v", err)
-			}
-			var generic, custom int64
-			if err := tx.QueryRow(fx.ctx, `SELECT generic_plans, custom_plans FROM pg_prepared_statements WHERE name = 'sweep_claim_plan'`,
-				pgx.QueryExecModeSimpleProtocol).Scan(&generic, &custom); err != nil {
-				t.Fatalf("read pg_prepared_statements: %v", err)
-			}
-			if (mode == "force_generic_plan") != (generic > 0) || (mode == "force_custom_plan") != (custom > 0) {
-				t.Fatalf("%s planned generic=%d custom=%d: the EXPLAIN did not use the plan this test checks", mode, generic, custom)
-			}
-			var doc []struct {
-				Plan planNode `json:"Plan"`
-			}
-			if err := json.Unmarshal(raw, &doc); err != nil || len(doc) != 1 {
-				t.Fatalf("decode EXPLAIN JSON (%d docs): %v", len(doc), err)
-			}
-			var estimates []struct {
-				Plan sweepPlanRows `json:"Plan"`
-			}
-			if err := json.Unmarshal(raw, &estimates); err != nil {
-				t.Fatalf("decode EXPLAIN row estimates: %v", err)
-			}
-			root := &doc[0].Plan
-			// Every access path of runs: none may be a Seq Scan, and none may expect more than a tenth of
-			// the table per execution (an index scan of all of a linked owner's runs, or of the whole
-			// table in key order, is the same unbounded read as a Seq Scan).
-			var seq, other int
-			var wide []string
-			var walk func(n *sweepPlanRows)
-			walk = func(n *sweepPlanRows) {
-				if n.RelationName == "runs" {
-					if n.NodeType == "Seq Scan" {
-						seq++
-					} else {
-						other++
-					}
-					if n.PlanRows > total/10 {
-						wide = append(wide, fmt.Sprintf("%s on runs expects %.0f rows per execution", n.NodeType, n.PlanRows))
+	// The planner multiplies the independent selectivities of "card_fingerprint IS NOT NULL" and
+	// "card_final_at IS NULL", although the never-carded rows are NULL in both, so it expects the work
+	// set to be several times its real size. The per-anchor primary key lookups of runs then dominate
+	// the plan cost and a Seq Scan of the anchors lands within the planner's 1 percent cost fuzz of the
+	// partial index, which of the two is kept depending on the ANALYZE sample. So the runs rule is
+	// checked at the default costs, where the generic plan without OFFSET 0 reads all of runs, and
+	// the anchors rule at random_page_cost 1.1, the setting of the SSD storage the api runs on, where
+	// the index plan wins by a wide margin.
+	profiles := []struct {
+		name    string
+		rpc     string
+		anchors bool
+	}{{"default_costs", "4", false}, {"ssd_costs", "1.1", true}}
+	arms := []struct {
+		name    string
+		mode    string
+		execute int // EXPLAIN EXECUTEs before the one inspected
+	}{
+		{"force_custom_plan", "force_custom_plan", 0},
+		{"force_generic_plan", "force_generic_plan", 0},
+		{"auto_after_six", "auto", 5},
+	}
+	for _, arm := range arms {
+		for _, prof := range profiles {
+			arm, prof := arm, prof
+			mode := arm.name + "/" + prof.name
+			t.Run(mode, func(t *testing.T) {
+				simple := func(sql string) {
+					t.Helper()
+					if _, err := tx.Exec(fx.ctx, sql, pgx.QueryExecModeSimpleProtocol); err != nil {
+						t.Fatalf("exec %q: %v", sql, err)
 					}
 				}
-				for i := range n.Plans {
-					walk(&n.Plans[i])
+				simple("DEALLOCATE ALL")
+				simple("SET LOCAL random_page_cost = " + prof.rpc)
+				simple("SET LOCAL plan_cache_mode = " + arm.mode)
+				simple("PREPARE sweep_claim_plan AS " + store.ClaimSlackCardSweepSQL)
+				explain := func() []byte {
+					t.Helper()
+					var raw []byte
+					if err := tx.QueryRow(fx.ctx, `EXPLAIN (FORMAT JSON) EXECUTE sweep_claim_plan(ARRAY['chat', 'cross_check', 'judge', 'self_improve']::text[])`,
+						pgx.QueryExecModeSimpleProtocol).Scan(&raw); err != nil {
+						t.Fatalf("EXPLAIN EXECUTE: %v", err)
+					}
+					return raw
 				}
-			}
-			walk(&estimates[0].Plan)
-			if other == 0 {
-				t.Errorf("%s: no index scan of runs in the plan; the check is vacuous\n%s", mode, renderPlan(root, 0))
-			}
-			if seq != 0 || len(wide) != 0 {
-				t.Errorf("%s: %d Seq Scan node(s) on runs and wide scans %v; the claim must reach runs through its candidate set\n%s", mode, seq, wide, renderPlan(root, 0))
-			}
-		})
+				for i := 0; i < arm.execute; i++ {
+					explain()
+				}
+				raw := explain()
+				var generic, custom int64
+				if err := tx.QueryRow(fx.ctx, `SELECT generic_plans, custom_plans FROM pg_prepared_statements WHERE name = 'sweep_claim_plan'`,
+					pgx.QueryExecModeSimpleProtocol).Scan(&generic, &custom); err != nil {
+					t.Fatalf("read pg_prepared_statements: %v", err)
+				}
+				switch arm.mode {
+				case "force_custom_plan":
+					if generic != 0 || custom == 0 {
+						t.Fatalf("%s planned generic=%d custom=%d: the EXPLAIN did not use the plan this test checks", mode, generic, custom)
+					}
+				case "force_generic_plan", "auto":
+					if generic < 1 {
+						t.Fatalf("%s planned generic=%d custom=%d: no generic plan was used, so the generic plan is unchecked", mode, generic, custom)
+					}
+				}
+				var doc []struct {
+					Plan planNode `json:"Plan"`
+				}
+				if err := json.Unmarshal(raw, &doc); err != nil || len(doc) != 1 {
+					t.Fatalf("decode EXPLAIN JSON (%d docs): %v", len(doc), err)
+				}
+				var estimates []struct {
+					Plan sweepPlanRows `json:"Plan"`
+				}
+				if err := json.Unmarshal(raw, &estimates); err != nil {
+					t.Fatalf("decode EXPLAIN row estimates: %v", err)
+				}
+				root := &doc[0].Plan
+				// Every access path of runs: none may be a Seq Scan, and none may expect more than a tenth of
+				// the table per execution (an index scan of all of a linked owner's runs, or of the whole
+				// table in key order, is the same unbounded read as a Seq Scan). slack_run_messages may not be
+				// Seq Scanned either: its work set is read through the partial index.
+				var seq, other, anchorSeq int
+				var wide []string
+				var walk func(n *sweepPlanRows)
+				walk = func(n *sweepPlanRows) {
+					if n.RelationName == "runs" {
+						if n.NodeType == "Seq Scan" {
+							seq++
+						} else {
+							other++
+						}
+						if n.PlanRows > total/10 {
+							wide = append(wide, fmt.Sprintf("%s on runs expects %.0f rows per execution", n.NodeType, n.PlanRows))
+						}
+					}
+					if n.RelationName == "slack_run_messages" && n.NodeType == "Seq Scan" {
+						anchorSeq++
+					}
+					for i := range n.Plans {
+						walk(&n.Plans[i])
+					}
+				}
+				walk(&estimates[0].Plan)
+				if other == 0 {
+					t.Errorf("%s: no index scan of runs in the plan; the check is vacuous\n%s", mode, renderPlan(root, 0))
+				}
+				if seq != 0 || len(wide) != 0 || (prof.anchors && anchorSeq != 0) {
+					t.Errorf("%s: %d Seq Scan node(s) on runs, %d on slack_run_messages, wide scans %v; the claim must read only its work set\n%s", mode, seq, anchorSeq, wide, renderPlan(root, 0))
+				}
+				if arm.mode == "force_generic_plan" {
+					// Evidence for the report: the executed generic plan's wall time (rolled back with the seed).
+					var out []string
+					rows, err := tx.Query(fx.ctx, `EXPLAIN (ANALYZE, COSTS OFF) EXECUTE sweep_claim_plan(ARRAY['chat', 'cross_check', 'judge', 'self_improve']::text[])`, pgx.QueryExecModeSimpleProtocol)
+					if err != nil {
+						t.Fatalf("EXPLAIN ANALYZE: %v", err)
+					}
+					for rows.Next() {
+						var line string
+						if err := rows.Scan(&line); err != nil {
+							t.Fatalf("scan: %v", err)
+						}
+						out = append(out, line)
+					}
+					rows.Close()
+					if len(out) > 1 {
+						t.Logf("generic plan EXPLAIN ANALYZE tail: %s | %s", out[len(out)-2], out[len(out)-1])
+					}
+				}
+			})
+		}
 	}
 }
