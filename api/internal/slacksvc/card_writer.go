@@ -196,6 +196,9 @@ type cardMark struct {
 	fails     int
 }
 
+// gateCloseWakePrefix keys the WakeAt that retries a gate close; its wake marks at decision priority.
+const gateCloseWakePrefix = "gate-close@"
+
 type wakeKey struct {
 	run uuid.UUID
 	key string
@@ -342,7 +345,7 @@ func (w *cardWriter) wakeAt(runID uuid.UUID, t time.Time, key string) {
 // promoteWakes turns the wakes due at now into immediate marks and returns the earliest one left.
 func (w *cardWriter) promoteWakes(now time.Time) (next time.Time) {
 	w.mu.Lock()
-	var due []uuid.UUID
+	var due []wakeKey
 	keep := w.wakes[:0]
 	for _, e := range w.wakes {
 		if e.at.After(now) {
@@ -352,12 +355,16 @@ func (w *cardWriter) promoteWakes(now time.Time) (next time.Time) {
 			}
 			continue
 		}
-		due = append(due, e.run)
+		due = append(due, e.wakeKey)
 	}
 	w.wakes = keep
 	w.mu.Unlock()
-	for _, id := range due {
-		w.mark(id, PriorityStatus, time.Time{})
+	for _, k := range due {
+		prio := PriorityStatus
+		if strings.HasPrefix(k.key, gateCloseWakePrefix) {
+			prio = PriorityDecision // the close is a decision-priority edit: a status-starved budget must not strand it
+		}
+		w.mark(k.run, prio, time.Time{})
 	}
 	return next
 }

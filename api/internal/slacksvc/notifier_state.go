@@ -724,7 +724,7 @@ func (n *Notifier) closeGate(ctx context.Context, rc store.GetSlackRunContextRow
 			// Keep the gate: the close is retried, paced by the admission budget's next token. The
 			// retry time lives apart from the card's dirty entry, so other marks are served at once.
 			at := n.cards.gateCloseRetryAt(rc.ID, n.nextAdmission(PriorityDecision))
-			n.WakeAt(rc.ID, at, "gate-close@"+at.UTC().Format(time.RFC3339Nano))
+			n.WakeAt(rc.ID, at, gateCloseWakePrefix+at.UTC().Format(time.RFC3339Nano))
 			return stepOK
 		}
 	}
