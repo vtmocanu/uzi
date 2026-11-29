@@ -106,8 +106,10 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 	var anchor store.SlackRunMessage
 	switch {
 	case errors.Is(err, pgx.ErrNoRows) && carded:
-		// One writer (PRD #4845): the card writer creates the root and then enqueues a state
-		// event, which drives everything below against the new anchor.
+		// One writer (PRD #4845): the card writer creates the root and then enqueues a
+		// reconcile, which re-posts only the open gate, question or pending close against the new
+		// anchor (park, publication and terminal replies dropped before the root exists are the
+		// accepted O6 edge, PRD D32).
 		n.markCard(rc.ID, cardEventPrio(rc.Status))
 		return stepStop
 	case errors.Is(err, pgx.ErrNoRows):

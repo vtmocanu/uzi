@@ -2,6 +2,7 @@ package slacksvc
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,6 +84,60 @@ func TestCardReplacementToAChangedRecipientIsNotPosted(t *testing.T) {
 	if len(e.fp.blocks) != delivered || len(e.fp.posted) != delivered {
 		t.Fatalf("a replacement must not go to a DM the writer did not verify: %+v", e.fp.blocks[delivered:])
 	}
+}
+
+// The drain reaches a run before the writer has made its root and drops the state event; the
+// reconcile the writer hands over after creating the root is what posts the open question.
+func TestCardQuestionIsPostedOnceThroughTheReconcileHandoff(t *testing.T) {
+	e := newCardEnv(t, "awaiting_input")
+	e.rc().LatestQuestionID = "q-1"
+	e.cl.question = questionJSON(t, "q-1", questionItem())
+	e.publish("awaiting_input")
+	e.drain() // no anchor yet: the state event is dropped
+	if len(e.fp.blocks) != 0 {
+		t.Fatalf("nothing may be posted before the root exists: %+v", e.fp.blocks)
+	}
+	e.settle()
+	if e.row() == nil || e.rootPosts() != 1 {
+		t.Fatalf("the card must exist: row=%+v posts=%d", e.row(), e.rootPosts())
+	}
+	asks := 0
+	for _, c := range e.fp.blocks {
+		if c.thread == e.row().RootTs && strings.Contains(c.sectionText+c.fallback, "Which store?") {
+			asks++
+		}
+	}
+	if asks != 1 {
+		t.Fatalf("the question must be posted exactly once under the card: %d, %+v", asks, e.fp.blocks)
+	}
+}
+
+// ToDM compares the Slack id as well as the channel: a relink to another Slack user that resolves
+// to the same DM channel is still a different recipient.
+func TestCardFirstRootAndReplacementRefuseARelinkToTheSameChannel(t *testing.T) {
+	t.Run("first root", func(t *testing.T) {
+		e := newCardEnv(t, "running")
+		e.fp.dmFor["U2"] = "D1" // same channel, different Slack id
+		e.src.onRead = func() { e.cl.slackID = "U2" }
+		e.publish("running")
+		e.writer()
+		if len(e.fp.blocks) != 0 || len(e.fp.posted) != 0 || e.row() != nil {
+			t.Fatalf("a changed Slack id must get no first root: %+v", e.fp.blocks)
+		}
+	})
+	t.Run("replacement", func(t *testing.T) {
+		e := newCardEnv(t, "running")
+		e.fp.dmFor["U3"] = "D2" // same channel as U2, different Slack id
+		e.steady("running")
+		e.cl.slackID = "U2" // relinked: the anchor is replaced, in D2
+		e.src.onRead = func() { e.cl.slackID = "U3" }
+		delivered := len(e.fp.blocks)
+		e.n.markCard(e.id, PriorityStatus)
+		e.writer()
+		if len(e.fp.blocks) != delivered || len(e.fp.posted) != delivered {
+			t.Fatalf("a replacement must not go to a Slack id the writer did not verify: %+v", e.fp.blocks[delivered:])
+		}
+	})
 }
 
 // handleNotify runs its fences after the final DM resolve, which can itself open a DM: authority

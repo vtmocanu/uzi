@@ -77,7 +77,7 @@ func safeHTTPSURL(raw string) (string, bool) {
 		return "", false
 	}
 	out := u.String()
-	if strings.ContainsAny(out, "<>|\"\\") || strings.IndexFunc(out, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+	if strings.ContainsAny(out, "<>|\"\\") || strings.IndexFunc(out, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) >= 0 {
 		return "", false
 	}
 	return out, true

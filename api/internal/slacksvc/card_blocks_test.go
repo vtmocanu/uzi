@@ -778,6 +778,22 @@ func TestCardMRLinkURLIsEscapedAndFallbackRepoIsEscaped(t *testing.T) {
 	}
 }
 
+// A format (Cf) rune such as a bidi override or a zero-width space in the URL means no link: it
+// would otherwise reach the emitted link unencoded.
+func TestCardMRLinkWithFormatRuneInURLEmitsNoLink(t *testing.T) {
+	for name, r := range map[string]string{"bidi override": "‮", "zero-width space": "​"} {
+		t.Run(name, func(t *testing.T) {
+			rc := cardRC()
+			rc.MrWebUrl = pgtype.Text{String: "https://github.com/acme/api/pull/1?a=x" + r + "y", Valid: true}
+			rc.MrIid = pgtype.Int8{Int64: 1, Valid: true}
+			blocks, _ := cardBlocks(projectCard(cardDTO(), rc, nil, cardRead), cardBase, fixedNonce)
+			if all := emittedText(t, blocks).all(); strings.Contains(all, "pull/1") || strings.Contains(all, r) {
+				t.Fatalf("a URL with a format rune must emit no link: %q", all)
+			}
+		})
+	}
+}
+
 // A credential-shaped value in the PR URL's path or query means no link at all: the label alone,
 // never a link to a partly redacted target, and the value appears nowhere in the card JSON.
 func TestCardMRLinkWithCredentialInURLEmitsNoLink(t *testing.T) {

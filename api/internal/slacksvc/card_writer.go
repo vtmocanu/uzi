@@ -34,8 +34,10 @@ import (
 //   - Limits: a denied or failed run keeps its entry with a not-before time (the budget's next
 //     token, a 429's Retry-After, or a backoff of 30 s doubling to 5 min). Nothing sleeps on a
 //     limit and nothing here blocks the notifier drain.
-//   - Hand-off: after a root is created or replaced the writer enqueues a state event, so the
-//     drain re-posts the open gate or question into the new thread; after any write or skip it
+//   - Hand-off: after a root is created or replaced the writer enqueues a reconcile (PRD
+//     D32), so the drain re-posts only the open gate, question or pending close into the new
+//     thread (park, publication and terminal replies dropped before the root exists are the
+//     accepted O6 edge); after any write or skip it
 //     checks the thread work (a missing decision, a pending gate close) and enqueues a
 //     threadReconcile event for the drain when there is some.
 
