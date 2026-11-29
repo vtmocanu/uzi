@@ -2023,7 +2023,8 @@ func TestAnalyticsPrecomputeDeleteOrderingLiveDB(t *testing.T) {
 				s := e.open(t)
 				counter := e.counterOf(t, s)
 				newDocs := apDocs("B", "c", "d")
-				pub, release := e.pausedPublish(t, s, apSection, counter, apNow(), newDocs)
+				publishedAt := apNow()
+				pub, release := e.pausedPublish(t, s, apSection, counter, publishedAt, newDocs)
 				pubPID := int64(s.conn.PgConn().PID())
 
 				d, err := e.pool.BeginTx(e.ctx, pgx.TxOptions{IsoLevel: lv.iso})
@@ -2056,9 +2057,7 @@ func TestAnalyticsPrecomputeDeleteOrderingLiveDB(t *testing.T) {
 					if apSQLState(derr) != "40001" {
 						t.Fatalf("deleter COMMIT = %v, want SQLSTATE 40001", derr)
 					}
-					if got := e.docCount(t); got != int64(len(newDocs)) {
-						t.Fatalf("docs = %d, want the published set (%d) to remain", got, len(newDocs))
-					}
+					e.assertSet(t, "after failed deleter COMMIT", publishedAt, newDocs)
 					if got := e.counter(t); got != counter {
 						t.Fatalf("counter = %d, want it unchanged at %d", got, counter)
 					}
