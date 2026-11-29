@@ -725,6 +725,8 @@ type recordingDB struct {
 	lane   string   // the lane of the Pass in progress, set through OnLane
 	lanes  []string // the lane active at each BeginTx, failed begins included
 	failTx atomic.Bool
+	// failOnly, when set, limits failTx to the BeginTx of that lane (guarded by mu).
+	failOnly string
 }
 
 // OnLane is the UsageFolderOptions.OnLane hook of a folder built over this db.
@@ -762,8 +764,9 @@ type recordingTx struct {
 func (d *recordingDB) BeginTx(ctx context.Context, o pgx.TxOptions) (pgx.Tx, error) {
 	d.mu.Lock()
 	d.lanes = append(d.lanes, d.lane)
+	failLane := d.failOnly == "" || d.failOnly == d.lane
 	d.mu.Unlock()
-	if d.failTx.Load() {
+	if d.failTx.Load() && failLane {
 		return nil, errors.New("injected begin failure")
 	}
 	tx, err := d.UsageFolderDB.BeginTx(ctx, o)
@@ -875,7 +878,8 @@ func TestUsageFolderLaneQueryErrorBacksOffMissingLaneLiveDB(t *testing.T) {
 // An UNCAPPED missing-lane query (nothing pending, so the lane runs its query on the whole lane
 // budget) that fails with less than half a lane budget left at the lane's start says nothing
 // about the query, so it must NOT start the MissingBackoff: the next Pass queries again at once.
-// (A capped query never backs off either, see TestUsageFolderContendedRetryStillSelectsLiveDB.)
+// (A FAILED capped query never backs off (slow-query-leaves-retry-time in
+// TestUsageFolderContendedRetryStillSelectsLiveDB); an empty capped traversal does (missing-no-new-run).)
 // The budget is injected through the folder's budget seam, so no wall-clock time decides anything.
 func TestUsageFolderLaneQueryErrorAfterRetryDoesNotBackOffLiveDB(t *testing.T) {
 	e := newFolderEnv(t)
@@ -1805,6 +1809,11 @@ func TestUsageFolderContendedRetryStillSelectsLiveDB(t *testing.T) {
 		for _, r := range ids {
 			e.wantFresh(t, "retained run", r)
 		}
+		// The capped query failed (its quarter of the lane ended), which says nothing about the
+		// query, so it must not start the backoff (the clock is frozen: any backoff would show).
+		if b := f.MissingBackoffForTest(); !b.IsZero() {
+			t.Fatalf("missing backoff = %v after a FAILED capped query, want none", b)
+		}
 	})
 
 	// An EMPTY capped traversal still starts the missing lane's backoff, and a backed-off lane
@@ -1915,6 +1924,12 @@ func TestUsageFolderContendedRetryStillSelectsLiveDB(t *testing.T) {
 			}
 			passNoErr(t, c.f, "tick 3 (fresh tick)")
 			wantSelected(t, "tick 3 (fresh tick)", c.sel.take(name), n)
+			if name == "stale" {
+				// The one-run window was full, so the cursor sits on the run it returned.
+				if got := c.f.StaleCursorForTest(); got != n {
+					t.Fatalf("stale cursor after tick 3 = %s, want the selected run %s", got, n)
+				}
+			}
 
 			// At a cap of 1 the new run may have been dropped from the full queue on tick 3; it stays
 			// stale or missing in the database and is found again after the cursor wraps.
@@ -1922,5 +1937,47 @@ func TestUsageFolderContendedRetryStillSelectsLiveDB(t *testing.T) {
 			c.waitKickDone(t)
 			passUntil(t, c.f, e.passBound(t), func() bool { return e.isFresh(t, r) && e.isFresh(t, n) })
 		})
+	}
+}
+
+// A lane's real query failure joined with a retry that ran out of the lane's time must still be
+// reported: the routine deadline is classed apart from it, not instead of it.
+func TestUsageFolderJoinedLaneErrorKeepsQueryFailureLiveDB(t *testing.T) {
+	const lane = time.Second
+	e := newFolderEnv(t)
+	k := &laneKit{e: e, name: "missing"}
+	var phase atomic.Int32
+	phase.Store(1)
+	c := e.startContended(t, 3, lane, func(ctx context.Context, ids []uuid.UUID) (int64, error) {
+		if phase.Load() == 2 && len(ids) == 1 && ids[0] == k.r {
+			<-ctx.Done()
+			return 0, ctx.Err()
+		}
+		return e.realMaterialize(ctx, ids)
+	}, func(f *store.UsageFolder, releaseKick func()) {
+		store.SetWaitHookForTest(f, func(ids []uuid.UUID) {
+			if phase.Load() == 2 && len(ids) == 1 && ids[0] == k.r {
+				releaseKick()
+			}
+		})
+	})
+	r := k.retained(t)
+
+	passNoErr(t, c.f, "tick 1")
+	wantIDs(t, "pending after tick 1", c.f.RetryMissingForTest(), r)
+
+	// Tick 2: the missing lane's query fails at once with a real error, then its retry gets the
+	// materializer and runs the lane out of time.
+	phase.Store(2)
+	c.db.mu.Lock()
+	c.db.failOnly = "missing"
+	c.db.mu.Unlock()
+	c.db.failTx.Store(true)
+	_, err := c.f.Pass(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "injected begin failure") {
+		t.Fatalf("tick 2: Pass returned %v, want an error carrying the injected query failure", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("tick 2: the routine deadline was reported too: %v", err)
 	}
 }

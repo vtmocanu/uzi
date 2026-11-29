@@ -104,7 +104,7 @@ type UsageFolder struct {
 	// attempted (the materializer was busy) or failed with under half a lane budget left after
 	// acquiring it, and the ids a lane selected but had no time left to attempt. The next Pass
 	// retries them run by run, after the lane's query and before it folds the ids that query
-	// returned (see Pass). Each queue holds at most LaneLimit ids, oldest first (guarded by passMu).
+	// returned (see Pass). Each queue holds at most LaneLimit ids, in retry order (guarded by passMu).
 	retryStale   []uuid.UUID
 	retryMissing []uuid.UUID
 	// staleFreshTurn / missingFreshTurn alternate a lane's ticks while LaneLimit is 1 and a retry
@@ -356,13 +356,15 @@ func (f *UsageFolder) Wait(ctx context.Context) error {
 // Each lane runs, in this order: (1) its fresh query, (2) its pending retries, (3) the fold of
 // the ids the query returned. The query comes first so that a retry a busy or slow materializer
 // keeps cutting short cannot stop the lane from selecting new work; the retries come before the
-// fold so that a run kept pending still gets the lane's first materializer call. When a lane has
+// fold so that, when the lane runs both phases, a run kept pending still gets the lane's first
+// materializer call (a LaneLimit 1 fresh tick runs no retries). When a lane has
 // both retries and a fresh query due, the query phase is capped to a quarter of the lane budget
 // (and so is its rollback), which leaves the retries at least three quarters of it: that is the
 // time left to attempt a retry. Whether an attempt completes is still up to the database.
 //
 // The accepted trade-off: when the retries use up a lane, that tick's fresh ids are queued
-// unattempted and come back as single-run retries; that is correct, at lower throughput under
+// unattempted and come back as single-run retries (when the queue already holds LaneLimit ids they
+// are dropped and found again after the cursor wraps); that is correct, at lower throughput under
 // sustained contention.
 func (f *UsageFolder) Pass(ctx context.Context) (int64, error) {
 	f.passMu.Lock()
