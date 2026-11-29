@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -33,14 +34,14 @@ func assertGolden(t *testing.T, name string, v any) {
 		t.Fatal(err)
 	}
 	got = append(got, '\n')
-	path := "testdata/" + name
+	path := filepath.Join("testdata", filepath.Base(name))
 	if *updateGoldens {
-		if err := os.WriteFile(path, got, 0o644); err != nil {
+		if err := os.WriteFile(path, got, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		return
 	}
-	want, err := os.ReadFile(path)
+	want, err := os.ReadFile(path) //nolint:gosec // G304: a fixed testdata golden, base name only.
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,11 +257,11 @@ type coupledSubmitter struct {
 }
 
 func (c *coupledSubmitter) SubmitAnswers(ctx context.Context, userID, runID uuid.UUID, qid string, answers []string, opts AnswerOptions) error {
-	c.fakeSubmitter.answers = append(c.fakeSubmitter.answers, submittedAnswer{userID: userID, runID: runID, questionID: qid, answers: answers, opts: opts})
+	c.answers = append(c.answers, submittedAnswer{userID: userID, runID: runID, questionID: qid, answers: answers, opts: opts})
 	if c.committed {
 		return ErrAnswerAlreadySubmitted
 	}
-	if err := c.fakeSubmitter.answerErr; err != nil {
+	if err := c.answerErr; err != nil {
 		return err
 	}
 	c.committed = true
@@ -739,7 +740,7 @@ func (e *qEnv) submit(t *testing.T, meta string, values map[string]map[string]sl
 
 func vals(kv ...any) map[string]map[string]slack.BlockAction {
 	m := map[string]map[string]slack.BlockAction{}
-	for i := 0; i < len(kv); i += 2 {
+	for i := 0; i+1 < len(kv); i += 2 {
 		id := kv[i].(string)
 		action := answerChoiceAction
 		if strings.HasSuffix(id, "_text") {
