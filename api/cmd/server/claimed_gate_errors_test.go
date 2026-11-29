@@ -45,6 +45,8 @@ func TestTranslateClaimedGateErr(t *testing.T) {
 		"revision pending":           {workersvc.ErrPlanRevisionPending, want{notWritten: true, specific: slacksvc.ErrPlanRevisionPending}},
 		"revise cap":                 {workersvc.ErrReviseCapReached, want{notWritten: true, specific: slacksvc.ErrReviseCapReached}},
 		"invalid selection":          {workersvc.ErrInvalidSelection, want{notWritten: true, specific: slacksvc.ErrSelectionRejected}},
+		"tx not started":             {fmt.Errorf("%w: %w", workersvc.ErrGateTxNotStarted, boom), want{notWritten: true}},
+		"tx not started deadline":    {fmt.Errorf("%w: %w", workersvc.ErrGateTxNotStarted, context.DeadlineExceeded), want{notWritten: true}},
 		"run terminal":               {workersvc.ErrRunTerminal, want{notWritten: true}},
 		"run not found":              {workersvc.ErrRunNotFound, want{notWritten: true}},
 		"capability unmet":           {workersvc.ErrCapabilityUnmet, want{notWritten: true}},

@@ -207,6 +207,13 @@ func (f *fakeNotifStore) ClearSlackRunGateUnclaimed(_ context.Context, runID uui
 	}
 	return store.SlackRunMessage{RunID: runID}, nil
 }
+func (f *fakeNotifStore) ClearSlackRunGateObserved(_ context.Context, arg store.ClearSlackRunGateObservedParams) (store.SlackRunMessage, error) {
+	f.gateSet = append(f.gateSet, store.SetSlackRunGateParams{RunID: arg.RunID})
+	if f.gateClearErr != nil {
+		return store.SlackRunMessage{}, f.gateClearErr
+	}
+	return store.SlackRunMessage{RunID: arg.RunID}, nil
+}
 func (f *fakeNotifStore) SetSlackRunGateGenUnclaimed(_ context.Context, arg store.SetSlackRunGateGenUnclaimedParams) (store.SlackRunMessage, error) {
 	if f.onGateGen != nil {
 		f.onGateGen()

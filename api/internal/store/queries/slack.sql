@@ -478,6 +478,21 @@ SET gate_ts = NULL, gate_state = NULL,
 WHERE run_id = @run_id AND gate_state IS DISTINCT FROM 'submitting'
 RETURNING *;
 
+-- name: ClearSlackRunGateObserved :one
+-- ClearSlackRunGateUnclaimed fenced on the gate the caller OBSERVED: clears only while the anchor
+-- still holds the same gate_ts and the same gate_state (NULL-safe) and no claim holds it, so a
+-- close edit on a card that was re-carded or re-claimed meanwhile never clears the newer gate.
+-- No row = refused. Nulls the claim columns; gate_decided_revision is never touched.
+UPDATE slack_run_messages
+SET gate_ts = NULL, gate_state = NULL,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = @run_id
+  AND gate_ts = @gate_ts
+  AND gate_state IS NOT DISTINCT FROM @gate_state
+  AND gate_state IS DISTINCT FROM 'submitting'
+RETURNING *;
+
 -- name: GetRunUserInputByClientRef :one
 -- The verdict input a Slack gate claim enqueued (PRD #4847 m4): run_user_inputs.client_ref is
 -- the claim id, unique across all runs by run_user_inputs_client_ref_key. Absent = the verdict did not land.

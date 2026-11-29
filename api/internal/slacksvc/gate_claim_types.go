@@ -56,8 +56,11 @@ type GateSubmitRequest struct {
 	Kind   string // GateClaimApprove, GateClaimRevise or GateClaimReject
 	Body   string // revise feedback or reject reason; ignored for approve
 	Source string // agent source for approve ("repo" or "own"); empty otherwise
-	// GateTS, GateRevision and ClaimID bind the write to the claim: the service refuses it
-	// unless the anchor still holds exactly this claim.
+	// ChannelID, RootTS, GateTS, GateRevision and ClaimID bind the write to the claim: the
+	// service refuses it unless the anchor (same channel and root message) still holds exactly
+	// this claim.
+	ChannelID    string
+	RootTS       string
 	GateTS       string
 	GateRevision int64
 	ClaimID      uuid.UUID

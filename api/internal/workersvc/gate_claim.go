@@ -29,7 +29,16 @@ var (
 	// ErrGateClaimNotApplicable refuses Precondition/ClientRef on any kind but approve_plan,
 	// reject_plan and revise_plan.
 	ErrGateClaimNotApplicable = errors.New("a gate claim applies only to approve_plan, reject_plan and revise_plan")
+	// ErrGateTxNotStarted wraps a failure of the claimed gate transaction's setup (BEGIN, the
+	// SET LOCAL timeouts, or the initial run lock) before anything was written. It is a
+	// definite not-written outcome, unlike an error from COMMIT.
+	ErrGateTxNotStarted = errors.New("the gate transaction did not start")
 )
+
+// gateTxNotStarted wraps a pre-write setup failure in ErrGateTxNotStarted, keeping the cause.
+func gateTxNotStarted(err error) error {
+	return fmt.Errorf("%w: %w", ErrGateTxNotStarted, err)
+}
 
 // gateClaimStaleAfter is how old a claim with no matching input must be before a reconciler
 // restores it, so reconciliation never competes with a live request.
@@ -38,10 +47,10 @@ const gateClaimStaleAfter = 30 * time.Second
 // SlackGatePrecondition builds the SubmitInputOptions.Precondition for a Slack gate verdict. Under
 // the run lock it requires the run to be awaiting_approval at gateRevision (the anchor's
 // COALESCE(gate_revision, 0)), then locks the run's slack_run_messages row and requires
-// gate_state 'submitting', gate_claim_id == claimID, the same gate_ts and the same normalized
-// revision. A run mismatch returns *GateRevisionMismatchError; an anchor mismatch (or a missing
+// gate_state 'submitting', gate_claim_id == claimID, the same channel_id and root_ts (the
+// anchor's coordinates), the same gate_ts and the same normalized revision. A run mismatch returns *GateRevisionMismatchError; an anchor mismatch (or a missing
 // anchor) returns ErrGateClaimLost. Either refusal wrote nothing.
-func SlackGatePrecondition(gateTS string, gateRevision int64, claimID uuid.UUID) func(context.Context, *store.Queries, store.Run) error {
+func SlackGatePrecondition(channelID, rootTS, gateTS string, gateRevision int64, claimID uuid.UUID) func(context.Context, *store.Queries, store.Run) error {
 	return func(ctx context.Context, q *store.Queries, run store.Run) error {
 		if run.Status != "awaiting_approval" || run.GateRevision != gateRevision {
 			return &GateRevisionMismatchError{Expected: gateRevision, Current: run.GateRevision}
@@ -59,6 +68,7 @@ func SlackGatePrecondition(gateTS string, gateRevision int64, claimID uuid.UUID)
 		}
 		if !m.GateState.Valid || m.GateState.String != "submitting" ||
 			!m.GateClaimID.Valid || uuid.UUID(m.GateClaimID.Bytes) != claimID ||
+			m.ChannelID != channelID || m.RootTs != rootTS ||
 			!m.GateTs.Valid || m.GateTs.String != gateTS || rev != gateRevision {
 			return ErrGateClaimLost
 		}
@@ -130,11 +140,11 @@ func (s *Service) submitClaimedVerdict(ctx context.Context, userID, runID uuid.U
 	opener := &Service{txBeginner: beginner}
 	tx, err := opener.beginReadCommitted(ctx)
 	if err != nil {
-		return SubmitInputResult{}, err
+		return SubmitInputResult{}, gateTxNotStarted(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := setClaimedGateTimeouts(ctx, tx); err != nil {
-		return SubmitInputResult{}, err
+		return SubmitInputResult{}, gateTxNotStarted(err)
 	}
 	q := store.New(tx)
 	run, err := q.GetRunByIDForUpdate(ctx, runID)
@@ -142,7 +152,7 @@ func (s *Service) submitClaimedVerdict(ctx context.Context, userID, runID uuid.U
 		return SubmitInputResult{}, ErrRunNotFound
 	}
 	if err != nil {
-		return SubmitInputResult{}, err
+		return SubmitInputResult{}, gateTxNotStarted(err)
 	}
 	if run.UserID != userID || run.Kind == runkind.CrossCheck {
 		return SubmitInputResult{}, ErrRunNotFound
@@ -212,9 +222,8 @@ const (
 	// GateReconcileNoClaim: the anchor does not hold this claim id (none, settled, restored,
 	// cleared or replaced). Nothing was written; the caller must not edit Slack.
 	GateReconcileNoClaim GateReconcileOutcome = iota
-	// GateReconcileSettled: the claim's input was found (or, for a reject claim, the run failed
-	// as plan_rejected at the claimed revision: a server-side reject writes no input); the claim
-	// was settled and the decided revision recorded.
+	// GateReconcileSettled: the claim's input was found (matched by client_ref); the claim was
+	// settled and the decided revision recorded. Never reported without an input.
 	GateReconcileSettled
 	// GateReconcileRestored: no input, the run still awaits approval at the claimed revision and
 	// the claim is at least 30 s old; gate_state returned to its prior state.
@@ -245,9 +254,10 @@ type GateReconcileResult struct {
 //  3. read the run (plain read: no runs FOR UPDATE, so the lock order stays anchor only);
 //  4. compare-and-set on the claim id: found settles; not found and the run is still
 //     awaiting_approval at COALESCE(gate_revision, 0) restores, but only when the claim is at
-//     least 30 s old by the database clock (younger reports Pending); not found, a reject claim
-//     and the run failed as plan_rejected at the claimed revision (a server-side reject writes
-//     no input) settles as rejected; not found and the gate moved on otherwise clears;
+//     least 30 s old by the database clock (younger reports Pending); not found and the gate
+//     moved on clears, except that a reject claim younger than 30 s on a terminal run at the
+//     claimed revision reports Pending (a server-side reject writes no input, so its own writer
+//     settles it);
 //  5. COMMIT. A COMMIT error wraps ErrCommitUncertain; the call is idempotent, so the caller
 //     retries on a later event.
 //
@@ -327,18 +337,21 @@ func (s *Service) reconcileUnlanded(ctx context.Context, tx pgx.Tx, q *store.Que
 		res.Row, err = q.RestoreSlackRunGateClaim(ctx, store.RestoreSlackRunGateClaimParams{RunID: runID, ClaimID: claimID})
 		return res, err
 	}
-	// A server-side reject (no live poller) writes no input row: it moves the run straight to
-	// failed with fail_origin 'plan_rejected' at the claimed revision. A reject claim on such a run
-	// is settled as rejected, at any age: the run was in fact rejected at this revision, so the card
-	// says "Plan rejected" whether the notifier reconciles before the writer settles, the writer's
-	// COMMIT result was lost, or its settle failed. The writer's own later settle then writes 0 rows
-	// and edits nothing. Any other terminal run is cleared as a gate that moved on.
-	if err == nil && anchor.GateClaimKind.String == "reject" && run.Status == "failed" &&
-		run.FailOrigin.Valid && run.FailOrigin.String == "plan_rejected" && run.GateRevision == claimRev {
-		res.Outcome = GateReconcileSettled
-		res.InputKind = "reject_plan"
-		res.Row, err = q.SettleSlackRunGateClaim(ctx, store.SettleSlackRunGateClaimParams{RunID: runID, ClaimID: claimID})
-		return res, err
+	// A server-side reject (no live poller) writes no input row: it moves the run straight to a
+	// terminal status at the claimed revision. Its own writer settles the claim right after COMMIT,
+	// so a young reject claim on such a run is left to that writer (Pending) instead of being
+	// cleared under it, which would show "no longer open" instead of "Plan rejected". Once the
+	// claim is 30 s old it is cleared as any moved-on gate. Without a client_ref input the
+	// reconciler never settles: a terminal run is "moved on".
+	if err == nil && anchor.GateClaimKind.String == "reject" && terminalStatuses[run.Status] && run.GateRevision == claimRev {
+		old, err := claimIsStale(ctx, tx, anchor)
+		if err != nil {
+			return res, err
+		}
+		if !old {
+			res.Outcome = GateReconcilePending
+			return res, nil
+		}
 	}
 	res.Outcome = GateReconcileCleared
 	res.Row, err = q.ClearSlackRunGateClaim(ctx, store.ClearSlackRunGateClaimParams{RunID: runID, ClaimID: claimID})
