@@ -1314,7 +1314,8 @@ func seedGenericPlanLatestFailure(ctx context.Context, t *testing.T, pool *pgxpo
 // fifth of them failed with the human-landable origin push_secret_blocked (half of those with an
 // available recovery capture of the same user, so the needs_landing EXISTS executes), some
 // agent_failure failures for the causes list, and four usage legs per run over 7 models. Its own
-// cleanup removes exactly these rows, and runs before the test's snapshot connection is rolled back.
+// cleanup removes exactly these rows and their repo_removal_markers; it is registered before the
+// snapshot connection is acquired, so it runs after that connection's ROLLBACK and release.
 func seedGenericPlanReliability(ctx context.Context, t *testing.T, pool *pgxpool.Pool) uuid.UUID {
 	t.Helper()
 	owner, conn := uuid.New(), uuid.New()
@@ -1650,11 +1651,13 @@ func (e *genericPlanEnv) latestArgs(t *testing.T, owner uuid.UUID) string {
 
 // TestGenericPlanSeedCleanupLiveDB is the issue #4854 regression test for the fixture's own
 // teardown. It builds a whole env (base, Quality, latest-failure and Reliability seeds) inside a
-// subtest, whose cleanups run before t.Run returns, then checks by exact key that every row the
-// seeds created is gone, including the repo_removal_markers rows the repo and connection deletes
-// write (migration 00475), and that a user another invocation seeded under the latest-failure
-// email prefix survived. Each table is queried directly, never through a parent row a cascade
-// may already have removed.
+// subtest, whose cleanups run before t.Run returns, then checks by exact key that each seed's
+// users, runs, forge connections and repo_removal_markers rows (written by the repo and
+// connection deletes, migration 00475) are gone, as are the base seed's noise users and the
+// usage of the captured runs (the judge target carries usage), and that a user another
+// invocation seeded under the latest-failure email prefix survived. Each table is queried
+// directly, never through a parent row a cascade may already have removed. It covers teardown
+// after a successful setup; the partial-setup path is not exercised here.
 func TestGenericPlanSeedCleanupLiveDB(t *testing.T) {
 	dsn := os.Getenv("UZI_TEST_DATABASE_URL")
 	if dsn == "" {
