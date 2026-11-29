@@ -552,15 +552,19 @@ func TestUsageFolderNotifyFoldsRealRunLiveDB(t *testing.T) {
 }
 
 // A batch that failed because the lane deadline expired is remembered and retried run by run on
-// the next tick, so the run whose fold outlasts the lane budget cannot block its neighbours
-// forever; that run, timing out alone, is skipped for the TTL.
+// subsequent ticks, so the run whose fold outlasts the lane budget cannot block its neighbours
+// forever; that run, timing out alone, is skipped for the TTL. The retry's budget read is
+// injected as a whole lane budget: the retry runs behind its lane's fresh fold, so on a loaded
+// host its real remaining time can fall under half a lane and the run would then be kept
+// pending (not skipped) for a reason that has nothing to do with what this test checks.
 func TestUsageFolderDeadlineBatchRetriedRunByRunLiveDB(t *testing.T) {
 	e := newFolderEnv(t)
 	var slow uuid.UUID
 	var slowCalls, slowAlone, callsAtAlone atomic.Int32
+	const laneTimeout = 600 * time.Millisecond
 	f := store.NewUsageFolder(e.pool, store.UsageFolderOptions{
 		ParentTimeout: 10 * time.Second,
-		LaneTimeout:   600 * time.Millisecond,
+		LaneTimeout:   laneTimeout,
 		Materialize: func(ctx context.Context, ids []uuid.UUID) (int64, error) {
 			if containsID(ids, slow) {
 				calls := slowCalls.Add(1)
@@ -574,6 +578,15 @@ func TestUsageFolderDeadlineBatchRetriedRunByRunLiveDB(t *testing.T) {
 			}
 			return e.realMaterialize(ctx, ids)
 		},
+	})
+	store.SetBudgetHookForTest(f, func(ctx context.Context, site string) time.Duration {
+		if site == "retry" {
+			return laneTimeout
+		}
+		if dl, ok := ctx.Deadline(); ok {
+			return time.Until(dl)
+		}
+		return laneTimeout // no deadline: fullBudget never reads the hook then; a full budget either way
 	})
 	n1 := e.missingRun(t)
 	slow = e.missingRun(t)
@@ -1107,7 +1120,7 @@ func (e *foldEnv) pinnedMissingRuns(t *testing.T, n int) []uuid.UUID {
 }
 
 // A single run whose fold found the materializer busy (a kick held it past the lane's end) was
-// never attempted: it is queued for the next tick, not skipped for the TTL, and goes first.
+// never attempted: it is queued for subsequent ticks, not skipped for the TTL, and goes first.
 func TestUsageFolderBusySingleRunRetriedNextTickLiveDB(t *testing.T) {
 	e := newFolderEnv(t)
 	ids := e.pinnedMissingRuns(t, 2) // Y, then X: X is the newest
@@ -1159,7 +1172,7 @@ func TestUsageFolderBusySingleRunRetriedNextTickLiveDB(t *testing.T) {
 
 // A single run that acquired the materializer late, after waiting behind a kick, has less than
 // half a lane budget left when it fails on the deadline: that is not its own fault, so it is
-// queued for the next tick instead of skipped for the TTL.
+// queued for subsequent ticks instead of skipped for the TTL.
 func TestUsageFolderLateMaterializerSlotNotSkippedLiveDB(t *testing.T) {
 	e := newFolderEnv(t)
 	x := e.pinnedMissingRuns(t, 1)[0]
@@ -1265,7 +1278,7 @@ func (t *cancelOnRollbackTx) Rollback(ctx context.Context) error {
 }
 
 // A ctx that is already done when the fold reaches the materializer must not take the free
-// semaphore: the run was never attempted, so it is queued for the next tick, not skipped.
+// semaphore: the run was never attempted, so it is queued for subsequent ticks, not skipped.
 func TestUsageFolderCancelledBeforeAcquireQueuesNotSkipsLiveDB(t *testing.T) {
 	e := newFolderEnv(t)
 	x := e.pinnedMissingRuns(t, 1)[0]
@@ -1403,12 +1416,23 @@ type contendedFix struct {
 // every call but the kick's; setup installs more hooks before the kick starts.
 func (e *foldEnv) startContended(t *testing.T, limit int32, lane time.Duration, inner func(ctx context.Context, ids []uuid.UUID) (int64, error), setup func(f *store.UsageFolder, releaseKick func())) *contendedFix {
 	t.Helper()
+	return e.startContendedOver(t, limit, lane, nil, inner, setup)
+}
+
+// startContendedOver is startContended with the folder running over wrap(c.db) instead of c.db
+// itself (nil: c.db), so a test can decorate the lane transactions.
+func (e *foldEnv) startContendedOver(t *testing.T, limit int32, lane time.Duration, wrap func(rec *recordingDB) store.UsageFolderDB, inner func(ctx context.Context, ids []uuid.UUID) (int64, error), setup func(f *store.UsageFolder, releaseKick func())) *contendedFix {
+	t.Helper()
 	c := &contendedFix{db: &recordingDB{UsageFolderDB: e.pool}, sel: &selectedLog{}, calls: &laneCalls{}}
 	if inner == nil {
 		inner = e.realMaterialize
 	}
+	var db store.UsageFolderDB = c.db
+	if wrap != nil {
+		db = wrap(c.db)
+	}
 	c.kickFixture = e.startKickWith(t, kickOpts{
-		parent: 10 * time.Second, lane: lane, limit: limit, db: c.db,
+		parent: 10 * time.Second, lane: lane, limit: limit, db: db,
 		onLane: func(l string) { c.db.OnLane(l); c.calls.onLane(l) },
 	}, func(ctx context.Context, ids []uuid.UUID) (int64, error) {
 		c.calls.record(ids)
@@ -1586,6 +1610,73 @@ func (t *slowQueryTx) Rollback(ctx context.Context) error {
 	bg, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return t.Tx.Rollback(bg)
+}
+
+// halfLaneQueryDB makes every lane query of target's transaction take half a lane once armed: the
+// query waits delay, or fails with its ctx's error when that ends first (counted in timedOut), and
+// otherwise runs for real (counted in completed). The delay is longer than a capped query phase (a
+// quarter of the lane) and shorter than an uncapped one, so a capped query always times out and an
+// uncapped one always completes.
+type halfLaneQueryDB struct {
+	store.UsageFolderDB // the recordingDB
+	rec                 *recordingDB
+	target              string
+	delay               time.Duration
+	armed               atomic.Bool
+	timedOut, completed atomic.Int32
+}
+
+func (d *halfLaneQueryDB) BeginTx(ctx context.Context, o pgx.TxOptions) (pgx.Tx, error) {
+	tx, err := d.UsageFolderDB.BeginTx(ctx, o)
+	if err != nil {
+		return nil, err
+	}
+	d.rec.mu.Lock()
+	slow := d.armed.Load() && d.rec.lane == d.target
+	d.rec.mu.Unlock()
+	if !slow {
+		return tx, nil
+	}
+	return &halfLaneQueryTx{Tx: tx, db: d}, nil
+}
+
+type halfLaneQueryTx struct {
+	pgx.Tx
+	db *halfLaneQueryDB
+}
+
+func (t *halfLaneQueryTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	select {
+	case <-time.After(t.db.delay):
+	case <-ctx.Done():
+		t.db.timedOut.Add(1)
+		return nil, ctx.Err()
+	}
+	rows, err := t.Tx.Query(ctx, sql, args...)
+	if err == nil {
+		t.db.completed.Add(1)
+	}
+	return rows, err
+}
+
+// waitLog records the id sets materialize found the semaphore busy for (the wait hook).
+type waitLog struct {
+	mu   sync.Mutex
+	seen [][]uuid.UUID
+}
+
+func (w *waitLog) hook(ids []uuid.UUID) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.seen = append(w.seen, slices.Clone(ids))
+}
+
+func (w *waitLog) take() [][]uuid.UUID {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := w.seen
+	w.seen = nil
+	return out
 }
 
 func TestUsageFolderContendedRetryStillSelectsLiveDB(t *testing.T) {
@@ -1903,6 +1994,84 @@ func TestUsageFolderContendedRetryStillSelectsLiveDB(t *testing.T) {
 		e.wantFresh(t, "retained run", x)
 		wantIDs(t, "pending after tick 4", c.f.RetryMissingForTest())
 	})
+
+	// A capped query that times out makes the lane's next query turn uncapped and fresh-only, so a
+	// query slower than a quarter of the lane (but not than the lane) still selects new runs while
+	// the retry stays queued: tick A (capped) times out and the retry is attempted, tick B
+	// (uncapped) selects the new run and attempts no retry, tick C (capped again) goes to the
+	// retry first. The kick holds the materializer throughout, so the retry stays queued and the
+	// wait hook sees every attempt.
+	for _, name := range []string{"stale", "missing"} {
+		t.Run("uncapped-fresh-turn-"+name, func(t *testing.T) {
+			e := newFolderEnv(t)
+			k := &laneKit{e: e, name: name}
+			waits := &waitLog{}
+			var probe *halfLaneQueryDB
+			c := e.startContendedOver(t, 3, lane, func(rec *recordingDB) store.UsageFolderDB {
+				probe = &halfLaneQueryDB{UsageFolderDB: rec, rec: rec, target: name, delay: lane / 2}
+				return probe
+			}, nil, func(f *store.UsageFolder, _ func()) {
+				store.SetWaitHookForTest(f, waits.hook)
+			})
+			r := k.retained(t)
+
+			passNoErr(t, c.f, "tick 1")
+			wantSelected(t, "tick 1", c.sel.take(name), r)
+			wantIDs(t, "pending after tick 1", k.pending(c.f), r)
+			waits.take()
+
+			n := k.newRun(t, c.f)
+			probe.armed.Store(true)
+
+			// Tick A (capped: a retry is pending and a query is due): the query outlasts its quarter
+			// of the lane and times out; the retry is attempted and finds the materializer busy.
+			passNoErr(t, c.f, "tick A")
+			if got := c.sel.take(name); len(got) != 0 {
+				t.Fatalf("tick A: the lane's capped query returned %v, want it to time out and select nothing", got)
+			}
+			if to, done := probe.timedOut.Load(), probe.completed.Load(); to != 1 || done != 0 {
+				t.Fatalf("tick A: armed queries timed out = %d, completed = %d, want 1 and 0", to, done)
+			}
+			if got := waits.take(); len(got) != 1 || !slices.Equal(got[0], []uuid.UUID{r}) {
+				t.Fatalf("tick A: the materializer was awaited for %v, want exactly the retry [%s]", got, r)
+			}
+			wantIDs(t, "pending after tick A", k.pending(c.f), r)
+			wantNoSkips(t, "tick A", c.f)
+
+			// Tick B (uncapped, fresh-only): the same slow query now has a whole lane and completes;
+			// no retry is attempted and the retry keeps its place ahead of the new run.
+			passNoErr(t, c.f, "tick B")
+			if to, done := probe.timedOut.Load(), probe.completed.Load(); to != 1 || done != 1 {
+				t.Fatalf("tick B: armed queries timed out = %d, completed = %d in all, want 1 and 1: the query was capped again", to, done)
+			}
+			wantSelected(t, "tick B", c.sel.take(name), n)
+			for _, w := range waits.take() {
+				if containsID(w, r) {
+					t.Fatalf("tick B: the retained run %s was attempted (awaited the materializer in %v), want a fresh-only tick", r, w)
+				}
+			}
+			wantIDs(t, "pending after tick B", k.pending(c.f), r, n)
+			wantNoSkips(t, "tick B", c.f)
+
+			// Tick C (capped again): the query times out and the retries go first.
+			passNoErr(t, c.f, "tick C")
+			if got := c.sel.take(name); len(got) != 0 {
+				t.Fatalf("tick C: the lane's capped query returned %v, want it to time out and select nothing", got)
+			}
+			if to, done := probe.timedOut.Load(), probe.completed.Load(); to != 2 || done != 1 {
+				t.Fatalf("tick C: armed queries timed out = %d, completed = %d in all, want 2 and 1", to, done)
+			}
+			if got := waits.take(); len(got) == 0 || !slices.Equal(got[0], []uuid.UUID{r}) {
+				t.Fatalf("tick C: the materializer was first awaited for %v, want the retained run [%s] first", got, r)
+			}
+			wantNoSkips(t, "tick C", c.f)
+
+			probe.armed.Store(false)
+			c.release()
+			c.waitKickDone(t)
+			passUntil(t, c.f, e.passBound(t), func() bool { return e.isFresh(t, r) && e.isFresh(t, n) })
+		})
+	}
 
 	// LaneLimit 1: a lane with a pending retry alternates a retry tick (no query) and a fresh tick
 	// (a query for one run, no retry), so neither starves the other.

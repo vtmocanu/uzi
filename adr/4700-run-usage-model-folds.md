@@ -151,17 +151,26 @@ failure or power loss.
   and its rollback), leaving the rest as the time left to attempt a retry; database
   availability still decides whether a retry completes. The missing lane's backoff gates
   only its query, so its retries still run. With `LaneLimit` 1 a lane with a retry pending
-  alternates retry and fresh ticks. A retry that reached the materializer and ran short of
+  alternates retry and fresh ticks. With a larger `LaneLimit`, a capped query that times out
+  (the lane deadline or the `statement_timeout`) makes the lane's next query turn uncapped and
+  fresh-only: a whole lane budget for the query, `LaneLimit` ids, no retries (they keep their
+  queue); the turn after is capped again so the retries get their slots first, and a query that
+  stays slow makes the lane alternate. A missing lane's uncapped full-budget failure backs off
+  as before, and the backoff suppresses only the query. Accepted cost: if the stale lane's query
+  is always slower than a whole lane, the uncapped turns are wasted and retry slots are planned
+  on about half the ticks. This is planning only: a pass can run out of parent budget before a
+  lane, and a lane whose context ended with its query returns before retrying. A retry that reached the materializer and ran short of
   a full budget rotates to the tail of the pending queue (one kept because the materializer
   was busy keeps its place), and the queue merges
   (existing ids first, capped at `LaneLimit`). Accepted trade-off: when retries use up a
   lane, that tick's fresh ids are queued unattempted and come back as single-run retries
   (correct, at lower throughput under sustained load).
-- A batch that hit a lane deadline is retried run by run on the next pass; a run that fails
+- A batch that hit a lane deadline is retried run by run on subsequent passes, subject to the
+  per-tick retry allowance; a run that fails
   alone is skipped for 10 minutes. A single run cut short by the deadline is skipped only when
   at least half a lane budget remained after it acquired the semaphore; one whose ctx ended before
   its materializer call ran (while it waited behind a kick, or as it won the slot) or acquired it with less than half a lane budget
-  left is retried on the next tick. One semaphore serialises every materializer call, because
+  left is retried on subsequent ticks, subject to the per-tick retry allowance. One semaphore serialises every materializer call, because
   two concurrent calls on the same new run fail a whole batch with `55P03`. `UsageFolder.Wait` starts after
   the HTTP drain and runs alongside the generated-output and prerequisite drain
   (`drainShutdownWork` in `api/cmd/server/main.go`), bounded to 5 s.
