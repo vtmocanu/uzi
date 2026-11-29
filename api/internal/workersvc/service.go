@@ -2292,6 +2292,10 @@ type Service struct {
 	// lock and the grant re-read. A test commits a named-grant revoke here to prove the freeze reads the
 	// grant on a fresh READ COMMITTED snapshot.
 	freezeAfterReadHook func(ctx context.Context)
+	// operatorGrantCheckHook is a test-only seam in assembleOperatorBinding (PRD #4540 R9): it runs after the
+	// preliminary identity reads and immediately before the one-statement grant read, so a test can commit a
+	// revoke, a rotation or an all-users change at exactly the split-read point. Nil in production.
+	operatorGrantCheckHook func(ctx context.Context)
 	// createBeforeCommitHook is a test-only seam in createRunAtomic: it runs with the created run
 	// inserted in the open transaction, right before that transaction's COMMIT, on every
 	// transactional create path. Nil in production.

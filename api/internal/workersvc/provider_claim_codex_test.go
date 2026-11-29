@@ -162,7 +162,7 @@ func TestProviderClaimEngineProfileAndLockedRecheck(t *testing.T) {
 						t.Fatalf("opened refused key %d times", f.opens)
 					}
 				}
-				reason, err := s.lockedProviderRefusal(ctx, f, run)
+				reason, err := s.lockedProviderRefusal(ctx, f, run, payloadBindingOf(run))
 				if err != nil || reason != want {
 					t.Fatalf("locked reason=%s err=%v want=%s", reason, err, want)
 				}

@@ -416,6 +416,73 @@ func (q *Queries) GetModelProviderRevisionForOwner(ctx context.Context, arg GetM
 	return i, err
 }
 
+const getOperatorBindingGrant = `-- name: GetOperatorBindingGrant :one
+SELECT (p.operator_all_users OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = $1::uuid))::boolean AS granted
+FROM model_providers p
+WHERE p.id = $2 AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
+`
+
+type GetOperatorBindingGrantParams struct {
+	UserID     uuid.UUID `json:"user_id"`
+	ProviderID uuid.UUID `json:"provider_id"`
+}
+
+// Whether the run's owner may use an organization-funded definition, in ONE statement: all-users, or an
+// exact named grant for this user (PRD #4540 R5 (e), R8, R9). Both facts are read together so no split read
+// can pair a stale all-users flag with a fresh grant list. Never a lock: a missing grant is protected by the
+// definition-row fence, not by locking an absent row. A missing definition is pgx.ErrNoRows. Authorized
+// caller: the claim's preliminary and final decisions.
+func (q *Queries) GetOperatorBindingGrant(ctx context.Context, arg GetOperatorBindingGrantParams) (bool, error) {
+	row := q.db.QueryRow(ctx, getOperatorBindingGrant, arg.UserID, arg.ProviderID)
+	var granted bool
+	err := row.Scan(&granted)
+	return granted, err
+}
+
+const getOperatorBindingRevision = `-- name: GetOperatorBindingRevision :one
+SELECT r.provider_id, r.revision, r.protocol, r.base_url, r.auth_style, r.model_map, p.engine
+FROM model_provider_revisions r
+JOIN model_providers p ON p.id = r.provider_id
+WHERE r.provider_id = $1 AND r.revision = $2
+  AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
+FOR KEY SHARE OF r
+`
+
+type GetOperatorBindingRevisionParams struct {
+	ProviderID uuid.UUID `json:"provider_id"`
+	Revision   int32     `json:"revision"`
+}
+
+type GetOperatorBindingRevisionRow struct {
+	ProviderID uuid.UUID `json:"provider_id"`
+	Revision   int32     `json:"revision"`
+	Protocol   string    `json:"protocol"`
+	BaseUrl    string    `json:"base_url"`
+	AuthStyle  string    `json:"auth_style"`
+	ModelMap   []byte    `json:"model_map"`
+	Engine     string    `json:"engine"`
+}
+
+// The operator-mode identity twin of GetModelProviderRevisionForOwner (PRD #4540 R8, D14), for the claim's
+// PRELIMINARY decision: the frozen revision of an organization-funded definition, read by identity with
+// credential_mode = 'operator_key', a NULL owner and NO grant term (the grant is a separate read). The
+// per-user-key original keeps its own predicate and misses an operator revision. Same lock strength as the
+// original: FOR KEY SHARE OF r. A missing row is pgx.ErrNoRows (stale). Authorized caller: claim assembly.
+func (q *Queries) GetOperatorBindingRevision(ctx context.Context, arg GetOperatorBindingRevisionParams) (GetOperatorBindingRevisionRow, error) {
+	row := q.db.QueryRow(ctx, getOperatorBindingRevision, arg.ProviderID, arg.Revision)
+	var i GetOperatorBindingRevisionRow
+	err := row.Scan(
+		&i.ProviderID,
+		&i.Revision,
+		&i.Protocol,
+		&i.BaseUrl,
+		&i.AuthStyle,
+		&i.ModelMap,
+		&i.Engine,
+	)
+	return i, err
+}
+
 const getOperatorProviderForTest = `-- name: GetOperatorProviderForTest :one
 SELECT p.id, p.name, p.current_revision, p.retired_at,
        r.protocol, r.base_url, r.auth_style, r.model_map,
@@ -462,6 +529,33 @@ func (q *Queries) GetOperatorProviderForTest(ctx context.Context, id uuid.UUID) 
 	return i, err
 }
 
+const getOperatorProviderKeyForClaim = `-- name: GetOperatorProviderKeyForClaim :one
+SELECT ciphertext, key_rev FROM model_provider_operator_keys
+WHERE id = $1 AND provider_id = $2 AND key_rev = $3 AND disabled_at IS NULL
+`
+
+type GetOperatorProviderKeyForClaimParams struct {
+	ID         uuid.UUID `json:"id"`
+	ProviderID uuid.UUID `json:"provider_id"`
+	KeyRev     int64     `json:"key_rev"`
+}
+
+type GetOperatorProviderKeyForClaimRow struct {
+	Ciphertext []byte `json:"ciphertext"`
+	KeyRev     int64  `json:"key_rev"`
+}
+
+// The ONE read of the sealed organization key at claim (PRD #4540 R5 (d), R9), after the preliminary
+// decision allowed it. It matches only the exact key the run froze (row id, definition and key_rev) while
+// it is enabled, so a replaced, disabled or deleted key reads as no row (stale). Authorized caller: claim
+// assembly.
+func (q *Queries) GetOperatorProviderKeyForClaim(ctx context.Context, arg GetOperatorProviderKeyForClaimParams) (GetOperatorProviderKeyForClaimRow, error) {
+	row := q.db.QueryRow(ctx, getOperatorProviderKeyForClaim, arg.ID, arg.ProviderID, arg.KeyRev)
+	var i GetOperatorProviderKeyForClaimRow
+	err := row.Scan(&i.Ciphertext, &i.KeyRev)
+	return i, err
+}
+
 const getOperatorProviderKeyForTest = `-- name: GetOperatorProviderKeyForTest :one
 SELECT ciphertext, key_rev FROM model_provider_operator_keys
 WHERE id = $1 AND provider_id = $2 AND key_rev = $3 AND disabled_at IS NULL
@@ -485,6 +579,28 @@ func (q *Queries) GetOperatorProviderKeyForTest(ctx context.Context, arg GetOper
 	row := q.db.QueryRow(ctx, getOperatorProviderKeyForTest, arg.ID, arg.ProviderID, arg.KeyRev)
 	var i GetOperatorProviderKeyForTestRow
 	err := row.Scan(&i.Ciphertext, &i.KeyRev)
+	return i, err
+}
+
+const getOperatorProviderKeyIdentity = `-- name: GetOperatorProviderKeyIdentity :one
+SELECT id, key_rev, disabled_at FROM model_provider_operator_keys
+WHERE provider_id = $1
+`
+
+type GetOperatorProviderKeyIdentityRow struct {
+	ID         uuid.UUID          `json:"id"`
+	KeyRev     int64              `json:"key_rev"`
+	DisabledAt pgtype.Timestamptz `json:"disabled_at"`
+}
+
+// The organization key's identity, revision and enablement by definition, a plain read with no lock and no
+// ciphertext (PRD #4540 R8, R9): the claim's preliminary decision compares it to the run's frozen
+// binding, and the final decision re-reads it under the definition-row fence. No row (pgx.ErrNoRows) means
+// no key is set. Authorized caller: claim assembly and the claim finisher.
+func (q *Queries) GetOperatorProviderKeyIdentity(ctx context.Context, providerID uuid.UUID) (GetOperatorProviderKeyIdentityRow, error) {
+	row := q.db.QueryRow(ctx, getOperatorProviderKeyIdentity, providerID)
+	var i GetOperatorProviderKeyIdentityRow
+	err := row.Scan(&i.ID, &i.KeyRev, &i.DisabledAt)
 	return i, err
 }
 
@@ -1540,6 +1656,77 @@ SELECT pg_advisory_xact_lock(
 func (q *Queries) LockModelProviderOwner(ctx context.Context, ownerUserID uuid.UUID) error {
 	_, err := q.db.Exec(ctx, lockModelProviderOwner, ownerUserID)
 	return err
+}
+
+const lockOperatorBindingDefinitionForShareNowait = `-- name: LockOperatorBindingDefinitionForShareNowait :one
+SELECT p.id, p.current_revision, p.retired_at
+FROM model_providers p
+WHERE p.id = $1 AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
+FOR SHARE OF p NOWAIT
+`
+
+type LockOperatorBindingDefinitionForShareNowaitRow struct {
+	ID              uuid.UUID          `json:"id"`
+	CurrentRevision int32              `json:"current_revision"`
+	RetiredAt       pgtype.Timestamptz `json:"retired_at"`
+}
+
+// The final claim decision's definition-row fence (PRD #4540 R9), taken under the finisher's run lock: the
+// organization-funded definition FOR SHARE NOWAIT, by identity and with no grant term. FOR SHARE (not KEY
+// SHARE) conflicts with the revoker's, the editor's and the key writer's FOR NO KEY UPDATE and with the
+// delete's FOR UPDATE, so a revoke or rotation either committed first (seen by the plain reads that follow,
+// under READ COMMITTED) or waits for this decision to commit. NOWAIT turns a held row into 55P03, which the
+// finishers retry; no wait ever spans the run lock. A missing row is pgx.ErrNoRows (stale). Authorized
+// caller: the claim finisher.
+func (q *Queries) LockOperatorBindingDefinitionForShareNowait(ctx context.Context, id uuid.UUID) (LockOperatorBindingDefinitionForShareNowaitRow, error) {
+	row := q.db.QueryRow(ctx, lockOperatorBindingDefinitionForShareNowait, id)
+	var i LockOperatorBindingDefinitionForShareNowaitRow
+	err := row.Scan(&i.ID, &i.CurrentRevision, &i.RetiredAt)
+	return i, err
+}
+
+const lockOperatorBindingRevisionForKeyShareNowait = `-- name: LockOperatorBindingRevisionForKeyShareNowait :one
+SELECT r.provider_id, r.revision, r.protocol, r.base_url, r.auth_style, r.model_map, p.engine
+FROM model_provider_revisions r
+JOIN model_providers p ON p.id = r.provider_id
+WHERE r.provider_id = $1 AND r.revision = $2
+  AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
+FOR KEY SHARE OF r NOWAIT
+`
+
+type LockOperatorBindingRevisionForKeyShareNowaitParams struct {
+	ProviderID uuid.UUID `json:"provider_id"`
+	Revision   int32     `json:"revision"`
+}
+
+type LockOperatorBindingRevisionForKeyShareNowaitRow struct {
+	ProviderID uuid.UUID `json:"provider_id"`
+	Revision   int32     `json:"revision"`
+	Protocol   string    `json:"protocol"`
+	BaseUrl    string    `json:"base_url"`
+	AuthStyle  string    `json:"auth_style"`
+	ModelMap   []byte    `json:"model_map"`
+	Engine     string    `json:"engine"`
+}
+
+// The operator-mode identity twin of LockProviderBindingRevisionForKeyShareNowait (PRD #4540 R8, R9), for
+// the claim finisher's FINAL decision: the same identity read as GetOperatorBindingRevision with the same
+// lock strength as the original, FOR KEY SHARE OF r NOWAIT, so a held row is 55P03 and the finishers'
+// bounded whole-transaction retry applies. A missing row is pgx.ErrNoRows (stale). Authorized caller: the
+// claim finisher.
+func (q *Queries) LockOperatorBindingRevisionForKeyShareNowait(ctx context.Context, arg LockOperatorBindingRevisionForKeyShareNowaitParams) (LockOperatorBindingRevisionForKeyShareNowaitRow, error) {
+	row := q.db.QueryRow(ctx, lockOperatorBindingRevisionForKeyShareNowait, arg.ProviderID, arg.Revision)
+	var i LockOperatorBindingRevisionForKeyShareNowaitRow
+	err := row.Scan(
+		&i.ProviderID,
+		&i.Revision,
+		&i.Protocol,
+		&i.BaseUrl,
+		&i.AuthStyle,
+		&i.ModelMap,
+		&i.Engine,
+	)
+	return i, err
 }
 
 const lockOperatorProviderForEvidence = `-- name: LockOperatorProviderForEvidence :one

@@ -253,6 +253,55 @@ WHERE r.provider_id = @provider_id AND r.revision = @revision
   AND (p.owner_user_id = @owner_user_id::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
 FOR KEY SHARE OF r;
 
+-- name: GetOperatorBindingRevision :one
+-- The operator-mode identity twin of GetModelProviderRevisionForOwner (PRD #4540 R8, D14), for the claim's
+-- PRELIMINARY decision: the frozen revision of an organization-funded definition, read by identity with
+-- credential_mode = 'operator_key', a NULL owner and NO grant term (the grant is a separate read). The
+-- per-user-key original keeps its own predicate and misses an operator revision. Same lock strength as the
+-- original: FOR KEY SHARE OF r. A missing row is pgx.ErrNoRows (stale). Authorized caller: claim assembly.
+SELECT r.provider_id, r.revision, r.protocol, r.base_url, r.auth_style, r.model_map, p.engine
+FROM model_provider_revisions r
+JOIN model_providers p ON p.id = r.provider_id
+WHERE r.provider_id = @provider_id AND r.revision = @revision
+  AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
+FOR KEY SHARE OF r;
+
+-- name: LockOperatorBindingRevisionForKeyShareNowait :one
+-- The operator-mode identity twin of LockProviderBindingRevisionForKeyShareNowait (PRD #4540 R8, R9), for
+-- the claim finisher's FINAL decision: the same identity read as GetOperatorBindingRevision with the same
+-- lock strength as the original, FOR KEY SHARE OF r NOWAIT, so a held row is 55P03 and the finishers'
+-- bounded whole-transaction retry applies. A missing row is pgx.ErrNoRows (stale). Authorized caller: the
+-- claim finisher.
+SELECT r.provider_id, r.revision, r.protocol, r.base_url, r.auth_style, r.model_map, p.engine
+FROM model_provider_revisions r
+JOIN model_providers p ON p.id = r.provider_id
+WHERE r.provider_id = @provider_id AND r.revision = @revision
+  AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
+FOR KEY SHARE OF r NOWAIT;
+
+-- name: LockOperatorBindingDefinitionForShareNowait :one
+-- The final claim decision's definition-row fence (PRD #4540 R9), taken under the finisher's run lock: the
+-- organization-funded definition FOR SHARE NOWAIT, by identity and with no grant term. FOR SHARE (not KEY
+-- SHARE) conflicts with the revoker's, the editor's and the key writer's FOR NO KEY UPDATE and with the
+-- delete's FOR UPDATE, so a revoke or rotation either committed first (seen by the plain reads that follow,
+-- under READ COMMITTED) or waits for this decision to commit. NOWAIT turns a held row into 55P03, which the
+-- finishers retry; no wait ever spans the run lock. A missing row is pgx.ErrNoRows (stale). Authorized
+-- caller: the claim finisher.
+SELECT p.id, p.current_revision, p.retired_at
+FROM model_providers p
+WHERE p.id = @id AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
+FOR SHARE OF p NOWAIT;
+
+-- name: GetOperatorBindingGrant :one
+-- Whether the run's owner may use an organization-funded definition, in ONE statement: all-users, or an
+-- exact named grant for this user (PRD #4540 R5 (e), R8, R9). Both facts are read together so no split read
+-- can pair a stale all-users flag with a fresh grant list. Never a lock: a missing grant is protected by the
+-- definition-row fence, not by locking an absent row. A missing definition is pgx.ErrNoRows. Authorized
+-- caller: the claim's preliminary and final decisions.
+SELECT (p.operator_all_users OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid))::boolean AS granted
+FROM model_providers p
+WHERE p.id = @provider_id AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key';
+
 -- name: GetUserProviderSource :one
 -- The caller's selected source for one engine with everything run creation needs to judge it usable
 -- in ONE read: the setting, the provider, its CURRENT revision and the key. The Claude arm resolves the
@@ -687,6 +736,22 @@ DELETE FROM model_provider_operator_keys WHERE provider_id = @provider_id;
 -- The ONE read of the sealed organization key, for the admin Test probe. It matches only the exact key
 -- the probe captured (row id, definition and key_rev) while it is enabled, so a replaced, disabled or
 -- deleted key reads as no row. Authorized caller: admin Test.
+SELECT ciphertext, key_rev FROM model_provider_operator_keys
+WHERE id = @id AND provider_id = @provider_id AND key_rev = @key_rev AND disabled_at IS NULL;
+
+-- name: GetOperatorProviderKeyIdentity :one
+-- The organization key's identity, revision and enablement by definition, a plain read with no lock and no
+-- ciphertext (PRD #4540 R8, R9): the claim's preliminary decision compares it to the run's frozen
+-- binding, and the final decision re-reads it under the definition-row fence. No row (pgx.ErrNoRows) means
+-- no key is set. Authorized caller: claim assembly and the claim finisher.
+SELECT id, key_rev, disabled_at FROM model_provider_operator_keys
+WHERE provider_id = @provider_id;
+
+-- name: GetOperatorProviderKeyForClaim :one
+-- The ONE read of the sealed organization key at claim (PRD #4540 R5 (d), R9), after the preliminary
+-- decision allowed it. It matches only the exact key the run froze (row id, definition and key_rev) while
+-- it is enabled, so a replaced, disabled or deleted key reads as no row (stale). Authorized caller: claim
+-- assembly.
 SELECT ciphertext, key_rev FROM model_provider_operator_keys
 WHERE id = @id AND provider_id = @provider_id AND key_rev = @key_rev AND disabled_at IS NULL;
 

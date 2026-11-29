@@ -240,10 +240,20 @@ const (
 // unit tests) there is no fenced re-check and the payload is delivered as assembled.
 func (s *Service) finishChatClaim(ctx context.Context, wkr store.Worker, run store.Run, payload *ChatClaimPayload) (*ChatClaimPayload, error) {
 	if s.txBeginner == nil {
+		// PRD #4540 R9: an organization-funded chat's final decision needs the definition-row fence, which
+		// only a transaction gives. Without one it refuses to deliver rather than hand out the key unchecked.
+		if payload != nil && payload.Secrets.Provider != nil && payload.Secrets.Provider.KeyMode == providerKeyModeOperator ||
+			run.ModelProviderKeyMode.Valid && run.ModelProviderKeyMode.String == providerKeyModeOperator {
+			return nil, fmt.Errorf("%w: an organization-funded chat claim needs a transaction", errClaimRecoveryNoTx)
+		}
 		return payload, nil
 	}
+	var binding *ClaimProviderBinding
+	if payload != nil {
+		binding = payload.Secrets.Provider
+	}
 	for attempt := 1; ; attempt++ {
-		outcome, err := s.finishChatClaimTx(ctx, wkr, run)
+		outcome, err := s.finishChatClaimTx(ctx, wkr, run, binding)
 		if err == nil {
 			switch outcome {
 			case chatFinishParked:
@@ -274,8 +284,11 @@ func (s *Service) finishChatClaim(ctx context.Context, wkr store.Worker, run sto
 // here: the chat parks) or waits for this decision (the claim was issued first and finishes,
 // D3). A missing credential row is not this classification. A NULL recorded credential with an
 // account-reset marker newer than the chat parks it on credentials_reset (PRD #3989 review rework).
-func (s *Service) finishChatClaimTx(ctx context.Context, wkr store.Worker, run store.Run) (chatFinishOutcome, error) {
-	tx, err := s.txBeginner.Begin(ctx)
+func (s *Service) finishChatClaimTx(ctx context.Context, wkr store.Worker, run store.Run, binding *ClaimProviderBinding) (chatFinishOutcome, error) {
+	// READ COMMITTED explicitly (PRD #4540 R9, D18): a named-grant revoke locks the definition row without
+	// updating it, so the grant read after the definition lock sees the committed revoke only when each
+	// statement takes a fresh snapshot, never under a repeatable-read database default.
+	tx, err := s.beginReadCommitted(ctx)
 	if err != nil {
 		return chatFinishIdle, err
 	}
@@ -293,11 +306,12 @@ func (s *Service) finishChatClaimTx(ctx context.Context, wkr store.Worker, run s
 	if locked.Status != "claimed" || locked.Kind != runkind.Chat {
 		return chatFinishIdle, nil // cancelled or reclaimed since: deliver nothing
 	}
-	if providerBoundRun(locked) {
+	if providerBoundRun(locked) || binding != nil {
 		// PRD #4320 module 5 (D9): same lock order as the vendor arm (the chat row, then the frozen key
 		// row FOR SHARE NOWAIT, a 55P03 retried by finishChatClaim) and the same outcome: an undelivered
 		// claim parks (chatFinishParked), here with the provider reason, never on a vendor credential.
-		reason, err := s.lockedProviderRefusal(ctx, q, locked)
+		// PRD #4540 R9: it also runs for a payload binding on an unbound row (refused as stale).
+		reason, err := s.lockedProviderRefusal(ctx, q, locked, binding)
 		if err != nil {
 			return chatFinishIdle, err
 		}

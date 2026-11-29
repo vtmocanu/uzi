@@ -13,9 +13,11 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// #4540 M2 characterization: a run whose frozen provider binding is fully populated but carries a key
-// mode other than user_key is refused as stale by all three claim fences, before any revision lookup,
-// key lookup or key open. Today every non-user_key mode is stale.
+// #4540 M2: the claim fences dispatch on the frozen key mode before any lookup. An unknown or unset mode,
+// an operator_key binding on the Codex engine (operator mode is Claude only) and a partial operator_key
+// shape are refused as stale by the final decision and the assembly, before any revision lookup, key
+// lookup or key open. A fully set operator_key binding on Claude takes the organization-key arm instead
+// (operator_provider_claim_livedb_test.go).
 
 // modeFenceStore counts the binding reads an assembleProviderBinding call makes. Every read answers
 // "no rows", so a fence that wrongly proceeded would still end in a refusal; the counters (and the
@@ -49,20 +51,36 @@ func (l *modeFenceLocker) LockProviderBindingRevisionForKeyShareNowait(context.C
 	return store.LockProviderBindingRevisionForKeyShareNowaitRow{}, pgx.ErrNoRows
 }
 
-func TestNonUserKeyModeIsStaleAtEveryClaimFence(t *testing.T) {
-	cases := []struct{ name, mode string }{
-		{"operator_key (baseline pre-M2 rejection)", "operator_key"},
-		{"unknown mode", "bogus_mode"},
+func TestUnusableBindingShapesAreStaleAtEveryClaimFence(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*store.Run)
+		caps   []string
+	}{
+		{"unknown mode", func(r *store.Run) { r.ModelProviderKeyMode = pgtype.Text{String: "bogus_mode", Valid: true} },
+			[]string{capability.ClaudeProviderV1}},
+		{"operator_key on the Codex engine (operator mode is Claude only)", func(r *store.Run) {
+			r.Harness = "codex"
+			r.ModelProviderKeyMode = pgtype.Text{String: "operator_key", Valid: true}
+		}, []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3}},
+		{"operator_key without a revision (partial shape)", func(r *store.Run) {
+			r.ModelProviderKeyMode = pgtype.Text{String: "operator_key", Valid: true}
+			r.ModelProviderRevision = pgtype.Int4{}
+		}, []string{capability.ClaudeProviderV1}},
+		{"operator_key without a custody id (partial shape)", func(r *store.Run) {
+			r.ModelProviderKeyMode = pgtype.Text{String: "operator_key", Valid: true}
+			r.ModelProviderKeySecretID = pgtype.UUID{}
+		}, []string{capability.ClaudeProviderV1}},
+		{"operator_key without a key_rev (partial shape)", func(r *store.Run) {
+			r.ModelProviderKeyMode = pgtype.Text{String: "operator_key", Valid: true}
+			r.ModelProviderKeyRev = pgtype.Int8{}
+		}, []string{capability.ClaudeProviderV1}},
+		{"no mode at all", func(r *store.Run) { r.ModelProviderKeyMode = pgtype.Text{} }, []string{capability.ClaudeProviderV1}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			run := providerBoundRow(runkind.Issue)
-			run.Harness = "claude"
-			run.ModelProviderKeyMode = pgtype.Text{String: c.mode, Valid: true}
-			// Fully populated apart from the mode: every other field the shape check reads is valid.
-			if !run.ModelProviderID.Valid || !run.ModelProviderRevision.Valid || !run.ModelProviderKeySecretID.Valid || !run.ModelProviderKeyRev.Valid {
-				t.Fatal("fixture binding is not fully populated")
-			}
+			c.mutate(&run)
 
 			if id, ok := frozenProviderKeyID(run); ok {
 				t.Errorf("frozenProviderKeyID = (%v, true), want ok=false", id)
@@ -74,7 +92,7 @@ func TestNonUserKeyModeIsStaleAtEveryClaimFence(t *testing.T) {
 			svc.p.ProviderAllowedBaseURLs = []string{pvBase}
 
 			locker := &modeFenceLocker{}
-			reason, err := svc.lockedProviderRefusal(context.Background(), locker, run)
+			reason, err := svc.lockedProviderRefusal(context.Background(), locker, run, payloadBindingOf(run))
 			if err != nil || reason != holdProviderBindingStale {
 				t.Errorf("lockedProviderRefusal = (%q, %v), want (%q, nil)", reason, err, holdProviderBindingStale)
 			}
@@ -82,7 +100,13 @@ func TestNonUserKeyModeIsStaleAtEveryClaimFence(t *testing.T) {
 				t.Errorf("locked re-check made %d lock reads, want 0", locker.calls)
 			}
 
-			wkr := store.Worker{ProtocolCapabilities: []string{capability.ClaudeProviderV1}}
+			// The promoter's decision reads nothing for these shapes either: m3c owns its operator arm, until
+			// then it refuses them as stale (the nil queries would panic on any read).
+			if got, err := svc.providerHoldRefusal(context.Background(), nil, run); err != nil || got != holdProviderBindingStale {
+				t.Errorf("providerHoldRefusal = (%q, %v), want (%q, nil)", got, err, holdProviderBindingStale)
+			}
+
+			wkr := store.Worker{ProtocolCapabilities: c.caps}
 			_, err = svc.assembleProviderBinding(context.Background(), wkr, run)
 			var refusal *providerClaimRefusal
 			if !errors.As(err, &refusal) || refusal.Reason != holdProviderBindingStale || !errors.Is(err, ErrProviderBindingStale) {

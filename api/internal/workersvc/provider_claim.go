@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/capability"
+	"github.com/vtmocanu/uzi/api/internal/operatorkey"
 	"github.com/vtmocanu/uzi/api/internal/providers"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/secretopen"
@@ -30,6 +31,10 @@ import (
 const (
 	holdProviderDestinationNotAllowed = "provider_destination_not_allowed"
 	holdProviderBindingStale          = "provider_binding_stale"
+	// holdProviderNotGranted is the hold of an organization-funded binding whose owner is no longer granted
+	// the definition (PRD #4540 R10). Issue, task and chat runs park on it; a judge or job settles terminally.
+	// It has no promoter arm: only an owner Resume re-queues it, and the next claim decides again.
+	holdProviderNotGranted = "provider_not_granted"
 	// holdProviderModelUnmapped is the typed terminal reason of a provider JUDGE or JOB claim whose
 	// resolved model the frozen provider's map no longer carries (PRD #4322 D-F, M1b). It is never
 	// a park reason: finishRunClaim settles a judge's or job's provider refusal as a failed run.
@@ -66,6 +71,8 @@ func (e *providerClaimRefusal) Is(target error) bool {
 		return e.Reason == holdProviderDestinationNotAllowed
 	case ErrProviderModelUnmapped:
 		return e.Reason == holdProviderModelUnmapped
+	case ErrProviderNotGranted:
+		return e.Reason == holdProviderNotGranted
 	}
 	return false
 }
@@ -98,6 +105,15 @@ type ClaimProviderBinding struct {
 	AuthStyle  string             `json:"auth_style"`
 	Credential string             `json:"credential"`
 	ModelMap   providers.ModelMap `json:"model_map"`
+
+	// KeyMode, CustodyID and KeyRev are the facts an ORGANIZATION-funded binding was opened under (PRD #4540
+	// R9): the frozen key mode, the custody row id and its key_rev. They travel with the payload so the
+	// finisher's final decision compares what was actually opened to the locked run row and the current
+	// custody row. They are never serialized (the claim wire shape is unchanged) and stay zero for a
+	// per-user-key binding.
+	KeyMode   string    `json:"-"`
+	CustodyID uuid.UUID `json:"-"`
+	KeyRev    int64     `json:"-"`
 }
 
 // errClaimSecretsNotExclusive is the builder's refusal of a payload carrying a provider binding
@@ -175,8 +191,37 @@ func (s *Service) providerBindingRefusal(run store.Run, rev *store.GetModelProvi
 	return ""
 }
 
-// lockedProviderRefusal is the finisher's in-transaction re-check (D9), run under the exact-claim
-// run lock already held: it takes the frozen key row FOR SHARE NOWAIT (a concurrent rotation,
+// lockedProviderRefusal is the finisher's FINAL provider decision (PRD #4540 R9) for every claim lane, run
+// under the exact-claim run lock already held. binding is the provider object the payload is about to
+// deliver (nil when it carries none). It runs whenever the payload carries a binding OR the locked row is
+// bound, and refuses as provider_binding_stale on every shape that could bypass the frozen binding: a
+// payload binding with an unbound locked row, a bound row with no payload binding, a payload binding for
+// another provider or revision, and facts of another key mode. Then it dispatches on the locked row's
+// frozen key mode BEFORE any lookup: user_key re-checks the personal key (lockedUserKeyRefusal, unchanged),
+// operator_key re-checks the organization key under the definition-row fence (lockedOperatorRefusal).
+// Unknown modes are stale. A not-provider-bound run with no payload binding returns "".
+func (s *Service) lockedProviderRefusal(ctx context.Context, q any, locked store.Run, binding *ClaimProviderBinding) (string, error) {
+	bound := providerBoundRun(locked)
+	if !bound && binding == nil {
+		return "", nil
+	}
+	if !bound || binding == nil || !locked.ModelProviderRevision.Valid ||
+		binding.ProviderID != uuid.UUID(locked.ModelProviderID.Bytes).String() || binding.Revision != locked.ModelProviderRevision.Int32 {
+		return holdProviderBindingStale, nil
+	}
+	switch frozenBindingMode(locked) {
+	case providerKeyModeUser:
+		if binding.KeyMode != "" || binding.CustodyID != uuid.Nil || binding.KeyRev != 0 {
+			return holdProviderBindingStale, nil
+		}
+		return s.lockedUserKeyRefusal(ctx, q, locked)
+	case providerKeyModeOperator:
+		return s.lockedOperatorRefusal(ctx, q, locked, binding)
+	}
+	return holdProviderBindingStale, nil
+}
+
+// lockedUserKeyRefusal is the per-user-key arm of the finisher's in-transaction re-check (D9): it takes the frozen key row FOR SHARE NOWAIT (a concurrent rotation,
 // disable or delete either committed first and is seen here, or waits until this claim decision
 // commits; a held row is 55P03, which rolls the transaction back for the bounded retry instead of
 // blocking under the run lock), then reads the frozen revision FOR KEY SHARE NOWAIT too (a blocking
@@ -184,7 +229,7 @@ func (s *Service) providerBindingRefusal(run store.Run, rev *store.GetModelProvi
 // rows in either order: 40P01, which the finishers do not retry; NOWAIT makes it 55P03, which they do), and
 // returns the refusal reason or "" when intact. A missing key row or revision is stale. A
 // not-provider-bound run returns "".
-func (s *Service) lockedProviderRefusal(ctx context.Context, q any, locked store.Run) (string, error) {
+func (s *Service) lockedUserKeyRefusal(ctx context.Context, q any, locked store.Run) (string, error) {
 	if !providerBoundRun(locked) {
 		return "", nil
 	}
@@ -236,6 +281,20 @@ func (s *Service) assembleProviderBinding(ctx context.Context, wkr store.Worker,
 	if !workerSupportsProvider(wkr, run.Harness, run.Kind) {
 		return nil, errProviderLaneClaimRefused
 	}
+	// PRD #4540 R8: dispatch on the frozen key mode before any lookup. No arm falls back to the other
+	// table or to the vendor resolver; an unknown or unset mode is stale.
+	switch frozenBindingMode(run) {
+	case providerKeyModeUser:
+		return s.assembleUserKeyBinding(ctx, run)
+	case providerKeyModeOperator:
+		return s.assembleOperatorBinding(ctx, run)
+	}
+	return nil, staleProviderRefusal("the run's provider binding is incomplete")
+}
+
+// assembleUserKeyBinding is the per-user-key arm of assembleProviderBinding: the frozen personal key is
+// opened through the vault.
+func (s *Service) assembleUserKeyBinding(ctx context.Context, run store.Run) (*ClaimProviderBinding, error) {
 	keyID, ok := frozenProviderKeyID(run)
 	if !ok {
 		return nil, staleProviderRefusal("the run's provider binding is incomplete")
@@ -293,6 +352,224 @@ func (s *Service) assembleProviderBinding(ctx context.Context, wkr store.Worker,
 		Credential: string(plain),
 		ModelMap:   mm,
 	}, nil
+}
+
+// frozenBindingMode returns the frozen key mode of a provider-bound run: providerKeyModeUser,
+// providerKeyModeOperator, or "" for an unbound run, an unset mode or an unknown one (every caller treats
+// that as stale). It reads only the mode, so the shape of the rest of the binding is judged by the arm.
+func frozenBindingMode(run store.Run) string {
+	if !run.ModelProviderID.Valid || !run.ModelProviderKeyMode.Valid {
+		return ""
+	}
+	switch run.ModelProviderKeyMode.String {
+	case providerKeyModeUser, providerKeyModeOperator:
+		return run.ModelProviderKeyMode.String
+	}
+	return ""
+}
+
+// frozenOperatorKey returns the custody row id and key_rev an organization-funded run froze, or false when
+// the binding is not the fully set operator_key shape on a Claude run (operator mode is Claude only; a
+// partial or wrong-engine shape is stale, never delivered).
+func frozenOperatorKey(run store.Run) (uuid.UUID, int64, bool) {
+	if run.Harness != harnessClaude || !run.ModelProviderID.Valid || !run.ModelProviderRevision.Valid ||
+		!run.ModelProviderKeySecretID.Valid || !run.ModelProviderKeyRev.Valid ||
+		!run.ModelProviderKeyMode.Valid || run.ModelProviderKeyMode.String != providerKeyModeOperator {
+		return uuid.Nil, 0, false
+	}
+	return uuid.UUID(run.ModelProviderKeySecretID.Bytes), run.ModelProviderKeyRev.Int64, true
+}
+
+// operatorClaimReader is the plain read surface of the preliminary operator decision; *store.Queries
+// satisfies it. A store that does not model organization keys fails closed (the optional-interface idiom).
+type operatorClaimReader interface {
+	GetOperatorBindingRevision(ctx context.Context, arg store.GetOperatorBindingRevisionParams) (store.GetOperatorBindingRevisionRow, error)
+	GetOperatorProviderKeyIdentity(ctx context.Context, providerID uuid.UUID) (store.GetOperatorProviderKeyIdentityRow, error)
+	GetOperatorBindingGrant(ctx context.Context, arg store.GetOperatorBindingGrantParams) (bool, error)
+	GetOperatorProviderKeyForClaim(ctx context.Context, arg store.GetOperatorProviderKeyForClaimParams) (store.GetOperatorProviderKeyForClaimRow, error)
+}
+
+// operatorBindingLocker is the in-transaction surface of the final operator decision: the definition row
+// FOR SHARE NOWAIT, the revision twin FOR KEY SHARE NOWAIT, and the plain custody and grant reads. A
+// transaction-bound *store.Queries satisfies it.
+type operatorBindingLocker interface {
+	LockOperatorBindingDefinitionForShareNowait(ctx context.Context, id uuid.UUID) (store.LockOperatorBindingDefinitionForShareNowaitRow, error)
+	LockOperatorBindingRevisionForKeyShareNowait(ctx context.Context, arg store.LockOperatorBindingRevisionForKeyShareNowaitParams) (store.LockOperatorBindingRevisionForKeyShareNowaitRow, error)
+	GetOperatorProviderKeyIdentity(ctx context.Context, providerID uuid.UUID) (store.GetOperatorProviderKeyIdentityRow, error)
+	GetOperatorBindingGrant(ctx context.Context, arg store.GetOperatorBindingGrantParams) (bool, error)
+}
+
+// operatorIdentityStale is the pure identity judgement of an organization-funded binding: the frozen
+// revision exists with the frozen engine and a valid profile, and the custody row is the frozen row (id and
+// key_rev) and enabled. A miss, a change, a disabled key or a changed key_rev is stale. It reads no grant
+// and no destination: those are separate decisions, after this one.
+func operatorIdentityStale(run store.Run, rev *store.GetOperatorBindingRevisionRow, cust *store.GetOperatorProviderKeyIdentityRow) bool {
+	custodyID, keyRev, ok := frozenOperatorKey(run)
+	if !ok || rev == nil || cust == nil {
+		return true
+	}
+	if cust.ID != custodyID || cust.KeyRev != keyRev || cust.DisabledAt.Valid {
+		return true
+	}
+	var models providers.ModelMap
+	return rev.Engine != run.Harness || rev.Revision != run.ModelProviderRevision.Int32 ||
+		rev.ProviderID != uuid.UUID(run.ModelProviderID.Bytes) || json.Unmarshal(rev.ModelMap, &models) != nil ||
+		providers.ValidateProfile(run.Harness, rev.Protocol, rev.AuthStyle, models) != nil
+}
+
+// assembleOperatorBinding is the organization-funded arm of assembleProviderBinding (PRD #4540 R8, R9). It
+// reads ONLY the custody table, never user_secrets, the vault or the vendor resolver. The PRELIMINARY
+// decision runs before anything is opened, in this precedence: identity (the frozen revision and custody
+// row by identity, no grant term; a miss, change, disabled key or changed key_rev is stale), then the grant
+// (one statement; missing is provider_not_granted), then the destination allowlist. Any denial makes zero
+// opens. Then the sealed key is read once, by the exact frozen id, provider and key_rev, and opened once.
+// The opened facts travel with the payload for the finisher's final decision (lockedOperatorRefusal).
+func (s *Service) assembleOperatorBinding(ctx context.Context, run store.Run) (*ClaimProviderBinding, error) {
+	custodyID, keyRev, ok := frozenOperatorKey(run)
+	if !ok {
+		return nil, staleProviderRefusal("the run's organization binding is incomplete or not a Claude binding")
+	}
+	rd, ok := s.q.(operatorClaimReader)
+	if !ok {
+		return nil, fmt.Errorf("%w: the store cannot read organization provider bindings", errCredentialUnavailable)
+	}
+	pid := uuid.UUID(run.ModelProviderID.Bytes)
+	// 1. Identity.
+	var revp *store.GetOperatorBindingRevisionRow
+	rev, err := rd.GetOperatorBindingRevision(ctx, store.GetOperatorBindingRevisionParams{ProviderID: pid, Revision: run.ModelProviderRevision.Int32})
+	switch {
+	case err == nil:
+		revp = &rev
+	case !errors.Is(err, pgx.ErrNoRows):
+		return nil, fmt.Errorf("provider claim: read organization revision: %w", err)
+	}
+	var custp *store.GetOperatorProviderKeyIdentityRow
+	cust, err := rd.GetOperatorProviderKeyIdentity(ctx, pid)
+	switch {
+	case err == nil:
+		custp = &cust
+	case !errors.Is(err, pgx.ErrNoRows):
+		return nil, fmt.Errorf("provider claim: read organization key identity: %w", err)
+	}
+	if operatorIdentityStale(run, revp, custp) {
+		return nil, staleProviderRefusal("the organization provider binding changed")
+	}
+	// 2. The grant, in one statement.
+	if s.operatorGrantCheckHook != nil {
+		s.operatorGrantCheckHook(ctx)
+	}
+	granted, err := rd.GetOperatorBindingGrant(ctx, store.GetOperatorBindingGrantParams{ProviderID: pid, UserID: run.UserID})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil, staleProviderRefusal("the organization provider no longer exists")
+	case err != nil:
+		return nil, fmt.Errorf("provider claim: read organization grant: %w", err)
+	case !granted:
+		return nil, &providerClaimRefusal{Reason: holdProviderNotGranted}
+	}
+	// 3. The destination.
+	entry, ok := s.providerAllow(rev.BaseUrl)
+	if !ok {
+		return nil, &providerClaimRefusal{Reason: holdProviderDestinationNotAllowed}
+	}
+	var mm providers.ModelMap
+	if err := json.Unmarshal(rev.ModelMap, &mm); err != nil || providers.ValidateModelMapForEngine(run.Harness, mm) != nil {
+		return nil, fmt.Errorf("%w: the bound provider revision has an invalid model map", errCredentialUnavailable)
+	}
+	// 4. The one open. The sink read matches the exact frozen key while it is enabled; a miss is a change.
+	if s.box == nil {
+		return nil, fmt.Errorf("%w: no master key is configured to open the organization key", errCredentialUnavailable)
+	}
+	sealed, err := rd.GetOperatorProviderKeyForClaim(ctx, store.GetOperatorProviderKeyForClaimParams{ID: custodyID, ProviderID: pid, KeyRev: keyRev})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil, staleProviderRefusal("the organization key changed")
+	case err != nil:
+		return nil, fmt.Errorf("provider claim: read organization key: %w", err)
+	}
+	plain, err := operatorkey.Open(s.box, pid, sealed.Ciphertext)
+	if err != nil {
+		return nil, fmt.Errorf("%w: the organization key could not be decrypted", errCredentialUnavailable)
+	}
+	credential := string(plain)
+	for i := range plain {
+		plain[i] = 0
+	}
+	return &ClaimProviderBinding{
+		ProviderID: pid.String(),
+		Revision:   rev.Revision,
+		Engine:     run.Harness,
+		Protocol:   rev.Protocol,
+		BaseURL:    entry,
+		AuthStyle:  rev.AuthStyle,
+		Credential: credential,
+		ModelMap:   mm,
+		KeyMode:    providerKeyModeOperator,
+		CustodyID:  custodyID,
+		KeyRev:     keyRev,
+	}, nil
+}
+
+// lockedOperatorRefusal is the organization-funded arm of the finisher's FINAL decision (PRD #4540 R9), run
+// under the exact-claim run lock the finisher already holds. The payload's opened facts (mode, custody id,
+// key_rev, provider, revision) must equal the locked run row's frozen binding; a payload without them is
+// stale. Then the definition row is taken FOR SHARE NOWAIT: a revoke, rotation, disable or delete either
+// committed first (and is seen by the plain reads below, which see a fresh snapshot per statement under
+// READ COMMITTED) or waits until this decision commits. A held row is 55P03, returned for the finishers'
+// bounded whole-transaction retry; no wait spans the run lock. Under the fence it keeps the revision twin
+// FOR KEY SHARE NOWAIT, reads the custody row and the grant plainly, and judges in the same precedence as
+// the preliminary decision: identity (stale), the grant (provider_not_granted), the destination
+// (provider_destination_not_allowed). It returns "" when the binding is intact.
+func (s *Service) lockedOperatorRefusal(ctx context.Context, q any, locked store.Run, b *ClaimProviderBinding) (string, error) {
+	custodyID, keyRev, ok := frozenOperatorKey(locked)
+	if !ok || b.KeyMode != providerKeyModeOperator || b.CustodyID == uuid.Nil || b.CustodyID != custodyID ||
+		b.KeyRev != keyRev || b.Engine != locked.Harness {
+		return holdProviderBindingStale, nil
+	}
+	pl, ok := q.(operatorBindingLocker)
+	if !ok {
+		return "", fmt.Errorf("%w: claim transaction cannot re-check the organization provider binding", errCredentialUnavailable)
+	}
+	pid := uuid.UUID(locked.ModelProviderID.Bytes)
+	if _, err := pl.LockOperatorBindingDefinitionForShareNowait(ctx, pid); errors.Is(err, pgx.ErrNoRows) {
+		return holdProviderBindingStale, nil
+	} else if err != nil {
+		return "", err
+	}
+	lockedRev, err := pl.LockOperatorBindingRevisionForKeyShareNowait(ctx, store.LockOperatorBindingRevisionForKeyShareNowaitParams{
+		ProviderID: pid, Revision: locked.ModelProviderRevision.Int32,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return holdProviderBindingStale, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	cust, err := pl.GetOperatorProviderKeyIdentity(ctx, pid)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return holdProviderBindingStale, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	rev := store.GetOperatorBindingRevisionRow(lockedRev)
+	if operatorIdentityStale(locked, &rev, &cust) {
+		return holdProviderBindingStale, nil
+	}
+	granted, err := pl.GetOperatorBindingGrant(ctx, store.GetOperatorBindingGrantParams{ProviderID: pid, UserID: locked.UserID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return holdProviderBindingStale, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !granted {
+		return holdProviderNotGranted, nil
+	}
+	if _, ok := s.providerAllow(rev.BaseUrl); !ok {
+		return holdProviderDestinationNotAllowed, nil
+	}
+	return "", nil
 }
 
 // workerSupportsProvider checks only the advertised protocol for the frozen engine.

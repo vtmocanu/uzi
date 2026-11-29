@@ -45,6 +45,10 @@ var (
 	// ErrProviderDestinationNotAllowed: a copied binding's base URL is no longer on the operator
 	// allowlist. 409 provider_destination_not_allowed.
 	ErrProviderDestinationNotAllowed = errors.New("provider_destination_not_allowed")
+	// ErrProviderNotGranted: a bound organization-funded definition is no longer granted to the run's
+	// owner (PRD #4540 R10): the claim decisions park the run, inherited creation and promotion refuse.
+	// 409 provider_not_granted.
+	ErrProviderNotGranted = errors.New("provider_not_granted")
 	// errProviderCreateRequiresTx: a provider-sourced creation needs the atomic transaction (the
 	// freeze locks and the insert must share one). Fails closed rather than inserting non-atomically.
 	errProviderCreateRequiresTx = errors.New("provider-sourced run creation requires an atomic transaction (no tx beginner wired)")

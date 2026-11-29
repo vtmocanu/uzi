@@ -412,7 +412,7 @@ UPDATE runs SET
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE runs.id = $2 AND runs.worker_id = $3
-  AND $1::text IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed', 'provider_binding_stale')
+  AND $1::text IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed', 'provider_binding_stale', 'provider_not_granted')
   AND runs.kind = 'chat'
   AND runs.status = 'claimed'
 `
@@ -464,7 +464,7 @@ UPDATE runs SET
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE runs.id = $3 AND runs.worker_id = $4
-  AND $2::text IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed', 'provider_binding_stale')
+  AND $2::text IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed', 'provider_binding_stale', 'provider_not_granted')
   AND runs.claim_generation = $1
   AND runs.claim_released_at IS NULL
   AND runs.status = 'claimed'
@@ -486,6 +486,9 @@ type ParkCredentialDisabledRunParams struct {
 // helps, and no query below reads it. The promoter, list, lock and settle queries below read
 // both credential reasons plus the destination hold; the two reassign queries stay on
 // credential_disabled (a credentials_reset hold has no credential to re-point).
+// PRD #4540 M2 R10: the park writers also admit provider_not_granted (an organization-funded binding
+// whose owner lost the grant). It is never read by the list, lock and settle queries below, so the
+// promoter never releases it: only an owner Resume re-queues it, and the next claim decides again.
 //
 // Credential disablement parks an UNDELIVERED claim (status 'claimed', exact worker and
 // generation) without consuming any pending owner pause or changing its session, phase,
