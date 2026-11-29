@@ -139,6 +139,35 @@ with the bot, so the sender is already `uzi`. Glyph legend:
 | 💤 Stalled | 🔁 Looping | ⏰ Near timeout |
 | ⏳ Waiting for a worker | ⏸️ Awaiting approval | 🔒 Vault locked |
 
+- **Live run card**: the run's first DM (the root message) is a read-only
+  card that uzi edits in place as the run progresses; edits never send a new
+  notification, so it stays quiet while the thread carries the alerts. It
+  shows the same run state the web page does: status, a progress bar and
+  percent, the current milestone and phase, the model-written
+  [Now](./run-activity.md#now-summary) note (when your Now setting is on),
+  the last activity (agent, tool, detail and when), when the run started, the
+  time budget used of the total (refreshed at most every 10 minutes while the
+  run is idle), the harness and model (the observed ones, or the configured
+  ones before the run reports), tokens in and out, and a link to the PR once
+  there is one. Cost appears only for metered usage: a subscription credential
+  shows `subscription`, a run whose provider reported no cost shows
+  `cost unavailable`, and a run with no usage yet shows nothing, never `$0`.
+  The milestones appear as a native Slack plan block; a workspace that
+  rejects that block gets a plain list instead. Times are Slack date tokens,
+  so each viewer sees them in their own timezone. The card has no buttons:
+  the plan, gate card, question, milestone lines, health nudges and final
+  reply stay in the thread and remain the only places you can act. When the
+  run ends the card shows the final state.
+- **Delivery rules for the card and thread**: Slack delivery requires an
+  *active* uzi account, so a deactivated owner gets no Slack messages and any
+  notices still pending for them are settled. Every send re-checks your
+  current linked DM. If you relink Slack to another member, the next refresh
+  posts a fresh card in the new DM and re-posts the open gate or question in
+  its thread; the old message stops being edited, and pressing a button on it
+  answers "already handled". Card edits share one budget of 40 `chat.update`
+  calls per minute across all runs: gate, question and terminal changes go
+  first, telemetry refreshes last, and a Slack 429 pauses edits until its
+  `Retry-After` and then writes each card's latest state once.
 - **Plan gate**: the `awaiting_approval` DM carries **Approve** /
   **Request changes** / **Reject** / **Open in uzi**, and the plan body
   itself is posted into the run thread so you can read it without leaving
@@ -403,7 +432,12 @@ message.
   members' emails to match them to uzi accounts. Turning Slack on also means
   run status metadata (status, repository paths, issue numbers and titles, MR
   links, failure reasons) leaves the box for Slack's cloud — nothing
-  sensitive, but it's no longer loopback-only once enabled. When a repo roster
+  sensitive, but it's no longer loopback-only once enabled. The [live run
+  card](#using-it) adds the progress, current milestone and phase, Now note,
+  last activity (agent, tool and detail), times, harness and model, token
+  counts and cost; these come from the run's own page, go only to your own
+  1:1 DM, and get the same credential-pattern scrub as every other message
+  (a secret quoted verbatim into a Now note or tool detail is not caught). When a repo roster
   is detected in `.claude/agents/` or `.codex/agents/`, its folder and agent
   **names** (short kebab-case identifiers, at most 16, ≤64 chars each) also
   appear in the gate DM so you can choose that roster. Directory existence
