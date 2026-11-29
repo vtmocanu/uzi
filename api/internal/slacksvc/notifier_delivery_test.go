@@ -40,8 +40,9 @@ type liveStore struct {
 	swapErr    error
 	user       store.User
 
-	writes []fencedWrite // every fenced write attempted, with the coordinates it carried
-	gens   int           // SetSlackRunGateGen calls that landed
+	writes    []fencedWrite // every fenced write attempted, with the coordinates it carried
+	forceMiss string        // a fenced write of this name matches no row
+	gens      int           // SetSlackRunGateGen calls that landed
 
 	gateSetIf []store.SetSlackRunGateIfParams
 }
@@ -102,6 +103,9 @@ func (l *liveStore) InsertSlackRunAnchor(_ context.Context, a store.InsertSlackR
 // fenced reports whether the write's coordinates hit the live, non-invalidated anchor.
 func (l *liveStore) fenced(name, channel, root string) bool {
 	l.writes = append(l.writes, fencedWrite{name, channel, root})
+	if l.forceMiss == name {
+		return false // the anchor moved under this one write
+	}
 	return l.row != nil && l.row.ChannelID == channel && l.row.RootTs == root && !l.row.DeliveryInvalidatedAt.Valid
 }
 
@@ -689,9 +693,9 @@ func TestNoticeVerifiesImmediatelyBeforePost(t *testing.T) {
 	}
 	t.Run("deactivated between lookup and post settles", func(t *testing.T) {
 		e := newLiveEnv(t, "running")
-		// Calls 1 (lookup) and 2 (open) see the link; call 3 (just before the post) does not.
+		// Call 1 (resolve and open) sees the link; call 2 (just before the post) does not.
 		e.ls.deliveryFn = func(call int) (pgtype.Text, error) {
-			if call <= 2 {
+			if call <= 1 {
 				return txt("U1"), nil
 			}
 			return pgtype.Text{}, pgx.ErrNoRows
@@ -708,7 +712,7 @@ func TestNoticeVerifiesImmediatelyBeforePost(t *testing.T) {
 	t.Run("transient failure stays retryable", func(t *testing.T) {
 		e := newLiveEnv(t, "running")
 		e.ls.deliveryFn = func(call int) (pgtype.Text, error) {
-			if call <= 2 {
+			if call <= 1 {
 				return txt("U1"), nil
 			}
 			return pgtype.Text{}, errors.New("db blip")

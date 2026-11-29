@@ -97,9 +97,12 @@ func (v *DeliveryVerifier) VerifiedDM(ctx context.Context, ownerID uuid.UUID) (c
 	v.mu.Lock()
 	if prev, ok := v.owner[ownerID]; ok && prev != slackID {
 		delete(v.dm, prev) // the owner relinked: drop the account they no longer use
+		delete(v.owner, ownerID)
 	}
-	v.owner[ownerID] = slackID
 	ch, cached := v.dm[slackID]
+	if cached {
+		v.owner[ownerID] = slackID
+	}
 	v.mu.Unlock()
 	if cached {
 		return ch, slackID, VerdictMatch
@@ -118,6 +121,7 @@ func (v *DeliveryVerifier) VerifiedDM(ctx context.Context, ownerID uuid.UUID) (c
 		v.evictOneLocked()
 	}
 	v.dm[slackID] = ch
+	v.owner[ownerID] = slackID
 	v.mu.Unlock()
 	return ch, slackID, VerdictMatch
 }

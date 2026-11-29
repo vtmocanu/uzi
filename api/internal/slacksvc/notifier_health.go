@@ -47,9 +47,22 @@ func (n *Notifier) handleHealth(ctx context.Context, ev healthEvent) {
 	// Re-render the root so the ⚠️ flag reflects the current health (create it if a
 	// stuck queued run never got a state DM). rootBlocks carries the flag as a
 	// context element, keyed off the run context's current health.
-	anchor, ok := n.ensureRoot(ctx, rc, base)
+	anchor, moved, ok := n.ensureRoot(ctx, rc, base)
 	if !ok {
 		return
+	}
+	rootRender := func() (string, []slack.Block) {
+		blocks, fallback := rootBlocks(rc, base)
+		return fallback, blocks
+	}
+	// A replacement root resets the gate and question bound to the old message, so the owner's
+	// pending decision is re-posted into the new thread before anything else (handle does the same
+	// on a state event). The anchor is then re-read to pick up the gate it stamped.
+	if moved {
+		var st step
+		if anchor, st = n.redriveDecisions(ctx, rc, anchor, rootRender, base); st == stepStop {
+			return
+		}
 	}
 
 	if !ev.nudge {
@@ -78,10 +91,6 @@ func (n *Notifier) handleHealth(ctx context.Context, ev healthEvent) {
 			rc.BudgetExtensionSeconds, rc.BudgetFinalizeSeconds, n.runTimeout, n.runWallCeiling))
 	}
 	hblocks, hfallback := healthNudgeBlocks(ev.health, ev.reason, base, rc, deadline, maxExtend, time.Now())
-	rootRender := func() (string, []slack.Block) {
-		blocks, fallback := rootBlocks(rc, base)
-		return fallback, blocks
-	}
 	// A replacement root resets the gate, so the nudge is composed again against the new
 	// anchor; one retry is the bound.
 	for attempt := 0; attempt < maxAnchorPasses; attempt++ {
@@ -94,6 +103,9 @@ func (n *Notifier) handleHealth(ctx context.Context, ev healthEvent) {
 			return e
 		})
 		if st == stepMoved {
+			if anchor, st = n.redriveDecisions(ctx, rc, anchor, rootRender, base); st == stepStop {
+				return
+			}
 			continue
 		}
 		if perr != nil {
@@ -103,12 +115,36 @@ func (n *Notifier) handleHealth(ctx context.Context, ev healthEvent) {
 	}
 }
 
+// redriveDecisions re-posts the run's pending plan gate and question against the anchor a
+// replacement just installed, re-driving at most maxAnchorPasses times if the anchor moves again.
+// It returns the anchor re-read from the store (the gate and question stamps are written there,
+// not into the caller's copy) and stepStop when the event must end.
+func (n *Notifier) redriveDecisions(ctx context.Context, rc store.GetSlackRunContextRow, anchor store.SlackRunMessage,
+	render func() (string, []slack.Block), base string) (store.SlackRunMessage, step) {
+	for pass := 0; pass < maxAnchorPasses; pass++ {
+		st := n.handleGate(ctx, rc, &anchor, render, base)
+		if st == stepOK {
+			st = n.handleQuestion(ctx, rc, &anchor, render, base)
+		}
+		if st == stepStop {
+			return anchor, stepStop
+		}
+		if fresh, err := n.store.GetSlackRunMessage(ctx, rc.ID); err == nil {
+			anchor = fresh
+		}
+		if st == stepOK {
+			return anchor, stepOK
+		}
+	}
+	return anchor, stepOK
+}
+
 // ensureRoot returns the run's DM anchor, posting the root message when none exists
 // yet (a stuck queued run that never sent a state DM still reaches its owner) or
 // editing the existing one to the current health-aware render. ok is false on an
-// unrecoverable error. It is the health path's counterpart to handle's inline anchor
+// unrecoverable error; moved is true when the anchor was replaced with a fresh root. It is the health path's counterpart to handle's inline anchor
 // flow (which also threads terminal outcome events, so the two are not merged).
-func (n *Notifier) ensureRoot(ctx context.Context, rc store.GetSlackRunContextRow, base string) (store.SlackRunMessage, bool) {
+func (n *Notifier) ensureRoot(ctx context.Context, rc store.GetSlackRunContextRow, base string) (anchor store.SlackRunMessage, moved, ok bool) {
 	blocks, fallback := rootBlocks(rc, base)
 	render := func() (string, []slack.Block) { return fallback, blocks }
 	existing, err := n.store.GetSlackRunMessage(ctx, rc.ID)
@@ -116,16 +152,16 @@ func (n *Notifier) ensureRoot(ctx context.Context, rc store.GetSlackRunContextRo
 	case errors.Is(err, pgx.ErrNoRows):
 		// A lost insert race deletes the orphan and reports !ok, so the caller threads nothing.
 		saved, _, st := n.postFirstRoot(ctx, rc, fallback, blocks, " (health)")
-		return saved, st == stepOK
+		return saved, false, st == stepOK
 	case err != nil:
 		n.logf("load anchor (health)", err)
-		return store.SlackRunMessage{}, false
+		return store.SlackRunMessage{}, false, false
 	default:
-		anchor := existing
+		anchor = existing
 		// A replacement (stepMoved) already posted the current render, and nothing has been
-		// sent from the old anchor yet, so the caller simply continues on the new one.
+		// sent from the old anchor yet, so the caller continues on the new one.
 		st := n.updateRoot(ctx, rc, &anchor, render)
-		return anchor, st != stepStop
+		return anchor, st == stepMoved, st != stepStop
 	}
 }
 

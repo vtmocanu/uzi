@@ -20,7 +20,7 @@ import (
 
 // handleNotify delivers one generic notification to the user's DM (PRD #46
 // M2). It reuses the run-state path's delivery resolution + per-user opt-in gating
-// (GetSlackDeliveryForUser) but NOT its rendering: there is no run/repo context, so
+// (DeliveryVerifier.VerifiedDM) but NOT its rendering: there is no run/repo context, so
 // it never calls GetSlackRunContext. Unlinked / opted-out / unconfirmed users drop
 // silently; every failure logs redacted and returns (a Slack problem never affects
 // the caller — the notification row is already persisted).
@@ -30,20 +30,6 @@ import (
 // link, so redelivery could never succeed). Every other failure (resolve, open DM, post,
 // credential fence) leaves it pending for the Redeliverer's next claim.
 func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
-	target, err := n.store.GetSlackDeliveryForUser(ctx, ev.userID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		n.markDelivered(ctx, ev) // unlinked, opted out, or unconfirmed → drop silently
-		return
-	}
-	if err != nil {
-		n.logf("resolve delivery target", err)
-		return
-	}
-	if !target.Valid || target.String == "" {
-		n.markDelivered(ctx, ev)
-		return
-	}
-
 	// Opening the DM is an outbound operation, so the fences below run after it: authority revoked
 	// while it was in flight must still stop the post.
 	if !n.verifiedForNotify(ctx, ev) {

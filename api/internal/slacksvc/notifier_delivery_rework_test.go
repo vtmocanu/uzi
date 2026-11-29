@@ -1,0 +1,273 @@
+package slacksvc
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/slack-go/slack"
+
+	"github.com/vtmocanu/uzi/api/internal/runquestion"
+)
+
+// PRD #4845 M2 rework: inbound authorization, gate-identity binding, the health-path decision
+// re-post, the fenced-miss stop and the verifier's index bound. liveStore's ClearSlackRunGateIf
+// binds a clear to the gate's ts AND generation (IS NOT DISTINCT FROM), as the query does.
+
+// An invalidated anchor refuses a press even when the owner is still on the same DM and the
+// card's ts and state are the live gate's (the replacement failed after the invalidation).
+func TestApproveOnInvalidatedAnchorSameDMIsRefused(t *testing.T) {
+	e := newLiveEnv(t, "awaiting_approval")
+	e.withPlan()
+	e.state("awaiting_approval")
+	gateTs := e.ls.row.GateTs.String
+	e.ls.row.DeliveryInvalidatedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+
+	sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID)}
+	g := NewGatekeeper(e.ls, sub, e.fp, nil)
+	a := gateAction(ActionGateApprove, e.rc.ID)
+	a.ChannelID, a.MessageTS = "D1", gateTs
+	g.HandleBlockAction(context.Background(), a)
+
+	if len(sub.approvals) != 0 || len(sub.submitted) != 0 {
+		t.Fatalf("a press on an invalidated anchor must not approve: %+v", sub.approvals)
+	}
+	if len(e.fp.ephemerals) == 0 || !strings.Contains(e.fp.ephemerals[len(e.fp.ephemerals)-1].text, "superseded") {
+		t.Fatalf("the press must be refused with the superseded notice: %+v", e.fp.ephemerals)
+	}
+	// Control: the same press on the live anchor approves.
+	e.ls.row.DeliveryInvalidatedAt = pgtype.Timestamptz{}
+	g.HandleBlockAction(context.Background(), a)
+	if len(sub.approvals) != 1 {
+		t.Fatalf("control: a live anchor must approve: %+v", sub.approvals)
+	}
+}
+
+// rejectPendingReply arms a reject-pending gate on a live run and returns the reply that
+// carries its reason, with a replier over the same store.
+func rejectPendingReply(t *testing.T, e *liveEnv, sub *fakeSubmitter) (*Replier, MessageReply) {
+	t.Helper()
+	e.withPlan()
+	e.state("awaiting_approval")
+	e.ls.row.GateState = txt(gateStateRejectPending)
+	r := NewReplier(e.ls, sub, e.fp, nil)
+	return r, MessageReply{SlackUserID: "U1", ChannelID: "D1", ThreadTS: e.ls.row.RootTs, MessageTS: "9999.1", Text: "not this plan"}
+}
+
+// The replier's resolve-clear is bound to the gate the reply resolved: it clears that gate, and a
+// newer card (other ts, or the same ts at a newer generation) stamped meanwhile survives.
+func TestReplierResolveClearIsBoundToTheResolvedGate(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		newerTs   string // "" = the same ts
+		wantClear bool
+	}{
+		{"same gate clears", "", true},
+		{"newer card at another ts survives", "newer-gate", false},
+		{"newer generation at the same ts survives", "same", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newLiveEnv(t, "awaiting_approval")
+			sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID)}
+			r, reply := rejectPendingReply(t, e, sub)
+			ts := e.ls.row.GateTs.String
+			if tc.newerTs != "" {
+				sub.onSubmit = func() {
+					if tc.newerTs == "same" {
+						e.ls.row.GateGeneration = pgtype.Int4{Int32: 2, Valid: true}
+						return
+					}
+					e.ls.row.GateTs = txt(tc.newerTs)
+					e.ls.row.GateGeneration = pgtype.Int4{Int32: 2, Valid: true}
+				}
+			}
+			r.HandleMessage(context.Background(), reply)
+
+			if len(sub.submitted) != 1 || sub.submitted[0].kind != "reject_plan" {
+				t.Fatalf("the reasoned reject must be submitted: %+v", sub.submitted)
+			}
+			if len(e.ls.gateCleared) != 1 || e.ls.gateCleared[0].ExpectedGateTs.String != ts || e.ls.gateCleared[0].ExpectedGateGeneration.Int32 != 1 {
+				t.Fatalf("clear not bound to the resolved gate and generation: %+v", e.ls.gateCleared)
+			}
+			if cleared := !e.ls.row.GateTs.Valid; cleared != tc.wantClear {
+				t.Fatalf("gate cleared = %v, want %v: %+v", cleared, tc.wantClear, e.ls.row)
+			}
+		})
+	}
+}
+
+// The replier's gate edit goes only to the anchor's own DM: an owner whose verified DM moved on
+// gets neither the old card edited nor the new DM written, only the ephemeral.
+func TestReplierGateEditNotSentWhenVerifiedDMIsNoLongerTheAnchors(t *testing.T) {
+	e := newLiveEnv(t, "awaiting_approval")
+	sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID)}
+	r, reply := rejectPendingReply(t, e, sub)
+	edits := len(e.fp.updateBlocks)
+	e.relink("U2")
+	r.HandleMessage(context.Background(), reply)
+
+	if len(sub.submitted) != 1 {
+		t.Fatalf("the reject must still be recorded: %+v", sub.submitted)
+	}
+	if got := e.fp.updateBlocks[edits:]; len(got) != 0 {
+		t.Fatalf("no gate edit may go to either DM: %+v", got)
+	}
+	if last := e.fp.ephemerals[len(e.fp.ephemerals)-1]; !strings.Contains(last.text, "Plan rejected") {
+		t.Fatalf("the ephemeral fallback is missing: %+v", e.fp.ephemerals)
+	}
+}
+
+// hookPoster runs onUpdate before an UpdateBlocks at a given ts, to model another writer acting
+// while the notifier's edit is in flight.
+type hookPoster struct {
+	*fakePoster
+	atTs     string
+	onUpdate func()
+}
+
+func (h *hookPoster) UpdateBlocks(ctx context.Context, ch, ts, fallback string, blks []slack.Block) error {
+	if ts == h.atTs && h.onUpdate != nil {
+		h.onUpdate()
+	}
+	return h.fakePoster.UpdateBlocks(ctx, ch, ts, fallback, blks)
+}
+
+// The notifier's close of a gate the run left is bound to that gate: it clears it, and a newer
+// card stamped while the close edit was in flight survives.
+func TestNotifierGateCloseIsBoundToTheClosedGate(t *testing.T) {
+	for _, newer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("newer=%v", newer), func(t *testing.T) {
+			e := newLiveEnv(t, "awaiting_approval")
+			e.withPlan()
+			e.state("awaiting_approval")
+			ts := e.ls.row.GateTs.String
+			hp := &hookPoster{fakePoster: e.fp, atTs: ts}
+			if newer {
+				hp.onUpdate = func() {
+					e.ls.row.GateTs = txt("newer-gate")
+					e.ls.row.GateGeneration = pgtype.Int4{Int32: 2, Valid: true}
+				}
+			}
+			e.n = NewNotifier(e.ls, hp, fixedBase, nil)
+			e.state("running")
+
+			if len(e.ls.gateCleared) != 1 || e.ls.gateCleared[0].ExpectedGateTs.String != ts || e.ls.gateCleared[0].ExpectedGateGeneration.Int32 != 1 {
+				t.Fatalf("clear not bound to the closed gate and generation: %+v", e.ls.gateCleared)
+			}
+			if cleared := !e.ls.row.GateTs.Valid; cleared == newer {
+				t.Fatalf("gate cleared = %v with newer=%v: %+v", cleared, newer, e.ls.row)
+			}
+		})
+	}
+}
+
+// After a health-path replacement the pending decision is re-posted into the new thread along
+// with the nudge.
+func TestHealthRelinkRepostsGateAndQuestionWithTheNudge(t *testing.T) {
+	t.Run("awaiting_approval", func(t *testing.T) {
+		e := newLiveEnv(t, "awaiting_approval")
+		e.withPlan()
+		e.state("awaiting_approval")
+		m := e.mark()
+		e.relink("U2")
+		e.health(healthApprovalIdle, true)
+
+		e.assertOnlyDM(m, "D2")
+		row := e.assertMovedTo("D2")
+		after := e.fp.blocks[m.blocks:]
+		var plan, gate, nudge bool
+		for _, c := range after {
+			if c.thread != row.RootTs && c.thread != row.GateTs.String {
+				continue
+			}
+			switch {
+			case c.fallback == "Plan ready for review":
+				plan = true
+			case c.fallback == "Plan ready for review in uzi":
+				gate = c.thread == row.RootTs
+			case c.channel == "D2" && c.thread == row.GateTs.String && c.fallback != "":
+				nudge = true
+			}
+		}
+		if !row.GateTs.Valid || !plan || !gate || !nudge {
+			t.Fatalf("plan=%v gate=%v nudge=%v under the new thread: row=%+v calls=%+v", plan, gate, nudge, row, after)
+		}
+	})
+	t.Run("awaiting_input", func(t *testing.T) {
+		e := newLiveEnv(t, "awaiting_input")
+		e.ls.question = questionJSON(t, "q-1", runquestion.Item{Header: "Store", Question: "Which store?"})
+		e.state("awaiting_input")
+		m := e.mark()
+		e.relink("U2")
+		e.health("stalled", true)
+
+		e.assertOnlyDM(m, "D2")
+		row := e.assertMovedTo("D2")
+		var question, nudge bool
+		for _, c := range e.fp.blocks[m.blocks:] {
+			if c.channel != "D2" || c.thread != row.RootTs {
+				continue
+			}
+			if c.fallback == "The run needs your answer" {
+				question = true
+			} else if c.fallback != "" {
+				nudge = true
+			}
+		}
+		if !question || !nudge || row.QuestionID.String != "q-1" {
+			t.Fatalf("question=%v nudge=%v row=%+v calls=%+v", question, nudge, row, e.fp.blocks[m.blocks:])
+		}
+	})
+}
+
+// A fenced write that matches no row means the anchor moved: the event stops there and posts
+// nothing more into the thread.
+func TestFencedMissEndsTheEvent(t *testing.T) {
+	e := newLiveEnv(t, "awaiting_input")
+	e.ls.question = questionJSON(t, "q-1", runquestion.Item{Header: "Store", Question: "Which store?"})
+	e.state("awaiting_input")
+	e.ls.rc.MilestonesFrozen = mjson(t, []map[string]string{{"id": "m1", "title": "One"}, {"id": "m2", "title": "Two"}})
+	e.ls.rc.MilestonesCompleted = mjson(t, []string{"m1"})
+	e.ls.question = questionJSON(t, "q-2", runquestion.Item{Header: "Store", Question: "Which store now?"})
+	e.ls.forceMiss = "SetSlackRunMilestoneNotified"
+	m := e.mark()
+	e.state("awaiting_input")
+
+	if len(e.ls.milestoneSet) == 0 {
+		t.Fatal("the milestone record was never attempted")
+	}
+	for _, c := range e.fp.blocks[m.blocks:] {
+		if c.fallback == "The run needs your answer" {
+			t.Fatalf("the question was posted after the fenced miss: %+v", c)
+		}
+	}
+	// Control: with the fence back, the next event posts it.
+	e.ls.forceMiss = ""
+	e.state("awaiting_input")
+	var posted bool
+	for _, c := range e.fp.blocks[m.blocks:] {
+		posted = posted || c.fallback == "The run needs your answer"
+	}
+	if !posted {
+		t.Fatalf("control: the question must post once the write lands: %+v", e.fp.blocks[m.blocks:])
+	}
+}
+
+// Failing OpenDM calls record nothing in the owner index.
+func TestVerifiedDMFailuresDoNotGrowTheOwnerIndex(t *testing.T) {
+	st := &countingDeliveryStore{text: txt("U1")}
+	v := NewDeliveryVerifier(st, &fakePoster{openErr: fmt.Errorf("slack down")}, nil)
+	for i := 0; i < 3000; i++ {
+		v.VerifiedDM(context.Background(), uuid.New())
+	}
+	v.mu.Lock()
+	owners := len(v.owner)
+	v.mu.Unlock()
+	if owners > deliveryCacheMax {
+		t.Fatalf("owner index = %d after failing OpenDM, want <= %d", owners, deliveryCacheMax)
+	}
+}

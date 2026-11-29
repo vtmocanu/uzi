@@ -124,10 +124,14 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 			if perr != nil {
 				n.logf("post thread event", perr)
 			} else if recorded {
-				n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, pp)
+				if st := n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, pp); st != stepOK {
+					return st
+				}
 			}
 		case !announced || recorded:
-			n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, nil)
+			if st := n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, nil); st != stepOK {
+				return st
+			}
 		}
 	case err != nil:
 		n.logf("load anchor", err)
@@ -179,7 +183,9 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 			} else if announced {
 				// For provider holds and publication parks, replace the prior marker only
 				// after delivery; a failed post stays retryable and a duplicate needs no write.
-				n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, pp)
+				if st := n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, pp); st != stepOK {
+					return st
+				}
 			}
 		}
 		// Resume-then-progress: consume a PRIOR park's marker before the milestone
@@ -189,7 +195,9 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 			return st
 		}
 		if !announced {
-			n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, nil)
+			if st := n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, nil); st != stepOK {
+				return st
+			}
 		}
 		if st := n.handleMilestone(ctx, rc, &anchor, render); st != stepOK {
 			return st
@@ -222,21 +230,28 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 // episode's start rather than status_since, so automatic retries are not new parks. Only the hold
 // kind posts a resume line. The column has no CHECK, and forge parks without a publication phase
 // stay unrecorded.
-func (n *Notifier) recordLimitPause(ctx context.Context, rc store.GetSlackRunContextRow, channel, root string, pp *publicationPark) {
+//
+// It reports stepStop when the fenced write matched no row (the anchor moved), so the caller ends
+// the event; every other outcome is stepOK.
+func (n *Notifier) recordLimitPause(ctx context.Context, rc store.GetSlackRunContextRow, channel, root string, pp *publicationPark) step {
 	kind := rc.Status
 	at := rc.StatusSince
 	switch {
 	case pp != nil && rc.Status == "recovery_wait":
 		kind, at = pp.kind(), pp.at
 	case rc.Status != "limit_wait" && rc.Status != "paused":
-		return
+		return stepOK
 	}
 	if !at.Valid {
 		at = pgtype.Timestamptz{Time: time.Now(), Valid: true}
 	}
 	if _, err := n.store.SetSlackRunLimitPause(ctx, store.SetSlackRunLimitPauseParams{RunID: rc.ID, ChannelID: channel, RootTs: root, At: at, ParkKind: pgconv.Text(kind)}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return stepStop
+		}
 		n.logf("record limit pause", err)
 	}
+	return stepOK
 }
 
 // handleLimitResume posts the ▶️ Resumed thread reply the first time a parked run is
@@ -289,14 +304,20 @@ func (n *Notifier) handleLimitResume(ctx context.Context, rc store.GetSlackRunCo
 			n.logf("post resume", perr)
 			return stepOK // leave the marker set; the next running report retries
 		}
-		if _, err := n.store.ClearSlackRunLimitPause(ctx, store.ClearSlackRunLimitPauseParams{RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs, At: anchor.LimitPausedAt}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		if _, err := n.store.ClearSlackRunLimitPause(ctx, store.ClearSlackRunLimitPauseParams{RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs, At: anchor.LimitPausedAt}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return stepStop
+			}
 			n.logf("clear limit pause", err)
 		}
 	case "awaiting_approval", "awaiting_input", "awaiting_followup", "completed", "failed", "cancelled":
 		// The gate / question / terminal post the notifier makes on THIS same event already
 		// carries the news; a second ▶️ Resumed line would be noise (D4). Clear silently so
 		// the next park/resume cycle posts normally.
-		if _, err := n.store.ClearSlackRunLimitPause(ctx, store.ClearSlackRunLimitPauseParams{RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs, At: anchor.LimitPausedAt}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		if _, err := n.store.ClearSlackRunLimitPause(ctx, store.ClearSlackRunLimitPauseParams{RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs, At: anchor.LimitPausedAt}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return stepStop
+			}
 			n.logf("clear limit pause", err)
 		}
 	default:
@@ -487,6 +508,9 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 	if _, err := n.store.SetSlackRunQuestion(ctx, store.SetSlackRunQuestionParams{
 		RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs, QuestionID: pgconv.Text(q.QuestionID), QuestionTs: pgconv.Text(ts),
 	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return stepStop
+		}
 		n.logf("record question", err)
 	}
 	return stepOK
@@ -631,6 +655,9 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 			GateGeneration: pgtype.Int4{Int32: int32(gen), Valid: true},
 			GateRevision:   cardGateRevision(rc.GateRevision),
 		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return stepStop
+			}
 			n.logf("record gate", err)
 		}
 		return stepOK
@@ -952,6 +979,9 @@ func (n *Notifier) handleMilestone(ctx context.Context, rc store.GetSlackRunCont
 	if _, err := n.store.SetSlackRunMilestoneNotified(ctx, store.SetSlackRunMilestoneNotifiedParams{
 		RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs, Count: pgtype.Int4{Int32: int32(done), Valid: true}, //nolint:gosec // G115: done is a per-run milestone count, a small bounded value, never near int32 range
 	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return stepStop
+		}
 		n.logf("record milestone notified", err)
 	}
 	return stepOK
