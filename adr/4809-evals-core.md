@@ -130,7 +130,7 @@ belongs to module user data. Before upgrading any persistent database that
 applied the branch's eval migration as 00560, require a tested reconciliation
 reviewed by a DBA.
 
-The [core migration](../api/internal/store/migrations/00561_evals_core.sql)
+The [core migration](../api/internal/store/migrations/00562_evals_core.sql)
 widens both `runs_kind_check` and `runs_kind_shape` in one transactional
 `ALTER TABLE`. PostgreSQL `NOT VALID` skips the scan of existing rows while
 enforcing the replacement checks on new inserts and updates. The previous

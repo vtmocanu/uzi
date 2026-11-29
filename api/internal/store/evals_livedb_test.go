@@ -224,7 +224,7 @@ func createAdmittedEvalTrial(t *testing.T, fx *rollAffinityFixture) store.EvalTr
 	return trial
 }
 
-const evalsMigration = 561
+const evalsMigration = 562
 
 func evalMigrationDB(t *testing.T) (context.Context, string, *pgxpool.Pool) {
 	t.Helper()
