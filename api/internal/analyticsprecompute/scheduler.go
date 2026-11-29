@@ -62,7 +62,7 @@ type session interface {
 type deps struct {
 	open          func(ctx context.Context) (s session, acquired bool, err error)
 	status        func(ctx context.Context, section string, keys []string) (store.AnalyticsPrecomputeState, error)
-	recordFailure func(ctx context.Context, at time.Time) error
+	recordFailure func(ctx context.Context, section string, at time.Time) error
 	clock         func() time.Time
 
 	// Test-only hooks, nil in production. waitSelected runs in Wait after it picked the build to
@@ -122,8 +122,8 @@ func NewWithClock(pool *pgxpool.Pool, interval time.Duration, sections []Section
 		status: func(ctx context.Context, section string, keys []string) (store.AnalyticsPrecomputeState, error) {
 			return store.ReadAnalyticsPrecomputeStatus(ctx, pool, section, keys)
 		},
-		recordFailure: func(ctx context.Context, at time.Time) error {
-			return store.RecordAnalyticsPrecomputeFailure(ctx, pool, at)
+		recordFailure: func(ctx context.Context, section string, at time.Time) error {
+			return store.RecordAnalyticsPrecomputeFailure(ctx, pool, section, at)
 		},
 		clock: clock,
 	})
@@ -300,7 +300,7 @@ func (s *Scheduler) runSection(ctx, base context.Context, sec Section) (out sect
 	fail := func(err error) {
 		out = sectionOutcome{failed: true, at: s.d.clock()}
 		s.logFailure(base, sec.Name, phase, err, panicked)
-		s.recordFailure(base, out.at, err)
+		s.recordFailure(base, sec.Name, out.at, err)
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -404,13 +404,13 @@ func (s *Scheduler) logFailure(base context.Context, section, phase string, err 
 
 // recordFailure writes the failure on a fresh pooled connection under its own deadline. A process
 // shutdown (base cancelled) is not a build failure and records nothing.
-func (s *Scheduler) recordFailure(base context.Context, at time.Time, cause error) {
+func (s *Scheduler) recordFailure(base context.Context, section string, at time.Time, cause error) {
 	if base.Err() != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(base), recordFailureTimeout)
 	defer cancel()
-	if err := s.d.recordFailure(ctx, at); err != nil {
+	if err := s.d.recordFailure(ctx, section, at); err != nil {
 		slog.Error(analyticsPrecomputeLogName+": record failure", "error", err, "build_error", cause)
 	}
 }

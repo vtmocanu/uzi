@@ -33,6 +33,8 @@ func apOpenEnv(t *testing.T) apEnv {
 	t.Helper()
 	ctx, pool, q := openRepoActivityLiveDB(t)
 	raExec(ctx, t, pool, `DELETE FROM analytics_precomputed_docs`)
+	raExec(ctx, t, pool, `DELETE FROM analytics_precomputed_section_state`)
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM analytics_precomputed_section_state`) })
 	e := apEnv{ctx: ctx, pool: pool, q: q}
 	// A previous failed run may have left the lock held by a session that is still ending.
 	s := e.acquire(t, 10*time.Second)
@@ -838,34 +840,83 @@ func TestAnalyticsPrecomputeNoDeadlockLiveDB(t *testing.T) {
 	}
 }
 
-// Mutation it must catch: Publish that does not compare the counter the build read.
+// Mutation it must catch: Publish that does not compare the counter the build read, or a build
+// that reads its counter outside the snapshot its documents come from. Two sections, one delete
+// each: A's snapshot is open when the delete commits (refused, nothing stored); B's build starts
+// after the delete and derives its document from ids read inside its own snapshot (published at the
+// new counter, without the deleted id).
 func TestAnalyticsPrecomputeBuildRaceLiveDB(t *testing.T) {
-	e := apOpenEnv(t)
-	_, _, repos := e.seedRepos(t, 1)
-	e.publish(t, apNow().Add(-time.Hour), apDocs("A", "a", "b"))
+	const secA, secB = "ap-race-a", "ap-race-b"
+	for _, kind := range []string{"repo", "user"} {
+		t.Run(kind+" delete", func(t *testing.T) {
+			e := apOpenEnv(t)
+			user, _, repos := e.seedRepos(t, 2)
+			e.publish(t, apNow().Add(-time.Hour), apDocs("A", "a", "b"))
 
-	s := e.open(t)
-	var built int64
-	err := s.RunBuild(e.ctx, func(ctx context.Context, snap *AnalyticsSnapshot, c int64) error {
-		built = c
-		// A delete commits from another connection while the build snapshot is open.
-		_, derr := e.pool.Exec(ctx, `DELETE FROM repos WHERE id = $1`, repos[0])
-		return derr
-	})
-	if err != nil {
-		t.Fatalf("RunBuild: %v", err)
+			// ids the section B document is built from, read inside B's snapshot.
+			idsQuery, idsArg, deleteStmt, deleteArg := `SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM repos WHERE id = ANY($1)`, any(repos), `DELETE FROM repos WHERE id = $1`, any(repos[0])
+			if kind == "user" {
+				idsQuery, idsArg, deleteStmt, deleteArg = `SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM users WHERE id = ANY($1)`, any([]uuid.UUID{user}), `DELETE FROM users WHERE id = $1`, any(user)
+			}
+
+			s := e.open(t)
+			var built int64
+			err := s.RunBuild(e.ctx, func(ctx context.Context, snap *AnalyticsSnapshot, c int64) error {
+				built = c
+				// A delete commits from another connection while A's build snapshot is open.
+				_, derr := e.pool.Exec(ctx, deleteStmt, deleteArg)
+				return derr
+			})
+			if err != nil {
+				t.Fatalf("RunBuild A: %v", err)
+			}
+			err = s.Publish(e.ctx, secA, built, apNow(), apDocs("B", "x", "y"))
+			if !errors.Is(err, ErrAnalyticsPrecomputedInvalidated) {
+				t.Fatalf("Publish A = %v, want ErrAnalyticsPrecomputedInvalidated", err)
+			}
+			if n := e.docCount(t); n != 0 {
+				t.Fatalf("%d docs after a refused publish, want 0", n)
+			}
+			if got := e.counter(t); got != built+1 {
+				t.Fatalf("counter = %d, want %d", got, built+1)
+			}
+
+			// Section B builds after the delete committed.
+			var builtB int64
+			var ids string
+			err = s.RunBuild(e.ctx, func(ctx context.Context, snap *AnalyticsSnapshot, c int64) error {
+				builtB = c
+				return snap.tx.QueryRow(ctx, idsQuery, idsArg).Scan(&ids)
+			})
+			if err != nil {
+				t.Fatalf("RunBuild B: %v", err)
+			}
+			if builtB != built+1 {
+				t.Fatalf("B read counter %d, want %d", builtB, built+1)
+			}
+			if err := s.Publish(e.ctx, secB, builtB, apNow(), []AnalyticsPrecomputedDoc{{Key: "ids", Document: []byte(ids)}}); err != nil {
+				t.Fatalf("Publish B: %v", err)
+			}
+			rows, err := e.q.ListAnalyticsPrecomputedDocs(e.ctx, secB)
+			if err != nil || len(rows) != 1 || rows[0].Invalidation != builtB {
+				t.Fatalf("B set = %+v (%v), want one document published at counter %d", rows, err, builtB)
+			}
+			deleted := repos[0].String()
+			if kind == "user" {
+				deleted = user.String()
+			}
+			if strings.Contains(string(rows[0].Document), deleted) {
+				t.Fatalf("B document %q still lists the deleted id %s", rows[0].Document, deleted)
+			}
+			if kind == "repo" && string(rows[0].Document) != repos[1].String() {
+				t.Fatalf("B document = %q, want exactly the surviving repo %s", rows[0].Document, repos[1])
+			}
+			if n, err := e.q.ListAnalyticsPrecomputedDocs(e.ctx, secA); err != nil || len(n) != 0 {
+				t.Fatalf("section A holds %d docs (%v), want none", len(n), err)
+			}
+			e.closeOK(t, s)
+		})
 	}
-	err = s.Publish(e.ctx, apSection, built, apNow(), apDocs("B", "x", "y"))
-	if !errors.Is(err, ErrAnalyticsPrecomputedInvalidated) {
-		t.Fatalf("Publish = %v, want ErrAnalyticsPrecomputedInvalidated", err)
-	}
-	if n := e.docCount(t); n != 0 {
-		t.Fatalf("%d docs after a refused publish, want 0", n)
-	}
-	if got := e.counter(t); got != built+1 {
-		t.Fatalf("counter = %d, want %d", got, built+1)
-	}
-	e.closeOK(t, s)
 }
 
 // Mutation it must catch: unlocking or closing nothing on an early exit, or a second opener that
@@ -1238,7 +1289,7 @@ func TestAnalyticsPrecomputeMissingStateRowLiveDB(t *testing.T) {
 	if e.docCount(t) != 0 {
 		t.Fatal("published without a state row")
 	}
-	if err := RecordAnalyticsPrecomputeFailure(e.ctx, e.pool, apNow()); err == nil {
+	if err := RecordAnalyticsPrecomputeFailure(e.ctx, e.pool, apSection, apNow()); err == nil {
 		t.Fatal("RecordAnalyticsPrecomputeFailure succeeded without a state row")
 	}
 	e.closeOK(t, s)
@@ -1266,18 +1317,18 @@ func TestAnalyticsPrecomputeKeyedReadLiveDB(t *testing.T) {
 	e.assertSet(t, "list", at, docs)
 }
 
-// Mutation it must catch: Publish that does not reset the failure status, or a status read that
-// ignores the requested keys.
+// Mutation it must catch: Publish that does not reset its section's failure status, or a status read
+// that ignores the requested keys.
 func TestAnalyticsPrecomputeStatusLiveDB(t *testing.T) {
 	e := apOpenEnv(t)
 	at := apNow().Add(-time.Minute)
 	e.publish(t, at, apDocs("A", "a", "b", "c"))
 
 	failAt := apNow()
-	if err := RecordAnalyticsPrecomputeFailure(e.ctx, e.pool, failAt); err != nil {
+	if err := RecordAnalyticsPrecomputeFailure(e.ctx, e.pool, apSection, failAt); err != nil {
 		t.Fatal(err)
 	}
-	if err := RecordAnalyticsPrecomputeFailure(e.ctx, e.pool, failAt); err != nil {
+	if err := RecordAnalyticsPrecomputeFailure(e.ctx, e.pool, apSection, failAt); err != nil {
 		t.Fatal(err)
 	}
 	st, err := e.q.AnalyticsPrecomputeStatus(e.ctx, AnalyticsPrecomputeStatusParams{Section: apSection, Keys: []string{"a", "c", "missing"}})
@@ -1294,13 +1345,14 @@ func TestAnalyticsPrecomputeStatusLiveDB(t *testing.T) {
 	}
 }
 
-// Mutation it must catch: ReadAnalyticsPrecomputeStatus or the session's Status ignoring the keys.
+// Mutation it must catch: ReadAnalyticsPrecomputeStatus or the session's Status ignoring the keys or
+// the section.
 func TestAnalyticsPrecomputeStatusHelpersLiveDB(t *testing.T) {
 	e := apOpenEnv(t)
 	at := apNow().Add(-time.Minute)
 	e.publish(t, at, apDocs("A", "a", "b"))
 	failAt := apNow()
-	if err := RecordAnalyticsPrecomputeFailure(e.ctx, e.pool, failAt); err != nil {
+	if err := RecordAnalyticsPrecomputeFailure(e.ctx, e.pool, apSection, failAt); err != nil {
 		t.Fatal(err)
 	}
 	want := AnalyticsPrecomputeState{Present: 1, OldestGeneratedAt: at, FailureCount: 1, LastFailureAt: failAt}
@@ -1315,6 +1367,628 @@ func TestAnalyticsPrecomputeStatusHelpersLiveDB(t *testing.T) {
 	defer func() { _, _ = s.Close(e.ctx) }()
 	got, err = s.Status(e.ctx, apSection, []string{"none"})
 	if err != nil || got.Present != 0 || !got.OldestGeneratedAt.IsZero() || got.FailureCount != 1 {
-		t.Fatalf("session status = %+v (%v), want no keys present and the shared failure count", got, err)
+		t.Fatalf("session status = %+v (%v), want no keys present and the section's failure count", got, err)
 	}
+}
+
+// Issue #4837: failure state is per section (migration 00561).
+
+func (e apEnv) sectionStatus(t *testing.T, section string, keys ...string) AnalyticsPrecomputeState {
+	t.Helper()
+	st, err := ReadAnalyticsPrecomputeStatus(e.ctx, e.pool, section, keys)
+	if err != nil {
+		t.Fatalf("status of %s: %v", section, err)
+	}
+	return st
+}
+
+// failureRow reads the raw failure row of a section (count 0 when there is none).
+func (e apEnv) failureRow(t *testing.T, section string) (count int32, exists bool) {
+	t.Helper()
+	err := e.pool.QueryRow(e.ctx, `SELECT failure_count FROM analytics_precomputed_section_state WHERE section = $1`, section).Scan(&count)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false
+	}
+	if err != nil {
+		t.Fatalf("read failure row: %v", err)
+	}
+	return count, true
+}
+
+// publishSection is publish for an arbitrary section.
+func (e apEnv) publishSection(t *testing.T, section string, at time.Time, docs []AnalyticsPrecomputedDoc) {
+	t.Helper()
+	s := e.open(t)
+	var counter int64
+	if err := s.RunBuild(e.ctx, func(_ context.Context, _ *AnalyticsSnapshot, c int64) error { counter = c; return nil }); err != nil {
+		t.Fatalf("RunBuild: %v", err)
+	}
+	if err := s.Publish(e.ctx, section, counter, at, docs); err != nil {
+		t.Fatalf("Publish %s: %v", section, err)
+	}
+	e.closeOK(t, s)
+}
+
+// pausedPublish publishes on s and stops at afterPublishFailureReset: the transaction then holds
+// every lock of the publish and has not committed. Sending nil on release lets it commit; sending
+// an error aborts it with that error. The cleanup releases (aborting) a publisher a failed test left
+// paused. Register e.open (the session's own cleanup) before calling this.
+func (e apEnv) pausedPublish(t *testing.T, s *AnalyticsPrecomputeSession, section string, counter int64, at time.Time, docs []AnalyticsPrecomputedDoc) (pub <-chan error, release chan<- error) {
+	t.Helper()
+	paused, rel := make(chan struct{}, 1), make(chan error, 1)
+	pubCtx, pubCancel := context.WithCancel(e.ctx)
+	s.hooks.afterPublishFailureReset = func() error {
+		paused <- struct{}{}
+		select {
+		case err := <-rel:
+			return err
+		case <-pubCtx.Done():
+			return pubCtx.Err()
+		}
+	}
+	pub = apGo(t, pubCancel, func() error { return s.Publish(pubCtx, section, counter, at, docs) })
+	select {
+	case <-paused:
+	case err := <-pub:
+		t.Fatalf("publish ended before its pause: %v", err)
+	case <-time.After(15 * time.Second):
+		t.Fatal("publish never paused")
+	}
+	return pub, rel
+}
+
+func (e apEnv) counterOf(t *testing.T, s *AnalyticsPrecomputeSession) int64 {
+	t.Helper()
+	var counter int64
+	if err := s.RunBuild(e.ctx, func(_ context.Context, _ *AnalyticsSnapshot, c int64) error { counter = c; return nil }); err != nil {
+		t.Fatalf("RunBuild: %v", err)
+	}
+	return counter
+}
+
+// waiterConn is a pool connection with a 20 second lock_timeout, for a statement that is expected
+// to wait on another transaction (the wait must end by the test, not by a hang).
+func (e apEnv) waiterConn(t *testing.T) (*pgxpool.Conn, int64) {
+	t.Helper()
+	c, err := e.pool.Acquire(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Exec(e.ctx, `SET lock_timeout = '20s'`); err != nil {
+		c.Release()
+		t.Fatal(err)
+	}
+	var pid int32
+	if err := c.QueryRow(e.ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		c.Release()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = c.Exec(context.Background(), `RESET lock_timeout`)
+		c.Release()
+	})
+	return c, int64(pid)
+}
+
+// Mutation it must catch: failure state kept on the shared state row, or a publish that resets every
+// section's failures: a failing section would then back off (or be cleared by) another section.
+func TestAnalyticsPrecomputeSectionFailureIsolationLiveDB(t *testing.T) {
+	e := apOpenEnv(t)
+	const secA, secB = "ap-iso-a", "ap-iso-b"
+	atA, atB := apNow().Add(-time.Minute), apNow()
+	if err := RecordAnalyticsPrecomputeFailure(e.ctx, e.pool, secA, atA); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordAnalyticsPrecomputeFailure(e.ctx, e.pool, secA, atA.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if a, b := e.sectionStatus(t, secA, "k"), e.sectionStatus(t, secB, "k"); a.FailureCount != 2 || !a.LastFailureAt.Equal(atA.Add(time.Second)) || b.FailureCount != 0 || !b.LastFailureAt.IsZero() {
+		t.Fatalf("A = %+v, B = %+v: want A with two failures and B untouched", a, b)
+	}
+	if err := RecordAnalyticsPrecomputeFailure(e.ctx, e.pool, secB, atB); err != nil {
+		t.Fatal(err)
+	}
+	e.publishSection(t, secA, apNow(), apDocs("A", "k"))
+	if a, b := e.sectionStatus(t, secA, "k"), e.sectionStatus(t, secB, "k"); a.FailureCount != 0 || !a.LastFailureAt.IsZero() || a.Present != 1 || b.FailureCount != 1 || !b.LastFailureAt.Equal(atB) {
+		t.Fatalf("after publishing A: A = %+v, B = %+v: want A cleared and B's failure kept", a, b)
+	}
+}
+
+// Mutation it must catch: a publish whose failure reset is a separate transaction (before or after
+// the set swap), or a status read built from more than one statement. While the publisher is paused
+// after its last statement, a single-statement reader sees the old generation with the old count; after
+// COMMIT, the new generation with no failure.
+func TestAnalyticsPrecomputeFailureResetVisibilityLiveDB(t *testing.T) {
+	e := apOpenEnv(t)
+	atOld, atNew := apNow().Add(-time.Hour), apNow()
+	oldDocs, newDocs := apDocs("A", "a", "b"), apDocs("B", "a", "b", "c")
+	counter := e.publish(t, atOld, oldDocs)
+	failAt := apNow().Add(-time.Minute)
+	for i := 0; i < 2; i++ {
+		if err := RecordAnalyticsPrecomputeFailure(e.ctx, e.pool, apSection, failAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s := e.open(t)
+	pub, release := e.pausedPublish(t, s, apSection, counter, atNew, newDocs)
+	// A separate connection: one statement, old generation and old count together.
+	old := e.sectionStatus(t, apSection, "a", "b", "c")
+	if old.Present != 2 || !old.OldestGeneratedAt.Equal(atOld) || old.FailureCount != 2 || !old.LastFailureAt.Equal(failAt) {
+		t.Fatalf("status before COMMIT = %+v, want the old generation (2 present at %v) with the old count 2", old, atOld)
+	}
+	release <- nil
+	if err := apWait(t, pub, "publish"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if st := e.sectionStatus(t, apSection, "a", "b", "c"); st.Present != 3 || !st.OldestGeneratedAt.Equal(atNew) || st.FailureCount != 0 || !st.LastFailureAt.IsZero() {
+		t.Fatalf("status after COMMIT = %+v, want the new generation (3 present at %v) and no failure", st, atNew)
+	}
+}
+
+// Mutation it must catch: a failure reset that runs outside the publish transaction (the writer then
+// would not wait on the uncommitted delete), or a failure record that deadlocks with a publisher.
+// A concurrent RecordAnalyticsPrecomputeFailure for the section waits on the publisher's uncommitted
+// delete of the row; the barrier is pg_blocking_pids, not elapsed time.
+func TestAnalyticsPrecomputeFailureRecordVsPublishLiveDB(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		abort     bool
+		wantCount int32
+	}{
+		{"publish commits: writer recreates the row", false, 1},
+		{"publish aborts: writer adds to the old row", true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := apOpenEnv(t)
+			counter := e.publish(t, apNow().Add(-time.Hour), apDocs("A", "a"))
+			if err := RecordAnalyticsPrecomputeFailure(e.ctx, e.pool, apSection, apNow().Add(-time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			s := e.open(t)
+			pub, release := e.pausedPublish(t, s, apSection, counter, apNow(), apDocs("B", "a"))
+			pubPID := int64(s.conn.PgConn().PID())
+
+			wc, wPID := e.waiterConn(t)
+			writeAt := apNow()
+			wctx, wcancel := context.WithCancel(e.ctx)
+			wr := apGo(t, wcancel, func() error { return RecordAnalyticsPrecomputeFailure(wctx, wc, apSection, writeAt) })
+			e.waitLockWait(t, wPID, pubPID, "the failure writer")
+			select {
+			case err := <-wr:
+				t.Fatalf("the failure record finished while the publisher held the row: %v", err)
+			default:
+			}
+			abortErr := errors.New("abort the publish")
+			if tc.abort {
+				release <- abortErr
+			} else {
+				release <- nil
+			}
+			perr := apWait(t, pub, "publish")
+			if tc.abort != (perr != nil) || (tc.abort && !errors.Is(perr, abortErr)) {
+				t.Fatalf("Publish = %v, abort = %v", perr, tc.abort)
+			}
+			if err := apWait(t, wr, "failure record"); err != nil {
+				t.Fatalf("RecordAnalyticsPrecomputeFailure: %v (SQLSTATE %s)", err, apSQLState(err))
+			}
+			if n, ok := e.failureRow(t, apSection); !ok || n != tc.wantCount {
+				t.Fatalf("failure row = (%d, %v), want count %d", n, ok, tc.wantCount)
+			}
+		})
+	}
+}
+
+// Mutation it must catch: a publish that resets the failure row before the guard or in a separate
+// transaction: after an abort at the last statement the old set AND the old failure row must remain.
+func TestAnalyticsPrecomputeAbortAfterFailureResetLiveDB(t *testing.T) {
+	e := apOpenEnv(t)
+	at := apNow().Add(-time.Hour)
+	oldDocs := apDocs("A", "a", "b")
+	counter := e.publish(t, at, oldDocs)
+	failAt := apNow().Add(-time.Minute)
+	if err := RecordAnalyticsPrecomputeFailure(e.ctx, e.pool, apSection, failAt); err != nil {
+		t.Fatal(err)
+	}
+	s := e.open(t)
+	boom := errors.New("abort before COMMIT")
+	s.hooks.afterPublishFailureReset = func() error { return boom }
+	if err := s.Publish(e.ctx, apSection, counter, apNow(), apDocs("B", "x")); !errors.Is(err, boom) {
+		t.Fatalf("Publish = %v, want the hook error", err)
+	}
+	if !s.Idle() {
+		t.Fatal("session must be idle after a rolled-back publish")
+	}
+	e.assertSet(t, "after the aborted publish", at, oldDocs)
+	if n, ok := e.failureRow(t, apSection); !ok || n != 1 {
+		t.Fatalf("failure row = (%d, %v), want the old row (count 1)", n, ok)
+	}
+	e.closeOK(t, s)
+}
+
+// Mutation it must catch: a publish that depends on client cleanup (rollback, Close, unlock) for its
+// outcome. The publisher goroutine is blocked in the hook after its socket was closed, so none of
+// that runs; the server alone must end the transaction (before COMMIT) or have committed it (after).
+func TestAnalyticsPrecomputeProcessLossAtPublishEndLiveDB(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		afterCommit bool
+	}{
+		{"before COMMIT", false},
+		{"after COMMIT", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := apOpenEnv(t)
+			atOld, atNew := apNow().Add(-time.Hour), apNow()
+			oldDocs, newDocs := apDocs("A", "a", "b"), apDocs("B", "c")
+			counter := e.publish(t, atOld, oldDocs)
+			if err := RecordAnalyticsPrecomputeFailure(e.ctx, e.pool, apSection, apNow().Add(-time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			s := e.open(t)
+			pid := int64(s.conn.PgConn().PID())
+			raw := s.conn.PgConn().Conn()
+			var once sync.Once
+			unblock := make(chan struct{})
+			release := func() { once.Do(func() { close(unblock) }) }
+			reached := make(chan struct{}, 1)
+			hook := func() error {
+				_ = raw.Close()
+				reached <- struct{}{}
+				<-unblock // no rollback, Close or unlock runs until the test ends
+				return errors.New("released at test end")
+			}
+			if tc.afterCommit {
+				s.hooks.afterPublishCommit = hook
+			} else {
+				s.hooks.afterPublishFailureReset = hook
+			}
+			pub := apGo(t, release, func() error { return s.Publish(e.ctx, apSection, counter, atNew, newDocs) })
+			select {
+			case <-reached:
+			case err := <-pub:
+				t.Fatalf("publish ended before the hook: %v", err)
+			case <-time.After(15 * time.Second):
+				t.Fatal("publish never reached the hook")
+			}
+			// Bounded wait until the server no longer has that backend.
+			deadline := time.Now().Add(15 * time.Second)
+			for {
+				var n int
+				if err := e.pool.QueryRow(e.ctx, `SELECT count(*) FROM pg_stat_activity WHERE pid = $1`, pid).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				if n == 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("backend %d still present 15s after its socket closed", pid)
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			if tc.afterCommit {
+				e.assertSet(t, "post-COMMIT", atNew, newDocs)
+				if _, ok := e.failureRow(t, apSection); ok {
+					t.Fatal("failure row survived a committed publish")
+				}
+			} else {
+				e.assertSet(t, "pre-COMMIT", atOld, oldDocs)
+				if n, ok := e.failureRow(t, apSection); !ok || n != 1 {
+					t.Fatalf("failure row = (%d, %v), want the old row intact", n, ok)
+				}
+			}
+			e.closeOK(t, e.acquire(t, 10*time.Second))
+		})
+	}
+}
+
+// Mutation it must catch: an observer called after the rollback, called for the rollback's own
+// error, called for a refusal, or one phase reported as another.
+func TestAnalyticsPrecomputePhaseObservationLiveDB(t *testing.T) {
+	type event struct {
+		kind  string // "observe" or "rollback"
+		phase string
+		err   error
+	}
+	newRecorder := func() (*[]event, func(string, error)) {
+		var evs []event
+		return &evs, func(phase string, err error) { evs = append(evs, event{"observe", phase, err}) }
+	}
+	noFn := func(t *testing.T) func(context.Context, *AnalyticsSnapshot, int64) error {
+		return func(context.Context, *AnalyticsSnapshot, int64) error { t.Error("fn must not run"); return nil }
+	}
+	deadline := context.DeadlineExceeded
+
+	t.Run("begin failure", func(t *testing.T) {
+		e := apOpenEnv(t)
+		s := e.open(t)
+		evs, obs := newRecorder()
+		ctx, cancel := context.WithCancel(e.ctx)
+		cancel()
+		err := s.RunBuildObserved(ctx, obs, noFn(t))
+		if err == nil || len(*evs) != 1 || (*evs)[0].phase != AnalyticsBuildPhaseBegin || (*evs)[0].err == nil {
+			t.Fatalf("err = %v, events = %+v, want exactly one observe(begin)", err, *evs)
+		}
+		if s.Idle() {
+			t.Fatal("a failed begin must leave the session closed")
+		}
+	})
+	t.Run("counter failure is observed before the rollback", func(t *testing.T) {
+		e := apOpenEnv(t)
+		var inval, pubs int64
+		var fails int32
+		var lastFail pgtype.Timestamptz
+		if err := e.pool.QueryRow(e.ctx, `SELECT invalidation, publications, failure_count, last_failure_at FROM analytics_precomputed_state WHERE id`).Scan(&inval, &pubs, &fails, &lastFail); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = e.pool.Exec(context.Background(), `DELETE FROM analytics_precomputed_state`)
+			if _, err := e.pool.Exec(context.Background(),
+				`INSERT INTO analytics_precomputed_state (invalidation, publications, failure_count, last_failure_at) VALUES ($1, $2, $3, $4)`, inval, pubs, fails, lastFail); err != nil {
+				t.Errorf("restoring the state row: %v", err)
+			}
+		})
+		raExec(e.ctx, t, e.pool, `DELETE FROM analytics_precomputed_state`)
+		s := e.open(t)
+		evs, obs := newRecorder()
+		s.hooks.rollbackFault = func() error { *evs = append(*evs, event{kind: "rollback"}); return deadline }
+		err := s.RunBuildObserved(e.ctx, obs, noFn(t))
+		if err == nil || len(*evs) != 2 || (*evs)[0].kind != "observe" || (*evs)[0].phase != AnalyticsBuildPhaseCounter || (*evs)[0].err == nil || (*evs)[1].kind != "rollback" {
+			t.Fatalf("err = %v, events = %+v, want observe(counter) then the rollback", err, *evs)
+		}
+		if !errors.Is(err, deadline) {
+			t.Fatalf("err = %v, want the rollback error joined", err)
+		}
+	})
+	t.Run("fn error then rollback timeout observes only the fn error", func(t *testing.T) {
+		e := apOpenEnv(t)
+		s := e.open(t)
+		evs, obs := newRecorder()
+		s.hooks.rollbackFault = func() error { *evs = append(*evs, event{kind: "rollback"}); return deadline }
+		boom := errors.New("fn failed")
+		err := s.RunBuildObserved(e.ctx, obs, func(context.Context, *AnalyticsSnapshot, int64) error { return boom })
+		if !errors.Is(err, boom) || !errors.Is(err, deadline) {
+			t.Fatalf("err = %v, want both the fn error and the rollback error", err)
+		}
+		if len(*evs) != 2 || (*evs)[0].kind != "observe" || (*evs)[0].phase != AnalyticsBuildPhaseBuild || !errors.Is((*evs)[0].err, boom) || (*evs)[1].kind != "rollback" {
+			t.Fatalf("events = %+v, want observe(build, boom) then the rollback, nothing for the rollback error", *evs)
+		}
+	})
+	t.Run("fn success then rollback failure is not observed", func(t *testing.T) {
+		e := apOpenEnv(t)
+		s := e.open(t)
+		evs, obs := newRecorder()
+		s.hooks.rollbackFault = func() error { return deadline }
+		err := s.RunBuildObserved(e.ctx, obs, func(context.Context, *AnalyticsSnapshot, int64) error { return nil })
+		if !errors.Is(err, deadline) || len(*evs) != 0 {
+			t.Fatalf("err = %v, events = %+v, want the rollback error and no observer call", err, *evs)
+		}
+	})
+	t.Run("plain build error and success", func(t *testing.T) {
+		e := apOpenEnv(t)
+		s := e.open(t)
+		evs, obs := newRecorder()
+		boom := errors.New("fn failed")
+		if err := s.RunBuildObserved(e.ctx, obs, func(context.Context, *AnalyticsSnapshot, int64) error { return boom }); !errors.Is(err, boom) {
+			t.Fatalf("err = %v", err)
+		}
+		if err := s.RunBuildObserved(e.ctx, obs, func(context.Context, *AnalyticsSnapshot, int64) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if len(*evs) != 1 || (*evs)[0].phase != AnalyticsBuildPhaseBuild {
+			t.Fatalf("events = %+v, want only the failing build observed", *evs)
+		}
+		e.closeOK(t, s)
+	})
+	t.Run("refusals are not observed", func(t *testing.T) {
+		e := apOpenEnv(t)
+		s := e.open(t)
+		e.closeOK(t, s)
+		evs, obs := newRecorder()
+		if err := s.RunBuildObserved(e.ctx, obs, noFn(t)); err == nil {
+			t.Fatal("RunBuildObserved on a closed session succeeded")
+		}
+		if err := s.PublishObserved(e.ctx, obs, apSection, 0, apNow(), apDocs("A", "a")); err == nil {
+			t.Fatal("PublishObserved on a closed session succeeded")
+		}
+		if len(*evs) != 0 {
+			t.Fatalf("events = %+v, want none for refusals", *evs)
+		}
+	})
+	t.Run("publish failures are observed at their source", func(t *testing.T) {
+		e := apOpenEnv(t)
+		s := e.open(t)
+		evs, obs := newRecorder()
+		counter := e.counterOf(t, s)
+		if err := s.PublishObserved(e.ctx, obs, apSection, counter, apNow(), apDocs("A", "a")); err != nil || len(*evs) != 0 {
+			t.Fatalf("successful publish = %v with events %+v, want none", err, *evs)
+		}
+		err := s.PublishObserved(e.ctx, obs, apSection, counter+7, apNow(), apDocs("A", "a"))
+		if !errors.Is(err, ErrAnalyticsPrecomputedInvalidated) || len(*evs) != 1 || (*evs)[0].phase != AnalyticsPublishPhase || !errors.Is((*evs)[0].err, ErrAnalyticsPrecomputedInvalidated) {
+			t.Fatalf("err = %v, events = %+v, want observe(publish, invalidated)", err, *evs)
+		}
+		*evs = nil
+		dup := []AnalyticsPrecomputedDoc{{Key: "x", Document: []byte("1")}, {Key: "x", Document: []byte("2")}}
+		err = s.PublishObserved(e.ctx, obs, apSection, counter, apNow(), dup)
+		if err == nil || len(*evs) != 1 || (*evs)[0].phase != AnalyticsPublishPhase || errors.Is((*evs)[0].err, ErrAnalyticsPrecomputePublishUnresolved) {
+			t.Fatalf("err = %v, events = %+v, want one observe(publish) of the insert error", err, *evs)
+		}
+		*evs = nil
+		s.hooks.afterPublishCommit = func() error { return errors.New("ack lost") }
+		err = s.PublishObserved(e.ctx, obs, apSection, counter, apNow(), apDocs("A", "a"))
+		if !errors.Is(err, ErrAnalyticsPrecomputePublishUnresolved) || len(*evs) != 1 || (*evs)[0].phase != AnalyticsPublishPhase || !errors.Is((*evs)[0].err, ErrAnalyticsPrecomputePublishUnresolved) {
+			t.Fatalf("err = %v, events = %+v, want observe(publish, unresolved)", err, *evs)
+		}
+	})
+}
+
+// Deletion ordering against a publish, with a pg_blocking_pids barrier wherever one side waits.
+func TestAnalyticsPrecomputeDeleteOrderingLiveDB(t *testing.T) {
+	deleteOf := func(kind string, user uuid.UUID, repos []uuid.UUID, i int) (string, any) {
+		if kind == "user" {
+			return `DELETE FROM users WHERE id = $1`, user
+		}
+		return `DELETE FROM repos WHERE id = $1`, repos[i]
+	}
+
+	t.Run("A: delete committed before Publish", func(t *testing.T) {
+		e := apOpenEnv(t)
+		_, _, repos := e.seedRepos(t, 1)
+		e.publish(t, apNow().Add(-time.Hour), apDocs("A", "a"))
+		s := e.open(t)
+		counter := e.counterOf(t, s)
+		raExec(e.ctx, t, e.pool, `DELETE FROM repos WHERE id = $1`, repos[0])
+		if err := s.Publish(e.ctx, apSection, counter, apNow(), apDocs("B", "x")); !errors.Is(err, ErrAnalyticsPrecomputedInvalidated) {
+			t.Fatalf("Publish = %v, want ErrAnalyticsPrecomputedInvalidated", err)
+		}
+		if n := e.docCount(t); n != 0 {
+			t.Fatalf("%d docs stored for the refused section", n)
+		}
+	})
+
+	// The deleter holds the state row with an explicit SELECT ... FOR UPDATE before its DELETE and
+	// COMMIT. Its COMMIT-time trigger would take that same row lock, and holding it earlier in the
+	// transaction is the only way to keep a READ COMMITTED deleter in the "holds the state row, has not
+	// committed" window deterministically. The guarded UPDATE of Publish then waits on it.
+	t.Run("A: guard waits on the deleter's state row lock, then is refused", func(t *testing.T) {
+		e := apOpenEnv(t)
+		_, _, repos := e.seedRepos(t, 1)
+		e.publish(t, apNow().Add(-time.Hour), apDocs("A", "a"))
+		s := e.open(t)
+		counter := e.counterOf(t, s)
+
+		d, err := e.pool.Begin(e.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = d.Rollback(context.Background()) })
+		var delPID int32
+		if err := d.QueryRow(e.ctx, `SELECT pg_backend_pid()`).Scan(&delPID); err != nil {
+			t.Fatal(err)
+		}
+		raTxExec := func(q string, args ...any) {
+			t.Helper()
+			if _, err := d.Exec(e.ctx, q, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		raTxExec(`SELECT 1 FROM analytics_precomputed_state WHERE id FOR UPDATE`)
+		raTxExec(`DELETE FROM repos WHERE id = $1`, repos[0])
+
+		pubCtx, pubCancel := context.WithCancel(e.ctx)
+		pub := apGo(t, pubCancel, func() error {
+			if _, err := s.conn.Exec(pubCtx, `SET lock_timeout = '20s'`); err != nil {
+				return err
+			}
+			return s.Publish(pubCtx, apSection, counter, apNow(), apDocs("B", "x"))
+		})
+		e.waitLockWait(t, int64(s.conn.PgConn().PID()), int64(delPID), "the publisher's guard")
+		if err := d.Commit(e.ctx); err != nil {
+			t.Fatalf("deleter COMMIT: %v", err)
+		}
+		if err := apWait(t, pub, "publish"); !errors.Is(err, ErrAnalyticsPrecomputedInvalidated) {
+			t.Fatalf("Publish = %v, want ErrAnalyticsPrecomputedInvalidated", err)
+		}
+		if n := e.docCount(t); n != 0 {
+			t.Fatalf("%d docs stored for the refused section", n)
+		}
+	})
+
+	type level struct {
+		name    string
+		iso     pgx.TxIsoLevel
+		wantErr bool
+	}
+	for _, kind := range []string{"repo", "user"} {
+		for _, lv := range []level{
+			{"READ COMMITTED", pgx.ReadCommitted, false},
+			{"REPEATABLE READ", pgx.RepeatableRead, true},
+			{"SERIALIZABLE", pgx.Serializable, true},
+		} {
+			t.Run("B: "+kind+" delete committing behind a paused publish, "+lv.name, func(t *testing.T) {
+				e := apOpenEnv(t)
+				user, _, repos := e.seedRepos(t, 2)
+				e.publish(t, apNow().Add(-time.Hour), apDocs("A", "a"))
+				s := e.open(t)
+				counter := e.counterOf(t, s)
+				newDocs := apDocs("B", "c", "d")
+				pub, release := e.pausedPublish(t, s, apSection, counter, apNow(), newDocs)
+				pubPID := int64(s.conn.PgConn().PID())
+
+				d, err := e.pool.BeginTx(e.ctx, pgx.TxOptions{IsoLevel: lv.iso})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = d.Rollback(context.Background()) })
+				var delPID int32
+				// The first statement takes the snapshot of a REPEATABLE READ or SERIALIZABLE deleter, while the
+				// publisher is still uncommitted.
+				if err := d.QueryRow(e.ctx, `SELECT pg_backend_pid()`).Scan(&delPID); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := d.Exec(e.ctx, `SET LOCAL lock_timeout = '20s'`); err != nil {
+					t.Fatal(err)
+				}
+				stmt, arg := deleteOf(kind, user, repos, 0)
+				if _, err := d.Exec(e.ctx, stmt, arg); err != nil {
+					t.Fatal(err)
+				}
+				dctx, dcancel := context.WithCancel(e.ctx)
+				del := apGo(t, dcancel, func() error { return d.Commit(dctx) })
+				e.waitLockWait(t, int64(delPID), pubPID, "the deleting COMMIT")
+				release <- nil
+				if err := apWait(t, pub, "publish"); err != nil {
+					t.Fatalf("Publish: %v", err)
+				}
+				derr := apWait(t, del, "deleter COMMIT")
+				if lv.wantErr {
+					if apSQLState(derr) != "40001" {
+						t.Fatalf("deleter COMMIT = %v, want SQLSTATE 40001", derr)
+					}
+					if got := e.docCount(t); got != int64(len(newDocs)) {
+						t.Fatalf("docs = %d, want the published set (%d) to remain", got, len(newDocs))
+					}
+					if got := e.counter(t); got != counter {
+						t.Fatalf("counter = %d, want it unchanged at %d", got, counter)
+					}
+					// A retried delete (a new transaction) clears the set.
+					raExec(e.ctx, t, e.pool, stmt, arg)
+				} else if derr != nil {
+					t.Fatalf("deleter COMMIT: %v", derr)
+				}
+				if n := e.docCount(t); n != 0 {
+					t.Fatalf("%d docs left after the delete committed behind the publish", n)
+				}
+				if got := e.counter(t); got != counter+1 {
+					t.Fatalf("counter = %d, want %d", got, counter+1)
+				}
+			})
+		}
+	}
+
+	t.Run("one function behind every invalidation trigger", func(t *testing.T) {
+		e := apOpenEnv(t)
+		rows, err := e.pool.Query(e.ctx, `SELECT tgname, tgfoid::regproc::text FROM pg_trigger WHERE tgname LIKE 'analytics_precomputed_invalidate%' AND NOT tgisinternal ORDER BY tgname`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		got := map[string]string{}
+		for rows.Next() {
+			var name, fn string
+			if err := rows.Scan(&name, &fn); err != nil {
+				t.Fatal(err)
+			}
+			got[name] = fn
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"analytics_precomputed_invalidate_users", "analytics_precomputed_invalidate_repos",
+			"analytics_precomputed_invalidate_users_truncate", "analytics_precomputed_invalidate_repos_truncate"} {
+			if got[name] == "" || got[name] != got["analytics_precomputed_invalidate_users"] {
+				t.Fatalf("trigger %s calls %q, want the same function as the users trigger (%q); all = %v", name, got[name], got["analytics_precomputed_invalidate_users"], got)
+			}
+		}
+	})
 }

@@ -89,6 +89,12 @@ type AnalyticsPrecomputedDocRecord struct {
 	Document     []byte             `json:"document"`
 }
 
+type AnalyticsPrecomputedSectionState struct {
+	Section       string             `json:"section"`
+	FailureCount  int32              `json:"failure_count"`
+	LastFailureAt pgtype.Timestamptz `json:"last_failure_at"`
+}
+
 type AnalyticsPrecomputedState struct {
 	ID              bool               `json:"id"`
 	Invalidation    int64              `json:"invalidation"`

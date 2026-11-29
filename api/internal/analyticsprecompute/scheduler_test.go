@@ -136,7 +136,7 @@ func newEnv(t *testing.T) (*env, *Scheduler) {
 			e.statuses.Add(1)
 			return e.state, e.statusEr
 		},
-		recordFailure: func(ctx context.Context, at time.Time) error {
+		recordFailure: func(ctx context.Context, _ string, at time.Time) error {
 			e.recCtx = ctx.Err()
 			e.recDl, _ = ctx.Deadline()
 			e.recorded = append(e.recorded, at)
