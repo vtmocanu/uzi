@@ -101,22 +101,23 @@ func (r analyticsRequest) providerSelected(provider string) bool {
 	return false
 }
 
-// capacity runs the Capacity flow inside the snapshot.
-func (h *Handler) capacity(ctx context.Context, d *analyticsDeps, s *store.AnalyticsSnapshot, req analyticsRequest, now time.Time) (*capacityResult, error) {
+// capacityHistory runs the historical part of the Capacity flow inside the snapshot: everything
+// except the gauges, which stay at their zero value.
+func (d *analyticsDeps) capacityHistory(ctx context.Context, s *store.AnalyticsSnapshot, req analyticsRequest, now time.Time) (apitypes.AnalyticsCapacityDTO, error) {
 	loc, err := d.authorize(ctx, s, req)
 	if err != nil {
-		return nil, err
+		return apitypes.AnalyticsCapacityDTO{}, err
 	}
 	earliest, err := d.historyStart(ctx, s, req)
 	if err != nil {
-		return nil, err
+		return apitypes.AnalyticsCapacityDTO{}, err
 	}
 	bounds, err := analytics.ComputeBounds(now, loc, req.window, earliest)
 	if err != nil {
-		return nil, err
+		return apitypes.AnalyticsCapacityDTO{}, err
 	}
 	if err := analytics.ValidateBuckets(bounds); err != nil {
-		return nil, err
+		return apitypes.AnalyticsCapacityDTO{}, err
 	}
 
 	var repo pgtype.UUID
@@ -140,14 +141,21 @@ func (h *Handler) capacity(ctx context.Context, d *analyticsDeps, s *store.Analy
 		})
 	}
 	if err != nil {
-		return nil, err
+		return apitypes.AnalyticsCapacityDTO{}, err
 	}
 	doc, err := store.DecodeAnalyticsCapacityDoc(raw)
 	if err != nil {
+		return apitypes.AnalyticsCapacityDTO{}, err
+	}
+	return mapAnalyticsCapacity(req, bounds, doc), nil
+}
+
+// capacity runs the Capacity flow inside the snapshot.
+func (h *Handler) capacity(ctx context.Context, d *analyticsDeps, s *store.AnalyticsSnapshot, req analyticsRequest, now time.Time) (*capacityResult, error) {
+	dto, err := d.capacityHistory(ctx, s, req, now)
+	if err != nil {
 		return nil, err
 	}
-	dto := mapAnalyticsCapacity(req, bounds, doc)
-
 	res := &capacityResult{dto: dto}
 	if res.dto.Gauges.Anthropic, err = h.anthropicGauge(ctx, d, s, req, now); err != nil {
 		return nil, err
@@ -336,17 +344,27 @@ func (h *Handler) readCodexGauge(ctx context.Context, d *analyticsDeps, s *store
 	return set, nil
 }
 
+// observeCapacityCodex observes Codex vault state live and completes the Codex gauge. ok is false
+// when the request was cancelled, in which case nothing may be written.
+func (h *Handler) observeCapacityCodex(r *http.Request, d *analyticsDeps, req analyticsRequest, set capacityCodexSet, now time.Time) (apitypes.AnalyticsCapacityCodexGaugeDTO, bool) {
+	if r.Context().Err() != nil {
+		return apitypes.AnalyticsCapacityCodexGaugeDTO{}, false
+	}
+	locked, observed := h.observeCodexVault(r.Context(), d, req, set.rows)
+	if r.Context().Err() != nil {
+		return apitypes.AnalyticsCapacityCodexGaugeDTO{}, false
+	}
+	return h.codexGauge(req, set, locked, observed, now), true
+}
+
 // finishCapacity runs after the snapshot: it observes Codex vault state, completes the Codex
 // gauge and writes the response. A cancelled request is never answered.
 func (h *Handler) finishCapacity(w http.ResponseWriter, r *http.Request, d *analyticsDeps, req analyticsRequest, res *capacityResult, now time.Time) {
-	if r.Context().Err() != nil {
+	codex, ok := h.observeCapacityCodex(r, d, req, res.codex, now)
+	if !ok {
 		return
 	}
-	locked, observed := h.observeCodexVault(r.Context(), d, req, res.codex.rows)
-	if r.Context().Err() != nil {
-		return
-	}
-	res.dto.Gauges.Codex = h.codexGauge(req, res.codex, locked, observed, now)
+	res.dto.Gauges.Codex = codex
 	httpx.JSON(w, http.StatusOK, res.dto)
 }
 
