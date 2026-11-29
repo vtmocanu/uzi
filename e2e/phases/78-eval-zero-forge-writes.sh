@@ -470,7 +470,7 @@ if ! diff -q "$EZ_DIR/base/c" "$EZ_DIR/final/c" >/dev/null 2>&1; then
   while read -r n c0; do
     c1="$(awk -v n="$n" '$1 == n { print $2 }' "$EZ_DIR/final/c")"
     [ "$c0" = "$c1" ] && continue
-    EZ_JNEW+="$n $c0->${c1:-?}: $(tail -n +"$((c0 + 1))" "$RUNROOT/fakeremote/$n/e2e-ref-updates.log" 2>/dev/null | head -10 | tr '\n' '|') "
+    EZ_JNEW+="$n $c0->${c1:-?}: $(tail -n +"$((c0 + 1))" "$RUNROOT/fakeremote/$n/e2e-ref-updates.log" 2>/dev/null | head -10 | tr '\n' '|' || true) "
   done < "$EZ_DIR/base/c"
   EZ_FAILS+=("leg (c): the ref journal grew during the eval: ${EZ_JNEW:-unreadable}")
 fi
@@ -481,7 +481,7 @@ fi
 if ! cmp -s "$EZ_DIR/base/a.json" "$EZ_DIR/final/a.json"; then
   EZ_OUT="$(jq -nc --slurpfile x "$EZ_DIR/base/a.json" --slurpfile y "$EZ_DIR/final/a.json" '
     [($x[0] + $y[0] | keys[]) as $k | select($x[0][$k] != $y[0][$k])
-     | {($k): {before: ($x[0][$k] | tostring | .[0:300]), after: ($y[0][$k] | tostring | .[0:300])}}] | add' 2>&1 | head -c 1500)"
+     | {($k): {before: ($x[0][$k] | tostring | .[0:300]), after: ($y[0][$k] | tostring | .[0:300])}}] | add' 2>&1 | head -c 1500 || true)"
   EZ_FAILS+=("leg (a): the fake forge's recorded state changed during the eval: $EZ_OUT")
 fi
 ez_window_writes "$NONCE"
