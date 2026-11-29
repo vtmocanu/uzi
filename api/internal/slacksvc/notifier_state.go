@@ -530,18 +530,26 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 			return
 		}
 		if currentGen <= storedGen && !gateRevisionAdvanced(rc, anchor) {
-			// Redundant re-broadcast of a plan version already gated — never spam.
+			// Redundant re-broadcast of a plan version already gated — never spam. It is still a
+			// state event for the run, so an old stuck claim is reconciled on it (PRD #4847
+			// decision 14); a young one is left to its live writer.
+			if n.claimer != nil && newGateDecider(n.claimer, n.store, n.poster, n.logger).claimIsStale(anchor) {
+				n.reconcileGate(ctx, anchor)
+			}
 			return
 		}
 
-		// A genuinely new plan version. Supersede a still-open prior gate button-free so
-		// no stale card lingers (the pure-Slack revise flow already cleared gate_ts, so
-		// this fires mainly for a web-UI-driven or timed-out revise).
-		if gateOpen {
-			if err := n.poster.UpdateBlocks(ctx, anchor.ChannelID, anchor.GateTs.String, "Plan gate superseded",
-				gateResolvedBlocks(gateRecardSupersededText)); err != nil {
-				n.logf("supersede prior gate", err)
+		// A genuinely new plan version. A claim on the prior card is reconciled first (PRD #4847
+		// decision 13): the re-card write below is refused while a claim holds the anchor, so a
+		// claimed card is never overwritten while its verdict may be in flight.
+		if anchor.GateState.String == gateStateSubmitting {
+			anchor = n.reconcileGate(ctx, anchor)
+			if anchor.GateState.String == gateStateSubmitting {
+				// Still held (a young claim, or the lookup failed): nothing is posted that the
+				// write below would have to refuse; a later state event retries.
+				return
 			}
+			gateOpen = anchor.GateTs.Valid && anchor.GateTs.String != ""
 		}
 
 		// Slack gate parity (Decision 10): the plan itself now rides the thread, posted
@@ -592,25 +600,66 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 		if gen > math.MaxInt32 {
 			gen = math.MaxInt32
 		}
-		if _, err := n.store.SetSlackRunGateGen(ctx, store.SetSlackRunGateGenParams{
+		if _, err := n.store.SetSlackRunGateGenUnclaimed(ctx, store.SetSlackRunGateGenUnclaimedParams{
 			RunID: rc.ID, GateTs: pgconv.Text(ts), GateState: pgconv.Text(gateStateOpen),
 			GateGeneration: pgtype.Int4{Int32: int32(gen), Valid: true},
 			GateRevision:   cardGateRevision(rc.GateRevision),
 		}); err != nil {
+			// The anchor did not move to the new card: a newer card won, or a claim took the
+			// anchor. The card just posted is a stray, retired here; the prior card is left
+			// untouched, as the anchor still names it. No retry in this event.
 			n.logf("record gate", err)
+			if uerr := n.poster.UpdateBlocks(ctx, anchor.ChannelID, ts, "Plan gate superseded",
+				gateResolvedBlocks(gateRecardSupersededText)); uerr != nil {
+				n.logf("supersede unrecorded gate", uerr)
+			}
+			return
+		}
+		// The anchor now names the new card: only now is the prior one retired, button-free (the
+		// pure-Slack revise flow already cleared gate_ts, so this fires mainly for a web-UI-driven
+		// or timed-out revise).
+		if gateOpen {
+			if err := n.poster.UpdateBlocks(ctx, anchor.ChannelID, anchor.GateTs.String, "Plan gate superseded",
+				gateResolvedBlocks(gateRecardSupersededText)); err != nil {
+				n.logf("supersede prior gate", err)
+			}
 		}
 		return
 	}
 
+	if anchor.GateState.String == gateStateSubmitting {
+		// A claimed decision is reconciled, never closed over: the run may have left the gate
+		// BECAUSE that decision landed, and the card should say which.
+		anchor = n.reconcileGate(ctx, anchor)
+		if anchor.GateState.String == gateStateSubmitting {
+			return
+		}
+		gateOpen = anchor.GateTs.Valid && anchor.GateTs.String != ""
+	}
 	if gateOpen {
 		if err := n.poster.UpdateBlocks(ctx, anchor.ChannelID, anchor.GateTs.String, "Plan gate closed",
 			gateResolvedBlocks("Plan already handled — this gate is closed.")); err != nil {
 			n.logf("close gate", err)
 		}
-		if _, err := n.store.SetSlackRunGate(ctx, store.SetSlackRunGateParams{RunID: rc.ID}); err != nil {
+		if _, err := n.store.ClearSlackRunGateUnclaimed(ctx, rc.ID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			n.logf("clear gate", err)
 		}
 	}
+}
+
+// reconcileGate reconciles the anchor's gate claim now and returns the anchor as it stands
+// afterwards (the input anchor when it cannot be re-read or there is no claimer).
+func (n *Notifier) reconcileGate(ctx context.Context, anchor store.SlackRunMessage) store.SlackRunMessage {
+	if n.claimer == nil {
+		return anchor
+	}
+	newGateDecider(n.claimer, n.store, n.poster, n.logger).reconcile(ctx, anchor)
+	fresh, err := n.store.GetSlackRunMessage(ctx, anchor.RunID)
+	if err != nil {
+		n.logf("re-read anchor after reconcile", err)
+		return anchor
+	}
+	return fresh
 }
 
 // gateRevisionAdvanced reports whether the run is now gated at a higher plan-gate revision than

@@ -35,20 +35,27 @@ type fakeNotifStore struct {
 	ccSummaryErr   error
 	ccSummaryAsked []store.GetLatestPlanCrossCheckSummaryParams
 	// Code cross-check summary (issue #3813): nil + nil error models no row.
-	codeCC       *store.CrossCheck
-	codeCCErr    error
-	codeCCAsked  []store.GetCodeCrossCheckForOwnerParams
-	pubSide      *store.RunPublicationResume
-	pubSideErr   error
-	runErr       error
-	rcErr        error
-	delivery     pgtype.Text
-	deliveryErr  error
-	msg          store.SlackRunMessage
-	msgErr       error
-	upserted     []store.UpsertSlackRunMessageParams
-	gateSet      []store.SetSlackRunGateParams
-	gateSetGen   []store.SetSlackRunGateGenParams
+	codeCC      *store.CrossCheck
+	codeCCErr   error
+	codeCCAsked []store.GetCodeCrossCheckForOwnerParams
+	pubSide     *store.RunPublicationResume
+	pubSideErr  error
+	runErr      error
+	rcErr       error
+	delivery    pgtype.Text
+	deliveryErr error
+	msg         store.SlackRunMessage
+	msgErr      error
+	upserted    []store.UpsertSlackRunMessageParams
+	gateSet     []store.SetSlackRunGateParams
+	gateSetGen  []store.SetSlackRunGateGenParams
+	// gateGenErr / gateClearErr fail the unclaimed re-card CAS and clear (pgx.ErrNoRows models a
+	// refused fence: a newer card won, or a claim holds the anchor).
+	gateGenErr   error
+	gateClearErr error
+	// onGateGen runs when the re-card write is attempted, before it answers: a hook for
+	// asserting what had already been edited at that point.
+	onGateGen    func()
 	planCount    int64
 	planCountErr error
 	// PRD #88 M3: the latest kind='question' payload and the anchor write recording
@@ -193,12 +200,21 @@ func (f *fakeNotifStore) UpsertSlackRunMessage(_ context.Context, arg store.Upse
 	f.upserted = append(f.upserted, arg)
 	return store.SlackRunMessage{RunID: arg.RunID, ChannelID: arg.ChannelID, RootTs: arg.RootTs}, nil
 }
-func (f *fakeNotifStore) SetSlackRunGate(_ context.Context, arg store.SetSlackRunGateParams) (store.SlackRunMessage, error) {
-	f.gateSet = append(f.gateSet, arg)
-	return store.SlackRunMessage{RunID: arg.RunID, GateTs: arg.GateTs, GateState: arg.GateState}, nil
+func (f *fakeNotifStore) ClearSlackRunGateUnclaimed(_ context.Context, runID uuid.UUID) (store.SlackRunMessage, error) {
+	f.gateSet = append(f.gateSet, store.SetSlackRunGateParams{RunID: runID})
+	if f.gateClearErr != nil {
+		return store.SlackRunMessage{}, f.gateClearErr
+	}
+	return store.SlackRunMessage{RunID: runID}, nil
 }
-func (f *fakeNotifStore) SetSlackRunGateGen(_ context.Context, arg store.SetSlackRunGateGenParams) (store.SlackRunMessage, error) {
-	f.gateSetGen = append(f.gateSetGen, arg)
+func (f *fakeNotifStore) SetSlackRunGateGenUnclaimed(_ context.Context, arg store.SetSlackRunGateGenUnclaimedParams) (store.SlackRunMessage, error) {
+	if f.onGateGen != nil {
+		f.onGateGen()
+	}
+	f.gateSetGen = append(f.gateSetGen, store.SetSlackRunGateGenParams(arg))
+	if f.gateGenErr != nil {
+		return store.SlackRunMessage{}, f.gateGenErr
+	}
 	return store.SlackRunMessage{RunID: arg.RunID, GateTs: arg.GateTs, GateState: arg.GateState, GateGeneration: arg.GateGeneration}, nil
 }
 func (f *fakeNotifStore) CountRunPlanMessages(context.Context, uuid.UUID) (int64, error) {

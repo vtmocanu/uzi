@@ -46,14 +46,14 @@ type NotifierStore interface {
 	// GetAnswerSubmissionReceipt backs PublishQuestionCard's receipt read (PRD #4847).
 	GetAnswerSubmissionReceipt(ctx context.Context, arg store.GetAnswerSubmissionReceiptParams) (store.AnswerSubmissionReceipt, error)
 	UpsertSlackRunMessage(ctx context.Context, arg store.UpsertSlackRunMessageParams) (store.SlackRunMessage, error)
-	// SetSlackRunGate records/clears the open-gate anchor (PRD #25 M4): the notifier
-	// sets it when a run enters awaiting_approval and clears it when the run is
-	// resolved from EITHER surface (cross-surface idempotency).
-	SetSlackRunGate(ctx context.Context, arg store.SetSlackRunGateParams) (store.SlackRunMessage, error)
-	// SetSlackRunGateGen records a FRESH gate anchor together with its plan generation
-	// (PRD #41 Decision 10d), generation-guarded so a slow drain can't clobber a newer
-	// gate. No row = the write was refused (a newer generation already posted).
-	SetSlackRunGateGen(ctx context.Context, arg store.SetSlackRunGateGenParams) (store.SlackRunMessage, error)
+	// ClearSlackRunGateUnclaimed clears the open-gate anchor when the run is resolved from EITHER
+	// surface (PRD #25 M4, cross-surface idempotency). It is refused (no row) while a claim holds
+	// the anchor (PRD #4847): a claimed decision is reconciled first, never overwritten.
+	ClearSlackRunGateUnclaimed(ctx context.Context, runID uuid.UUID) (store.SlackRunMessage, error)
+	// SetSlackRunGateGenUnclaimed records a FRESH gate anchor together with its plan generation
+	// (PRD #41 Decision 10d), generation-guarded so a slow drain can't clobber a newer gate, and
+	// refused while a claim holds the anchor. No row = the write was refused.
+	SetSlackRunGateGenUnclaimed(ctx context.Context, arg store.SetSlackRunGateGenUnclaimedParams) (store.SlackRunMessage, error)
 	// CountRunPlanMessages returns the number of kind='plan' run_messages for a run —
 	// the monotonic plan generation the notifier uses to tell a new plan version from a
 	// redundant awaiting_approval re-broadcast (PRD #41 Decision 10a/e).
@@ -196,7 +196,15 @@ type Notifier struct {
 	// weeklyLimit returns the weekly-limit block of a run (PRD #4123), nil when it has none. nil
 	// until wired via WithWeeklyLimit; unwired parks render exactly as before.
 	weeklyLimit func(ctx context.Context, runID uuid.UUID) *apitypes.WeeklyLimitDTO
+
+	// claimer reconciles a stuck Slack gate claim before the notifier re-cards or closes the
+	// gate (PRD #4847). Nil (tests, or a deployment that never wires it) skips reconciliation.
+	claimer GateClaimer
 }
+
+// SetGateClaimer wires the claim seam the notifier reconciles a 'submitting' gate through. Call
+// once at startup.
+func (n *Notifier) SetGateClaimer(c GateClaimer) { n.claimer = c }
 
 // NotifierOption configures retention and optional near-timeout health DM
 // collaborators at construction without changing existing NewNotifier calls.
