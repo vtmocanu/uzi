@@ -210,15 +210,20 @@ func TestOperatorProviderRecipientQueriesLiveDB(t *testing.T) {
 	_, err = q.GetProviderKeyForUpdate(ctx, store.GetProviderKeyForUpdateParams{UserID: user, ProviderID: pgUUID(op.ID)})
 	notFound("GetProviderKeyForUpdate", err)
 
-	// The runs binding CHECK still admits only 'user_key': no run can be bound to the operator mode.
+	// The runs mode CHECK admits 'operator_key' from PRD #4540 M2 (00563): a run can freeze an organization
+	// binding, and any other mode is still refused.
 	conn, repo := uuid.New(), uuid.New()
 	mustExec(ctx, t, pool, `INSERT INTO forge_connections(id,user_id,forge_type,base_url,bot_username,bot_forge_user_id,token_ciphertext) VALUES($1,$2,'github','https://example.com','bot',1,'x')`, conn, user)
 	mustExec(ctx, t, pool, `INSERT INTO repos(id,connection_id,forge_project_id,path_with_namespace,web_url,default_branch) VALUES($1,$2,1,'example/operator','https://example.com/operator','main')`, repo, conn)
-	_, err = pool.Exec(ctx, `INSERT INTO runs(user_id,repo_id,kind,branch,issue_title,issue_description,harness,model_provider_id,model_provider_revision,model_provider_key_mode,model_provider_key_secret_id,model_provider_key_rev)
-        VALUES($1,$2,'task','b','t','d','claude',$3,1,'operator_key',$4,1)`, user, repo, op.ID, custody.ID)
-	wantViolation(t, "a run bound with the operator key mode", err, "23514", "runs_model_provider_key_mode_check")
-	if n := scalar[int](ctx, t, pool, `SELECT count(*) FROM runs WHERE model_provider_id = $1`, op.ID); n != 0 {
-		t.Errorf("runs bound to the organization-funded definition = %d, want 0", n)
+	const bind = `INSERT INTO runs(user_id,repo_id,kind,branch,issue_title,issue_description,harness,model_provider_id,model_provider_revision,model_provider_key_mode,model_provider_key_secret_id,model_provider_key_rev)
+        VALUES($1,$2,'task','b','t','d','claude',$3,1,$5,$4,1)`
+	_, err = pool.Exec(ctx, bind, user, repo, op.ID, custody.ID, "unknown_mode")
+	wantViolation(t, "a run bound with an unknown key mode", err, "23514", "runs_model_provider_key_mode_check")
+	if _, err = pool.Exec(ctx, bind, user, repo, op.ID, custody.ID, "operator_key"); err != nil {
+		t.Errorf("a run bound with the operator key mode: %v, want it admitted", err)
+	}
+	if n := scalar[int](ctx, t, pool, `SELECT count(*) FROM runs WHERE model_provider_id = $1 AND model_provider_key_mode = 'operator_key'`, op.ID); n != 1 {
+		t.Errorf("runs bound to the organization-funded definition = %d, want 1", n)
 	}
 }
 

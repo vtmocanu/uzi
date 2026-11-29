@@ -594,7 +594,9 @@ func (s *Service) createChatRunBound(ctx context.Context, params store.CreateCha
 	if s.txBeginner == nil {
 		return store.Run{}, errProviderCreateRequiresTx
 	}
-	tx, err := s.txBeginner.Begin(ctx)
+	// READ COMMITTED explicitly (PRD #4540 D18, D25): the freeze reads the grant after the definition-row
+	// lock, so a repeatable-read database default must not decide the grant on the first snapshot.
+	tx, err := s.beginReadCommitted(ctx)
 	if err != nil {
 		return store.Run{}, err
 	}

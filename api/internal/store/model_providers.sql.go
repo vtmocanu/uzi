@@ -1780,6 +1780,47 @@ func (q *Queries) LockProviderKeyForEvidence(ctx context.Context, arg LockProvid
 	return i, err
 }
 
+const lockSelectedProviderForFreeze = `-- name: LockSelectedProviderForFreeze :one
+SELECT p.id, p.current_revision, p.retired_at
+FROM users u
+JOIN model_providers p ON p.engine = $1
+ AND p.id = CASE $1::text WHEN 'claude' THEN u.claude_provider_id WHEN 'codex' THEN u.codex_provider_id END
+ AND p.scope_owner_id = CASE $1::text WHEN 'claude' THEN u.claude_provider_scope_id WHEN 'codex' THEN u.codex_provider_scope_id END
+ AND ($1::text = 'claude' OR p.owner_user_id = u.id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+WHERE u.id = $2::uuid
+FOR SHARE OF p
+`
+
+type LockSelectedProviderForFreezeParams struct {
+	Engine string    `json:"engine"`
+	UserID uuid.UUID `json:"user_id"`
+}
+
+type LockSelectedProviderForFreezeRow struct {
+	ID              uuid.UUID          `json:"id"`
+	CurrentRevision int32              `json:"current_revision"`
+	RetiredAt       pgtype.Timestamptz `json:"retired_at"`
+}
+
+// The freeze lock for run creation (PRD #4540 R6, the third of the three definition-row locks), replacing
+// LockModelProviderForShare in freezeProviderSource: the definition's row FOR SHARE, taken after the
+// per-user secret lock and held through the run insert. FOR SHARE (not KEY SHARE) so it conflicts with the
+// revoker's and the editor's FOR NO KEY UPDATE. It reads by IDENTITY, with no grant term: the caller's
+// selected provider id and scope pair for the frozen engine (Claude: claude_provider_id and
+// claude_provider_scope_id; Codex: codex_provider_id and codex_provider_scope_id), the engine checked, each
+// matched to id and scope_owner_id. The Codex part keeps the per-user-key admit set, since operator mode is
+// Claude only. A locking statement's own predicate is evaluated on its pre-wait snapshot, so the grant and
+// key facts are NOT decided here: the caller re-reads them in a SEPARATE statement once the lock is held
+// (GetUserProviderSource, which reads not_granted for a denied operator selection). Locking by identity
+// is what lets a revoke that committed before this statement still take the lock and then be refused
+// as not_granted, instead of reading as a missing definition.
+func (q *Queries) LockSelectedProviderForFreeze(ctx context.Context, arg LockSelectedProviderForFreezeParams) (LockSelectedProviderForFreezeRow, error) {
+	row := q.db.QueryRow(ctx, lockSelectedProviderForFreeze, arg.Engine, arg.UserID)
+	var i LockSelectedProviderForFreezeRow
+	err := row.Scan(&i.ID, &i.CurrentRevision, &i.RetiredAt)
+	return i, err
+}
+
 const lockSharedModelProviderCatalogue = `-- name: LockSharedModelProviderCatalogue :exec
 SELECT pg_advisory_xact_lock(
     1970957680,
@@ -2191,7 +2232,9 @@ type SetUserProviderSourceRow struct {
 // a shared per-user-key one, or an organization-funded one the caller is granted: PRD #4540 R5 (a)) and writes claude_provider_scope_id from that definition in the same
 // statement (NULL when clearing); the Codex branch likewise writes codex_provider_scope_id from the
 // definition and never touches the Claude scope. Each branch accepts a definition of its own engine
-// that is the caller's own or a shared per-user-key one, so a shared definition of the other engine is
+// that the caller may use: the Claude branch the caller's own, a shared per-user-key one or a granted
+// organization-funded one (the R5 (a) predicate above), the Codex branch only the caller's own or a shared
+// per-user-key one (operator mode is Claude only). A definition of the other engine is
 // refused (no row). The composite foreign keys (users_claude_provider_fkey,
 // users_codex_provider_fkey) independently reject a definition the caller may not use. Usability is
 // checked by the caller, which holds the user's secret-mutation lock.

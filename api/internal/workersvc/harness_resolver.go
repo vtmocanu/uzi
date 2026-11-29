@@ -880,7 +880,11 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 		return run, res, nil
 	}
 
-	tx, err := s.txBeginner.Begin(ctx)
+	// READ COMMITTED explicitly (PRD #4540 D18, D25): the freeze reads the grant after the definition-row
+	// lock, and a named-grant revoke locks that row without updating it, so a repeatable-read database
+	// default would leave the grant read on the transaction's first snapshot and miss a revoke that
+	// committed while the lock waited. The creation must not rely on the database default.
+	tx, err := s.beginReadCommitted(ctx)
 	if err != nil {
 		return store.Run{}, resolvedHarness{}, err
 	}
@@ -1247,6 +1251,11 @@ func (s *Service) verifyRunBinding(ctx context.Context, q *store.Queries, run st
 	}
 	if res.ProviderSource == nil {
 		return nil
+	}
+	// A provider source whose identity does not match its mode has an all-NULL binding (bindingOf), which
+	// the equality above would accept as a vendor run: refuse so the caller's rollback undoes the insert.
+	if !bindingOf(res).KeyMode.Valid {
+		return errProviderBindingMismatch
 	}
 	if run.Harness != res.ProviderSource.Engine || run.AnthropicSecretID.Valid || run.CodexSecretID.Valid || run.CodexAuthMode.Valid || run.CredentialOverrideSecretID.Valid {
 		return errProviderBindingMismatch

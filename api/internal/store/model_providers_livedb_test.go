@@ -373,7 +373,7 @@ func TestRunModelProviderBindingChecksLiveDB(t *testing.T) {
 	}
 	// Unknown key mode refused.
 	err = insert(`, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
-		VALUES ($1, 'j', 'x', 'job', 'research', $2, 1, 'operator_key', $3, 1)`, owner, p.ID, uuid.New())
+		VALUES ($1, 'j', 'x', 'job', 'research', $2, 1, 'unknown_mode', $3, 1)`, owner, p.ID, uuid.New())
 	if code, c := pgCodeC(err); code != "23514" || c != "runs_model_provider_key_mode_check" {
 		t.Errorf("unknown key mode = %v (%s %s)", err, code, c)
 	}
