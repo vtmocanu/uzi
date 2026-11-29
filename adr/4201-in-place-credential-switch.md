@@ -219,6 +219,86 @@ On the worker, a negotiated Claude flight with a pending op whose in-place route
 8. **A stripped `op_id` makes the failed report the unfenced v1 form.** When an old replica's heartbeat drops `credential_switch_apply_v1` from the worker's feature cache (Residual 5), the client strips `op_id`, so a `credential_switch_failed` report sent then is the op-less v1 form with no nonce fence. A delayed one from a dead process could clear a same-generation stamp. Accepted as part of the same rollout boundary as Residual 5.
 9. **The first in-place trip can be op-less when the stamp lands between an ACK and its APPLIED.** The steering poll skips its GET while a batch is held, so a stamp that lands in that window is first seen through the APPLIED refusal, which has no op id. With no op pending and no live settled window (the window opens at `settleCredentialSwitch`, whether applied, gave_up or cleared, at the current claim generation, and closes at the next switch signal or a signal-less poll), that refusal trips the generation-only (op-less) switch. A bounded wait closes the common case: before choosing the in-place or the escaped path, the runner (`awaitPendingSwitchOpId`, bounded by `switchSupersedeWaitMs`) polls steering for the op id, which the next inputs GET carries and which fills in the op-less pending switch; the batch the refusal dropped is still unapplied, so the same claim's next GET re-holds it and its APPLIED lands after the settle. What remains is only the case where no op id arrives within the bound (for example a stamp cleared in between, or a GET that keeps failing): the runner then takes the D8 op-less path, which an api that serves the feature refuses, so the flight stops non-terminal with its work and custody kept. This is older than the receipt changes (identical at e4665f117). A second, narrower case of the same class: a ready-lane APPLIED (gate inputs) sent just before an apply commits can have its switch_pending refusal arrive after a signal-less poll has already closed the settled window; the same bounded wait applies when that refusal trips an op-less switch, but no test reproduces this ordering. Both fail safe (non-terminal stop, work and custody kept, nothing lost).
 
+## Plan-gate revise after an in-place apply (#4806, 2026-11-28)
+
+Scope: Claude runs with the worker memory guard on, at a parked human plan gate. Issue #4806 stays open: this PR is non-closing (see "The m1a outcome" and the proposal below).
+
+### Problem
+
+- An in-place apply at a parked human plan gate retired the gate's worker-memory context.
+- A bound human revise then had its guarded revision turn stopped (`RetainedRecoveryStop` at `captureWorkerMemory`'s renewal guard).
+- The ordinary gate also re-published, under a new presentation id.
+
+### Parked renewal at apply settlement
+
+- The retire path records a marker before clearing it. The marker is set only when a switch signal retired a parked context that held its phase.
+- At the `plan_gate`, `plan_gate_revision` and `plan_gate_exhausted` sites only, the applied arm renews the context through the same factored begin that capture uses (`renewParkedWorkerMemory`). It keeps the same worker incarnation, claim, memory episode and spent allowance, and re-takes the phase hold. The held context admits no command or provider admission.
+- Only the bound verdict, an exact clarification settlement, or the existing running-ACK rule releases the hold.
+- Control outcomes skip renewal and return "applied", so they route as before: cancel, fence/stale, shutdown, disk, terminal lifecycle, now/wall pause, and a newer pending op. The marker survives only for a newer op.
+- A milestone pause renews.
+- Memory failures retire the context and stop with retained custody: an incarnation change, held/hold, invalidation, exhaustion and a `holdPhase` failure.
+
+### Ordinary-gate continuation and shared verdict settlement
+
+- Applied only: the ordinary gate continues its existing wait after an in-place apply instead of re-publishing under a new presentation id. The give-up path is unchanged.
+- `settleGateVerdict` is the shared verdict settlement (`ciFixHumanApproved`, accept on every verdict, phase release).
+
+### Extended deferral
+
+- For human revisions, the credential-switch deferral spans the revision turn, its clarification sub-park, and the revised gate's checkpoint and publication. An applied `awaiting_approval` ACK releases the window after any separate APPLIED receipt settles. A definitive decline releases the window without settling the revise, so the next claim can replay it. The executor always releases it on exit (`humanDefer` in `agent/src/sdk-executor.ts`).
+- Automatic checker revisions keep the turn-only window.
+- A deferred trip still revokes checkpoint authority.
+- On an in-place (draining) worker, inputs are delivered and only their APPLIED receipt is refused under the stamp, except own-revise batches.
+- Stops end the window.
+
+### Fail-closed tagged signals
+
+- A switch signal created by a receipt refusal while the window is open is tagged (`isDeferredReceiptSignal` in `agent/src/steering.ts`).
+- At the hook and at `executeClaim`'s outer switch arm, after the existing #3974, Codex and candidate checks, a tagged signal goes through one classifier (`classifyDeferredReceiptSignal`), in this order: a claim fence → `StaleClaimError`; cancel → "run cancelled"; shutdown; disk; now/wall pause; terminal `InputReceiptError`; otherwise `CredentialSwitchRetainedStop("unconfirmed")` with custody kept. At the outer arm the fence and shutdown steps are skipped, because earlier `executeClaim` arms already handle them.
+- The outer arm dispatches the normalized error rather than throwing it.
+- Untagged and Codex signals keep the previous order.
+
+### Residuals
+
+1. The fail-closed `CredentialSwitchRetainedStop("unconfirmed")` exit leaves the run non-terminal and requeueable. On a gated cross-check run, its reclaim meets #4158's `claimed` loop until #4158 lands. Today's untagged path ends in the same retained stop through the D8 409, so this is not a regression. That behaviour is cited from the issue and is not verified by these tests.
+2. A non-negotiated (v1) worker inside the extended window now fails closed instead of releasing, consistent with #4807.
+3. A now pause routed at the implement-turn site shows `completed: 0` in the paused feed line. This is display only.
+4. A milestone pause that coincides with a tagged receipt signal is classified fail-closed. That is safe and costs only availability; it is a follow-up.
+5. Give-up followed by a revise is unchanged (#4081).
+6. An explicitly unbound human revise (no source gate revision) that steering accepts at the gate releases the renewed phase hold, as it releases the hold of an unrenewed parked gate today. Only steering's acceptance gates it, and refusing the release would stop the revision turn it starts.
+7. If a reply that proves neither application nor refusal reaches the verdict wait, the revision's defer window stays open until the gate exits. A switch requested during that wait can be delayed up to the plan-approval timeout. An explicit 409 is a refusal even when it supplies no reason, so it does not delay the switch.
+
+### The m1a outcome
+
+- Reproduced with the unchanged fake: a revision-bound clarification answer delivered while a deferred switch stamp is pending is refused (APPLIED 409 `switch_pending`), because the server admits only own `revise_plan` rows under the stamp (`applyUnderSwitch` in `api/internal/workersvc/input_receipts.go`). `clarification_settled` is never sent.
+- On base, the run then attempted the v1 release: an api serving `credential_switch_apply_v1` refused it for this in-place-negotiated worker (D8 409), leaving a retained stop (the fake, like a non-negotiated worker, released). Now it fails closed with custody kept before any release attempt.
+- The mid-run review was a status line plus an owner question. Under the owner's guidance, choosing (a) permits only a proposal for separate review, not an implementation on this approval; the proposal is below, and the receipt decision itself stays open.
+- #4806's deferral-control clarification case therefore stays open, and this PR is non-closing.
+
+### Proposal, not implemented, for separate review: a fenced `switch_pending` APPLIED allowance for the exact revision-bound clarification answer
+
+Server change in `applyReceipts` in `api/internal/workersvc/input_receipts.go`. Extend the `switch_pending` admission so that a batch whose rows are all kind `answer` is admitted only when every one of these holds:
+
+1. The claim is active apart from the stamp: same worker, same claim generation, not released, and reason `switch_pending`.
+2. The worker negotiated in-place drain (`inPlaceSwitchDrains`).
+3. Each row is this claim's own receipt (consumed by this worker at this generation).
+4. Each row answers the run's currently open revision-bound question. Its question id matches the open question, and the run is parked `awaiting_input` with a revision settlement binding (revision_input_id, gate_revision) equal to the run's current bound revise and confirmed gate revision.
+5. The batch contains no other kinds.
+
+Everything else keeps the existing refusal.
+
+Open question for that review: whether the `clarification_settled` state report itself is admitted under a pending stamp, and how its acceptance is ordered relative to the stamp.
+
+Proposed tests, none written yet:
+
+- LiveDB tests in `api/internal/workersvc` for the admitted exact answer, and refusals for a non-in-place worker, another worker, another generation, a released claim, a stale or other question, a mixed batch, and a non-revision question.
+- A route test for POST .../inputs/applied under `switch_pending` in the worker API handler package, `api/internal/handler`.
+- An agent test where the deferral-control clarification settles exactly and the revision resumes on the authorized credential before the new gate.
+
+### Validation
+
+Covered by `agent/test/runner-worker-memory-claude.test.ts`, `agent/test/runner-credential-switch-revision-memory.test.ts`, the shared harness `agent/test/gate-switch-harness.ts`, `agent/test/runner-credential-switch-in-place.test.ts` and `agent/test/sdk-executor-credential-switch.test.ts`. These are fake-provider and fake-API tests; the proposal above has no tests.
+
 ## Consequences
 
 - A switch on an in-place worker costs a short quiescent window, not a release and a queue wait. Resume ids are kept.

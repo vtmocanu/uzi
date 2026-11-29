@@ -42,6 +42,10 @@ import (
 // UZI_EVIDENCE_INDEXES here selects Flow candidates (flIndexes); it defaults to none, and
 // "1,2,3" runs every candidate set.
 //
+// The store seed's Quality extension (evSeedQuality) is added here only with
+// UZI_EVIDENCE_QUALITY_SEED=1; Flow measures no Quality workload, so the default is the legacy
+// population. On reuse (UZI_EVIDENCE_RESEED=0) seed() is skipped, so the knob has no effect there.
+//
 // The run FAILS (t.Errorf, evidence still logged) when any Flow plan, custom or generic,
 // contains a node on run_messages, a Seq Scan on run_user_inputs or run_gate_presentations,
 // reaches run_user_inputs other than through idx_run_user_inputs_run_id, or reads a receipt CTE
@@ -794,7 +798,7 @@ func TestAnalyticsFlowPlanEvidenceLiveDB(t *testing.T) {
 	}
 
 	if os.Getenv("UZI_EVIDENCE_RESEED") != "0" {
-		h.seed()
+		h.seed(evQualitySeedKnob(t) == "1", false)
 	} else {
 		h.scalar(`SELECT id FROM users WHERE email = 'evid-0001@e2e'`, &h.topOwner)
 	}

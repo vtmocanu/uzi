@@ -717,6 +717,23 @@ export class SteeringChannel {
     for (const w of own) this.receiptWaiters.push(w);
   }
 
+  /** Issue #4806: instances of the switch signal created by a RECEIPT failure while a defer window was open
+   *  (see isDeferredReceiptSignal). A trip's own signal (maybeTripCredentialSwitch) is never tagged. */
+  private readonly deferredReceiptSignals = new WeakSet<CredentialSwitchSignal>();
+
+  /** A fresh switch signal for a receipt failure; tagged when a defer window is open at creation. */
+  private receiptSwitchSignal(): CredentialSwitchSignal {
+    const signal = new CredentialSwitchSignal();
+    if (this.switchDeferDepth > 0) this.deferredReceiptSignals.add(signal);
+    return signal;
+  }
+
+  /** Issue #4806: true when `signal` is a CredentialSwitchSignal that a receipt failure created while a defer
+   *  window was open, i.e. a switch that surfaced outside every runThroughSwitch site. */
+  isDeferredReceiptSignal(signal: unknown): boolean {
+    return signal instanceof CredentialSwitchSignal && this.deferredReceiptSignals.has(signal);
+  }
+
   private releaseHeld(): void {
     this.held = undefined;
     this.applyFailures = 0;
@@ -813,7 +830,7 @@ export class SteeringChannel {
         // dropped for the next claim to replay, and the switch is tripped as the GET's signal would.
         // The failure is not sticky, so the release report, finding nothing pending, goes out.
         if (reason === "switch_pending") {
-          this.rejectHeld(new CredentialSwitchSignal());
+          this.rejectHeld(this.receiptSwitchSignal());
           this.maybeTripCredentialSwitch(this.claimGeneration);
           return;
         }
@@ -1221,7 +1238,7 @@ export class SteeringChannel {
         this.settleWaiters();
       } else if (ids.some((id) => this.takenApproveIds.has(id))) {
         this.approveRefusedBySwitch = true;
-        for (const w of this.receiptWaiters.splice(0)) w.reject(new CredentialSwitchSignal());
+        for (const w of this.receiptWaiters.splice(0)) w.reject(this.receiptSwitchSignal());
         this.maybeTripCredentialSwitch(this.claimGeneration);
       } else this.settleWaiters();
       return "continue";
@@ -1242,7 +1259,7 @@ export class SteeringChannel {
       // switch trips.
       if (this.ready) this.parkReady([...this.ready.ids]);
       if (this.parkedReady.some((id) => this.takenApproveIds.has(id))) this.approveRefusedBySwitch = true;
-      for (const w of this.receiptWaiters.splice(0)) w.reject(new CredentialSwitchSignal());
+      for (const w of this.receiptWaiters.splice(0)) w.reject(this.receiptSwitchSignal());
       this.maybeTripCredentialSwitch(this.claimGeneration);
       return "stop";
     }
@@ -1946,7 +1963,10 @@ export class SteeringChannel {
   }
 
   /** Issue #3974: the predicate under which the api withholds every input row behind a switch
-   *  signal, so a queued owner cancel cannot reach this worker through GET inputs. */
+   *  signal, so a queued owner cancel cannot reach this worker through GET inputs. It applies to workers
+   *  whose /inputs do not drain under a pending switch. An in-place-negotiated Claude worker with input
+   *  receipts keeps draining (api inPlaceSwitchDrains); only its APPLIED receipts are fenced (own revise_plan batches
+   *  and retries of already-applied rows excepted; see api receiptInactiveReason). */
   private withheldSwitchCancelEligible(generation: number | undefined): boolean {
     return generation === this.claimGeneration && this.pendingSwitch === undefined &&
       (this.holdActive() || this.switchDeferDepth > 0) && !this.cancelled && this.fence === undefined &&
@@ -2132,7 +2152,10 @@ export class SteeringChannel {
    *  (not tripped, not aborting) until the window closes. Used around a plan-REVISION planning turn
    *  so a switch releases the claim only after gatePlan has persisted the revised plan (a release
    *  before that is replayed since issue #1604, at the cost of a second revision turn).
-   *  Counted, so a defer window that itself nests one composes; balanced by endCredentialSwitchDefer. */
+   *  Counted, so a defer window that itself nests one composes; balanced by endCredentialSwitchDefer.
+   *  For a bound human revision (#4806) the window spans the revision turn, its ask_user sub-park and the
+   *  revised gate's checkpoint and publication, up to the applied awaiting_approval ACK. A trip that arrives
+   *  once the window closes lands at the gate's verdict wait. */
   beginCredentialSwitchDefer(): void {
     this.switchDeferDepth++;
   }
@@ -2140,7 +2163,9 @@ export class SteeringChannel {
   /** PRD #1247 M5b (MAJOR-6): close a defer window opened by beginCredentialSwitchDefer. The pending
    *  signal is NOT re-tripped here — it rides every poll, so the next poll after the window closes
    *  trips it, by which point the revised plan is persisted. When that poll lands before the gate
-   *  waiter is armed, the gate wait rejects at once (issue #1604), so the release is never lost. */
+   *  waiter is armed, the gate wait rejects at once (issue #1604), so the release is never lost.
+   *  For a bound human revision (#4806) the window closes only after the applied awaiting_approval ACK,
+   *  so a trip that arrives after the close lands at the gate's verdict wait. */
   endCredentialSwitchDefer(): void {
     if (this.switchDeferDepth > 0) this.switchDeferDepth--;
   }
@@ -2821,9 +2846,11 @@ export class SteeringChannel {
       return;
     }
     this.revokeStop("switch", new CredentialSwitchSignal());
-    // PRD #1247 M5b (MAJOR-6): inside a defer window (a plan-revision planning turn), DEFER — do NOT
-    // set pendingSwitch and do NOT abort. The signal rides every poll, so it trips at the
-    // next poll after the window closes (the gate wait), by which point the revised plan is persisted.
+    // PRD #1247 M5b (MAJOR-6): inside a defer window, DEFER — do NOT set pendingSwitch and do NOT abort.
+    // For a bound human revision (#4806) the window spans the revision turn, its ask_user sub-park and the
+    // revised gate's checkpoint and publication, up to the applied awaiting_approval ACK. The signal rides
+    // every poll, so a trip that arrives once the window closes lands at the gate's verdict wait, by which
+    // point the revised plan is persisted.
     if (this.switchDeferDepth > 0) return;
     if (this.pendingSwitch !== undefined) {
       // Already tripped once — idempotent. A NEWER op while one is pending replaces the pending op id

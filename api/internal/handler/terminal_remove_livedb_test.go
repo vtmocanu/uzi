@@ -210,8 +210,8 @@ func TestHeldConflictUnchangedByTerminalGuardLiveDB(t *testing.T) {
 
 // The insert-after-count interleaving: a transaction records the preservation after the handler
 // counted (uncommitted, so the count sees nothing) and commits while the handler's cascade is
-// blocked on the run row the pointer's FK check locked. The cascade then hits the RESTRICT (23503
-// on run_terminal_preservations_live_run_id_fkey), which must map to the terminal 409, not a 500.
+// blocked on the run row the pointer's FK check locked. The cascade then hits the RESTRICT
+// on run_terminal_preservations_live_run_id_fkey, which must map to the terminal 409, not a 500.
 func TestDeleteRacingTerminalInsertIs409LiveDB(t *testing.T) {
 	f := newTerminalRemoveFixture(t)
 	for i, route := range []string{"repo", "connection"} {
@@ -287,7 +287,7 @@ func TestDeleteRacingTerminalInsertIs409LiveDB(t *testing.T) {
 	}
 }
 
-// Only a 23503 on run_terminal_preservations' live pointer maps to the terminal 409, and no other
+// Only a RESTRICT violation on run_terminal_preservations' live pointer maps to the terminal 409, and no other
 // restriction maps to it.
 func TestIsTerminalRestrict(t *testing.T) {
 	cases := []struct {

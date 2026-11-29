@@ -81,7 +81,7 @@ func newFreshHandlerFix(t *testing.T, gate bool) *freshHandlerFix {
 	cliMustExec(t, pool, `UPDATE workers SET kind='hosted', hosted_size='m', template_declared='base', protocol_capabilities=$2, last_heartbeat_at=now() WHERE id=$1`,
 		w2, []string{capability.FreshResumeV1, capability.RecoveryInventoryV1})
 	// run_fresh_resumes.capture_id is ON DELETE RESTRICT, so a row left behind makes a later test's
-	// unscoped DELETE FROM recovery_captures fail with 23503. Cleanup runs in the context the test ended.
+	// unscoped DELETE FROM recovery_captures fail with a RESTRICT violation. Cleanup runs in the context the test ended.
 	t.Cleanup(func() {
 		if _, err := pool.Exec(context.Background(), `DELETE FROM run_fresh_resumes WHERE run_id=$1`, run); err != nil {
 			t.Errorf("cleanup run_fresh_resumes: %v", err)

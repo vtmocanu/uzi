@@ -52,7 +52,7 @@ deploys. uzi follows the Model-B release shape.
 | Brought up by | `docker compose up` | `docker compose -f compose.yaml up -d --no-build db api web` | ArgoCD (auto-sync) from `argo-apps` `apps/uzi/` |
 | web / api images | built locally | `ghcr.io/vtmocanu/uzi/{web,api}:${UZI_VERSION}` | `ghcr.io/vtmocanu/uzi/{web,api}:<tag>` |
 | controller / agent images | n/a (compose runs no controller) | no controller; `ghcr.io/vtmocanu/uzi/agent-base:${UZI_VERSION}` | `ghcr.io/vtmocanu/uzi/controller:<tag>`, `ghcr.io/vtmocanu/uzi/agent-{base,jvm}:<tag>` (PRD #58 M6) |
-| Postgres | `postgres:17` container | digest-pinned `postgres:17` container | CNPG `Cluster` (`postgres-uzi-cluster`, 1 instance, `standard`) |
+| Postgres | `postgres:18.7` container | digest-pinned `postgres:18.7` container | CNPG `Cluster` (`postgres-uzi-cluster`, 1 instance, `standard`) |
 | Secrets | `./.env` | private `/opt/uzi/.env`; worker token mounted as a Compose secret | Infisical (`/uzi` folder) + CNPG-generated `-app` creds |
 | Public URL | `http://127.0.0.1:8080` | `https://your_domain` through an existing TLS proxy to loopback web | `https://uzi.example.com` (ingress-nginx, `*.example.com` wildcard TLS) |
 | Worker | `docker compose --profile agent` | `docker compose -f compose.yaml --profile agent up -d --no-build agent` | laptop workers unchanged; **hosted workers ship but are OFF** — see [Hosted workers](#hosted-workers-prd-58) |
@@ -534,11 +534,10 @@ into `argo-apps:apps/uzi/values/dev-cluster.yaml` (re-verify if the cluster chan
   only `TRUSTED_PROXIES` (pod net) would remain between a rogue pod and a forged
   `X-Forwarded-For`.
 
-- **`postgresql:16.4` present in `cloudnative-pg`** — confirmed via `crane ls`
-  (`16.10` also mirrored; `16.3` is **not**). The CNPG cluster pins
-  `registry.example.com/cloudnative-pg/postgresql:16.4` (also what a sibling app
-  uses on the cluster). PG16 is a fleet-consistency choice, not an operator ceiling — the
-  dev-cluster CNPG operator 1.23.5 supported up to PG17 (the fleet now runs 1.30.1).
+- **PostgreSQL 18 in CNPG.** Pin an operand image such as
+  `ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie` or an exact mirror of
+  that image in the deployment values. Existing clusters follow the
+  [PostgreSQL major-upgrade runbook](../docs/vps-deployment.md#upgrade-an-existing-database-to-a-new-postgresql-major).
 
 - **Forge egress.** The api dials `gitlab.example.com` from the cluster (issue
   sync, MR creation); `FORGE_ALLOWED_BASE_URLS` is set to it. Confirm dev-cluster

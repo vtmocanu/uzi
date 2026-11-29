@@ -70,14 +70,22 @@ describe.each(toggles)("%s cross-check toggle and provider sources", (_stage, to
     await expect(toggle(api, true)).rejects.toMatchObject({ status: 409 });
   });
 
-  it("refuses a selected usable Claude source with no Codex source even with vendor credentials", async () => {
+  it("accepts a selected usable Claude source with no Codex source when the vendor Codex credential is usable", async () => {
     const { api } = await load();
-    await expect(toggle(api, true)).resolves.toBeDefined();
     await api.setClaudeProviderSource("prov-gateway");
+    await expect(toggle(api, true)).resolves.toMatchObject({ user: expect.any(Object) });
+  });
+
+  it("refuses a selected usable Claude source with no Codex source and no vendor Codex credential", async () => {
+    const { api, secrets } = await load();
+    await api.setClaudeProviderSource("prov-gateway");
+    for (let i = secrets.length - 1; i >= 0; i--) {
+      if (["codex_auth", "openai_api_key"].includes(secrets[i].kind)) secrets.splice(i, 1);
+    }
     await expect(toggle(api, true)).rejects.toMatchObject({ status: 409 });
   });
 
-  it("refuses a selected unusable Claude source with no Codex source even with vendor credentials", async () => {
+  it("refuses through the Claude half when the selected Claude source is unusable, with no Codex source", async () => {
     const { api } = await load();
     await api.setClaudeProviderSource("prov-gateway");
     await api.setProviderKeyEnabled("prov-gateway", false);

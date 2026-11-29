@@ -258,7 +258,7 @@ func TestDeleteForeignConnectionWithSalvageIs404LiveDB(t *testing.T) {
 // The insert-after-count interleaving: a sweep transaction records the salvage row after
 // the handler counted (its insert is uncommitted, so the count sees nothing) and commits
 // while the handler's cascade is blocked on the run row the insert's FK check locked. The
-// cascade then hits the RESTRICT (23503 on run_salvage_live_run_id_fkey), which must map
+// cascade then hits the RESTRICT (on run_salvage_live_run_id_fkey), which must map
 // to the salvage 409, not a 500, and the committed row survives with the repo/connection.
 func TestDeleteRacingSalvageInsertIs409LiveDB(t *testing.T) {
 	f := newSalvageRemoveFixture(t)

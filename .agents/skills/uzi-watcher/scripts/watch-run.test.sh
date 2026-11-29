@@ -346,4 +346,75 @@ rc=0; out=$(QPOLLS=3 qrun 5) || rc=$?
 case "$out" in *STOP=needs_attention*) ;; *) fail "attention skipped on answered question: $out";; esac
 case "$out" in *"REARM="*" '' 5"*) ;; *) fail "REARM lost min-question-seq: $out";; esac
 
+# 12. publication_withheld never clears by itself: its ack expires after WATCH_WITHHELD_ACK_MAX_SECS
+#     (default 1800s) of this watch, then stops again with ack_expired=1. A fake clock advances
+#     STEP seconds per `date +%s` call; other date calls pass through.
+mkdir -p "$WORK/clockbin"
+cat > "$WORK/clockbin/date" <<'CLOCK'
+#!/usr/bin/env bash
+if [ "$*" = "+%s" ]; then
+  n=$(cat "$WORK/clock"); printf '%s\n' "$n"; echo $(( n + $(cat "$WORK/clock_step") )) > "$WORK/clock"
+else
+  PATH="${PATH#"$WORK/clockbin:"}" exec date "$@"
+fi
+CLOCK
+chmod +x "$WORK/clockbin/date"
+clock() { echo 1000000 > "$WORK/clock"; echo "$1" > "$WORK/clock_step"; }
+crun() { PATH="$WORK/clockbin:$WORK/bin:$PATH" bash "$SCRIPT" rid completed,failed,cancelled 0 "${1:-6}" 2>/dev/null; }
+W=publication_withheld@2026-11-28T21:43:30Z
+wreset() { reset running publication_withheld "" '[]'; echo "2026-11-28T21:43:30Z" > "$WORK/since"; }
+
+# 12a. acked withheld past the default window -> exit 4, ack_expired, REARM keeps one ack and the setting
+wreset; clock 1000
+rc=0; out=$(WATCH_ATTENTION_ACK=$W crun) || rc=$?
+[ "$rc" -eq 4 ] || fail "expired withheld ack: want exit 4, got $rc: $out"
+case "$out" in *STOP=needs_attention*"health=publication_withheld"*"ack_expired=1"*) ;; *) fail "ack_expired evidence missing: $out";; esac
+rearm=$(printf '%s\n' "$out" | sed -n 's/^REARM=//p')
+case "$rearm" in "WATCH_ATTENTION_ACK=publication_withheld@2026-11-28T21:43:30Z WATCH_ATTENTION_POLLS=3 WATCH_HEARTBEAT_STALE_SECS=180 WATCH_ATTENTION_IGNORE_HEALTH=slow WATCH_WITHHELD_ACK_MAX_SECS=1800 "*) ;; *) fail "REARM after expiry wrong (duplicate ack or lost setting): $rearm";; esac
+
+# 12b. executing that REARM starts a fresh window: quiet until 1800s of the NEW watch, then stops again.
+#      At 500s per clock read the window ends on poll 4, so the 3-poll threshold stops on poll 6,
+#      not on poll 3 (which a window carried over from the first watch or from health_since would give).
+wreset; clock 500
+rc=0; out=$(PATH="$WORK/clockbin:$WORK/bin:$PATH" bash -c "$rearm" 2>/dev/null) || rc=$?
+[ "$rc" -eq 4 ] || fail "re-armed expired ack: want exit 4, got $rc: $out"
+case "$out" in *"ack_expired=1"*) ;; *) fail "re-armed stop lacks ack_expired: $out";; esac
+[ "$(cat "$WORK/poll")" -eq 6 ] || fail "re-armed watch should stay quiet for the new window, stopped at poll $(cat "$WORK/poll")"
+
+# 12c. inside the window the acked withheld episode keeps polling
+wreset; clock 1
+rc=0; out=$(WATCH_ATTENTION_ACK=$W crun) || rc=$?
+[ "$rc" -eq 3 ] || fail "withheld ack inside window: want exit 3, got $rc: $out"
+
+# 12d. other acked health never expires
+reset running stalled "" '[]'; echo "2026-10-09T05:03:06Z" > "$WORK/since"; clock 1000
+rc=0; out=$(WATCH_ATTENTION_ACK=stalled@2026-10-09T05:03:06Z crun) || rc=$?
+[ "$rc" -eq 3 ] || fail "acked stalled must not expire: want exit 3, got $rc: $out"
+
+# 12e. WATCH_WITHHELD_ACK_MAX_SECS=0 disables expiry; a non-integer value refuses to start
+wreset; clock 1000
+rc=0; out=$(WATCH_ATTENTION_ACK=$W WATCH_WITHHELD_ACK_MAX_SECS=0 crun) || rc=$?
+[ "$rc" -eq 3 ] || fail "disabled expiry: want exit 3, got $rc: $out"
+wreset; clock 1
+rc=0; out=$(WATCH_ATTENTION_ACK=$W WATCH_WITHHELD_ACK_MAX_SECS=30m crun) || rc=$?
+[ "$rc" -eq 2 ] || fail "bad WATCH_WITHHELD_ACK_MAX_SECS: want exit 2, got $rc: $out"
+
+# 12g. the expiry marker is per poll: an expired withheld poll, then ok, then a NEW stalled
+#      episode must stop without ack_expired (that episode was never acked)
+reset running "$(printf 'publication_withheld\nok\nstalled\nstalled\nstalled\nstalled')" "" '[]'
+echo "2026-11-28T21:43:30Z" > "$WORK/since"; clock 2000
+rc=0; out=$(WATCH_ATTENTION_ACK=$W crun) || rc=$?
+[ "$rc" -eq 4 ] || fail "withheld then stalled: want exit 4, got $rc: $out"
+case "$out" in *"health=stalled"*) ;; *) fail "stalled evidence missing: $out";; esac
+case "$out" in *ack_expired*) fail "ack_expired leaked onto an unacked episode: $out";; esac
+wreset; clock 1
+rc=0; out=$(WATCH_ATTENTION_ACK=$W WATCH_WITHHELD_ACK_MAX_SECS=99999999999999999999 crun) || rc=$?
+[ "$rc" -eq 2 ] || fail "out-of-range WATCH_WITHHELD_ACK_MAX_SECS: want exit 2, got $rc: $out"
+
+# 12f. an override is honoured and carried in REARM
+wreset; clock 100
+rc=0; out=$(WATCH_ATTENTION_ACK=$W WATCH_WITHHELD_ACK_MAX_SECS=150 crun) || rc=$?
+[ "$rc" -eq 4 ] || fail "override window: want exit 4, got $rc: $out"
+case "$out" in *"WATCH_WITHHELD_ACK_MAX_SECS=150 "*) ;; *) fail "REARM lost override: $out";; esac
+
 echo "PASS: watch-run attention stop"
