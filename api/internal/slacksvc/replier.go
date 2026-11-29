@@ -67,10 +67,6 @@ const (
 	maxReplyRunes = 2000
 	// ackReaction is the emoji added to an accepted reply as its ack.
 	ackReaction = "white_check_mark"
-	// inboundWindow/inboundMax bound how many message.im events one Slack user can
-	// drive per window (flood protection); excess is dropped silently.
-	inboundWindow = time.Minute
-	inboundMax    = 20
 	// coalesceTTL bounds how often the same "not linked" / "run finished" ephemeral
 	// is re-sent to one Slack user, so a burst of replies is answered once, not N×.
 	coalesceTTL = 10 * time.Minute
@@ -90,9 +86,12 @@ type Replier struct {
 	poster Poster
 	logger *slog.Logger
 
-	mu      sync.Mutex
-	inbound map[string]*floodWindow // per-Slack-user flood window
-	told    map[string]time.Time    // per (user, notice-kind) coalesce memory
+	// limiter is the per-Slack-user flood window, shared with the interactive path
+	// (NewReplier builds a private one; main swaps in the shared one via SetLimiter).
+	limiter *Limiter
+
+	mu   sync.Mutex
+	told map[string]time.Time // per (user, notice-kind) coalesce memory
 
 	// chatAllow draws the opener from the SHARED per-user chat spend budget (PRD #191
 	// Decision 9): main wires it to chatLimiter.Allow keyed identically to the web
@@ -120,9 +119,13 @@ func (r *Replier) SetChatSpendGuard(allow func(userID uuid.UUID) bool) { r.chatA
 // arms, so a reply here consumes a pending that press created.
 func (r *Replier) SetSteerPending(s *SteerPendings) { r.steer = s }
 
-type floodWindow struct {
-	count int
-	reset time.Time
+// SetLimiter swaps in the flood limiter shared with the interactive path, so thread
+// replies, question actions, modal opens and view submissions draw on one per-user
+// budget. Call once at startup, before the socket manager serves.
+func (r *Replier) SetLimiter(l *Limiter) {
+	if l != nil {
+		r.limiter = l
+	}
 }
 
 // NewReplier builds a Replier. svc is the ownership-checked run service (the same
@@ -133,7 +136,7 @@ func NewReplier(s ReplierStore, svc PlanGateSubmitter, poster Poster, logger *sl
 	}
 	return &Replier{
 		store: s, svc: svc, poster: poster, logger: logger,
-		inbound: make(map[string]*floodWindow), told: make(map[string]time.Time),
+		limiter: NewLimiter(), told: make(map[string]time.Time),
 	}
 }
 
@@ -146,7 +149,7 @@ func (r *Replier) HandleMessage(ctx context.Context, m MessageReply) {
 		return
 	}
 	// Flood protection: drop events beyond the per-user budget.
-	if !r.allowInbound(slackID) {
+	if !r.limiter.Allow(slackID) {
 		return
 	}
 
@@ -536,22 +539,6 @@ func (r *Replier) coalescedEphemeral(ctx context.Context, m MessageReply, kind, 
 	}
 }
 
-// allowInbound reports whether slackID is within its per-window event budget,
-// recording the hit. Pruning on each call bounds both state maps to the live rate.
-func (r *Replier) allowInbound(slackID string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	now := time.Now()
-	r.pruneLocked(now)
-	w := r.inbound[slackID]
-	if w == nil || now.After(w.reset) {
-		r.inbound[slackID] = &floodWindow{count: 1, reset: now.Add(inboundWindow)}
-		return true
-	}
-	w.count++
-	return w.count <= inboundMax
-}
-
 // shouldTell reports whether a coalesced notice of kind for slackID is outside its
 // TTL, recording the send when it is.
 func (r *Replier) shouldTell(slackID, kind string) bool {
@@ -569,13 +556,8 @@ func (r *Replier) shouldTell(slackID, kind string) bool {
 	return true
 }
 
-// pruneLocked evicts expired flood windows and coalesce entries. Caller holds mu.
+// pruneLocked evicts expired coalesce entries. Caller holds mu.
 func (r *Replier) pruneLocked(now time.Time) {
-	for k, w := range r.inbound {
-		if now.After(w.reset) {
-			delete(r.inbound, k)
-		}
-	}
 	for k, at := range r.told {
 		if now.Sub(at) >= coalesceTTL {
 			delete(r.told, k)
