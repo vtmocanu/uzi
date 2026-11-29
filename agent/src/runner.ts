@@ -243,7 +243,7 @@ import {
 } from "./steering.js";
 import { GitLabClient, ForgeError, ForgejoClient, GitHubClient, type ForgeClient } from "./forge.js";
 import {
-  classifyForgeError, PublicationForgeUnreachableError, withForgeRetry,
+  classifyForgeError, PublicationForgeUnreachableError, PublicationForgeAuthRejectedError, PublicationAuthHoldUnavailableError, withForgeRetry,
   type PublicationForgeStep, type PublicationForgeSurface,
 } from "./forge-retry.js";
 import {
@@ -293,6 +293,7 @@ import {
   type AttemptSeedOptions,
   type CanonicalReseedOptions,
   ScratchPublicationError,
+  isForgeAuthRejected,
   type ScratchPublicationKind,
   type ScratchPublicationStep,
   MAX_OWED_CANDIDATES_PER_RUN,
@@ -748,10 +749,15 @@ const PROVIDER_HOLD_REASON = "provider_unavailable";
  *  unconfirmed base-attestation hold ends the flight retained. */
 const BASE_ATTESTATION_HOLD_ATTEMPTS = 3;
 
+/** Issue #4838: ownership reads that may confirm the forge-auth hold after its park was sent once. */
+const PUBLICATION_AUTH_HOLD_RECONCILE_READS = 3;
+
 type RecoveryParkCause =
   | { kind: "transient" }
   /** Issue #1324 D3: an enrolled run's publication hop stayed transiently unreachable. */
   | { kind: "publication_forge_unreachable"; surface: "git" | "api"; step: "floor_refresh" | "push" | "mr_create" }
+  /** Issue #4838: an enrolled run's git hop was refused for authentication; an owner hold, never a retry. */
+  | { kind: "publication_forge_auth_rejected"; step: "floor_refresh" | "push" }
   | { kind: "vault_locked" | "refresh_unknown" | "account_unavailable" | "credential_release_unavailable" }
   | { kind: "data_volume_full"; preventive: boolean }
   /** Issue #3767: the Claude lead hit an Anthropic organization or workspace spend limit, or
@@ -2565,6 +2571,23 @@ function publicationForgeUnreachable(
   return new PublicationForgeUnreachableError(surface, step, cause, raw);
 }
 
+/** Issue #4838: the typed error for a git hop refused for authentication. Same redaction posture as
+ *  {@link publicationForgeUnreachable}: the message is fixed, only redacted sanitized cause text is attached. */
+function publicationForgeAuthRejected(
+  redactText: ((text: string) => string) | undefined,
+  step: "floor_refresh" | "push",
+  cause: unknown,
+): PublicationForgeAuthRejectedError {
+  let raw: string | undefined;
+  if (typeof redactText === "function") {
+    const source = cause instanceof ScratchPublicationError
+      ? (cause.rawDetail ?? cause.detail ?? "")
+      : cause instanceof Error ? cause.message : String(cause);
+    try { raw = redactThenSanitize(redactText, source); } catch { /* omit free text when redaction fails */ }
+  }
+  return new PublicationForgeAuthRejectedError(step, cause, raw);
+}
+
 /** The DETAIL path: bound the unsplit raw text (omitting it when oversized), redact it whole (the redactor matches across CR and
  *  LF, so a token split by a newline is caught only before any line split), THEN pick the first
  *  non-empty line and sanitize and cap it. U+2028/U+2029 become LF before redaction (redactorInput). */
@@ -3294,6 +3317,13 @@ interface RunFlight {
   /** Issue #1324: this finalize's acknowledged publication enrollment. Set only after the api ACKed the
    *  write-ahead intent; the typed publication-phase park and the candidate advances read it. */
   publicationRecord?: EnrolledPublicationRecord;
+  /** Issue #4838: who reserved this flight's terminal outcome. Written synchronously: `auth_hold` by the finalize
+   *  catch before it throws the typed error, `failure_hook` by the permanent-failure hook before it journals. */
+  terminalWinner?: "auth_hold" | "failure_hook";
+  /** Issue #4838: the api's receipt or a strict ownership read proved the forge-auth hold at this generation. */
+  publicationAuthHoldConfirmed?: boolean;
+  /** Issue #4838: publication enrollment has started and has not definitely settled (enrolled or not enrolled). */
+  publicationEnrollmentUncertain?: boolean;
   /** Issue #1324 M5: set only on a PUBLICATION-ONLY flight (the claim carried an active `publication_resume`):
    *  no executor run, no session, no plan summary and no description pass ever runs on it. `originalHead` is
    *  the recorded H (the flight's runner clone sits at the candidate, so H cannot be read from it) and
@@ -7255,6 +7285,16 @@ export class RunRunner {
         ));
         // Issue #1742 retirement site (c): the api accepted the disk park for this generation.
         if (flight.parked) await this.retireFinalizeRecord(flight, "disk_park_accepted");
+      } else if (err instanceof PublicationForgeAuthRejectedError && flight.publicationRecord) {
+        // Issue #4838: an ENROLLED run's git hop was refused for authentication. Capture first, then the typed
+        // owner hold; the retirement of the finalize record waits for the hold's positive confirmation.
+        flight.parked = await recoveryDisposition(() => this.handleRecoveryExhausted(
+          err, claim, flight, executor, batcher, reportState, runLog,
+          { kind: "publication_forge_auth_rejected", step: err.step },
+        ));
+        if (flight.parked && flight.publicationAuthHoldConfirmed === true) {
+          await this.retireFinalizeRecord(flight, "recovery_park_accepted");
+        }
       } else if (err instanceof PublicationForgeUnreachableError && flight.publicationRecord) {
         // Issue #1324 D3: an ENROLLED run's publication hop stayed transiently unreachable. Capture first (the
         // handler's quiescence, pin and checkpoint helpers), then the typed publication-phase park. Never the
@@ -7668,6 +7708,13 @@ export class RunRunner {
       } else {
         await batcher.awaitPermanentFailureSettled();
         if (flight.policyHold) {
+          await batcher.close().catch(() => undefined);
+          return;
+        }
+        // Issue #4838: an interrupted enrollment may have committed at the api. Cancel and stale claims keep their
+        // own arms; everything else retains the work without a terminal report.
+        if (flight.publicationEnrollmentUncertain && !flight.steering.isCancelled() && flight.steering.claimFence() === undefined) {
+          this.retainForPublicationReconciliation(flight, "enrollment_unsettled");
           await batcher.close().catch(() => undefined);
           return;
         }
@@ -9203,6 +9250,13 @@ export class RunRunner {
       return;
     }
     if (flight.pauseParkAccepted || flight.completionHoldOutcome === "unresolved") return;
+    // issue #4838: the publication forge-auth hold already won this flight's terminal outcome; the hold is a
+    // nonterminal park sent through reportState, so a tripped flush must not turn it into a `failed` report.
+    if (flight.terminalWinner === "auth_hold") return;
+    // issue #4838: while publication enrollment is unsettled the work is retained, never reported failed.
+    if (flight.publicationEnrollmentUncertain) return;
+    // issue #4838: reserve the terminal outcome synchronously, before any await, so the finalize catch can see it.
+    flight.terminalWinner ??= "failure_hook";
     const outbox = this.outbox;
     if (outbox) outbox.holdTerminalResolve(flight.runId, flight.claimGeneration);
     try {
@@ -9311,6 +9365,12 @@ export class RunRunner {
       return;
     }
     if (flight.completionHoldOutcome === "unresolved") return;
+    // Issue #4838: an unsettled publication enrollment retains instead of reporting terminally (cancel and stale keep theirs).
+    if (flight.publicationEnrollmentUncertain && !flight.steering.isCancelled() && flight.steering.claimFence() === undefined) {
+      this.retainForPublicationReconciliation(flight, "enrollment_unsettled");
+      await flight.batcher.close().catch(() => undefined);
+      return;
+    }
     const { batcher, redactText, runLog } = flight;
     if (err instanceof ProviderPolicyRefusal && flight.initiallyCodex && claim.interactive !== true &&
         ["issue", "task", "prompt", "self_improve"].includes(flight.runKind) &&
@@ -10871,6 +10931,8 @@ export class RunRunner {
       floor: floorRecord, candidate: input.original_head,
     };
     const deps = this.publicationDeps(flight, signal);
+    // Issue #4838: set before any enrollment request can be sent; cleared only by a definite enrolled / not_enrolled.
+    flight.publicationEnrollmentUncertain = true;
     let outcome: Awaited<ReturnType<typeof enrollPublicationIntent>> | Awaited<ReturnType<typeof resendPublicationRecord>> =
       await enrollPublicationIntent(deps, intent);
     // Only initial sequence-less enrollment reconciles here. Each later call sends once,
@@ -10967,6 +11029,7 @@ export class RunRunner {
     switch (outcome.kind) {
       case "enrolled":
         flight.publicationRecord = outcome.record;
+        flight.publicationEnrollmentUncertain = false;
         runLog.info("publication intent enrolled", {
           run_id: flight.runId, enrollment_seq: outcome.record.enrollment_seq, candidate_seq: outcome.record.candidate_seq,
         });
@@ -10983,6 +11046,7 @@ export class RunRunner {
         }
         return "proceed";
       case "not_enrolled":
+        flight.publicationEnrollmentUncertain = false;
         return unavailable(outcome.reason, outcome.detail);
       default:
         batcher.emit({ kind: "status", agent: "worker", payload: {
@@ -12826,6 +12890,14 @@ export class RunRunner {
             Boolean(flight.remediationRestrictions?.flaggedOIDs?.length), error instanceof ProviderKeyBlockedError);
           throw new PushSecretBlockedSignal();
         }
+        // Issue #4838: a positively classified forge authentication rejection of an enrolled run is an owner hold.
+        // The decision is synchronous: nothing awaits between reading and writing the terminal reservation, so a
+        // reserved failure hook (which blocks the hold) and this write cannot interleave.
+        if (isForgeAuthRejected(error) && this.publicationAuthHoldEligible(flight) && flight.terminalWinner === undefined) {
+          flight.terminalWinner = "auth_hold";
+          throw publicationForgeAuthRejected(flight.redactText,
+            error instanceof ScratchPublicationError ? "floor_refresh" : "push", error);
+        }
         if (error instanceof ScratchPublicationError && error.kind === "floor_unreachable") {
           throw publicationForgeUnreachable(flight.redactText, "git", "floor_refresh", error);
         }
@@ -13278,6 +13350,7 @@ export class RunRunner {
                 if (e instanceof PublicationRefusedSignal) throw e;
                 if (e instanceof RunResidueBlockedError) throw e;
                 // A PublicationForgeUnreachableError passes every arm below unchanged to the outer align catch.
+                if (e instanceof PublicationForgeAuthRejectedError) throw e;
                 if (await reportMovedBranchIfVerified(e)) return true;
                 if (e instanceof ScratchPublicationError) throw e;
                 // PRD #974 M2: an aligned push rejected by GitHub Push Protection (GH013) is a
@@ -13503,6 +13576,7 @@ export class RunRunner {
         if (e instanceof PublicationContextRefusedSignal) await refusePrepush("context", e.head, null, e.reason);
         return;
       }
+      if (e instanceof PublicationForgeAuthRejectedError) throw e;
       if (e instanceof PublicationForgeUnreachableError) await this.onPublicationForgeUnreachable(claim.run_id, e);
       if (e instanceof ScratchPublicationError) throw e;
       // PRD #1416 M4 (SC3): a bridge that could not be built/validated at a finalize push site was
@@ -13590,6 +13664,7 @@ export class RunRunner {
           return;
         }
         if (e instanceof RunResidueBlockedError) throw e;
+        if (e instanceof PublicationForgeAuthRejectedError) throw e;
         if (e instanceof PublicationForgeUnreachableError) await this.onPublicationForgeUnreachable(claim.run_id, e);
         if (await reportMovedBranchIfVerified(e)) return;
         if (e instanceof ScratchPublicationError) throw e;
@@ -23752,7 +23827,13 @@ export class RunRunner {
           await this.requireNoRunEnv(flight, barePath, candidate,
             [context.originalFloor, context.remoteFloor].flatMap(floor => floor.kind === "pinned" ? [floor.oid] : []),
             "branch push", true);
-        }, admission.identity)), signal, deadlineAt);
+        }, admission.identity, this.publicationAuthHoldEligible(flight))), signal, deadlineAt);
+  }
+
+  /** Issue #4838: whether a forge authentication rejection may become the publication forge-auth owner hold: the
+   *  run is enrolled and the api advertised the hold and will fence a report at this generation. */
+  private publicationAuthHoldEligible(flight: RunFlight): boolean {
+    return flight.publicationRecord !== undefined && this.client.canHoldPublicationForgeAuth(flight.claimGeneration);
   }
 
   private async checkpointRemediationHold(
@@ -25554,6 +25635,8 @@ export class RunRunner {
   ): Promise<boolean> {
     const disk = cause.kind === "data_volume_full" ? cause : opts.diskCause;
     const spend = cause.kind === "anthropic_spend_limit" ? cause : undefined;
+    // Issue #4838: the publication forge-auth owner hold. Every capture failure retains; the park is sent once.
+    const authHold = cause.kind === "publication_forge_auth_rejected" ? cause : undefined;
     // Issue #3767: a spend-limit park that meets a worker shutdown takes the caller's shutdown
     // interruption (checkpoint, diagnostic, no terminal report) instead of reporting `failed`.
     // The shutdown routine runs at most once: a throw out of it must propagate, not re-enter it.
@@ -25570,6 +25653,17 @@ export class RunRunner {
     const progress = episode ? this.captureProgressFor(flight, episode) : undefined;
     const captureSignal = opts.heldAuthenticated?.signal ?? opts.heldCapture?.signal ?? opts.dispositionSignal;
     const failCapture = async (error: unknown, options: { keepCustody?: boolean } = {}): Promise<void> => {
+      if (authHold) {
+        // Issue #4838: a hold never turns a capture failure into a terminal report. Log the actual error, keep the
+        // custody, session, clone and publication intent, and let the owner or a later claim settle it.
+        runLog.warn("publication forge-auth hold: capture could not complete; retaining the work without a terminal report", {
+          run_id: flight.runId, error: flight.redactText(errMessage(error)),
+        });
+        keepClone();
+        flight.preserveSession = true;
+        this.retainForPublicationReconciliation(flight, "auth_hold_capture_failed");
+        return;
+      }
       if (progress && (opts.heldAuthenticated || opts.heldCapture)) {
         const issued = {};
         progress.failure = { issued, error, options };
@@ -25578,7 +25672,8 @@ export class RunRunner {
       await this.reportGenericFailure(claim, flight, error, options);
     };
     if (this.isCodexCapture(claim, flight) && !opts.dispositionOnly && !opts.heldAuthenticated && !opts.heldCapture &&
-        (cause.kind === "transient" || cause.kind === "data_volume_full" || cause.kind === "publication_forge_unreachable")) {
+        (cause.kind === "transient" || cause.kind === "data_volume_full" || cause.kind === "publication_forge_unreachable" ||
+          cause.kind === "publication_forge_auth_rejected")) {
       const captureEpisode = episode ?? this.newCaptureEpisode(flight);
       return this.runCaptureRegion(claim, flight, captureEpisode,
         held => this.handleRecoveryExhausted(err, claim, flight, executor, batcher, reportState, runLog, cause,
@@ -25598,11 +25693,30 @@ export class RunRunner {
             settled.failure = undefined;
             if (flight.steering.claimFence() !== undefined) throw new StaleClaimError();
             if (flight.steering.isCancelled()) throw new Error("run cancelled");
+            if (authHold) {
+              // Issue #4838: retained, never a terminal report (cancel and stale claim above keep their authority).
+              runLog.warn("publication forge-auth hold: capture failure retained without a terminal report", {
+                run_id: flight.runId, error: flight.redactText(errMessage(failure.error)),
+              });
+              flight.preserveRecoveryClone = true;
+              flight.preserveSession = true;
+              this.retainForPublicationReconciliation(flight, "auth_hold_capture_failed");
+              return false;
+            }
             await this.reportGenericFailure(claim, flight, failure.error, failure.options);
             return false;
           }
           if (settled.dispositionStarted) {
             if (settled.parkAcknowledged) return true;
+            if (authHold) {
+              // Issue #4838: the capture scope expired around the send. Reconcile through ownership, never re-send.
+              const outcome = await this.reconcilePublicationAuthHold(flight, this.shutdownSignal.signal);
+              return this.settlePublicationAuthHold(flight, batcher, outcome, settled, () => {
+                flight.preserveRecoveryClone = true;
+                flight.stoppedSourceKept = true;
+                flight.preserveSession = true;
+              }, runLog);
+            }
             if (settled.idleParkRefusal && !settled.idleParkPossiblyApplied) {
               this.captureAuthority(flight, Infinity);
               const text = "idle recovery park report refused without application; the source and session are retained";
@@ -25868,6 +25982,9 @@ export class RunRunner {
       this.retainForPublicationReconciliation(flight, reason);
       return false;
     };
+    // Issue #4838: the single exit of the forge-auth hold (confirmed, owner-resumed or retained).
+    const finishAuthHold = (outcome: "confirmed" | "resumed" | "unconfirmed"): Promise<boolean> =>
+      this.settlePublicationAuthHold(flight, batcher, outcome, progress, markParkKeep, runLog, keepClone);
     let propagating = false;
     // Issue #3916: any disk-cause park (terminal-disk, counted or preventive) keeps its custody and bounds
     // its unverified captures; a credential deferral that arrives mid-loop leaves the bound.
@@ -26316,7 +26433,7 @@ export class RunRunner {
         }
         // Issue #1324 D5: the handoff tip is read after the capture's guarded checkpoint publish and only
         // when it provably is the candidate C; otherwise the field is omitted (custodian-only).
-        const handoffTip = cause.kind === "publication_forge_unreachable" ? await this.publicationHandoffTip(flight) : undefined;
+        const handoffTip = cause.kind === "publication_forge_unreachable" || authHold ? await this.publicationHandoffTip(flight) : undefined;
         try {
           const parkBody: StateRequest = {
             ...(spend
@@ -26326,6 +26443,12 @@ export class RunRunner {
               ? { status: "recovery_wait", recovery_cause: "codex_idle_stall", provider_progress_turns: flight.productiveTurns ?? 0 }
               : providerTyped
               ? { status: "recovery_wait", recovery_cause: "provider_outage", productive_turns: flight.productiveTurns ?? 0 }
+              : authHold
+              ? {
+                status: "recovery_wait", recovery_cause: "forge_unreachable", recovery_phase: "publication",
+                publication_hold_reason: "publication_forge_auth_rejected", claim_generation: flight.claimGeneration,
+                ...(handoffTip ? { handoff_checkpoint_tip: handoffTip } : {}),
+              }
               : cause.kind === "publication_forge_unreachable"
               ? {
                 status: "recovery_wait", recovery_cause: "forge_unreachable", recovery_phase: "publication",
@@ -26372,10 +26495,22 @@ export class RunRunner {
             throw error;
           }
           const idleAccepted = ack.status === "recovery_wait" && ack.recoveryCause === "codex_idle_stall";
-          if (progress && ((!idleTyped && ack.status === "recovery_wait") || (idleTyped && idleAccepted) ||
+          if (progress && ((!idleTyped && !authHold && ack.status === "recovery_wait") || (idleTyped && idleAccepted) ||
               (providerTyped && ack.status === "paused" && ack.holdReason === PROVIDER_HOLD_REASON)))
             progress.parkAcknowledged = true;
           captureSignal?.throwIfAborted();
+          if (authHold) {
+            // Issue #4838: always returns; never reaches the generic transient arm, the free fallback or a re-send.
+            const refusal = publicationParkRefusal(ack);
+            if (refusal) return await publicationRefused(refusal);
+            const receipt = ack.publicationHoldReceipt;
+            if (receipt !== undefined && receipt.reason === "publication_forge_auth_rejected" &&
+                receipt.claim_generation === flight.claimGeneration) {
+              return await finishAuthHold("confirmed");
+            }
+            // 409 duplicate, a 200 that raced a Resume or Cancel, or an ack without a receipt: only ownership decides.
+            return await finishAuthHold(await this.reconcilePublicationAuthHold(flight, captureSignal));
+          }
           if (cause.kind === "publication_forge_unreachable") {
             const refusal = publicationParkRefusal(ack);
             if (refusal) return await publicationRefused(refusal);
@@ -26563,6 +26698,32 @@ export class RunRunner {
           if (opts.heldAuthenticated && (reportError instanceof CheckpointUnsafeCleanupError ||
               isCodexBoundaryError(reportError) || opts.heldAuthenticated.signal.aborted ||
               Date.now() >= opts.heldAuthenticated.deadlineAt)) throw reportError;
+          if (authHold) {
+            // Issue #4838: the park is sent at most once, so no arm below may retry it.
+            if (reportError instanceof StaleClaimError) {
+              markReleaseEligible("recovery_park_report_stale", { stale: true, record: "stopped" });
+              flight.preserveSession = false;
+              return false;
+            }
+            if (reportError instanceof ServerWallParkedError) {
+              keepClone();
+              return true;
+            }
+            if (reportError instanceof PublicationAuthHoldUnavailableError) {
+              // Nothing was sent; the feature or the generation stamp is gone. Retain, do not loop.
+              runLog.warn("publication forge-auth hold unavailable; retaining the work", { run_id: flight.runId, error: errMessage(reportError) });
+              return await finishAuthHold("unconfirmed");
+            }
+            if (reportError instanceof RequestError && reportError.status === 409) {
+              let reason: string | undefined;
+              try { reason = publicationParkRefusal(JSON.parse(reportError.body) as { reason?: string }); } catch { /* not a refusal body */ }
+              if (reason) return await publicationRefused(reason);
+            }
+            runLog.warn("publication forge-auth hold: the park send did not complete; reconciling through ownership", {
+              run_id: flight.runId, error: errMessage(reportError),
+            });
+            return await finishAuthHold(await this.reconcilePublicationAuthHold(flight, captureSignal));
+          }
           if ((spend !== undefined || credentialDeferred || opts.terminalDisk) && reportError instanceof StaleClaimError) {
             // #1247: the run moved on under this worker. Stop silently; issue #1786: the clone is kept
             // even when covered (no write through the stale claim).
@@ -26641,6 +26802,92 @@ export class RunRunner {
           !(opts.heldAuthenticated && !progress?.dispositionStarted))
         await batcher.close().catch(() => undefined);
     }
+  }
+
+  /**
+   * Issue #4838: positive confirmation of the publication forge-auth hold from the run's own ownership row. At most
+   * {@link PUBLICATION_AUTH_HOLD_RECONCILE_READS} read-only reads, spaced by `recoveryRetryMs`, ended by a shutdown, the
+   * shutdown deadline or `signal` (an abort throws so the capture scope can join first). Only two shapes decide:
+   *  - `confirmed`: the row is parked at this generation, in the publication phase, with a forge_unreachable cause,
+   *    no retry stamp, an unreleased claim, the new hold reason and the auth-hold generation equal to this one
+   *    (every field must be present; an absent field is never confirmation);
+   *  - `resumed`: an owner Resume re-queued the same generation (unreleased, auth-hold generation equal to it).
+   * A terminal status, another generation, or exhausted reads is `unconfirmed`.
+   */
+  private async reconcilePublicationAuthHold(
+    flight: RunFlight, signal?: AbortSignal,
+  ): Promise<"confirmed" | "resumed" | "unconfirmed"> {
+    const generation = flight.claimGeneration;
+    if (!Number.isSafeInteger(generation) || generation < 1) return "unconfirmed";
+    for (let read = 0; read < PUBLICATION_AUTH_HOLD_RECONCILE_READS; read++) {
+      if (read > 0) await this.waitRecoveryRetry(flight, false, this.recoveryRetryMs, signal);
+      signal?.throwIfAborted();
+      if (flight.active?.shuttingDown || this.shuttingDownGlobal || Date.now() >= (this.shutdownDeadlineAt ?? Infinity)) return "unconfirmed";
+      let own: RunOwnershipResponse;
+      try {
+        own = await this.getObservedRunOwnership(flight, signal);
+      } catch (error) {
+        signal?.throwIfAborted();
+        flight.runLog.warn("publication forge-auth hold: ownership read failed", { run_id: flight.runId, read, error: errMessage(error) });
+        continue;
+      }
+      if (own.claim_generation === generation && own.status === "recovery_wait" &&
+          own.recovery_wait_cause === "forge_unreachable" && own.recovery_wait_phase === "publication" &&
+          own.recovery_retry_not_before === null && own.claim_released === false &&
+          own.publication_hold_reason === "publication_forge_auth_rejected" &&
+          own.publication_auth_hold_generation === generation) return "confirmed";
+      if (own.claim_generation === generation && own.status === "queued" && own.claim_released === false &&
+          own.publication_auth_hold_generation === generation) return "resumed";
+      if (TERMINAL_RUN_STATUSES.has(own.status) ||
+          (own.claim_generation !== undefined && own.claim_generation !== generation)) return "unconfirmed";
+    }
+    return "unconfirmed";
+  }
+
+  /**
+   * Issue #4838: apply the outcome of {@link reconcilePublicationAuthHold} (or of the ack's receipt). `confirmed` sets
+   * `publicationAuthHoldConfirmed` synchronously, then marks the park acknowledged, then announces, then succeeds.
+   * `resumed` ends the flight through the park-keep exit (nothing reported at this generation, no stopped marker, no
+   * reclaimed ledger entry). `unconfirmed` retains with no acknowledgment, retirement or announcement.
+   * The flight never ends through stop() or a stale-claim path here.
+   */
+  private async settlePublicationAuthHold(
+    flight: RunFlight,
+    batcher: MessageBatcher,
+    outcome: "confirmed" | "resumed" | "unconfirmed",
+    progress: { parkAcknowledged: boolean } | undefined,
+    keepPark: () => void,
+    runLog: Logger,
+    keepClone?: () => void,
+  ): Promise<boolean> {
+    if (outcome === "confirmed") {
+      flight.publicationAuthHoldConfirmed = true;
+      if (progress) progress.parkAcknowledged = true;
+      try {
+        batcher.emit({
+          kind: "status",
+          agent: "worker",
+          payload: {
+            text: "the forge rejected this run's credentials while publishing; the work is kept and the run waits for its owner to fix the credentials and resume it",
+          },
+        });
+      } catch { /* a closed batcher drops the announcement; the hold itself stands */ }
+      runLog.info("run held for the owner after a forge authentication rejection", { run_id: flight.runId });
+      keepPark();
+      return true;
+    }
+    if (outcome === "resumed") {
+      runLog.info("publication forge-auth hold: the owner already resumed this generation; ending the flight with the work kept", { run_id: flight.runId });
+      keepPark();
+      flight.preserveSession = true;
+      return false;
+    }
+    runLog.warn("publication forge-auth hold unconfirmed; retaining the work without a park, retirement or announcement", { run_id: flight.runId });
+    if (keepClone) keepClone();
+    else flight.preserveRecoveryClone = true;
+    flight.preserveSession = true;
+    this.retainForPublicationReconciliation(flight, "auth_hold_unconfirmed");
+    return false;
   }
 
   /**

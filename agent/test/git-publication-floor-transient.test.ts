@@ -8,6 +8,8 @@ import { GitCache, ScratchPublicationError, type PublicationFloor } from "../src
 import { RunResidueBlockedError } from "../src/residue-quarantine.js";
 import { makeFixture } from "./fixture-repo.js";
 import { noProofReseed, nullLogger, testGitCacheOptions } from "./helpers.js";
+import type { Logger } from "../src/log.js";
+import { backendServer } from "./git-http-backend-server.js";
 
 // Real-Git proof that a transient ls-remote/fetch failure during the publication floor refresh is typed
 // `floor_unreachable`, while every other failure keeps its existing `floor_unverified`/movement meaning.
@@ -29,9 +31,16 @@ async function fixture(branch = defaultBranch) {
   git(writer, "checkout", "-b", branch);
   git(writer, "commit", "--allow-empty", "-m", "P");
   git(writer, "push", "origin", branch);
+  // The runner clone attaches agent/issue-<n>; a differently named ref also exists at P so the clone starts there.
+  if (`agent/issue-${Number(branch.split("-").pop())}` !== branch) {
+    git(writer, "push", "origin", `HEAD:refs/heads/agent/issue-${Number(branch.split("-").pop())}`);
+  }
   const cache = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions());
   const bare = await cache.ensureClone(remote);
   const clone = await cache.createOrAttachRunnerClone(bare, Number(branch.split("-").pop()), noProofReseed);
+  // The runner clone is created on agent/issue-<n>; a differently named ref (a #4838 case) is renamed in place.
+  const created = `agent/issue-${Number(branch.split("-").pop())}`;
+  if (created !== branch) git(clone.path, "branch", "-m", created, branch);
   git(clone.path, "commit", "--allow-empty", "-m", "H");
   const H = git(clone.path, "rev-parse", "HEAD");
   const fetched = await cache.fetchAgentBranch(bare, clone.path, branch, "floor", { context: {
@@ -217,4 +226,233 @@ it("leaves remote_branch_advanced unchanged", async () => {
     await assert.rejects(f.publish(), (e: unknown) => e instanceof ScratchPublicationError && e.kind === "remote_branch_advanced");
     assert.equal(git(f.remote, "rev-parse", defaultBranch), R);
   } finally { f.fx.cleanup(); }
+});
+
+// ---- #4838: forge authentication rejection classifier -------------------------------------------------------
+// The mark is read through a namespace lookup so a base tree (which lacks the export) fails these assertions
+// instead of failing to import the file.
+const gitModule = await import("../src/git.js") as unknown as { isForgeAuthRejected?: (e: unknown) => boolean };
+const marked = (e: unknown): boolean => gitModule.isForgeAuthRejected?.(e) === true;
+const PAT = "test-pat-" + "0123456789";
+
+function capturingLogger(sink: { msg: string; data: unknown }[]): Logger {
+  const base = nullLogger();
+  const self: Logger = {
+    ...base,
+    debug(msg: string, data?: unknown) { sink.push({ msg, data }); },
+    info(msg: string, data?: unknown) { sink.push({ msg, data }); },
+    warn(msg: string, data?: unknown) { sink.push({ msg, data }); },
+    child() { return self; },
+  } as Logger;
+  return self;
+}
+
+async function canBindLoopbackAlias(): Promise<boolean> {
+  return new Promise((resolve) => {
+    const s = http.createServer();
+    s.once("error", () => resolve(false));
+    s.listen(0, "127.0.0.2", () => s.close(() => resolve(true)));
+  });
+}
+
+async function authFixture(branch = defaultBranch, sink: { msg: string; data: unknown }[] = []) {
+  const f = await fixture(branch);
+  (f.cache as unknown as { log: Logger }).log = capturingLogger(sink);
+  const push = (url: string, flag: boolean | undefined, pat = PAT) => f.cache.pushBranch(f.bare, branch, pat, url, undefined,
+    { floor: f.clone.publicationFloor ?? { kind: "unverified" }, originalHead: f.H, candidate: f.H },
+    undefined, undefined, flag);
+  return { ...f, push, sink };
+}
+
+// Classifier table. The stubbed ls-remote child fails with a chosen exit record; every other git call is real.
+const CHALLENGE = (origin: string) => `fatal: could not read Username for '${origin}': terminal prompts disabled`;
+{
+  const PORT = 45999;
+  const scopeUrl = `http://127.0.0.1:${PORT}/remote.git`;
+  type Row = {
+    name: string; expect: boolean; stderr?: string; code?: unknown; killed?: boolean; signal?: string;
+    message?: string; cause?: unknown; remote?: string; resolverFails?: boolean;
+  };
+  const exact = CHALLENGE(`http://127.0.0.1:${PORT}`);
+  const rows: Row[] = [
+    { name: "exact challenge line", expect: true, stderr: `${exact}\n`, code: 128 },
+    { name: "challenge among other lines, CRLF line ending", expect: true, stderr: `remote: x\r\n${exact}\r\nfatal: more\n`, code: 128 },
+    { name: "bare terminal prompts disabled", expect: false, stderr: "fatal: terminal prompts disabled\n", code: 128 },
+    { name: "host differs", expect: false, stderr: `${CHALLENGE(`http://127.0.0.2:${PORT}`)}\n`, code: 128 },
+    { name: "port differs", expect: false, stderr: `${CHALLENGE(`http://127.0.0.1:${PORT + 1}`)}\n`, code: 128 },
+    { name: "scheme differs", expect: false, stderr: `${CHALLENGE(`https://127.0.0.1:${PORT}`)}\n`, code: 128 },
+    { name: "path in origin", expect: false, stderr: `${CHALLENGE(`http://127.0.0.1:${PORT}/remote.git`)}\n`, code: 128 },
+    { name: "userinfo in origin", expect: false, stderr: `${CHALLENGE(`http://user@127.0.0.1:${PORT}`)}\n`, code: 128 },
+    { name: "backslash in origin", expect: false, stderr: `${CHALLENGE(`http://127.0.0.1:${PORT}\\x`)}\n`, code: 128 },
+    { name: "percent in origin", expect: false, stderr: `${CHALLENGE(`http://127.0.0.1:${PORT}%41`)}\n`, code: 128 },
+    { name: "CR-only split", expect: false, stderr: `junk\r${exact}`, code: 128 },
+    { name: "trailing spaces", expect: false, stderr: `${exact}  \n`, code: 128 },
+    { name: "403 family", expect: false, stderr: "fatal: unable to access 'x': The requested URL returned error: 403\n", code: 128 },
+    { name: "rate limit", expect: false, stderr: "remote: rate limit exceeded\nfatal: unable to access 'x': The requested URL returned error: 429\n", code: 128 },
+    { name: "empty stderr", expect: false, stderr: "", code: 128 },
+    { name: "line only in the error message", expect: false, stderr: "", message: exact, code: 128 },
+    { name: "line only in a cause", expect: false, stderr: "", cause: { stderr: exact }, code: 128 },
+    { name: "resolver failure", expect: false, stderr: `${exact}\n`, code: 128, resolverFails: true },
+    { name: "exact line with kill", expect: false, stderr: `${exact}\n`, code: 128, killed: true },
+    { name: "exact line with timeout signal", expect: false, stderr: `${exact}\n`, code: 128, killed: true, signal: "SIGTERM" },
+    { name: "exact line with signal death", expect: false, stderr: `${exact}\n`, code: null as unknown as number, signal: "SIGKILL" },
+    { name: "boundary signal mapped to 128", expect: false, stderr: `${exact}\n`, code: 128, signal: "SIGTERM" },
+    { name: "exact line with maxBuffer", expect: false, stderr: `${exact}\n`, code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" },
+    { name: "exact line with output exceeded", expect: false, stderr: `${exact}\n`, code: 128, outputExceeded: true } as Row,
+    { name: "exact line with exit 1", expect: false, stderr: `${exact}\n`, code: 1 },
+    { name: "remote differs from the credential scope", expect: false, stderr: `${exact}\n`, code: 128,
+      remote: `http://127.0.0.2:${PORT}/remote.git` },
+  ];
+  it("classifies a forge authentication challenge only on exact, corroborated evidence", async () => {
+    const f = await authFixture();
+    const seam = f.cache as unknown as { execScoped: (cmd: string, args: string[], ...rest: unknown[]) => Promise<unknown> };
+    const original = seam.execScoped.bind(f.cache);
+    let current: Row = rows[0]!;
+    seam.execScoped = async (cmd, args, ...rest) => {
+      if (args.includes("ls-remote")) {
+        const failure = Object.assign(new Error(current.message ?? "Command failed: git ls-remote"), {
+          code: current.code, stderr: current.stderr ?? "",
+          ...(current.killed ? { killed: true } : {}), ...(current.signal ? { signal: current.signal } : {}),
+          ...((current as { outputExceeded?: boolean }).outputExceeded ? { outputExceeded: true } : {}),
+          ...(current.cause === undefined ? {} : { cause: current.cause }),
+        });
+        throw failure;
+      }
+      if (current.resolverFails && args.includes("get-url")) throw Object.assign(new Error("boom"), { code: 2, stderr: "" });
+      return original(cmd, args, ...rest);
+    };
+    try {
+      const failures: string[] = [];
+      for (const row of rows) {
+        current = row;
+        git(f.bare, "config", "remote.origin.url", row.remote ?? scopeUrl);
+        const error = await f.push(scopeUrl, undefined).then(() => undefined, (e: unknown) => e);
+        if (!(error instanceof Error)) { failures.push(`${row.name}: did not throw`); continue; }
+        if (marked(error) !== row.expect) failures.push(`${row.name}: marked=${marked(error)} expected=${row.expect}`);
+        // The wrapper is public text and never carries the challenge or resolver output.
+        if (error instanceof ScratchPublicationError && error.message.includes("127.0.0.")) failures.push(`${row.name}: wrapper message leaks a host`);
+      }
+      assert.deepEqual(failures.slice(0, 1), []);
+    } finally { f.fx.cleanup(); }
+  });
+}
+
+it("marks a floor refresh refused with 401 and leaves the wrapper and raw diagnostic intact", async () => {
+  const f = await authFixture();
+  const server = await backendServer(f.fx.dataDir, { denyAll: true });
+  try {
+    f.setRemoteUrl(server.url);
+    await assert.rejects(f.push(server.url, undefined), (e: unknown) => {
+      assert.ok(e instanceof ScratchPublicationError);
+      assert.equal(e.kind, "floor_unverified");
+      assert.equal(e.step, "floor_refresh");
+      assert.equal(e.message, "scratch_publication_refused: cannot verify fresh remote floor");
+      assert.ok(marked(e), "wrapper is marked");
+      assert.ok(e.cause instanceof Error && marked(e.cause), "raw cause is marked");
+      assert.match((e.cause as Error).message, /git ls-remote/);
+      return true;
+    });
+    assert.ok(server.arrivals.length > 0);
+    assert.equal(git(f.bare, "for-each-ref", "--format=%(refname)", "refs/uzi-publication-floor"), "");
+  } finally { await server.close(); f.fx.cleanup(); }
+});
+
+it("marks a refused push after a clean floor refresh, and the receive-pack request arrives", async () => {
+  const f = await authFixture();
+  const server = await backendServer(f.fx.dataDir);
+  try {
+    f.setRemoteUrl(server.url);
+    await assert.rejects(f.push(server.url, true), (e: unknown) => {
+      assert.ok(e instanceof Error && !(e instanceof ScratchPublicationError), String(e));
+      assert.match(e.message, /git push origin/);
+      assert.ok(marked(e), "push error is marked");
+      return true;
+    });
+    assert.ok(server.arrivals.some(a => a.includes("git-receive-pack")), server.arrivals.join("\n"));
+  } finally { await server.close(); f.fx.cleanup(); }
+});
+
+it("lets a ref named like a non-fast-forward rejection keep its base handling without the flag", async () => {
+  const branch = "agent/non-fast-forward-7";
+  const f = await authFixture(branch);
+  const server = await backendServer(f.fx.dataDir);
+  try {
+    f.setRemoteUrl(server.url);
+    await assert.rejects(f.push(server.url, undefined), (e: unknown) => {
+      assert.ok(e instanceof Error && /git push origin/.test(e.message));
+      return true;
+    });
+    const receive = server.arrivals.findIndex(a => a.includes("git-receive-pack"));
+    assert.ok(receive >= 0);
+    const followUp = server.arrivals.slice(receive + 1).filter(a => a.includes("git-upload-pack") && a.includes("info/refs"));
+    assert.ok(followUp.length >= 1, `non-fast-forward handling re-lists the remote after the push: ${server.arrivals.join(" | ")}`);
+  } finally { await server.close(); f.fx.cleanup(); }
+});
+
+it("rethrows a marked push before the non-fast-forward handling when the run opted in", async () => {
+  const branch = "agent/non-fast-forward-7";
+  const f = await authFixture(branch);
+  const server = await backendServer(f.fx.dataDir);
+  try {
+    f.setRemoteUrl(server.url);
+    await assert.rejects(f.push(server.url, true), (e: unknown) => marked(e));
+    const receive = server.arrivals.findIndex(a => a.includes("git-receive-pack"));
+    assert.ok(receive >= 0);
+    assert.deepEqual(server.arrivals.slice(receive + 1).filter(a => a.includes("git-upload-pack") && a.includes("info/refs")), []);
+  } finally { await server.close(); f.fx.cleanup(); }
+});
+
+it("does not mark an ambiguous push remote and logs only the verdict", async () => {
+  for (const shape of ["two-pushurls", "two-urls"] as const) {
+    const sink: { msg: string; data: unknown }[] = [];
+    const f = await authFixture(defaultBranch, sink);
+    const server = await backendServer(f.fx.dataDir);
+    try {
+      f.setRemoteUrl(server.url);
+      if (shape === "two-pushurls") {
+        git(f.bare, "config", "--add", "remote.origin.pushurl", server.url);
+        git(f.bare, "config", "--add", "remote.origin.pushurl", `${server.url}`);
+      } else git(f.bare, "config", "--add", "remote.origin.url", `${server.origin}/other.git`);
+      await assert.rejects(f.push(server.url, true), (e: unknown) => { assert.ok(!marked(e), shape); return true; });
+      assert.ok(server.arrivals.some(a => a.includes("git-receive-pack")), shape);
+      const verdicts = sink.filter(e => e.msg === "forge auth classification");
+      assert.ok(verdicts.length >= 1, shape);
+      for (const v of verdicts) assert.deepEqual(Object.keys(v.data as object).sort(), ["classified", "reason"]);
+      assert.ok(verdicts.every(v => (v.data as { classified: boolean }).classified === false));
+    } finally { await server.close(); f.fx.cleanup(); }
+  }
+});
+
+it("does not mark a challenge from a redirect target on another host or port", async (t) => {
+  if (!(await canBindLoopbackAlias())) {
+    t.skip("BLOCKED: this host cannot bind 127.0.0.2, so the host-only redirect case did not run");
+    return;
+  }
+  for (const target of ["host", "port"] as const) {
+    const f = await authFixture();
+    const b = await backendServer(f.fx.dataDir, { denyAll: true, host: "0.0.0.0" });
+    const a = await backendServer(f.fx.dataDir, { redirectTo: target === "host" ? `http://127.0.0.2:${b.port}` : b.origin, host: "0.0.0.0" });
+    try {
+      // The PAT is scoped to a third origin, so the initial redirect from A is followed to B.
+      const third = `http://127.0.0.1:${a.port + (target === "host" ? 1 : 2) % 60000}/remote.git`;
+      f.setRemoteUrl(a.url);
+      await assert.rejects(f.push(third, undefined), (e: unknown) => { assert.ok(!marked(e), target); return true; });
+      assert.ok(b.arrivals.length > 0, `redirect target ${target} was contacted`);
+    } finally { await a.close(); await b.close(); f.fx.cleanup(); }
+  }
+});
+
+it("does not mark a challenge when insteadOf points the remote at another host", async (t) => {
+  if (!(await canBindLoopbackAlias())) {
+    t.skip("BLOCKED: this host cannot bind 127.0.0.2, so the insteadOf case did not run");
+    return;
+  }
+  const f = await authFixture();
+  const server = await backendServer(f.fx.dataDir, { denyAll: true, host: "0.0.0.0" });
+  try {
+    f.setRemoteUrl(server.url);
+    git(f.bare, "config", `url.http://127.0.0.2:${server.port}/.insteadOf`, `http://127.0.0.1:${server.port}/`);
+    await assert.rejects(f.push(server.url, true), (e: unknown) => { assert.ok(!marked(e)); return true; });
+    assert.ok(server.arrivals.length > 0);
+  } finally { await server.close(); f.fx.cleanup(); }
 });

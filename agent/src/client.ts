@@ -168,6 +168,7 @@ export type PlanCrossCheckGateReason = "revise" | "block" | "malformed" | "model
   | "checker_unavailable" | "confinement_failed" | "timed_out" | "superseded"
   | "codex_lead_unsupported" | "planning_diff_refused" | "interrupted" | "candidate_refused" | "checker_failed"
   | "approved_not_stored" | "revisions_exhausted";
+import { PublicationAuthHoldUnavailableError } from "./forge-retry.js";
 import { decodeCodeSnapshotCleanup, type CodeSnapshotCleanup, decodeCrossCheckClaim, decodeOwnerSteering, OWNER_STEERING_HEADER, OWNER_STEERING_WIRE_MAX_BYTES, decodeCodeCrossCheckStatus, decodeCodeFindings, type CodeCrossCheckStatus, type CodeFinding, decodeCodeCrossCheckDispositions, type CodeCrossCheckDispositionBatch, type CodeCrossCheckInstructions } from "./code-cross-check-contract.js";
 
 export type ClaimResponse = ProtocolClaimResponse & { plan_cross_check_gate_reason?: PlanCrossCheckGateReason | null };
@@ -1549,7 +1550,10 @@ const PUBLICATION_RESUME_FEATURE = "publication_resume_v1";
 /** Issue #1324 M5: the owner-hold reasons the api accepts on a publication-phase report (anything else is a 400). */
 const PUBLICATION_HOLD_REASONS: ReadonlySet<string> = new Set([
   "publication_model_required", "publication_source_unavailable", "publication_intent_mismatch",
+  "publication_forge_auth_rejected",
 ]);
+/** Issue #4838: the api can park a run transactionally on a forge authentication rejection. */
+const PUBLICATION_HOLD_FORGE_AUTH_FEATURE = "publication_hold_forge_auth_v1";
 
 /** Transport for the worker→API control plane (PRD §Worker protocol). */
 export class WorkerClient {
@@ -2964,6 +2968,13 @@ export class WorkerClient {
     return this.includeClaimGeneration(generation);
   }
 
+  /** Issue #4838: whether the api advertised the forge-auth publication hold and a report at `generation` would
+   *  carry a positive, stampable `claim_generation`. Both must hold for every send of that park. */
+  canHoldPublicationForgeAuth(generation?: number): boolean {
+    return this.hasFeature(PUBLICATION_HOLD_FORGE_AUTH_FEATURE) && Number.isSafeInteger(generation) &&
+      (generation ?? 0) > 0 && this.includeClaimGeneration(generation);
+  }
+
   /**
    * Run `send(includeField)` with the shared skew-safe fallback (PRD #1247 fix round).
    * REUSABLE: a later milestone drives the completion RPCs through it too. When `included`
@@ -3349,6 +3360,9 @@ export class WorkerClient {
           !Number.isSafeInteger(body.claim_generation) || (body.claim_generation ?? 0) < 1 ||
           (body.handoff_checkpoint_tip !== undefined && !/^[0-9a-f]{40}$/.test(body.handoff_checkpoint_tip)))
         throw new Error("publication park requires a forge_unreachable recovery_wait, a surface and a step (or a hold reason and neither) and a positive generation");
+      if (body.publication_hold_reason === "publication_forge_auth_rejected" &&
+          !this.canHoldPublicationForgeAuth(body.claim_generation))
+        throw new PublicationAuthHoldUnavailableError("api does not advertise the forge-auth hold");
       const evidence: StateAttemptEvidence = { ambiguous: false, refusals: 0 };
       try {
         return await this.reportStateOnce(runId, path, Object.freeze({ ...body }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
@@ -3758,6 +3772,7 @@ export class WorkerClient {
     const admissionOwned = this.codexAdmission.get(runId);
     const admissionRecord = admissionOwned?.generation === (admissionGeneration ?? body.claim_generation) ? admissionOwned : undefined;
     const incarnation = this.completionIncarnation;
+    const authHold = body.publication_hold_reason === "publication_forge_auth_rejected";
     if (MaintenanceBudget.current()) signal = AbortSignal.any([MaintenanceBudget.current()!.signal, ...(signal ? [signal] : [])]);
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
@@ -3769,6 +3784,10 @@ export class WorkerClient {
            body.status !== "recovery_wait" || !Number.isInteger(body.provider_progress_turns) ||
            (body.provider_progress_turns ?? -1) < 0 || (body.provider_progress_turns ?? 0) > 2147483647))
         throw new Error("Codex idle park requires support, a positive generation and provider progress");
+      // Issue #4838: the forge-auth park is sent at most once and revalidated on this attempt: a registration that
+      // shrank or lost its generation stamp can never turn it into an unfenced or untyped write.
+      if (authHold && (body.status !== "recovery_wait" || !this.canHoldPublicationForgeAuth(body.claim_generation)))
+        throw new PublicationAuthHoldUnavailableError("feature or claim generation unavailable");
       if (body.source_publication !== undefined) {
         const proof = body.source_publication;
         if (!this.hasFeature("refresh_publication_context_v1") ||
@@ -3925,6 +3944,9 @@ export class WorkerClient {
             ack.registrationEvidence = fields.registrationEvidence;
             this.log.info("registration evidence answered", { run_id: runId, registration_evidence: fields.registrationEvidence });
           }
+          // Issue #4838: the receipt rides an APPLIED park only; a 409 never carries one.
+          if (res.status === 200 && fields.publicationHoldReceipt !== undefined)
+            ack.publicationHoldReceipt = fields.publicationHoldReceipt;
           if (body.checkpoint_publication !== undefined && fields.checkpointPublication !== undefined) {
             ack.checkpointPublication = fields.checkpointPublication;
             this.log.info("checkpoint publication answered", { run_id: runId, checkpoint_publication: fields.checkpointPublication });
@@ -3971,6 +3993,8 @@ export class WorkerClient {
           this.log.info("state already terminal server-side, treating as success", { run_id: runId, status: body.status });
           return { applied: false, status: undefined };
         }
+        // Issue #4838: no transient re-POST of the forge-auth park; the runner reconciles through ownership.
+        if (authHold) throw err;
         if (!isTransient(err) || attempt >= this.terminalRetrySchedule.length) throw err;
         const delay = this.terminalRetrySchedule[attempt] ?? 0;
         this.log.warn("state report failed, retrying", { run_id: runId, status: body.status, attempt, delay_ms: delay });
@@ -4875,9 +4899,10 @@ export class WorkerClient {
     signal?.throwIfAborted();
     if (budget && Date.now() >= budget.deadline) throw new Error("report HTTP deadline");
     // Bound actual streamed bytes before ownership can authorize recovery retirement.
-    return (await this.getJSON(`${WORKER_API_PREFIX}/runs/${runId}/ownership`,
+    const raw = (await this.getJSON(`${WORKER_API_PREFIX}/runs/${runId}/ownership`,
       budget ? Math.max(1, budget.deadline - Date.now()) : undefined, 16 * 1024,
       signal)) as RunOwnershipResponse;
+    return parseOwnershipPublicationHold(raw);
   }
 
   /** PRD 4416 M2: the secret variable versions a run was delivered, for a publish scan that has no live
@@ -6648,6 +6673,24 @@ async function readBoundedBytes(res: Response, maxBytes: number, rejectOverflow 
   }
 }
 
+/** Issue #4838: strict reading of the ownership probe's forge-auth hold fields. Each field is kept only when it has
+ *  its exact wire type (string or null; for the generation a positive safe integer or null); a wrong-typed field is
+ *  dropped, and an absent field stays absent, so neither can ever read as confirmation. */
+function parseOwnershipPublicationHold(raw: RunOwnershipResponse): RunOwnershipResponse {
+  if (!isRecord(raw)) return raw;
+  const out: RunOwnershipResponse = { ...raw };
+  const text = (v: unknown): string | null | undefined =>
+    v === null ? null : typeof v === "string" && v.length <= 256 ? v : undefined;
+  for (const key of ["recovery_wait_cause", "recovery_wait_phase", "publication_hold_reason"] as const) {
+    const parsed = text(raw[key]);
+    if (parsed === undefined) delete out[key]; else out[key] = parsed;
+  }
+  const g = raw.publication_auth_hold_generation;
+  if (g === null || (typeof g === "number" && Number.isSafeInteger(g) && g >= 1)) out.publication_auth_hold_generation = g;
+  else delete out.publication_auth_hold_generation;
+  return out;
+}
+
 /**
  * Pull `run.status` and the PRD #122 M2 effective budget out of a /state response body
  * (`{"run": <RunDTO>}`, the shape both the 200 and the 409 path return). Reads the body
@@ -6715,6 +6758,7 @@ export async function readRunAck(res: Response, maxAckBytes?: number): Promise<{
   reconciliation?: PlanCrossCheckReconciliation;
   registrationEvidence?: "recorded" | "refused";
   checkpointPublication?: CheckpointPublicationAck;
+  publicationHoldReceipt?: NonNullable<StateAck["publicationHoldReceipt"]>;
 }> {
   const pendingMarker = res.headers.get(COMPLETION_PENDING_HEADER);
   const ackCap = maxAckBytes === undefined ? undefined
@@ -6770,6 +6814,7 @@ export async function readRunAck(res: Response, maxAckBytes?: number): Promise<{
       // Issue #3859: top-level answer to a report that carried registration_evidence.
       registration_evidence?: unknown;
       checkpoint_publication?: unknown;
+      publication_hold_receipt?: unknown;
     };
     const run = parsed?.run;
     const out: {
@@ -6819,6 +6864,7 @@ export async function readRunAck(res: Response, maxAckBytes?: number): Promise<{
       reconciliation?: PlanCrossCheckReconciliation;
       registrationEvidence?: "recorded" | "refused";
       checkpointPublication?: CheckpointPublicationAck;
+      publicationHoldReceipt?: NonNullable<StateAck["publicationHoldReceipt"]>;
     } = {};
     if (isRecord(parsed) && (Object.hasOwn(parsed, "semantic_presentation") || Object.hasOwn(parsed, "semantic_approval"))) {
       try {
@@ -6978,6 +7024,13 @@ export async function readRunAck(res: Response, maxAckBytes?: number): Promise<{
     if (parsed?.checkpoint_publication === "recorded" || parsed?.checkpoint_publication === "cleared" ||
         parsed?.checkpoint_publication === "refused" || parsed?.checkpoint_publication === "unrecorded")
       out.checkpointPublication = parsed.checkpoint_publication;
+    // Issue #4838: strictly parsed, exact two-field receipt; any other shape is absent, never a confirmation.
+    const receipt = parsed?.publication_hold_receipt;
+    if (isRecord(receipt) && Object.keys(receipt).length === 2 && typeof receipt.reason === "string" &&
+        receipt.reason.length > 0 && receipt.reason.length <= 128 &&
+        typeof receipt.claim_generation === "number" && Number.isSafeInteger(receipt.claim_generation) &&
+        receipt.claim_generation >= 1)
+      out.publicationHoldReceipt = Object.freeze({ reason: receipt.reason, claim_generation: receipt.claim_generation });
     const gateRev = parsed?.gate_revision;
     if (typeof gateRev === "number" && Number.isSafeInteger(gateRev) && gateRev >= 1) out.gateRevision = gateRev;
     const reconciliation = readPlanCrossCheckReconciliation(parsed);
