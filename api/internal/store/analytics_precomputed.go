@@ -29,7 +29,7 @@ import (
 //   - A committed delete of a users or repos row (migration 00559's triggers) empties every
 //     stored set and moves the invalidation counter in its own transaction; Publish refuses to
 //     publish a build whose counter is stale.
-//   - Failure state is per section (migration 00562): RecordAnalyticsPrecomputeFailure counts on the
+//   - Failure state is per section (migration 00565): RecordAnalyticsPrecomputeFailure counts on the
 //     section's own row and never writes the state row. Publish deletes its section's failure row as
 //     the LAST statement of its own transaction, so a reader of the single-statement status sees the
 //     old generation with the old count, or the new generation with no failure, never a mix. Lock
