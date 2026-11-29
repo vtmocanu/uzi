@@ -66,6 +66,25 @@ func TestCheckpointFoldEligibilityGate(t *testing.T) {
 	}
 }
 
+// The persisted-only fold input is copied before the batch stamps its fenced generation, so the
+// upsert must carry the claim generation the append was fenced under.
+func TestCheckpointFoldUpsertCarriesClaimGeneration(t *testing.T) {
+	w := worker()
+	fs := &fakeStore{runOwned: checkpointRun(w, runkind.CrossCheck, harnessCodex)}
+	svc := New(fs, newBox(t), testParams())
+	gen := fs.runOwned.ClaimGeneration
+	if err := svc.AppendMessagesForClaim(context.Background(), w, fs.runOwned.ID, []IncomingMessage{checkpointFrame(2, 10, 3)}, &gen); err != nil {
+		t.Fatal(err)
+	}
+	if len(fs.upsertedUsage) != 1 {
+		t.Fatalf("upserts = %d, want 1", len(fs.upsertedUsage))
+	}
+	got := fs.upsertedUsage[0].ClaimGeneration
+	if !got.Valid || got.Int64 != gen {
+		t.Fatalf("upsert ClaimGeneration = %+v, want %d", got, gen)
+	}
+}
+
 func TestCheckpointFoldEmptyModelUsageFoldsNothing(t *testing.T) {
 	w := worker()
 	fs := &fakeStore{runOwned: checkpointRun(w, runkind.CrossCheck, harnessCodex)}

@@ -203,21 +203,40 @@ func TestCrossCheckUsageCheckpointRollbackLiveDB(t *testing.T) {
 		f.wantUsage()
 	})
 
-	t.Run("failure after the fold, before commit", func(t *testing.T) {
+	t.Run("failure inside the fold rolls back the whole append", func(t *testing.T) {
 		f := newCCCheckpointFixture(t)
 		f.mustAppend(1, ccInit(1))
 		before := f.frameCount()
 		// Test-scoped trigger: refuses only this child's run_usage write carrying the marker count.
 		fn := "cdr4842_fail_" + strings.ReplaceAll(f.childID.String(), "-", "")
+		// The drops use IF EXISTS in one transaction with a lock timeout, so a half-created
+		// trigger is cleaned up and a stuck lock fails the test instead of hanging it.
+		drop := func() {
+			tx, err := f.env.pool.Begin(f.env.ctx)
+			if err != nil {
+				t.Errorf("drop begin: %v", err)
+				return
+			}
+			defer func() { _ = tx.Rollback(f.env.ctx) }()
+			for _, stmt := range []string{
+				`SET LOCAL lock_timeout = '5s'`,
+				fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON run_usage`, fn),
+				fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, fn),
+			} {
+				if _, err := tx.Exec(f.env.ctx, stmt); err != nil {
+					t.Errorf("drop %q: %v", stmt, err)
+					return
+				}
+			}
+			if err := tx.Commit(f.env.ctx); err != nil {
+				t.Errorf("drop commit: %v", err)
+			}
+		}
+		t.Cleanup(drop)
 		f.env.exec(fmt.Sprintf(`CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$
 			BEGIN RAISE EXCEPTION 'cdr4842 injected' USING ERRCODE = 'P4842'; END $$`, fn))
 		f.env.exec(fmt.Sprintf(`CREATE TRIGGER %s BEFORE INSERT OR UPDATE ON run_usage FOR EACH ROW
 			WHEN (NEW.run_id = '%s' AND NEW.input_tokens = 424242) EXECUTE FUNCTION %s()`, fn, f.childID, fn))
-		drop := func() {
-			_, _ = f.env.pool.Exec(f.env.ctx, fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON run_usage`, fn))
-			_, _ = f.env.pool.Exec(f.env.ctx, fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, fn))
-		}
-		t.Cleanup(drop)
 
 		err := f.append(1, ccCheckpoint(2, 10, 3), ccCheckpoint(3, 424242, 1))
 		var pgErr *pgconn.PgError

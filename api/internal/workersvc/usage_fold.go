@@ -587,6 +587,9 @@ func (s *Service) appendMessagesLocked(ctx context.Context, wkr store.Worker, ru
 	// content than the row that won ON CONFLICT DO NOTHING, so folding the resend would
 	// meter usage that no persisted frame holds and that RefoldRunUsage could never
 	// reproduce. Persisted-only input keeps the incremental fold and the refold equal.
+	// On the legacy non-transactional path, a crash between the insert and this fold now
+	// leaves that frame (including a cross-check final result) unfolded: a redelivery
+	// inserts nothing, so it folds nothing.
 	if checkpointEligible(run) {
 		for i := range inserted {
 			inserted[i].ClaimGeneration = effectiveClaimGen
@@ -594,6 +597,8 @@ func (s *Service) appendMessagesLocked(ctx context.Context, wkr store.Worker, ru
 		if err := foldUsageFrames(ctx, s.q, run, inserted); err != nil {
 			return obs, err
 		}
+		// Kept for parity with foldRunUsage; a no-op for eligible (Codex) runs because
+		// foldUsageTailStamps returns early on harness codex.
 		if err := s.foldUsageTailStamps(ctx, run, msgs); err != nil {
 			return obs, err
 		}
