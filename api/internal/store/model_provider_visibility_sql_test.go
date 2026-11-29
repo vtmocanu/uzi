@@ -304,7 +304,9 @@ var visibilityTable = map[string]visEntry{
 	"LockSelectedProviderForFreeze": {class: classIdentity, must: []string{
 		"FOR SHARE OF p", "p.id = CASE @engine::text WHEN 'claude' THEN u.claude_provider_id WHEN 'codex' THEN u.codex_provider_id END",
 		"p.scope_owner_id = CASE @engine::text WHEN 'claude' THEN u.claude_provider_scope_id WHEN 'codex' THEN u.codex_provider_scope_id END",
-		"WHERE u.id = @user_id::uuid"}, callers: []string{"workersvc/provider_source.go"}},
+		"WHERE u.id = @user_id::uuid", "JOIN model_providers p ON p.engine = @engine",
+		"AND (@engine::text = 'claude' OR p.owner_user_id = u.id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))"},
+		callers: []string{"workersvc/provider_source.go"}},
 	// The grantee's user row, locked after the definition (grantCallOrderPins): no row is 404 user_not_found.
 	"LockUserForGrant": {class: classIdentity, must: []string{"FROM users WHERE id = @user_id FOR KEY SHARE"},
 		callers: []string{handlerGrants}},
@@ -1271,6 +1273,8 @@ func TestOperatorCustodyPinFiresOnItsCanaries(t *testing.T) {
 		{"ListVisibleProviders drops the grant term", "ListVisibleProviders", repl(" OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid)", ""), "lacks the exact R5 (a) predicate"},
 		{"the select lock drops the grant term", "LockProviderForSelect", repl(" OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid)", ""), "lacks the exact R5 (a) predicate"},
 		{"the freeze lock weakens to FOR KEY SHARE", "LockSelectedProviderForFreeze", repl("FOR SHARE OF p", "FOR KEY SHARE OF p"), "lacks required text FOR SHARE OF p"},
+		{"the freeze lock drops the engine check", "LockSelectedProviderForFreeze", repl("JOIN model_providers p ON p.engine = @engine AND", "JOIN model_providers p ON"), "lacks required text JOIN model_providers p ON p.engine = @engine"},
+		{"the freeze lock Codex part admits the operator mode", "LockSelectedProviderForFreeze", repl("p.credential_mode = 'per_user_key'))", "p.credential_mode IN ('per_user_key', 'operator_key')))"), "lacks required text AND (@engine::text = 'claude'"},
 		{"the select lock weakens to FOR KEY SHARE", "LockProviderForSelect", repl("FOR SHARE OF p", "FOR KEY SHARE OF p"), "lacks required text FOR SHARE OF p"},
 		{"run names compare the grant to the provider owner", "ListRunProviderNames", repl("g.user_id = r.user_id", "g.user_id = p.owner_user_id"), "lacks the exact R5 (a) predicate"},
 		{"SetUserProviderSource Claude part drops the grant term", "SetUserProviderSource", repl(" OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = u.id)", ""), "claude part lacks the exact R5 (a) predicate"},

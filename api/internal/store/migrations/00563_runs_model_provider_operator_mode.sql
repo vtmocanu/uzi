@@ -16,7 +16,9 @@ SET LOCAL lock_timeout = '5s';
 -- silently rewrite its frozen mode (the 00481 convention): terminal runs count too. The table is locked
 -- BEFORE the guard so a binding created concurrently cannot land between the check and the constraint
 -- swap (ACCESS EXCLUSIVE blocks every reader and writer, and is taken up front so no lock upgrade can
--- deadlock). The guard seq-scans runs; a one-off downgrade can pay it.
+-- deadlock). The guard reads only bound runs (the partial idx_runs_model_provider from 00483). The restored
+-- CHECK is added validated, as 00481 left it, so it scans all of runs while ACCESS EXCLUSIVE blocks every
+-- reader and writer: run this one-off downgrade with the API stopped.
 LOCK TABLE runs IN ACCESS EXCLUSIVE MODE;
 -- +goose StatementBegin
 DO $$

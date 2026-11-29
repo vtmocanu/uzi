@@ -560,8 +560,9 @@ var queryInventory = []queryPin{
 			"TestJudgeSkipLateWriterLiveDB pins that the skip writer blocks on it"},
 	{"CurrentTransactionIsolation", "judge.sql", "TestJudgeCreateIsolationGuardFailsClosedLiveDB",
 		"issue #3257: reached through lockJudgeTargetForCreate in ../workersvc; the test runs both " +
-			"creation paths at REPEATABLE READ and asserts no judge (the rerun now fails closed at the " +
-			"consumer gate, store.ErrTerminalConsumerGateIsolation, issue #4488)"},
+			"creation paths at REPEATABLE READ and asserts no judge (the rerun now fails closed when " +
+			"createRunAtomic forces READ COMMITTED, its 25001 mapped to store.ErrTerminalConsumerGateIsolation, " +
+			"issues #4488 and #4540)"},
 	{"ListOwnedRecommendationsForCoords", "judge_bulk_disposition.sql", "TestBulkDispositionFiledMemberIsNotOpenLiveDB",
 		"named in NO test source: reached via handler.BulkSetDispositions -> workersvc. This pin is " +
 			"the one whose folds are recorded — dropping the filed-issues join's coordinate half " +

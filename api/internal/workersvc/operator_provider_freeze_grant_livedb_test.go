@@ -74,6 +74,24 @@ func (f *opGrantFix) revokeTx(t *testing.T) (finish func()) {
 // revokeNow commits a complete named-grant revoke (definition lock, grant delete) on its own connection.
 func (f *opGrantFix) revokeNow(t *testing.T) { t.Helper(); f.revokeTx(t)() }
 
+// revokeErr is revokeNow for a non-test goroutine: it reports failure as an error instead of calling
+// t.Fatal, which must only run on the test goroutine.
+func (f *opGrantFix) revokeErr() error {
+	ctx := f.env.ctx
+	tx, err := f.env.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := store.New(tx).LockSharedModelProviderForEdit(ctx, f.op); err != nil {
+		return fmt.Errorf("lock the definition for edit: %w", err)
+	}
+	if _, err := store.New(tx).DeleteModelProviderGrant(ctx, store.DeleteModelProviderGrantParams{ProviderID: f.op, UserID: f.userID}); err != nil {
+		return fmt.Errorf("delete the grant: %w", err)
+	}
+	return tx.Commit(ctx)
+}
+
 func (f *opGrantFix) grantCount() int {
 	f.t.Helper()
 	var n int
@@ -188,6 +206,9 @@ func TestOperatorFreezeFenceBothOrdersLiveDB(t *testing.T) {
 	t.Run("revoke holds the definition lock, the freeze waits, then refuses", func(t *testing.T) {
 		fx := newOpGrantFix(t)
 		fx.grant()
+		// Under a repeatable-read database default (PRD #4540 M2 acceptance): the refusal pins the explicit
+		// READ COMMITTED begin, since the grant re-read after the wait must see the committed revoke.
+		rrDefaultPool(t, fx, fx.svc)
 		before := fx.runCount()
 		finish := fx.revokeTx(t) // the definition row is locked FOR NO KEY UPDATE, the grant still exists
 		type result struct {
@@ -223,12 +244,13 @@ func TestOperatorFreezeFenceBothOrdersLiveDB(t *testing.T) {
 		fx := newOpGrantFix(t)
 		fx.grant()
 		var wg sync.WaitGroup
+		var revokeErr error
 		fx.svc.createBeforeCommitHook = func(store.Run) {
 			// The run is inserted and the freeze still holds the definition row FOR SHARE: a revoke must wait.
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				fx.revokeNow(t)
+				revokeErr = fx.revokeErr()
 			}()
 			waitOpBlocked(t, fx.env, "LockSharedModelProviderForEdit")
 			if fx.grantCount() != 1 {
@@ -241,6 +263,9 @@ func TestOperatorFreezeFenceBothOrdersLiveDB(t *testing.T) {
 			t.Fatalf("the freeze that committed before the revoke: %v", err)
 		}
 		wg.Wait()
+		if revokeErr != nil {
+			t.Fatalf("the revoke that waited for the freeze: %v", revokeErr)
+		}
 		fx.wantOperatorBound(mustRun(t, fx.env, run.ID))
 		if fx.grantCount() != 0 {
 			t.Fatal("the revoke did not commit after the freeze")

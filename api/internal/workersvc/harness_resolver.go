@@ -885,7 +885,10 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 	// committed while the lock waited. The creation must not rely on the database default.
 	tx, err := s.beginReadCommitted(ctx)
 	if err != nil {
-		return store.Run{}, resolvedHarness{}, err
+		// 25001: the beginner handed back a transaction that already ran a statement at another level, so
+		// it cannot be forced to READ COMMITTED. Keep the #4488 typed fail-closed sentinel takeConsumerGate
+		// would have returned, rather than a raw driver error.
+		return store.Run{}, resolvedHarness{}, consumerGateIsolationErr(err)
 	}
 	// A no-op after a successful Commit; on any early return it rolls back the run INSERT and
 	// any Codex freeze, so a create that does not fully succeed commits nothing.
