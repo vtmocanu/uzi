@@ -27,17 +27,6 @@ type GateStore interface {
 	// longer matches the anchor is superseded and refused server-side, independent of
 	// the best-effort message edit.
 	GetSlackRunMessage(ctx context.Context, runID uuid.UUID) (store.SlackRunMessage, error)
-	// SetSlackRunGate clears the gate anchor (a terminal resolve). The reject/revise-pending
-	// TRANSITION writes use the compare-and-swap SetSlackRunGateIf instead.
-	SetSlackRunGate(ctx context.Context, arg store.SetSlackRunGateParams) (store.SlackRunMessage, error)
-	// SetSlackRunGateIf is the compare-and-swap transition write (PRD #41 Decision 10d):
-	// enter reject/revise-pending ONLY if the anchor still shows the gate the click acted
-	// on (gate_ts == the clicked message, still open). A concurrent cross-surface re-gate
-	// (a web-driven or timed-out revise) can advance the anchor to a newer plan generation
-	// between the supersede read below and this write; the CAS makes such a stale click
-	// LOSE (no row) rather than revert gate_ts to the superseded message and orphan the
-	// live gate — so every gate-anchor write is generation-guarded, not just the read.
-	SetSlackRunGateIf(ctx context.Context, arg store.SetSlackRunGateIfParams) (store.SlackRunMessage, error)
 }
 
 // PlanGateSubmitter is the slice of the run service the gatekeeper drives: read a
@@ -47,6 +36,11 @@ type GateStore interface {
 // import — SubmitApproval takes the source as a plain string, and the adapter builds
 // the workersvc.AgentSelection.
 type PlanGateSubmitter interface {
+	// GateClaimer is the claim seam every gate verdict goes through (PRD #4847 module 3): the
+	// handlers claim the anchor, write the verdict with SubmitClaimedGate and settle or restore
+	// the claim. SubmitInput and SubmitApproval below stay for non-verdict inputs and legacy
+	// callers; no Slack gate verdict uses them.
+	GateClaimer
 	GetRun(ctx context.Context, userID, runID uuid.UUID) (store.Run, error)
 	// SubmitInput enqueues a steering input. expectedGateRevision (PRD #1795 M5) is the plan-gate
 	// revision of the card a verdict (reject_plan / revise_plan) came from; nil sends none (a
@@ -108,17 +102,24 @@ type PlanGateSubmitter interface {
 	SteerRunFromCard(ctx context.Context, userID, runID uuid.UUID, message string) error
 }
 
-// Gatekeeper handles the Slack approval-gate buttons (PRD #25 M4): Approve,
-// Reject, and Reject-without-reason. It is an InboundHandler wired into the
-// Manager alongside the Linker (via InboundMux); it ignores non-gate actions. It
-// is best-effort on the Slack side (edits/ephemerals are logged, not fatal) but
-// the run-affecting submit rides workersvc's ownership-checked SubmitInput, so no
-// button can act on a run whose owner isn't the confirmed-linked presser.
+// Gatekeeper handles the Slack approval-gate buttons (PRD #25 M4): Approve, Reject,
+// Request changes and Reject-without-reason. It is an InboundHandler wired into the Manager
+// alongside the Linker (via InboundMux); it ignores non-gate actions. It is best-effort on the
+// Slack side (edits/ephemerals are logged, not fatal) but the run-affecting submit rides the
+// ownership-checked claim flow (gate_decision.go), so no button can act on a run whose owner
+// isn't the confirmed-linked presser.
+//
+// Approve and Reject-without-reason claim the gate and submit. Request changes and Reject open
+// a modal (gate_modals.go) and change no anchor state; the modal's submission claims the gate.
 type Gatekeeper struct {
-	store  GateStore
-	svc    PlanGateSubmitter
-	poster Poster
-	logger *slog.Logger
+	store   GateStore
+	svc     PlanGateSubmitter
+	poster  Poster
+	logger  *slog.Logger
+	decider *gateDecider
+
+	limiter *Limiter
+	opener  ModalOpener
 }
 
 // NewGatekeeper builds a Gatekeeper. poster is the shared bot-token Slack surface.
@@ -126,13 +127,21 @@ func NewGatekeeper(s GateStore, svc PlanGateSubmitter, poster Poster, logger *sl
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Gatekeeper{store: s, svc: svc, poster: poster, logger: logger}
+	return &Gatekeeper{store: s, svc: svc, poster: poster, logger: logger, decider: newGateDecider(svc, s, poster, logger)}
 }
+
+// SetLimiter wires the per-user flood window shared with the interactive path; the two buttons
+// that open a modal draw on it. Call once at startup.
+func (g *Gatekeeper) SetLimiter(l *Limiter) { g.limiter = l }
+
+// SetModalOpener wires the modal opener (the *Interactive built from the InboundMux this
+// handler belongs to, so it cannot be a constructor argument). Call once at startup.
+func (g *Gatekeeper) SetModalOpener(o ModalOpener) { g.opener = o }
 
 // HandleBlockAction routes a gate button press. It ACK-relies on the socket loop
 // (the envelope was ACKed before this ran) and uses the Slack-authenticated actor
 // id ONLY — never the value blob, which carries just the run id. The run id is
-// authorized through SubmitInput's ownership scope, so a forged id can only ever
+// authorized through the ownership-scoped GetRun, so a forged id can only ever
 // act on a run the presser owns. Non-gate actions (the linker's, the Open-in-uzi
 // url button) are ignored.
 func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
@@ -142,6 +151,13 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 	slackID := strings.TrimSpace(a.SlackUserID)
 	if slackID == "" {
 		return // no authenticated actor
+	}
+	opensModal := a.ActionID == ActionGateReject || a.ActionID == ActionGateRequestChanges
+	// The shared flood limiter runs first for the presses that open a form; over the window
+	// the press is dropped silently. Approve and Reject-without-reason are single decisions
+	// the claim already makes idempotent.
+	if opensModal && g.limiter != nil && !g.limiter.Allow(slackID) {
+		return
 	}
 
 	// Resolve the actor to their exactly-one confirmed uzi user. Unlinked → refuse
@@ -169,9 +185,8 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 		return
 	}
 
-	// Stale-click: SubmitInput does NOT verify awaiting_approval for approves, so
-	// the gatekeeper checks it. Anything else means the gate was resolved from
-	// another surface (web UI, timeout, sweeper) already.
+	// Stale-click: the gatekeeper checks awaiting_approval itself. Anything else means the
+	// gate was resolved from another surface (web UI, timeout, sweeper) already.
 	if run.Status != "awaiting_approval" {
 		g.ephemeral(ctx, a, "This plan was already handled (the run is now "+EscapeMrkdwn(run.Status)+").")
 		return
@@ -180,10 +195,9 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 	// Server-enforced supersede (PRD #41 Decision 10b): the run can be parked at
 	// awaiting_approval across MULTIPLE plan generations (a revision re-gates without
 	// leaving the status), so the status guard alone can't tell a live gate from a
-	// stale one. Refuse any click whose message ts no longer matches the anchor's
-	// live gate_ts — the plan it was showing has been superseded by a newer one. This
-	// makes the no-unseen-plan guarantee independent of the best-effort message edit
-	// and stops a stale Reject/Request-changes from overwriting the live anchor.
+	// stale one. Refuse any click whose message ts no longer matches the anchor's live
+	// gate_ts — the plan it was showing has been superseded by a newer one. The claim is
+	// fenced on the same gate_ts and revision, so this read only chooses the message.
 	anchor, err := g.store.GetSlackRunMessage(ctx, runID)
 	if err != nil || !anchor.GateTs.Valid || anchor.GateTs.String != a.MessageTS {
 		g.ephemeral(ctx, a, gateSupersededText)
@@ -195,116 +209,67 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 	// server never receives a client-supplied source string. The legacy/no-roster
 	// id maps to "own".
 	case ActionGateApprove, ActionGateApproveOwn:
-		g.approve(ctx, a, user.ID, runID, "own", anchorGateRevision(anchor))
-
+		g.decide(ctx, a, slackID, user.ID, anchor, gateDecision{Kind: GateClaimApprove, Source: "own", Allowed: []string{gateStateOpen}})
 	case ActionGateApproveRepo:
-		g.approve(ctx, a, user.ID, runID, "repo", anchorGateRevision(anchor))
-
-	case ActionGateReject:
-		// Enter reject-pending via compare-and-swap: keep the run parked (still
-		// awaiting_approval) and swap the buttons for the reasoned-reject affordance, but
-		// ONLY if the anchor still points at THIS open gate. The supersede read above is at
-		// read time; a concurrent cross-surface re-gate can advance the anchor in the window
-		// before this write, so the CAS (expected gate_ts == the clicked message, state
-		// still open) makes a stale click LOSE rather than revert gate_ts to a superseded
-		// message and orphan the live gate (PRD #41 Decision 10d). The threaded reply that
-		// carries the reason is handled by the replier.
-		if _, err := g.store.SetSlackRunGateIf(ctx, store.SetSlackRunGateIfParams{
-			RunID: runID, GateTs: pgconv.Text(a.MessageTS), GateState: pgconv.Text(gateStateRejectPending),
-			ExpectedGateTs: pgconv.Text(a.MessageTS), ExpectedGateState: pgconv.Text(gateStateOpen),
-		}); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				g.ephemeral(ctx, a, gateSupersededText)
-				return
-			}
-			g.logf("set reject-pending", err)
-			return
-		}
-		if err := g.poster.UpdateBlocks(ctx, a.ChannelID, a.MessageTS,
-			"Reply with a rejection reason", rejectPendingBlocks(runID)); err != nil {
-			g.logf("edit gate to reject-pending", err)
-		}
-
-	case ActionGateRequestChanges:
-		// Enter revise-pending (PRD #41) via the same compare-and-swap as reject-pending:
-		// keep the run parked (still awaiting_approval) and swap the buttons for the "reply
-		// with what should change" affordance, ONLY if the anchor still shows this open gate.
-		// gate_ts is kept (== a.MessageTS) and gate_generation is preserved by the CAS, so
-		// the notifier still sees the current generation and re-gates the NEXT plan version;
-		// a stale click that races a cross-surface re-gate loses the CAS instead of orphaning
-		// the live gate (PRD #41 Decision 10d). The threaded feedback reply is accepted by
-		// the replier's own compare-and-swap.
-		if _, err := g.store.SetSlackRunGateIf(ctx, store.SetSlackRunGateIfParams{
-			RunID: runID, GateTs: pgconv.Text(a.MessageTS), GateState: pgconv.Text(gateStateRevisePending),
-			ExpectedGateTs: pgconv.Text(a.MessageTS), ExpectedGateState: pgconv.Text(gateStateOpen),
-		}); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				g.ephemeral(ctx, a, gateSupersededText)
-				return
-			}
-			g.logf("set revise-pending", err)
-			return
-		}
-		if err := g.poster.UpdateBlocks(ctx, a.ChannelID, a.MessageTS,
-			"Reply with what should change", revisePendingBlocks(runID)); err != nil {
-			g.logf("edit gate to revise-pending", err)
-		}
-
+		g.decide(ctx, a, slackID, user.ID, anchor, gateDecision{Kind: GateClaimApprove, Source: "repo", Allowed: []string{gateStateOpen}})
 	case ActionGateRejectNoReason:
-		if err := g.svc.SubmitInput(ctx, user.ID, runID, "reject_plan", "", anchorGateRevision(anchor)); err != nil {
-			if errors.Is(err, ErrGateRevisionMismatch) {
-				g.ephemeral(ctx, a, gateSupersededText)
-				return
-			}
-			g.logf("submit reject", err)
-			g.ephemeral(ctx, a, "Couldn't record the rejection — try again from uzi.")
-			return
-		}
-		g.resolveGate(ctx, a, runID, "❌ Plan rejected.")
+		// Also valid on a legacy reject_pending card, whose only button this is.
+		g.decide(ctx, a, slackID, user.ID, anchor, gateDecision{Kind: GateClaimReject, Allowed: []string{gateStateOpen, gateStateRejectPending}})
+	case ActionGateReject, ActionGateRequestChanges:
+		g.openGateModal(ctx, a, slackID, run, anchor)
 	}
 }
 
-// approve submits an approve for the chosen agent source (PRD #37 M7) and resolves
-// the gate. A source the server rejects (ErrSelectionRejected — the roster changed
-// under the button, e.g. a requeue re-detected an empty roster) leaves the gate
-// OPEN with an ephemeral, so the presser can retry from a fresh state rather than
-// being stuck on a stale button.
-//
-// expected is the revision the clicked card was stamped with (PRD #1795 M5; nil for a legacy
-// card). The anchor check above proves the click is on the anchor's CURRENT card; the revision
-// proves that card still shows the server's current gate. A mismatch (a newer plan was
-// presented before the notifier re-carded) answers the superseded notice and leaves the card.
-func (g *Gatekeeper) approve(ctx context.Context, a BlockAction, userID, runID uuid.UUID, source string, expected *int64) {
-	if err := g.svc.SubmitApproval(ctx, userID, runID, source, expected); err != nil {
-		if errors.Is(err, ErrGateRevisionMismatch) {
-			g.ephemeral(ctx, a, gateSupersededText)
-			return
+// decide runs the shared claim flow for a button decision and presents the result as an
+// ephemeral. The card edit on success is the flow's (it happens only when the settle wrote).
+func (g *Gatekeeper) decide(ctx context.Context, a BlockAction, slackID string, userID uuid.UUID, anchor store.SlackRunMessage, dec gateDecision) {
+	dec.UserID, dec.Anchor = userID, anchor
+	res := g.decider.decide(ctx, dec)
+	switch res.Outcome {
+	case gateLanded:
+	case gateUncertain:
+		// wctx may be dead when the commit failed on its deadline: the notice gets its own.
+		nctx, cancel := writeContext(ctx)
+		defer cancel()
+		if err := postVerifiedNotice(nctx, g.store, g.poster, slackID, userID, anchor.ChannelID, res.Notice); err != nil {
+			g.logf("post uncertain notice", err)
 		}
-		if errors.Is(err, ErrPlanRevisionPending) {
-			g.ephemeral(ctx, a, "Pending plan feedback must finish or be replaced by a new revision before approval. Open the run in uzi to cancel, reject, or request another revision (within the revision limit). Approval cannot resume an expired revision.")
-			return
-		}
-		if errors.Is(err, ErrSelectionRejected) {
-			g.ephemeral(ctx, a, "That agent choice is no longer valid for this run (the roster may have changed) — reopen the plan in uzi.")
-			return
-		}
-		g.logf("submit approve", err)
-		g.ephemeral(ctx, a, "Couldn't record the approval — try again from uzi.")
+	default:
+		g.ephemeral(ctx, a, res.Notice)
+	}
+}
+
+// openGateModal opens the Request-changes or Reject modal for a verified press. It changes no
+// anchor state. The press must come from the presser's own DM with uzi, and the modal is bound to
+// the exact live gate card (gate_ts and revision) through its private_metadata.
+func (g *Gatekeeper) openGateModal(ctx context.Context, a BlockAction, slackID string, run store.Run, anchor store.SlackRunMessage) {
+	dm, err := g.poster.OpenDM(ctx, slackID)
+	if err != nil {
+		g.logf("open dm", err)
+		g.ephemeral(ctx, a, answerTempText)
 		return
 	}
-	g.resolveGate(ctx, a, runID, "✅ Plan approved — the run is continuing.")
-}
-
-// resolveGate edits the gate message to a terminal (button-free) state and clears
-// the gate anchor, so a later stale click (or the notifier consuming the run's
-// transition) is a no-op. Best-effort.
-func (g *Gatekeeper) resolveGate(ctx context.Context, a BlockAction, runID uuid.UUID, text string) {
-	if err := g.poster.UpdateBlocks(ctx, a.ChannelID, a.MessageTS, text, gateResolvedBlocks(text)); err != nil {
-		g.logf("edit gate to resolved", err)
+	if dm == "" || dm != anchor.ChannelID {
+		g.ephemeral(ctx, a, answerWrongDMText)
+		return
 	}
-	if _, err := g.store.SetSlackRunGate(ctx, store.SetSlackRunGateParams{RunID: runID}); err != nil {
-		g.logf("clear gate", err)
+	meta, err := gateModalMetadata(run.ID, anchor)
+	if err != nil {
+		g.logf("encode view metadata", err)
+		g.ephemeral(ctx, a, openFailedText)
+		return
 	}
+	view := rejectModalView(meta)
+	if a.ActionID == ActionGateRequestChanges {
+		view = reviseModalView(meta, gateModalMilestones(run))
+	}
+	if g.opener == nil {
+		g.logf("open gate modal", errors.New("no modal opener wired"))
+		g.ephemeral(ctx, a, openFailedText)
+		return
+	}
+	// The opener posts its own "Couldn't open the form" notice when views.open fails.
+	_ = g.opener.OpenModal(ctx, a, view)
 }
 
 // ephemeral posts a notice only the presser sees, for stale clicks and unlinked

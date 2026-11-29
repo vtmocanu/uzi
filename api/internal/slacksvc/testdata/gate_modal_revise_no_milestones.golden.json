@@ -1,0 +1,42 @@
+{
+  "type": "modal",
+  "title": {
+    "type": "plain_text",
+    "text": "Request changes",
+    "emoji": false
+  },
+  "blocks": [
+    {
+      "type": "input",
+      "block_id": "feedback",
+      "label": {
+        "type": "plain_text",
+        "text": "What should change?",
+        "emoji": false
+      },
+      "element": {
+        "type": "plain_text_input",
+        "action_id": "feedback_input",
+        "multiline": true,
+        "max_length": 4000
+      },
+      "hint": {
+        "type": "plain_text",
+        "text": "The plan is revised with this and posted again for approval. Max 4000 characters.",
+        "emoji": false
+      }
+    }
+  ],
+  "close": {
+    "type": "plain_text",
+    "text": "Cancel",
+    "emoji": false
+  },
+  "submit": {
+    "type": "plain_text",
+    "text": "Send feedback",
+    "emoji": false
+  },
+  "private_metadata": "{\"v\":1,\"kind\":\"gate\"}",
+  "callback_id": "uzi_revise"
+}

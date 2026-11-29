@@ -538,12 +538,18 @@ func run() error {
 	// Question card buttons and the Answer modal (PRD #4847 module 2): a fourth InboundMux
 	// member for the slack_q_* actions and the uzi_answer view handler. The modal opener is
 	// the Interactive that routes to it, so it is wired after that is built.
+	slackGateModals := slacksvc.NewGateModals(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
 	slackQuestions := slacksvc.NewQuestionActions(q, gateSubmitter{wsvc, q}, slackPoster,
 		settingsCache.PublicBaseURL, slackLimiter, slog.Default())
 	slackInteractive := newSlackInbound(
 		slacksvc.InboundMux{slackLinker, slackGate, slackChatActions, slackQuestions},
-		slackLimiter, slacksvc.ViewRouter{slacksvc.CallbackAnswer: slackQuestions}, slackPoster)
+		slackLimiter, slackViewRouter(slackQuestions, slackGateModals), slackPoster)
 	slackQuestions.SetModalOpener(slackInteractive)
+	// Request changes and Reject open modals instead of entering a pending reply state (PRD
+	// #4847 module 3); the gatekeeper draws on the shared flood window and opens them through
+	// the Interactive that routes their submissions.
+	slackGate.SetLimiter(slackLimiter)
+	slackGate.SetModalOpener(slackInteractive)
 	slackManager := slacksvc.NewManager(settingsCache, slacksvc.Config{
 		HTTPTimeout: cfg.SlackHTTPTimeout,
 		Inbound:     slackInteractive,
@@ -757,6 +763,8 @@ func run() error {
 	// An accepted threaded answer asks the notifier to refresh the question card (PRD #4847).
 	slackReplier.SetQuestionCardPublisher(slackNotifier)
 	slackQuestions.SetQuestionCardPublisher(slackNotifier)
+	// A re-card or close reconciles a stuck Slack gate claim first (PRD #4847 module 3).
+	slackNotifier.SetGateClaimer(gateSubmitter{wsvc, q})
 	// Notifications write seam (PRD #46 M2): the one place that creates notification
 	// rows. It persists the row first, then delivers best-effort through slackNotifier
 	// (reusing its per-user opt-in gating + drain goroutine via a separate queue). The
@@ -1998,6 +2006,17 @@ func translateGateSubmitErr(err error) error {
 		return slacksvc.ErrFollowUpFinalizing
 	}
 	return err
+}
+
+// slackViewRouter registers the modal submission handlers by callback_id: the Answer modal on
+// the question handler, and the Request-changes and Reject modals on the gate-modal handler
+// (PRD #4847).
+func slackViewRouter(questions, gates slacksvc.ViewHandler) slacksvc.ViewRouter {
+	return slacksvc.ViewRouter{
+		slacksvc.CallbackAnswer: questions,
+		slacksvc.CallbackRevise: gates,
+		slacksvc.CallbackReject: gates,
+	}
 }
 
 // Slack plan-gate claim adapter (PRD #4847 m4): slacksvc.GateClaimer over the store and workersvc.
