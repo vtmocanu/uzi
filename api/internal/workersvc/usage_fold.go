@@ -550,7 +550,7 @@ func (s *Service) appendMessagesLocked(ctx context.Context, wkr store.Worker, ru
 		// last_activity_at. A Now-summary is the worker talking about the run, not the run
 		// working, so it must not turn a stalled run healthy, show a Now line on it, or make the
 		// stall nudge flap. Any other message in the batch restores the normal bump.
-		if _, err := s.q.UpdateRunLastSeq(ctx, store.UpdateRunLastSeqParams{ID: runID, Seq: maxStored, ClaimGeneration: pgconv.Int8Ptr(effectiveClaimGen), QuietActivity: onlyUsageSideChannel(msgs)}); err != nil {
+		if _, err := s.q.UpdateRunLastSeq(ctx, store.UpdateRunLastSeqParams{ID: runID, Seq: maxStored, ClaimGeneration: pgconv.Int8Ptr(effectiveClaimGen), QuietActivity: onlyUsageSideChannel(run, msgs)}); err != nil {
 			if insertErr != nil {
 				return obs, insertErr // the insert failure is the more informative of the two
 			}
@@ -579,7 +579,30 @@ func (s *Service) appendMessagesLocked(ctx context.Context, wkr store.Worker, ru
 	// re-delivers and the fold retries. No terminal-status guard — a result frame
 	// that lands after a mid-flight cancel still folds (pre-cancel spend is real
 	// spend, Decision 4).
-	if err := s.foldRunUsage(ctx, run, msgs); err != nil {
+	//
+	// Exception, issue #4842: a cross-check Codex run also meters codex_usage_checkpoint
+	// status frames, and for it the fold input is the exact `inserted` slice (the frames
+	// this call actually persisted, re-stamped with the fenced generation because they were
+	// copied before the stamp above). A resend of an already-stored seq carries different
+	// content than the row that won ON CONFLICT DO NOTHING, so folding the resend would
+	// meter usage that no persisted frame holds and that RefoldRunUsage could never
+	// reproduce. Persisted-only input keeps the incremental fold and the refold equal.
+	// On the legacy non-transactional path, a crash between the insert and this fold now
+	// leaves that frame (including a cross-check final result) unfolded: a redelivery
+	// inserts nothing, so it folds nothing.
+	if checkpointEligible(run) {
+		for i := range inserted {
+			inserted[i].ClaimGeneration = effectiveClaimGen
+		}
+		if err := foldUsageFrames(ctx, s.q, run, inserted); err != nil {
+			return obs, err
+		}
+		// Kept for parity with foldRunUsage; a no-op for eligible (Codex) runs because
+		// foldUsageTailStamps returns early on harness codex.
+		if err := s.foldUsageTailStamps(ctx, run, msgs); err != nil {
+			return obs, err
+		}
+	} else if err := s.foldRunUsage(ctx, run, msgs); err != nil {
 		return obs, err
 	}
 	if committedMessages != nil {
@@ -700,8 +723,10 @@ func foldUsageFrames(ctx context.Context, q usageFoldQuerier, run store.Run, fra
 		if err := json.Unmarshal(m.Payload, &p); err != nil {
 			continue // malformed payload → skip, never fail the append
 		}
-		if p.Event != "result" || len(p.ModelUsage) == 0 {
-			continue // not a result frame, or no per-model usage to fold
+		// A result frame, or (issue #4842) a checkpoint status frame of an eligible run.
+		metered := p.Event == "result" || (m.Kind == "status" && p.Event == codexUsageCheckpointEvent && checkpointEligible(run))
+		if !metered || len(p.ModelUsage) == 0 {
+			continue // not a metered frame, or no per-model usage to fold
 		}
 		// The frame's leg index: the count of persisted `init` frames of this run
 		// before it in seq order. One indexed read per result frame — result frames
@@ -997,17 +1022,49 @@ func nonNegTokens(n int64) int64 {
 
 // onlyUsageSideChannel reports whether a non-empty batch holds nothing but progress_note
 // (PRD #2603) or summary_usage (issue #2686) messages: such a batch is accounting written by
-// a side-channel model call and must not count as run activity.
-func onlyUsageSideChannel(msgs []IncomingMessage) bool {
+// a side-channel model call and must not count as run activity. For a checkpoint-eligible run
+// (issue #4842) a status frame whose event is codex_usage_checkpoint is accounting too; a mixed
+// batch, or any other run, is unchanged.
+func onlyUsageSideChannel(run store.Run, msgs []IncomingMessage) bool {
 	if len(msgs) == 0 {
 		return false
 	}
+	eligible := checkpointEligible(run)
 	for _, m := range msgs {
-		if m.Kind != KindProgressNote && m.Kind != KindSummaryUsage {
-			return false
+		if m.Kind == KindProgressNote || m.Kind == KindSummaryUsage {
+			continue
 		}
+		if eligible && isUsageCheckpointFrame(m) {
+			continue
+		}
+		return false
 	}
 	return true
+}
+
+// codexUsageCheckpointEvent is the payload event of a cross-check checker's cumulative usage
+// checkpoint (issue #4842): a status frame, never a result, so the leg-boundary readers that key
+// on event "result" ignore it.
+const codexUsageCheckpointEvent = "codex_usage_checkpoint"
+
+// checkpointEligible reports whether run is one whose usage checkpoints are metered: a Codex
+// cross-check checker. Every other run keeps result-only metering.
+func checkpointEligible(run store.Run) bool {
+	return run.Kind == runkind.CrossCheck && run.Harness == harnessCodex
+}
+
+// isUsageCheckpointFrame reports whether m is a status frame carrying the checkpoint event.
+func isUsageCheckpointFrame(m IncomingMessage) bool {
+	if m.Kind != "status" {
+		return false
+	}
+	var p struct {
+		Event string `json:"event"`
+	}
+	if err := json.Unmarshal(m.Payload, &p); err != nil {
+		return false
+	}
+	return p.Event == codexUsageCheckpointEvent
 }
 
 // unattributedCredentialEpoch is the credential_epoch_ordinal stored for a frame whose claimed

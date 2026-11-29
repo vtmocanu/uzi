@@ -3,7 +3,8 @@ package main
 import "encoding/json"
 
 // isAccountingMessage identifies retained messages that have no transcript presentation:
-// accounting evidence (a codex_response_usage status; kind and event must both match) and the
+// accounting evidence (a codex_response_usage or codex_usage_checkpoint status; kind and event
+// must both match) and the
 // progress_note kind, which is surfaced on the PROGRESS block instead, and the summary_usage kind
 // (a SummaryRunner pass's usage, issue #2686), which only feeds the usage totals. Ordinary status
 // messages remain visible.
@@ -25,7 +26,8 @@ func isAccountingMessage(kind string, payload json.RawMessage) bool {
 		return false
 	}
 	var event string
-	return json.Unmarshal(fields["event"], &event) == nil && event == "codex_response_usage"
+	return json.Unmarshal(fields["event"], &event) == nil &&
+		(event == "codex_response_usage" || event == "codex_usage_checkpoint")
 }
 
 // presentationFrames leaves the raw log and its sequence cursors intact. The

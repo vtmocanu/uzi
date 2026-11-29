@@ -632,7 +632,7 @@ it("exact-commit clone stays on immutable base after default and tracking refs a
 
 interface Scenario {
  checker: (ctx: { signal: AbortSignal; usage: (p: Record<string, unknown>) => Promise<void>;
-  activity: import("../src/cross-check-activity.js").CheckActivityRecorder | undefined }) => Promise<string>;
+  activity: import("../src/cross-check-activity.js").CheckActivityRecorder | undefined; landed: any[] }) => Promise<string>;
  post?: (msgs: any[], index: number, signal?: AbortSignal) => void | Promise<void>;
  modelTimeoutMs?: number;
  preModelFailure?: boolean;
@@ -641,6 +641,13 @@ interface Scenario {
  forgePat?: string;
  /** Override the reportState(running) ack; `n` counts the running calls (0 is the first). */
  running?: (n: number) => Record<string, unknown>;
+ /** Issue #4842: run the batcher without an outbox (an outage past `transientTripMs` then trips, never spills). */
+ noOutbox?: boolean;
+ transientTripMs?: number;
+ /** Issue #4842: the pending-checkpoint retry interval (the runner's `checkpointRetryMs`). */
+ checkpointRetryMs?: number;
+ /** The claim's last_seq: a later generation of the same check starts its seq space here. */
+ lastSeq?: number;
 }
 
 async function scenario(s: Scenario) {
@@ -648,7 +655,7 @@ async function scenario(s: Scenario) {
  const outbox = new Outbox({ root: path.join(root, "outbox"), log: nullLogger(),
   runMaxBytes: 64 * 1024 * 1024, maxBytes: 512 * 1024 * 1024, retentionMs: 86400000 });
  await outbox.init();
- const c = { ...claim(), claim_generation: 7 };
+ const c = { ...claim(), claim_generation: 7, ...(s.lastSeq !== undefined ? { last_seq: s.lastSeq } : {}) };
  if (s.forgePat) c.secrets.forge_pat = s.forgePat;
  if (s.deadlineInMs !== undefined) (c.cross_check as any).deadline_at = new Date(Date.now() + s.deadlineInMs).toISOString();
  const calls: string[] = [];
@@ -681,12 +688,14 @@ async function scenario(s: Scenario) {
  const git = { ensureClone: async () => "/bare", runnerCloneAtCommit: async () => "/checkout",
   removeRunnerClone: async () => {} } as unknown as GitCache;
  try {
-  await new CrossCheckRunner(client, git, nullLogger(), { homeRoot: root, pollMs: 1, outbox, batchMs: 5,
+  await new CrossCheckRunner(client, git, nullLogger(), { homeRoot: root, pollMs: 1, batchMs: 5,
+   ...(s.noOutbox ? {} : { outbox }), ...(s.transientTripMs !== undefined ? { transientTripMs: s.transientTripMs } : {}),
+   ...(s.checkpointRetryMs !== undefined ? { checkpointRetryMs: s.checkpointRetryMs } : {}),
    modelTimeoutMs: s.modelTimeoutMs ?? 5000,
    model: { run: async (_c, _co, _h, signal, usage, _confirm, activity) => {
     // The fake checker crosses into the model unless a test says it failed first.
     if (s.preModelFailure !== true) activity?.modelStarted();
-    return s.checker({ signal, usage, activity });
+    return s.checker({ signal, usage, activity, landed });
    } },
   }).execute(c);
  } finally { await fs.rm(root, { recursive: true, force: true }); }
@@ -1530,4 +1539,335 @@ it("code runner never attaches instructions evidence and posts no instructions r
  assert.deepEqual(r.evidenceSeen, [undefined]);
  assert.deepEqual(r.rowTexts, []);
  assert.deepEqual(counts.lsTree, []);
+});
+
+// ---- Issue #4842: running-usage checkpoints ride the batcher as optional frames ----
+
+const CHECKPOINT_EVENT = "codex_usage_checkpoint";
+const checkpointFrame = { event: CHECKPOINT_EVENT, subtype: "cross_check", modelUsage: { m: { inputTokens: 10, outputTokens: 3 } } };
+const isCheckpoint = (m: any): boolean => m.payload.event === CHECKPOINT_EVENT;
+const hasCheckpoint = (msgs: any[]): boolean => msgs.some(isCheckpoint);
+const waitFor = async (predicate: () => boolean, what: string, ms = 3000): Promise<void> => {
+ const until = Date.now() + ms;
+ while (!predicate()) {
+  if (Date.now() > until) throw new Error("timed out waiting for " + what);
+  await sleepMs(2);
+ }
+};
+/** Records every optional emit() the runner makes, without changing what emit() does. */
+function spyOptionalEmits() {
+ const seen: number[] = [];
+ const original = MessageBatcher.prototype.emit;
+ const spy = mock.method(MessageBatcher.prototype, "emit", function (this: MessageBatcher, msg: Parameters<MessageBatcher["emit"]>[0]) {
+  if (msg.optional === true) seen.push(1);
+  return original.call(this, msg);
+ });
+ return { seen, restore: () => spy.mock.restore() };
+}
+
+it("checkpoint: an idle checkpoint is persisted ahead of the result and the verdict stands", async () => {
+ const r = await scenario({ checker: async ({ usage, landed }) => {
+  await usage(initFrame);
+  await waitFor(() => landed.some((m) => m.payload.event === "init"), "init delivery");
+  await usage(checkpointFrame);
+  await waitFor(() => landed.some(isCheckpoint), "checkpoint delivery");
+  await usage(resultFrame);
+  return verdict;
+ } });
+ assert.deepEqual(r.events, ["check_activity_start", "init", CHECKPOINT_EVENT, "result", "check_activity_summary"]);
+ assert.deepEqual(r.calls.filter((x) => x !== "messages"), ["verdict:approve", "terminal:completed"]);
+ assertClosedThenFenced(r, "completed");
+});
+
+it("checkpoint: an outage that starts on an idle checkpoint and outlasts the trip window does not trip the channel", async () => {
+ const TRIP_MS = 40;
+ let outage = false;
+ const rejections: number[] = [];
+ let recoveredAt = 0;
+ const r = await scenario({ noOutbox: true, transientTripMs: TRIP_MS, post: (msgs) => {
+  if (outage && hasCheckpoint(msgs)) {
+   rejections.push(Date.now());
+   throw new RequestError("POST", "/messages", 503, "{}");
+  }
+ }, checker: async ({ usage, landed }) => {
+  await usage(initFrame);
+  await waitFor(() => landed.some((m) => m.payload.event === "init"), "init delivery");
+  outage = true;
+  await usage(checkpointFrame);
+  // Hold the outage until the breaker threshold was genuinely exercised: at least two rejected
+  // optional-only POSTs spanning more than the injected trip window, with no required frame behind them.
+  await waitFor(() => rejections.length >= 2 && Date.now() - rejections[0]! > TRIP_MS * 2, "outage past the trip window");
+  assert.equal(landed.some(isCheckpoint), false, "still held");
+  outage = false;
+  await waitFor(() => landed.some(isCheckpoint), "recovered checkpoint delivery");
+  recoveredAt = Date.now();
+  await usage(resultFrame);
+  return verdict;
+ } });
+ assert.ok(rejections.length >= 2, "at least two optional-only POSTs were rejected");
+ assert.ok(recoveredAt - rejections[0]! > TRIP_MS, "the first rejection to recovery spans more than transientTripMs");
+ assert.deepEqual(r.events, ["check_activity_start", "init", CHECKPOINT_EVENT, "result", "check_activity_summary"]);
+ assert.deepEqual(r.calls.filter((x) => x !== "messages"), ["verdict:approve", "terminal:completed"]);
+ assert.deepEqual(r.landed.map((m) => m.seq), r.landed.map((_m, i) => i + 1), "stream is contiguous");
+});
+
+it("checkpoint: a first checkpoint offered while the init POST is still in flight is emitted once the init is acknowledged, before the result", async () => {
+ let release!: () => void;
+ const gate = new Promise<void>((resolve) => { release = resolve; });
+ const r = await scenario({ checkpointRetryMs: 10, post: async (msgs) => {
+  if (msgs.some((m) => m.payload.event === "init")) await gate;
+ }, checker: async ({ usage, landed }) => {
+  await usage(initFrame);
+  await sleepMs(30); // the init POST is held: the checkpoint is not yet eligible
+  await usage(checkpointFrame);
+  await sleepMs(40);
+  assert.equal(landed.some(isCheckpoint), false, "not emitted while the init is unacknowledged");
+  release();
+  // No further offer: the runner retries the pending checkpoint by itself.
+  await waitFor(() => landed.some(isCheckpoint), "pending checkpoint emission");
+  await usage(resultFrame);
+  return verdict;
+ } });
+ assert.deepEqual(r.events, ["check_activity_start", "init", CHECKPOINT_EVENT, "result", "check_activity_summary"]);
+ assert.deepEqual(r.calls.filter((x) => x !== "messages"), ["verdict:approve", "terminal:completed"]);
+});
+
+it("checkpoint: a pending checkpoint is discarded, never emitted, once the final result was emitted", async () => {
+ const emits = spyOptionalEmits();
+ let release!: () => void;
+ const gate = new Promise<void>((resolve) => { release = resolve; });
+ try {
+  const r = await scenario({ checkpointRetryMs: 10, post: async (msgs) => {
+   if (msgs.some((m) => m.payload.event === "init")) await gate;
+  }, checker: async ({ usage, landed }) => {
+   await usage(initFrame);
+   await sleepMs(30);
+   await usage(checkpointFrame); // pending behind the unacknowledged init
+   await usage(resultFrame); // the final result supersedes it
+   release();
+   await waitFor(() => landed.some((m) => m.payload.event === "result"), "result delivery");
+   await sleepMs(60); // several retry intervals: a stale pending checkpoint would fire here
+   return verdict;
+  } });
+  assert.equal(emits.seen.length, 0, "no optional frame was ever emitted");
+  assert.equal(r.landed.some(isCheckpoint), false);
+  assert.deepEqual(r.events, ["check_activity_start", "init", "result", "check_activity_summary"]);
+ } finally { release(); emits.restore(); }
+});
+
+it("checkpoint: no offer once the batcher has ever spilled, even after the spill is cleared", async () => {
+ const emits = spyOptionalEmits();
+ const spy = mock.method(MessageBatcher.prototype, "hasEverSpilled", () => true);
+ try {
+  const r = await scenario({ checkpointRetryMs: 10, checker: async ({ usage, landed }) => {
+   await usage(initFrame);
+   await waitFor(() => landed.some((m) => m.payload.event === "init"), "init delivery");
+   await usage(checkpointFrame); // isSpilled() is false (rearmed) but the sticky flag is set
+   await sleepMs(40);
+   await usage(resultFrame);
+   return verdict;
+  } });
+  assert.equal(emits.seen.length, 0);
+  assert.equal(r.landed.some(isCheckpoint), false);
+ } finally { spy.mock.restore(); emits.restore(); }
+});
+
+it("checkpoint: a fatal answer to a held checkpoint POST, with the result queued behind it, is retried in order and nothing trips", async () => {
+ let held = 0;
+ let release!: () => void;
+ let enteredHold!: () => void;
+ const gate = new Promise<void>((resolve) => { release = resolve; });
+ const entered = new Promise<void>((resolve) => { enteredHold = resolve; });
+ const r = await scenario({ noOutbox: true, post: async (msgs) => {
+  if (hasCheckpoint(msgs) && held++ === 0) {
+   enteredHold();
+   await gate;
+   throw new RequestError("POST", "/messages", 401, "{}");
+  }
+ }, checker: async ({ usage, landed }) => {
+  await usage(initFrame);
+  await waitFor(() => landed.some((m) => m.payload.event === "init"), "init delivery");
+  await usage(checkpointFrame);
+  await entered;
+  await usage(resultFrame);
+  release();
+  await waitFor(() => landed.some((m) => m.payload.event === "result"), "result delivery");
+  return verdict;
+ } });
+ assert.equal(held, 2, "the held POST failed once and the ordered retry carried the checkpoint again");
+ assert.deepEqual(r.events, ["check_activity_start", "init", CHECKPOINT_EVENT, "result", "check_activity_summary"]);
+ assert.deepEqual(r.calls.filter((x) => x !== "messages"), ["verdict:approve", "terminal:completed"]);
+ assert.deepEqual(r.landed.map((m) => m.seq), r.landed.map((_m, i) => i + 1));
+});
+
+it("checkpoint: a 413 on every body carrying the checkpoint replaces it, delivers the result and keeps the verdict", async () => {
+ const r = await scenario({ noOutbox: true, post: (msgs) => {
+  if (hasCheckpoint(msgs)) throw new RequestError("POST", "/messages", 413, "{}");
+ }, checker: async ({ usage, landed }) => {
+  await usage(initFrame);
+  await waitFor(() => landed.some((m) => m.payload.event === "init"), "init delivery");
+  await usage(checkpointFrame);
+  await usage(resultFrame); // same tick: the pair is posted together and refused as too large
+  await waitFor(() => landed.some((m) => m.payload.event === "result"), "result delivery");
+  return verdict;
+ } });
+ assert.equal(r.landed.some(isCheckpoint), false, "the original checkpoint payload was never accepted");
+ assert.deepEqual(r.events, ["check_activity_start", "init", "message_dropped", "result", "check_activity_summary"]);
+ assert.deepEqual(r.calls.filter((x) => x !== "messages"), ["verdict:approve", "terminal:completed"]);
+ assert.deepEqual(r.landed.map((m) => m.seq), r.landed.map((_m, i) => i + 1), "marker keeps the checkpoint's seq");
+});
+
+it("checkpoint: a permanently rejected checkpoint in a mixed batch is tombstoned without failing the check", async () => {
+ const r = await scenario({ noOutbox: true, post: (msgs) => {
+  if (hasCheckpoint(msgs)) throw new RequestError("POST", "/messages", 400, "{}");
+ }, checker: async ({ usage, landed }) => {
+  await usage(initFrame);
+  await waitFor(() => landed.some((m) => m.payload.event === "init"), "init delivery");
+  await usage(checkpointFrame);
+  await usage(resultFrame);
+  await waitFor(() => landed.some((m) => m.payload.event === "result"), "result delivery");
+  return verdict;
+ } });
+ assert.equal(r.landed.some(isCheckpoint), false);
+ assert.deepEqual(r.calls.filter((x) => x !== "messages"), ["verdict:approve", "terminal:completed"]);
+ assert.deepEqual(r.landed.map((m) => m.seq), r.landed.map((_m, i) => i + 1));
+});
+
+it("checkpoint: an undelivered required frame still fails the check model_error", async () => {
+ const r = await scenario({ post: (msgs) => {
+  if (msgs.some((m) => m.payload.event === "result")) throw new RequestError("POST", "/messages", 503, "{}");
+ }, checker: async ({ usage, landed }) => {
+  await usage(initFrame);
+  await waitFor(() => landed.some((m) => m.payload.event === "init"), "init delivery");
+  await usage(checkpointFrame);
+  await waitFor(() => landed.some(isCheckpoint), "checkpoint delivery");
+  await usage(resultFrame);
+  return verdict;
+ } });
+ assert.deepEqual(r.calls.filter((x) => x !== "messages"), ["verdict:failed:model_error", "terminal:failed"]);
+});
+
+it("checkpoint: a journal-only checkpoint keeps the verdict", async () => {
+ // Seqs: 1 marker, 2 init, 3 checkpoint, 4 result.
+ const spy = mock.method(MessageBatcher.prototype, "journalOnlySeqs", () => ({ seqs: new Set<number>([3]), overflow: false }));
+ try {
+  const r = await scenario({ checker: async ({ usage, landed }) => {
+   await usage(initFrame);
+   await waitFor(() => landed.some((m) => m.payload.event === "init"), "init delivery");
+   await usage(checkpointFrame);
+   await waitFor(() => landed.some(isCheckpoint), "checkpoint delivery");
+   await usage(resultFrame);
+   return verdict;
+  } });
+  assert.deepEqual(r.calls.filter((x) => x !== "messages"), ["verdict:approve", "terminal:completed"]);
+ } finally { spy.mock.restore(); }
+});
+
+for (const mode of ["held-init", "tombstoned-init", "journal-only-init"] as const) {
+ for (const lastSeq of [0, 40]) {
+  it("checkpoint: no offer while the init is " + mode.replace("-init", "") + " (claim last_seq " + lastSeq + ")", async () => {
+   const emits = spyOptionalEmits();
+   const spy = mode === "journal-only-init"
+    ? mock.method(MessageBatcher.prototype, "journalOnlySeqs", () => ({ seqs: new Set<number>([lastSeq + 2]), overflow: false })) : undefined;
+   let release!: () => void;
+   const gate = new Promise<void>((resolve) => { release = resolve; });
+   try {
+    const r = await scenario({ lastSeq, post: async (msgs) => {
+     if (msgs.some((m) => m.payload.event === "init")) {
+      if (mode === "held-init") await gate;
+      if (mode === "tombstoned-init") throw new RequestError("POST", "/messages", 400, "{}");
+     }
+    }, checker: async ({ usage, landed }) => {
+     await usage(initFrame);
+     if (mode === "held-init") { await sleepMs(30); await usage(checkpointFrame); release(); }
+     else { await waitFor(() => landed.some((m) => m.payload.event === "init" || m.payload.event === "message_dropped"), "init settled"); await usage(checkpointFrame); }
+     await usage(resultFrame);
+     return verdict;
+    } });
+    assert.equal(emits.seen.length, 0, "no optional frame was emitted");
+    assert.equal(r.landed.some(isCheckpoint), false);
+    if (mode !== "held-init") assert.deepEqual(r.calls.filter((x) => x !== "messages"), ["verdict:failed:model_error", "terminal:failed"]);
+   } finally { release(); emits.restore(); spy?.mock.restore(); }
+  });
+ }
+}
+
+it("checkpoint: a delivered init in a later claim generation still admits a checkpoint", async () => {
+ const r = await scenario({ lastSeq: 40, checker: async ({ usage, landed }) => {
+  await usage(initFrame);
+  await waitFor(() => landed.some((m) => m.payload.event === "init"), "init delivery");
+  await usage(checkpointFrame);
+  await waitFor(() => landed.some(isCheckpoint), "checkpoint delivery");
+  await usage(resultFrame);
+  return verdict;
+ } });
+ assert.deepEqual(r.landed.filter(isCheckpoint).map((m) => m.seq), [43]);
+ assert.deepEqual(r.calls.filter((x) => x !== "messages"), ["verdict:approve", "terminal:completed"]);
+});
+
+it("checkpoint: no offer behind a backlog, an unacknowledged optional frame, a trip or a spill", async () => {
+ // Backlog: a required frame is still in flight.
+ let emits = spyOptionalEmits();
+ try {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  await scenario({ post: async (msgs) => { if (msgs.some((m) => m.payload.event === "check_activity")) await gate; },
+   checker: async ({ usage, activity, landed }) => {
+    await usage(initFrame);
+    await waitFor(() => landed.some((m) => m.payload.event === "init"), "init delivery");
+    settleRead(activity, "a", "api/x.go");
+    await sleepMs(30);
+    await usage(checkpointFrame);
+    release();
+    return verdict;
+   } });
+  assert.equal(emits.seen.length, 0, "backlog");
+ } finally { emits.restore(); }
+ // Unacknowledged optional frame: the second offer is refused while the first is outstanding.
+ emits = spyOptionalEmits();
+ try {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const r = await scenario({ post: async (msgs) => { if (hasCheckpoint(msgs)) await gate; },
+   checker: async ({ usage, landed }) => {
+    await usage(initFrame);
+    await waitFor(() => landed.some((m) => m.payload.event === "init"), "init delivery");
+    await usage(checkpointFrame);
+    await sleepMs(30);
+    await usage(checkpointFrame);
+    release();
+    await usage(resultFrame);
+    return verdict;
+   } });
+  assert.equal(emits.seen.length, 1, "unacked optional");
+  assert.equal(r.landed.filter(isCheckpoint).length, 1);
+ } finally { emits.restore(); }
+ // Trip: a fatal answer to a required frame trips the channel; nothing optional is offered after it.
+ emits = spyOptionalEmits();
+ try {
+  await scenario({ noOutbox: true, post: (msgs) => { if (msgs.some((m) => m.payload.event === "check_activity")) throw new RequestError("POST", "/messages", 401, "{}"); },
+   checker: async ({ usage, activity, landed }) => {
+    await usage(initFrame);
+    await waitFor(() => landed.some((m) => m.payload.event === "init"), "init delivery");
+    settleRead(activity, "a", "api/x.go");
+    await sleepMs(80);
+    await usage(checkpointFrame);
+    return verdict;
+   } });
+  assert.equal(emits.seen.length, 0, "trip");
+ } finally { emits.restore(); }
+ // Spill: an outage on a required frame past the window spills to the outbox; nothing optional is offered.
+ emits = spyOptionalEmits();
+ try {
+  await scenario({ transientTripMs: 30, post: (msgs) => { if (msgs.some((m) => m.payload.event === "check_activity")) throw new RequestError("POST", "/messages", 503, "{}"); },
+   checker: async ({ usage, activity, landed }) => {
+    await usage(initFrame);
+    await waitFor(() => landed.some((m) => m.payload.event === "init"), "init delivery");
+    settleRead(activity, "a", "api/x.go");
+    await sleepMs(150);
+    await usage(checkpointFrame);
+    return verdict;
+   } });
+  assert.equal(emits.seen.length, 0, "spill");
+ } finally { emits.restore(); }
 });
