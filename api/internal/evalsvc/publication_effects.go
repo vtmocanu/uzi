@@ -186,7 +186,7 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 		return publicationNext(pubManual, "draft_unavailable"), row, nil
 	}
 	repo := forge.DraftRepository{ID: row.ForgeProjectID, Visibility: forge.RepositoryVisibility(row.RepositoryVisibility.String)}
-	if authorized && send {
+	if authorized && send && (row.Stage == pubRefPending || row.Stage == pubDraftPending) {
 		var admission storedAdmission
 		if err := json.Unmarshal(eval.AdmissionSummary, &admission); err != nil {
 			return publicationResult{}, row, err
@@ -404,7 +404,7 @@ func (e publicationEffect) reconcileDraft(ctx context.Context, ack forge.DraftMe
 	if revoked || pr.State == forge.MRStateClosed {
 		result.stage = pubCleanup
 		result.next = time.Now()
-	} else {
+	} else if e.repo.Path != "" {
 		// The driver applies only an existing label ID and rechecks draft
 		// identity before mutation. Label errors do not affect custody.
 		_ = e.code.AddEvaluationLabel(ctx, e.repo, pr)

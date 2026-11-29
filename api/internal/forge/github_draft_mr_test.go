@@ -349,19 +349,21 @@ func TestGitHubEvaluationDraftSearchRejectsMissingContinuation(t *testing.T) {
 }
 
 func TestGitHubEvaluationDraftSearchRemembersAdvertisedLastPage(t *testing.T) {
+	var pages atomic.Int32
 	g := draftTestDriver(t, map[string]http.HandlerFunc{
 		draftTestRepoPath + "/pulls": func(w http.ResponseWriter, r *http.Request) {
+			pages.Add(1)
 			if r.URL.Query().Get("page") == "1" {
 				w.Header().Set("Link", `<https://unused.invalid/?page=2>; rel="next", <https://unused.invalid/?page=3>; rel="last"`)
-				_, _ = io.WriteString(w, "[{}]")
+				_, _ = io.WriteString(w, "["+draftTestPR(9, 7, "unrelated-head", "open", "null")+"]")
 				return
 			}
 			_, _ = io.WriteString(w, "[]")
 		},
 	})
 	got, err := g.ListMergeRequestsBySourceHead(t.Context(), DraftRepository{ID: 7, Visibility: RepositoryPrivate}, draftTestInput().SourceRef)
-	if got != nil || !errors.Is(err, ErrDraftEvidence) {
-		t.Fatalf("incomplete head search = %+v, %v", got, err)
+	if pages.Load() != 2 || got != nil || !errors.Is(err, ErrDraftEvidence) {
+		t.Fatalf("incomplete head search after %d pages = %+v, %v", pages.Load(), got, err)
 	}
 }
 
@@ -381,6 +383,32 @@ func TestGitHubListLabelsContinuesPastEvaluationPageLimit(t *testing.T) {
 	labels, err := g.ListLabels(t.Context(), 7)
 	if err != nil || len(labels) != draftPageLimit+1 || labels[draftPageLimit].NodeID != fmt.Sprintf("node-%d", draftPageLimit+1) {
 		t.Fatalf("ordinary label list returned %d labels, error %v", len(labels), err)
+	}
+}
+
+func TestGitHubListLabelsRejectsOversizedLaterPage(t *testing.T) {
+	var pages atomic.Int32
+	g := draftTestDriver(t, map[string]http.HandlerFunc{
+		draftTestRepoPath + "/labels": func(w http.ResponseWriter, r *http.Request) {
+			pages.Add(1)
+			switch r.URL.Query().Get("page") {
+			case "1":
+				w.Header().Set("Link", `<https://unused.invalid/?page=2>; rel="next"`)
+				_, _ = io.WriteString(w, `[{"name":"first","node_id":"node-1"}]`)
+			case "2":
+				// A valid page with one label. Only its response size violates the limit.
+				_, _ = fmt.Fprintf(w, `[{"name":"second","node_id":"node-2","description":%q}]`,
+					strings.Repeat("x", draftPageBytes))
+			default:
+				t.Errorf("unexpected label page %q", r.URL.Query().Get("page"))
+				http.NotFound(w, r)
+			}
+		},
+	})
+	labels, err := g.ListLabels(t.Context(), 7)
+	var tooLarge *ResponseTooLargeError
+	if pages.Load() != 2 || labels != nil || !errors.As(err, &tooLarge) {
+		t.Fatalf("ordinary label list after %d pages returned %d labels, error %v", pages.Load(), len(labels), err)
 	}
 }
 

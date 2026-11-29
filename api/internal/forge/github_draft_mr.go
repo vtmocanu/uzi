@@ -33,6 +33,7 @@ type githubDraftRepo struct {
 	ID            int64
 	Visibility    RepositoryVisibility
 	Private       *bool
+	Permissions   struct{ Admin, Maintain, Push bool }
 	Name          string
 	DefaultBranch string `json:"default_branch"`
 	FullName      string `json:"full_name"`
@@ -141,6 +142,9 @@ func (g *github) ResolveEvalGitURL(ctx context.Context, repo DraftRepository, ap
 	r, err := g.draftRoute(ctx, repo)
 	if err != nil {
 		return "", err
+	}
+	if !r.Permissions.Push && !r.Permissions.Maintain && !r.Permissions.Admin {
+		return "", ErrDraftEvidence
 	}
 	web, err := url.Parse(r.WebURL)
 	if err != nil || web.Scheme != "https" || web.User != nil || web.RawPath != "" ||
