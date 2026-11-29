@@ -549,6 +549,7 @@ func (r *Replier) shouldTell(slackID, kind string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
+	r.pruneLocked(now)
 	if at, ok := r.told[key]; ok && now.Sub(at) < coalesceTTL {
 		return false
 	}
