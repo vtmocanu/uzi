@@ -4,7 +4,7 @@
 
 **Date**: 2026-11-28
 
-**PRD**: [#4809, Evals core](../prds/4809-evals-core.md)
+**PRD**: [#4809, Evals core](../prds/done/4809-evals-core.md)
 **Umbrella**: [#4808, Evals shared contract](../prds/4808-evals.md)
 
 ## Decision (summary)

@@ -1,6 +1,6 @@
 # PRD #4809: Evals core, compare two run configurations on one open issue
 
-**Status**: Draft  
+**Status**: Done (2026-11-29)
 **Priority**: Normal  
 **Umbrella**: #4808  
 **Blocked by**: none
@@ -73,6 +73,14 @@ Acceptance: examples 2 and 3; cancel stops admission and cancels the active tria
 - Verify the strict packaged Codex conformance proof on the exact PR head. In the worker build environment, `task test:codex-m4` stopped while building the private-CA worker image. The root-directory group was `10001`, while the existing build assertion requires `0`. The failure reproduced with the unchanged base Dockerfile at `9b01869db`. Record the tested SHA and evidence that the packaged tests ran and passed. If PR path filters skip this leg, use the existing workflow dispatch or a compatible maintainer environment.
 - Full `test:api`, `test:web`, `gate:repo` pending exact-head PR CI.
 
+## Implementation evidence
+
+- PostgreSQL 18 coverage exercises competing admission, finalized spend stopping a third trial, cancellation with no claim, cancellation racing a committed usage fold, frozen model and settings after service restart, and owner-scoped reports and artifact downloads.
+- Retention tests cover the storage ceiling, oldest-first eviction across finished evals, expiry before cleanup, and paginated cleanup that progresses past a locked owner. The independent worker and API forge-guard negative controls failed as expected when their respective guards were removed.
+- The bound legacy ephemeral worker could not claim. Reaping freed the slot, and the capable replacement claimed the trial.
+- The local `TestEvalWorkerFlowLiveDB` runtime was 4.42 seconds on the one-trial foundation and 6.10 seconds with the repeated-trial and restart cases on PostgreSQL 18. The expanded test covers two additional scenarios. CI critical-path, queue, rerun and cache effects remain unmeasured.
+- The zero-forge-writes E2E phase remains owed as specified in Testing decisions. Exact-head CI and packaged Codex evidence remain landing checks. The local private-CA build stopped at the same Dockerfile step on the merged candidate and the pinned default-branch base.
+
 ## Decision Log
 
 - **New run kind, not an issue-run flag.** A flag would inherit the issue branch, the one-active-run rule, lifecycle writes and every reactor keyed on `issue`. Rejected: `task` with `open_mr=false`, because tasks still push their branch.
@@ -86,6 +94,6 @@ Acceptance: examples 2 and 3; cancel stops admission and cancels the active tria
 - **Two candidates.** The owner's question is A versus B; more candidates multiply cost and reviewer work.
 - **In-run cross-check off.** Plan cross-check can force a human gate, and the code-check child does not attach to this kind; turning it on per candidate would change what is compared.
 - **Limit waits reported by count, not subtracted.** Banking limit-wait seconds would be new accounting on every run kind. Rejected: failing a trial on a usage limit (noise unrelated to the configuration).
-- **Owner accepted the residual disk risk of plain Git fetch.** A cold cache requests the pinned commit, which can still bring a large pack and expand into a large checkout. The per-owner and per-eval admission limits and artifact caps leave aggregate worker load across owners and ordinary runs subject to the available worker slots and shared storage. No hard per-trial disk quota or aggregate eval disk budget is part of core. See [ADR-4809](../adr/4809-evals-core.md#owner-decision-on-cold-git-disk-use).
+- **Owner accepted the residual disk risk of plain Git fetch.** A cold cache requests the pinned commit, which can still bring a large pack and expand into a large checkout. The per-owner and per-eval admission limits and artifact caps leave aggregate worker load across owners and ordinary runs subject to the available worker slots and shared storage. No hard per-trial disk quota or aggregate eval disk budget is part of core. See [ADR-4809](../../adr/4809-evals-core.md#owner-decision-on-cold-git-disk-use).
 - **No feature switch; only the web UI waits.** The owner decided docs, CLI and API ship with each PRD and only the Evals tab waits for #4814. Rejected: an instance-wide off-by-default switch.
 - **"Pass" before grading is completion plus a non-empty diff,** stated as provisional; #4810 replaces it.
