@@ -98,6 +98,13 @@ type AnalyticsPrecomputedState struct {
 	InvalidatedXact pgtype.Uint64      `json:"invalidated_xact"`
 }
 
+type AnswerSubmissionReceipt struct {
+	RunID       uuid.UUID          `json:"run_id"`
+	QuestionID  string             `json:"question_id"`
+	AnswerLabel pgtype.Text        `json:"answer_label"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+}
+
 type AnthropicRateLimit struct {
 	UserSecretID     uuid.UUID          `json:"user_secret_id"`
 	UserID           uuid.UUID          `json:"user_id"`
@@ -2096,6 +2103,7 @@ type RunUserInput struct {
 	GateRevision            pgtype.Int8        `json:"gate_revision"`
 	IncludedAt              pgtype.Timestamptz `json:"included_at"`
 	InclusionReported       bool               `json:"inclusion_reported"`
+	ClientRef               pgtype.UUID        `json:"client_ref"`
 }
 
 type ScheduleOnceFire struct {
@@ -2176,6 +2184,11 @@ type SlackRunMessage struct {
 	LimitPausedAt               pgtype.Timestamptz `json:"limit_paused_at"`
 	ParkKind                    pgtype.Text        `json:"park_kind"`
 	GateRevision                pgtype.Int8        `json:"gate_revision"`
+	GateClaimKind               pgtype.Text        `json:"gate_claim_kind"`
+	GateClaimPriorState         pgtype.Text        `json:"gate_claim_prior_state"`
+	GateClaimedAt               pgtype.Timestamptz `json:"gate_claimed_at"`
+	GateClaimID                 pgtype.UUID        `json:"gate_claim_id"`
+	GateDecidedRevision         pgtype.Int8        `json:"gate_decided_revision"`
 }
 
 type TaskReview struct {

@@ -58,20 +58,22 @@ type PlanGateSubmitter interface {
 	// ErrSelectionRejected sentinel when it no longer holds. expectedGateRevision is the
 	// card's revision, as for SubmitInput (ErrGateRevisionMismatch on a changed gate).
 	SubmitApproval(ctx context.Context, userID, runID uuid.UUID, source string, expectedGateRevision *int64) error
-	// SubmitAnswer enqueues an `answer` to the clarification question named by
-	// questionID, carrying the user's reply text (PRD #88 M3).
+	// SubmitAnswers records answers to the clarification question named by questionID
+	// together with its receipt, in one transaction (PRD #88 M3, PRD #4847 module 2).
 	//
-	// It takes the id and the text as plain strings for the same reason SubmitApproval
-	// takes a source string: the JSON body is workersvc's own AnswerBody, built by the
-	// adapter in main, so the wire shape is declared EXACTLY ONCE and Slack cannot drift
-	// into being a second contract. The server re-validates questionID against the run's
-	// open_question_id and re-encodes from its own scrubbed values, so what is passed
-	// here is a request, never a trusted record.
+	// It takes plain strings for the same reason SubmitApproval takes a source string: the
+	// JSON body is workersvc's own AnswerBody, built behind the adapter in main, so the wire
+	// shape is declared EXACTLY ONCE and Slack cannot drift into being a second contract.
+	// The server re-validates questionID against the run's open_question_id and re-encodes
+	// from its own scrubbed values, so what is passed here is a request, never a trusted
+	// record. opts carries the anchor coordinates the submit re-checks under the anchor row
+	// lock, the receipt mode and the receipt label.
 	//
-	// A run that has moved off that question is rejected with the ErrAnswerStale /
-	// ErrNotAwaitingInput sentinels rather than a generic error, so the replier can say
-	// which happened.
-	SubmitAnswer(ctx context.Context, userID, runID uuid.UUID, questionID, text string) error
+	// A run that has moved off that question is rejected with ErrAnswerStale /
+	// ErrNotAwaitingInput; the other outcomes are ErrAnswerInvalid, ErrAnswerAlreadySubmitted,
+	// ErrAnswerCardReplaced and ErrAnswerUncertain (COMMIT failed: the answer may or may not
+	// be recorded).
+	SubmitAnswers(ctx context.Context, userID, runID uuid.UUID, questionID string, answers []string, opts AnswerOptions) error
 
 	// LiveChatForUser reports the user's newest non-terminal chat run, if any (PRD
 	// #191 M2, Decision 3). The Slack opener refuses a second top-level DM while a

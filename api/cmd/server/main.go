@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -744,6 +743,8 @@ func run() error {
 		// reason and the fix command, computed by the same weeklylimit function the run DTO uses.
 		slacksvc.WithWeeklyLimit(weeklyLimits.ForRunID),
 	)
+	// An accepted threaded answer asks the notifier to refresh the question card (PRD #4847).
+	slackReplier.SetQuestionCardPublisher(slackNotifier)
 	// Notifications write seam (PRD #46 M2): the one place that creates notification
 	// rows. It persists the row first, then delivers best-effort through slackNotifier
 	// (reusing its per-user opt-in gating + drain goroutine via a separate queue). The
@@ -1987,47 +1988,76 @@ func translateGateSubmitErr(err error) error {
 	return err
 }
 
-// SubmitAnswer adapts the Slack clarification reply (PRD #88 M3): the replier passes
-// the question id it derived from the thread plus the reply text, and the JSON body is
-// built HERE from workersvc.AnswerBody — the same type the web and CLI paths marshal.
+// SubmitAnswers adapts the Slack clarification answer (PRD #88 M3, PRD #4847 module 2) to
+// workersvc.SubmitAnswers. The wire body is built inside workersvc from its own AnswerBody,
+// so Slack cannot drift into a second contract for the same input kind, and slacksvc stays
+// free of a workersvc import.
 //
-// That is the point of routing it through main rather than letting slacksvc marshal
-// its own struct: the wire shape is declared exactly once, so Slack cannot drift into
-// a second contract for the same input kind. It is the same trade SubmitApproval makes
-// above, for the same reason — keeping the translation here keeps slacksvc free of a
-// workersvc import.
+// The question id and the answers pass through UNMODIFIED: the id is compared for equality
+// against runs.open_question_id and never parsed for meaning, and answers are index-aligned
+// with the question payload (the replier sends exactly one, at index 0, deliberately: repeating
+// one message under every question would assert it answers each).
 //
-// The two sentinels are translated for the same reason ErrInvalidSelection is: the run
-// can leave the question between the replier reading its status and this call landing,
-// and a silent drop would leave the user with neither a ✅ nor an explanation.
-func (g gateSubmitter) SubmitAnswer(ctx context.Context, userID, runID uuid.UUID, questionID, text string) error {
-	body, err := answerInputBody(questionID, text)
-	if err != nil {
-		return err
+// The anchor coordinates become a workersvc Precondition that runs under the run lock: it
+// locks the run's slack_run_messages row and refuses unless channel, root, question ts and
+// question id still match, so an answer written against a card a re-card replaced is refused.
+//
+// The run can leave the question between the replier reading its status and this call
+// landing, so the sentinels are translated rather than letting a silent drop leave the user
+// with neither a check nor an explanation.
+func (g gateSubmitter) SubmitAnswers(ctx context.Context, userID, runID uuid.UUID, questionID string, answers []string, opts slacksvc.AnswerOptions) error {
+	mode := workersvc.AnswerRequired
+	if opts.Mode == slacksvc.AnswerRecordOnly {
+		mode = workersvc.AnswerRecordOnly
 	}
-	_, err = g.svc.SubmitInput(ctx, userID, runID, "answer", string(body), nil)
+	_, err := g.svc.SubmitAnswers(ctx, userID, runID, questionID, answers, workersvc.AnswerOptions{
+		Precondition: anchorPrecondition(opts),
+		Mode:         mode,
+		Label:        opts.Label,
+	})
+	return translateAnswerErr(err)
+}
+
+// anchorPrecondition builds the in-transaction anchor check for SubmitAnswers.
+func anchorPrecondition(opts slacksvc.AnswerOptions) func(context.Context, *store.Queries, store.Run) error {
+	return func(ctx context.Context, q *store.Queries, run store.Run) error {
+		m, err := q.LockSlackRunMessageForUpdate(ctx, run.ID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return workersvc.ErrAnswerCardReplaced
+		}
+		if err != nil {
+			return err
+		}
+		if m.ChannelID != opts.ChannelID || m.RootTs != opts.RootTS ||
+			!m.QuestionTs.Valid || m.QuestionTs.String != opts.QuestionTS ||
+			!m.QuestionID.Valid || m.QuestionID.String != opts.QuestionID {
+			return workersvc.ErrAnswerCardReplaced
+		}
+		return nil
+	}
+}
+
+// translateAnswerErr maps workersvc's answer sentinels onto slacksvc's. ErrCommitUncertain is
+// checked first: it wraps the underlying commit error, which must never be read as any other
+// outcome.
+func translateAnswerErr(err error) error {
 	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, workersvc.ErrCommitUncertain):
+		return slacksvc.ErrAnswerUncertain
+	case errors.Is(err, workersvc.ErrAnswerAlreadySubmitted):
+		return slacksvc.ErrAnswerAlreadySubmitted
+	case errors.Is(err, workersvc.ErrAnswerCardReplaced):
+		return slacksvc.ErrAnswerCardReplaced
 	case errors.Is(err, workersvc.ErrStaleAnswer):
 		return slacksvc.ErrAnswerStale
 	case errors.Is(err, workersvc.ErrRunNotAwaitingInput):
 		return slacksvc.ErrNotAwaitingInput
+	case errors.Is(err, workersvc.ErrInvalidAnswer):
+		return slacksvc.ErrAnswerInvalid
 	}
 	return err
-}
-
-// answerInputBody encodes a Slack reply as the `answer` steering-input body. Split out
-// of SubmitAnswer so the two claims it makes are testable without a run service:
-//
-//   - the reply lands as EXACTLY ONE answer, at index 0. The worker aligns answers with
-//     the question payload's `questions` array, so a card carrying several questions
-//     shows the rest as unanswered to the lead. That is deliberate — repeating one
-//     message's prose under every question would assert it answers each of them, and a
-//     lead that re-asks is a visible failure where a wrong assumption is a silent one.
-//   - the question id passes through UNMODIFIED. It is compared for equality against
-//     runs.open_question_id and never parsed for meaning, so anything that trimmed,
-//     normalised or defaulted it here would break the identity guard silently.
-func answerInputBody(questionID, text string) ([]byte, error) {
-	return json.Marshal(workersvc.AnswerBody{QuestionID: questionID, Answers: []string{text}})
 }
 
 // LiveChatForUser adapts the Slack chat opener's Decision 3 refusal to the run

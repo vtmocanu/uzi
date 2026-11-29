@@ -738,7 +738,7 @@ WITH cancelled AS (
 )
 INSERT INTO run_user_inputs (run_id, kind, body)
 SELECT cancelled.id, 'pause_cancel', NULL::text FROM cancelled
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 // Withdraw a pending pause AND write the kind='pause_cancel' audit row in ONE statement
@@ -766,6 +766,7 @@ func (q *Queries) CancelPauseInput(ctx context.Context, id uuid.UUID) (RunUserIn
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -4211,7 +4212,7 @@ SELECT selected.run_id, 'approve_plan', $1,
        CASE WHEN selected.run_kind NOT IN ('chat', 'judge') AND selected.run_status = 'awaiting_approval' AND selected.run_gate_revision > 0
             THEN selected.run_gate_revision END
 FROM selected
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateApprovePlanInputParams struct {
@@ -4275,6 +4276,7 @@ func (q *Queries) CreateApprovePlanInput(ctx context.Context, arg CreateApproveP
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -4282,7 +4284,7 @@ func (q *Queries) CreateApprovePlanInput(ctx context.Context, arg CreateApproveP
 const createCompletionDecisionInput = `-- name: CreateCompletionDecisionInput :one
 INSERT INTO run_user_inputs (run_id, kind, body, question_id)
 VALUES ($1, 'completion_decision', $2, $3)
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateCompletionDecisionInputParams struct {
@@ -4314,6 +4316,7 @@ func (q *Queries) CreateCompletionDecisionInput(ctx context.Context, arg CreateC
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -4422,7 +4425,7 @@ SELECT locked.id, 'approve_plan', $1,
        CASE WHEN locked.kind NOT IN ('chat', 'judge') AND locked.status = 'awaiting_approval' AND locked.gate_revision > 0
             THEN locked.gate_revision END
 FROM locked
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateGateVerdictInputParams struct {
@@ -4468,6 +4471,7 @@ func (q *Queries) CreateGateVerdictInput(ctx context.Context, arg CreateGateVerd
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -4490,7 +4494,7 @@ WITH paused_req AS (
 )
 INSERT INTO run_user_inputs (run_id, kind, body)
 SELECT paused_req.id, 'pause', $1 FROM paused_req
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreatePauseInputParams struct {
@@ -4536,6 +4540,7 @@ func (q *Queries) CreatePauseInput(ctx context.Context, arg CreatePauseInputPara
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -5345,7 +5350,7 @@ func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (Run, erro
 const createRunAnswerInput = `-- name: CreateRunAnswerInput :one
 INSERT INTO run_user_inputs (run_id, kind, body, question_id)
 VALUES ($1, 'answer', $2, $3)
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateRunAnswerInputParams struct {
@@ -5388,6 +5393,7 @@ func (q *Queries) CreateRunAnswerInput(ctx context.Context, arg CreateRunAnswerI
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -5396,7 +5402,7 @@ const createRunInput = `-- name: CreateRunInput :one
 
 INSERT INTO run_user_inputs (run_id, kind, body)
 VALUES ($1, $2, $3)
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateRunInputParams struct {
@@ -5433,6 +5439,7 @@ func (q *Queries) CreateRunInput(ctx context.Context, arg CreateRunInputParams) 
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -5454,7 +5461,7 @@ SELECT bumped.run_id, 'revise_plan', $1,
        CASE WHEN bumped.run_kind NOT IN ('chat', 'judge') AND bumped.run_status = 'awaiting_approval' AND bumped.run_gate_revision > 0
             THEN bumped.run_gate_revision END
 FROM bumped
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateRunReviseInputIfUnderCapParams struct {
@@ -5561,6 +5568,7 @@ func (q *Queries) CreateRunReviseInputIfUnderCap(ctx context.Context, arg Create
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -5580,7 +5588,7 @@ superseded AS (
 )
 INSERT INTO run_user_inputs (run_id, kind, body)
 SELECT capped.id, 'scope', $1 FROM capped
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateScopeCeilingInputParams struct {
@@ -5632,6 +5640,7 @@ func (q *Queries) CreateScopeCeilingInput(ctx context.Context, arg CreateScopeCe
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -5654,7 +5663,7 @@ SELECT stamped.run_id, $1, $2,
                  AND stamped.run_status = 'awaiting_approval' AND stamped.run_gate_revision > 0
             THEN stamped.run_gate_revision END
 FROM stamped
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateStopVerdictInputParams struct {
@@ -5730,6 +5739,7 @@ func (q *Queries) CreateStopVerdictInput(ctx context.Context, arg CreateStopVerd
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -13781,7 +13791,7 @@ func (q *Queries) ListDockerBlockedReposForUser(ctx context.Context, arg ListDoc
 }
 
 const listFollowUpInputsForRun = `-- name: ListFollowUpInputsForRun :many
-SELECT id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported FROM run_user_inputs
+SELECT id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref FROM run_user_inputs
 WHERE run_id = $1 AND kind IN ('follow_up', 'scope')
 ORDER BY id DESC
 `
@@ -13827,6 +13837,7 @@ func (q *Queries) ListFollowUpInputsForRun(ctx context.Context, runID uuid.UUID)
 			&i.GateRevision,
 			&i.IncludedAt,
 			&i.InclusionReported,
+			&i.ClientRef,
 		); err != nil {
 			return nil, err
 		}
@@ -31710,7 +31721,7 @@ WITH stamped AS (
 )
 INSERT INTO run_user_inputs (run_id, kind, body)
 SELECT stamped.id, 'cancel', $1::text FROM stamped
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type StampTerminalTargetCancelInputParams struct {
@@ -31751,6 +31762,7 @@ func (q *Queries) StampTerminalTargetCancelInput(ctx context.Context, arg StampT
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }

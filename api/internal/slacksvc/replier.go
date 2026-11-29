@@ -106,7 +106,19 @@ type Replier struct {
 	// the chat thread routes its reply to a different run. Nil (tests, or a deployment
 	// that never wires it) means no steer interception; replies fall through unchanged.
 	steer *SteerPendings
+
+	// cards is told after an accepted answer so the question card can be refreshed (PRD
+	// #4847). Nil (tests, or a deployment that never wires it) skips the call.
+	cards QuestionCardPublisher
 }
+
+// QuestionCardPublisher is the slice of *Notifier the replier uses after an accepted answer.
+type QuestionCardPublisher interface {
+	PublishQuestionCard(runID uuid.UUID)
+}
+
+// SetQuestionCardPublisher wires the post-answer card refresh; nil disables it.
+func (r *Replier) SetQuestionCardPublisher(p QuestionCardPublisher) { r.cards = p }
 
 // SetChatSpendGuard wires the per-user chat spend guard for the top-level-DM opener
 // (PRD #191 M2, Decision 9). Call once at startup, before the socket manager serves;
@@ -439,10 +451,24 @@ func (r *Replier) answer(ctx context.Context, m MessageReply, userID uuid.UUID, 
 			"That reply had no text — answer in words and I'll pass it to the run.")
 		return
 	}
-	err := r.svc.SubmitAnswer(ctx, userID, anchor.RunID, qid, text)
+	// RecordOnly: a threaded reply stays acceptable after a modal answer, and twice; the
+	// receipt only records that an answer exists. The coordinates are the anchor's own, so
+	// the submit refuses when a re-card replaced the question between this read and the lock.
+	err := r.svc.SubmitAnswers(ctx, userID, anchor.RunID, qid, []string{text}, AnswerOptions{
+		ChannelID: anchor.ChannelID, RootTS: anchor.RootTs,
+		QuestionTS: anchor.QuestionTs.String, QuestionID: anchor.QuestionID.String,
+		Mode: AnswerRecordOnly,
+	})
 	switch {
 	case err == nil:
 		r.ack(ctx, m)
+		if r.cards != nil {
+			r.cards.PublishQuestionCard(anchor.RunID)
+		}
+	case errors.Is(err, ErrAnswerCardReplaced):
+		r.ephemeral(ctx, m, "This card was replaced, answer in the newer thread.")
+	case errors.Is(err, ErrAnswerUncertain):
+		r.ephemeral(ctx, m, "This may not have been recorded. Check the thread before trying again.")
 	case errors.Is(err, ErrAnswerStale), errors.Is(err, ErrNotAwaitingInput):
 		// Lost a race to another surface between the status read and this submit. Surfaced
 		// rather than dropped: no ✅, and a notice that says which way it went.

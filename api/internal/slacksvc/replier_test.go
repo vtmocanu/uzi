@@ -651,7 +651,7 @@ func parkedRun(runID, userID uuid.UUID) store.Run {
 }
 
 // A reply that FOLLOWS the question card is the answer to that question: it submits
-// through SubmitAnswer naming the id the user was actually shown, and is acked.
+// through SubmitAnswers naming the id the user was actually shown, and is acked.
 //
 // The kind is the discriminating half — the default arm would have made this a
 // follow_up, which the worker queues for an implement turn that never arrives, because
@@ -1010,6 +1010,66 @@ func TestReplierFollowUpFinalizingRefusalIsEphemeral(t *testing.T) {
 			}
 			if len(fp.reactions) != 0 {
 				t.Fatalf("a refused follow-up must not be acked: %+v", fp.reactions)
+			}
+		})
+	}
+}
+
+// The answer goes through SubmitAnswers as a one-element slice in RecordOnly mode with the
+// anchor's own coordinates, and an accepted answer tells the card publisher.
+type fakeCardPublisher struct{ runs []uuid.UUID }
+
+func (f *fakeCardPublisher) PublishQuestionCard(id uuid.UUID) { f.runs = append(f.runs, id) }
+
+func TestReplierAnswerSubmitsRecordOnlyWithAnchorCoordinates(t *testing.T) {
+	runID, user := uuid.New(), store.User{ID: uuid.New()}
+	anchor := questionAnchor(runID, "q-9", questionCardTS)
+	fs := &fakeReplierStore{user: user, anchor: anchor}
+	sub := &fakeSubmitter{run: parkedRun(runID, user.ID)}
+	cards := &fakeCardPublisher{}
+	r := NewReplier(fs, sub, &fakePoster{}, nil)
+	r.SetQuestionCardPublisher(cards)
+
+	r.HandleMessage(context.Background(), replyAt("use redis", afterCardTS))
+
+	if len(sub.answers) != 1 {
+		t.Fatalf("want one SubmitAnswers call: %+v", sub.answers)
+	}
+	got := sub.answers[0]
+	want := AnswerOptions{ChannelID: anchor.ChannelID, RootTS: anchor.RootTs, QuestionTS: questionCardTS, QuestionID: "q-9", Mode: AnswerRecordOnly}
+	if len(got.answers) != 1 || got.answers[0] != "use redis" || got.opts != want {
+		t.Fatalf("answers=%q opts=%+v, want one answer and %+v", got.answers, got.opts, want)
+	}
+	if len(cards.runs) != 1 || cards.runs[0] != runID {
+		t.Fatalf("an accepted answer must publish the question card once: %+v", cards.runs)
+	}
+}
+
+func TestReplierAnswerFailureTextsAndNoCardRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"card replaced", ErrAnswerCardReplaced, "This card was replaced, answer in the newer thread."},
+		{"commit uncertain", ErrAnswerUncertain, "This may not have been recorded. Check the thread before trying again."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runID, user := uuid.New(), store.User{ID: uuid.New()}
+			fs := &fakeReplierStore{user: user, anchor: questionAnchor(runID, "q-9", questionCardTS)}
+			sub := &fakeSubmitter{run: parkedRun(runID, user.ID), answerErr: tc.err}
+			fp := &fakePoster{}
+			cards := &fakeCardPublisher{}
+			r := NewReplier(fs, sub, fp, nil)
+			r.SetQuestionCardPublisher(cards)
+
+			r.HandleMessage(context.Background(), replyAt("use redis", afterCardTS))
+
+			if len(fp.ephemerals) != 1 || fp.ephemerals[0].text != tc.want {
+				t.Fatalf("ephemerals = %+v, want %q", fp.ephemerals, tc.want)
+			}
+			if len(fp.reactions) != 0 || len(cards.runs) != 0 {
+				t.Fatalf("a failed answer must not ack or refresh the card: acks=%+v cards=%+v", fp.reactions, cards.runs)
 			}
 		})
 	}

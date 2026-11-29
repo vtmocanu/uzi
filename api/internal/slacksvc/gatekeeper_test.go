@@ -129,7 +129,9 @@ type submittedChatTurn struct {
 type submittedAnswer struct {
 	userID, runID uuid.UUID
 	questionID    string
-	text          string
+	text          string // the single answer, for the replier's one-element submit
+	answers       []string
+	opts          AnswerOptions
 }
 
 func (f *fakeSubmitter) GetRun(context.Context, uuid.UUID, uuid.UUID) (store.Run, error) {
@@ -149,8 +151,12 @@ func (f *fakeSubmitter) SubmitApproval(_ context.Context, userID, runID uuid.UUI
 	}
 	return f.approveErr
 }
-func (f *fakeSubmitter) SubmitAnswer(_ context.Context, userID, runID uuid.UUID, questionID, text string) error {
-	f.answers = append(f.answers, submittedAnswer{userID, runID, questionID, text})
+func (f *fakeSubmitter) SubmitAnswers(_ context.Context, userID, runID uuid.UUID, questionID string, answers []string, opts AnswerOptions) error {
+	text := ""
+	if len(answers) == 1 {
+		text = answers[0]
+	}
+	f.answers = append(f.answers, submittedAnswer{userID, runID, questionID, text, answers, opts})
 	return f.answerErr
 }
 
