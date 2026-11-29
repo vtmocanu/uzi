@@ -163,7 +163,7 @@ func checkSweepPassesFlow(t *testing.T, fset *token.FileSet, file *ast.File, pas
 	var litAssign *ast.AssignStmt
 	for _, d := range file.Decls {
 		fd, ok := d.(*ast.FuncDecl)
-		if !ok || fd.Body == nil || fd.Name.Name != "run" {
+		if !ok || fd.Body == nil || fd.Recv != nil || fd.Name.Name != "run" {
 			continue
 		}
 		ast.Inspect(fd.Body, func(n ast.Node) bool {

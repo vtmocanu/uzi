@@ -235,11 +235,12 @@ func checkAnalyticsPrecomputeSchedulerAST(t *testing.T) {
 		if !ok {
 			return false
 		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
+		// Unparen both the callee and the receiver, so `(x).Stop()` or `(x.Stop)()` still match.
+		sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
 		if !ok || sel.Sel.Name != "Stop" {
 			return false
 		}
-		id, ok := sel.X.(*ast.Ident)
+		id, ok := ast.Unparen(sel.X).(*ast.Ident)
 		return ok && id.Name == x
 	}
 	// Statements that are directly in the body of `if <x> != nil { ... }` (no init, no else; the
@@ -275,7 +276,7 @@ func checkAnalyticsPrecomputeSchedulerAST(t *testing.T) {
 			return true
 		}
 		stop, cancel := isStop(d.Call), false
-		if lit, ok := d.Call.Fun.(*ast.FuncLit); ok {
+		if lit, ok := ast.Unparen(d.Call.Fun).(*ast.FuncLit); ok {
 			ast.Inspect(lit.Body, func(m ast.Node) bool {
 				if isStop(m) {
 					stop = true
