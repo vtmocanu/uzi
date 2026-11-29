@@ -342,6 +342,7 @@ func TestCardSweepRepairsADroppedTelemetryEvent(t *testing.T) {
 	e.bumpNote("progress the worker reported while the process was down")
 	e.rc().LastSeq += 3
 	sw.queue(e.claimRow("running", true, false, false))
+	e.clk.advance(30 * time.Second) // telemetry keeps the writer's per-run floor
 	edits := e.edits()
 	e.sweep()
 	e.settle()
@@ -504,7 +505,9 @@ func TestCardSweepUpgradesALegacyInFlightAnchor(t *testing.T) {
 	e := newCardEnv(t, "running")
 	e.cl.row = &store.SlackRunMessage{RunID: e.id, ChannelID: "D1", RootTs: "1700.1"}
 	sw := e.withSweep()
-	sw.queue(e.claimRow("running", true, false, false))
+	row := e.claimRow("running", true, false, false)
+	row.StatusChanged = true // a never-carded row has no rendered status
+	sw.queue(row)
 	e.sweep()
 	e.settle()
 	if len(e.fp.edited) != 1 || e.rootEdits() != 1 || e.fp.updateBlocks[0].ts != "1700.1" || e.fp.updateBlocks[0].channel != "D1" {
@@ -568,4 +571,71 @@ func TestCardSweepRunLoopSweepsOnItsOwn(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+// A never-carded terminal anchor (a legacy anchor of a run that finished before the card existed)
+// reached only through thread work is untouched: closing its gate must not make the card writer edit
+// the legacy root into a final card, nor post a new root for a relinked owner.
+func TestCardSweepNeverCardedTerminalAnchorIsUntouched(t *testing.T) {
+	for _, relinked := range []bool{false, true} {
+		name := "same DM"
+		if relinked {
+			name = "relinked"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := newCardEnv(t, "completed")
+			e.cl.row = &store.SlackRunMessage{
+				RunID: e.id, ChannelID: "D1", RootTs: "1700.1",
+				GateTs: txt("1700.2"), GateGeneration: pgtype.Int4{Int32: 1, Valid: true},
+			}
+			if relinked {
+				e.cl.slackID = "U2"
+			}
+			sw := e.withSweep()
+			sw.queue(e.claimRow("completed", false, true, false))
+			e.sweep()
+			e.settle()
+			if e.rootPosts() != 0 || e.rootEdits() != 0 || len(e.fp.updateBlocks) != 0 || len(e.fp.posted) != 0 {
+				t.Fatalf("thread work must not touch a never-carded terminal anchor: rootPosts=%d rootEdits=%d updates=%d posts=%d",
+					e.rootPosts(), e.rootEdits(), len(e.fp.updateBlocks), len(e.fp.posted))
+			}
+			if r := e.row(); r.CardFingerprint.Valid || r.ChannelID != "D1" || r.RootTs != "1700.1" || !r.GateTs.Valid {
+				t.Fatalf("the anchor must be left as it was: %+v", r)
+			}
+			if m := e.marks(); len(m) != 0 {
+				t.Fatalf("no card mark may be left: %v", m)
+			}
+		})
+	}
+}
+
+// Telemetry-only drift (a newer seq or the 10-minute re-check) is marked at telemetry priority,
+// so it keeps the writer's per-run floor; a real status change is marked at status priority and a
+// terminal run at terminal priority.
+func TestCardSweepMarksAtThePriorityTheDriftWarrants(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  string
+		changed bool
+		invalid bool
+		want    Priority
+	}{
+		{"telemetry only", "running", false, false, PriorityTelemetry},
+		{"status changed", "running", true, false, PriorityStatus},
+		{"invalidated", "running", false, true, PriorityStatus},
+		{"terminal", "completed", false, false, PriorityTerminal},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newCardEnv(t, "running")
+			sw := e.withSweep()
+			row := e.claimRow(c.status, true, false, c.invalid)
+			row.StatusChanged = c.changed
+			sw.queue(row)
+			e.sweep()
+			if got, ok := e.marks()[e.id]; !ok || got != c.want {
+				t.Fatalf("mark priority = %v (marked %v), want %v", got, ok, c.want)
+			}
+		})
+	}
 }

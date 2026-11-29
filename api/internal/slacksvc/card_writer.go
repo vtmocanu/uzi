@@ -619,7 +619,9 @@ func (w *cardWriter) sweepIfDue(ctx context.Context) time.Time {
 
 // sweepCards is one reconcile sweep (PRD #4845 module 4): claim the anchors that may have missed
 // an event or a restart and only mark them. A card candidate (or an invalidated anchor) is marked
-// for the writer, at terminal priority when the run is terminal and status priority otherwise; an
+// for the writer, at terminal priority when the run is terminal, at status priority when the
+// rendered status or health differs from the run's (or the anchor is invalidated), and at telemetry
+// priority otherwise, so telemetry-only drift keeps the writer's per-run floor; an
 // anchor with only thread work (a missing decision, a pending gate close) is handed to the drain
 // as a threadReconcile event, never a root edit. A failed claim is logged and the next tick tries
 // again, so the sweep never blocks and never retries in a loop.
@@ -640,7 +642,11 @@ func (n *Notifier) sweepCards(ctx context.Context) {
 	for _, r := range rows {
 		switch {
 		case r.NeedsCard || r.Invalidated:
-			n.cards.mark(r.RunID, cardEventPrio(r.Status))
+			prio := cardEventPrio(r.Status)
+			if prio == PriorityStatus && !r.StatusChanged && !r.Invalidated {
+				prio = PriorityTelemetry
+			}
+			n.cards.mark(r.RunID, prio)
 		case r.NeedsThread:
 			n.enqueueReconcile(r.RunID)
 		}
@@ -973,7 +979,10 @@ func (n *Notifier) enqueueReconcile(runID uuid.UUID) {
 }
 
 // handleReconcile is the drain's threadReconcile event: only the run's gate, question and pending
-// gate close, never a root edit.
+// gate close, never a root edit. A never-carded terminal anchor (no card fingerprint, not
+// invalidated: a legacy anchor of a run that finished before the card existed) is left untouched:
+// closing its gate would mark the card writer into editing or replacing that root. Only an
+// immediate terminal state event renders such an anchor.
 func (n *Notifier) handleReconcile(ctx context.Context, runID uuid.UUID) {
 	n.reconcileQueued.Delete(runID)
 	if !n.cardActive() {
@@ -996,6 +1005,9 @@ func (n *Notifier) handleReconcile(ctx context.Context, runID uuid.UUID) {
 		} else {
 			n.logf("load anchor (reconcile)", err)
 		}
+		return
+	}
+	if isTerminalStatus(rc.Status) && !anchor.CardFingerprint.Valid && !anchor.DeliveryInvalidatedAt.Valid {
 		return
 	}
 	base, _ := n.baseURL(ctx)

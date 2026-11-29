@@ -91,11 +91,13 @@ WHERE id = $1 AND is_active = true AND slack_notify = true AND slack_link_confir
 -- ONLY, never a re-pointer: ON CONFLICT DO NOTHING returns no row (pgx.ErrNoRows) when the run
 -- already has an anchor, so a concurrent or redelivered first-post can never repoint an
 -- existing anchor at a second message. Moving an anchor goes through SwapSlackRunAnchor, which
--- requires the old anchor to be invalidated first.
+-- requires the old anchor to be invalidated first. A first card (card_fingerprint given) is
+-- stamped checked now, so the sweep does not see a just-posted card as never checked.
 INSERT INTO slack_run_messages (run_id, channel_id, root_ts, card_fingerprint, card_seq,
-                                card_rendered_status, card_final_at, updated_at)
+                                card_rendered_status, card_final_at, card_checked_at, updated_at)
 VALUES (@run_id, @channel_id, @root_ts, sqlc.narg('card_fingerprint'), sqlc.narg('card_seq'),
-        sqlc.narg('card_rendered_status'), sqlc.narg('card_final_at'), now())
+        sqlc.narg('card_rendered_status'), sqlc.narg('card_final_at'),
+        CASE WHEN sqlc.narg('card_fingerprint')::text IS NOT NULL THEN now() END, now())
 ON CONFLICT (run_id) DO NOTHING
 RETURNING *;
 
@@ -531,22 +533,46 @@ LIMIT 200;
 -- whether or not anything was done for it), and return what the caller needs to mark them. Two
 -- sweepers (or a restart overlap) never claim the same row (FOR UPDATE SKIP LOCKED).
 --
+-- The claim drives from a bounded candidate set (cand), never from a scan of runs: the live runs
+-- (the terminal set is apitypes.IsTerminalRunStatus, the predicate of runs_user_nonterminal_idx)
+-- plus the anchors that can need work while their run is terminal (an invalidated delivery, a
+-- pending gate close, an open gate, a carded card not yet final). Everything else is a settled
+-- terminal row with nothing to do.
+--
 -- Rows of the kinds in @excluded_kinds (chat, cross_check, judge, self_improve, passed from
--- internal/runkind) and repo-less runs never get a card and are never claimed.
+-- internal/runkind), repo-less runs and runs whose owner is not deliverable (the
+-- GetSlackDeliveryForUser predicate: active, slack_notify, confirmed link, resolved id) are never
+-- claimed, so a perpetually eligible row of an unlinked owner cannot occupy claim slots. A
+-- never-carded terminal anchor (card_fingerprint NULL, not invalidated: a legacy anchor of a run
+-- that finished before the card existed) is untouched by every clause below.
 --   invalidated   the anchor's delivery was invalidated (replacement recovery), any status, final or not.
---   needs_card    a card candidate: not final (card_final_at NULL), the run non-terminal or an already
---                 carded terminal one (card_fingerprint set; a never-carded historical terminal
---                 anchor is not), and any of: no card_seq yet or run-message seq above it, the
---                 rendered `status|health` differs from the run's, or the card was last checked
---                 over 10 minutes ago (or never). Also true when invalidated.
+--   needs_card    a card candidate: not final (card_final_at NULL), and any of: no card_seq yet or
+--                 run-message seq above it, the rendered `status|health` differs from the run's,
+--                 or the card was last checked over 10 minutes ago (or never). Also true when invalidated.
 --   needs_thread  thread work for the drain whatever the card state: a plan newer than the gate
 --                 card's generation or a higher gate revision (handleGate's own test), a newer
 --                 question than the anchor's, a pending gate close, or a gate card left open after
 --                 the run left awaiting_approval.
-WITH picked AS MATERIALIZED (
-    SELECT m2.run_id, r.status::text AS status, f.invalidated, f.needs_card, f.needs_thread
-    FROM slack_run_messages m2
+--   status_changed the rendered `status|health` differs from the run's (as opposed to telemetry-only
+--                 drift: a newer last_seq or the 10-minute re-check), so the caller marks at status
+--                 priority only for a real change.
+WITH cand AS (
+    SELECT r0.id AS run_id FROM runs r0
+    WHERE r0.status NOT IN ('completed', 'failed', 'cancelled')
+    UNION
+    SELECT m0.run_id FROM slack_run_messages m0
+    WHERE m0.delivery_invalidated_at IS NOT NULL
+       OR m0.gate_close_pending
+       OR (m0.gate_ts IS NOT NULL AND m0.gate_ts <> '')
+       OR (m0.card_final_at IS NULL AND m0.card_fingerprint IS NOT NULL)
+), picked AS MATERIALIZED (
+    SELECT m2.run_id, r.status::text AS status, f.invalidated, f.needs_card, f.needs_thread, f.status_changed
+    FROM cand
+    JOIN slack_run_messages m2 ON m2.run_id = cand.run_id
     JOIN runs r ON r.id = m2.run_id
+    JOIN users u ON u.id = r.user_id
+                AND u.is_active = true AND u.slack_notify = true
+                AND u.slack_link_confirmed_at IS NOT NULL AND u.slack_resolved_id IS NOT NULL
     LEFT JOIN LATERAL (
         SELECT count(*) AS n FROM run_messages pm
         WHERE r.status = 'awaiting_approval' AND pm.run_id = r.id AND pm.kind = 'plan'
@@ -560,7 +586,6 @@ WITH picked AS MATERIALIZED (
         SELECT (m2.delivery_invalidated_at IS NOT NULL) AS invalidated,
                (m2.delivery_invalidated_at IS NOT NULL
                 OR (m2.card_final_at IS NULL
-                    AND (r.status NOT IN ('completed', 'failed', 'cancelled') OR m2.card_fingerprint IS NOT NULL)
                     AND (m2.card_seq IS NULL
                          OR r.last_seq > m2.card_seq
                          OR m2.card_rendered_status IS DISTINCT FROM (r.status || '|' || r.health)
@@ -572,10 +597,13 @@ WITH picked AS MATERIALIZED (
                     AND (pc.n > COALESCE(m2.gate_generation, 0)
                          OR (COALESCE(m2.gate_revision, 0) > 0 AND r.gate_revision > m2.gate_revision)))
                 OR (r.status = 'awaiting_input' AND COALESCE(lq.id, '') <> ''
-                    AND lq.id IS DISTINCT FROM m2.question_id)) AS needs_thread
+                    AND lq.id IS DISTINCT FROM m2.question_id)) AS needs_thread,
+               (m2.card_rendered_status IS DISTINCT FROM (r.status || '|' || r.health)) AS status_changed
     ) f
     WHERE r.repo_id IS NOT NULL
       AND r.kind <> ALL(@excluded_kinds::text[])
+      AND NOT (r.status IN ('completed', 'failed', 'cancelled')
+               AND m2.card_fingerprint IS NULL AND m2.delivery_invalidated_at IS NULL)
       AND (f.invalidated OR f.needs_card OR f.needs_thread)
     ORDER BY m2.card_checked_at NULLS FIRST, m2.run_id
     LIMIT 100
@@ -586,4 +614,5 @@ SET card_checked_at = now()
 FROM picked p
 WHERE m.run_id = p.run_id
 RETURNING m.run_id, p.status, COALESCE(p.invalidated, false)::boolean AS invalidated,
-         COALESCE(p.needs_card, false)::boolean AS needs_card, COALESCE(p.needs_thread, false)::boolean AS needs_thread;
+         COALESCE(p.needs_card, false)::boolean AS needs_card, COALESCE(p.needs_thread, false)::boolean AS needs_thread,
+         COALESCE(p.status_changed, false)::boolean AS status_changed;

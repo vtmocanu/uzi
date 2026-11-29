@@ -1,6 +1,8 @@
 package store_test
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -502,17 +504,70 @@ func swMsg(fx *wpFixture, id uuid.UUID, seq int, kind, payload string) {
 	mustExec(fx.ctx, fx.t, fx.pool, `INSERT INTO run_messages (run_id, seq, kind, payload) VALUES ($1, $2, $3, $4::jsonb)`, id, seq, kind, payload)
 }
 
+// swFixture is a fixture whose owner is deliverable (active, notify on, confirmed link, resolved
+// id), so its runs pass the claim's delivery predicate.
+func swFixture(t *testing.T) *wpFixture {
+	t.Helper()
+	fx := newWPFixture(t)
+	swOwner(fx, `slack_notify = true, slack_resolved_id = 'U-sweep', slack_link_confirmed_at = now(), is_active = true`)
+	return fx
+}
+
+func swOwner(fx *wpFixture, set string) {
+	fx.t.Helper()
+	mustExec(fx.ctx, fx.t, fx.pool, `UPDATE users SET `+set+` WHERE id = $1`, fx.userID)
+}
+
+// swClaim runs one claim on the pool and keeps the rows of this fixture's runs: the database is
+// shared with other tests, so assertions never read a foreign row.
 func swClaim(fx *wpFixture) map[uuid.UUID]store.ClaimSlackCardSweepRow {
 	fx.t.Helper()
-	rows, err := fx.q.ClaimSlackCardSweep(fx.ctx, sweepExcludedKinds)
+	return swClaimWith(fx, fx.q)
+}
+
+func swClaimWith(fx *wpFixture, q *store.Queries) map[uuid.UUID]store.ClaimSlackCardSweepRow {
+	fx.t.Helper()
+	rows, err := q.ClaimSlackCardSweep(fx.ctx, sweepExcludedKinds)
 	if err != nil {
 		fx.t.Fatalf("ClaimSlackCardSweep: %v", err)
 	}
+	mine := map[uuid.UUID]bool{}
+	ids, err := fx.pool.Query(fx.ctx, `SELECT id FROM runs WHERE user_id = $1`, fx.userID)
+	if err != nil {
+		fx.t.Fatalf("list fixture runs: %v", err)
+	}
+	for ids.Next() {
+		var id uuid.UUID
+		if err := ids.Scan(&id); err != nil {
+			fx.t.Fatalf("scan: %v", err)
+		}
+		mine[id] = true
+	}
+	ids.Close()
 	out := map[uuid.UUID]store.ClaimSlackCardSweepRow{}
 	for _, r := range rows {
-		out[r.RunID] = r
+		if mine[r.RunID] {
+			out[r.RunID] = r
+		}
 	}
 	return out
+}
+
+// swTx opens a transaction on its own pool connection, in which every anchor that is not this
+// fixture's is deleted (the delete is rolled back, and its row locks make a concurrent claim skip
+// those rows), so a cap or ordering assertion sees only the fixture's anchors. The returned
+// Queries run on the transaction; it is rolled back at cleanup.
+func swTx(fx *wpFixture) *store.Queries {
+	fx.t.Helper()
+	tx, err := fx.pool.Begin(fx.ctx)
+	if err != nil {
+		fx.t.Fatalf("begin: %v", err)
+	}
+	fx.t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	if _, err := tx.Exec(fx.ctx, `DELETE FROM slack_run_messages WHERE run_id NOT IN (SELECT id FROM runs WHERE user_id = $1)`, fx.userID); err != nil {
+		fx.t.Fatalf("clear foreign anchors: %v", err)
+	}
+	return store.New(tx)
 }
 
 // swWant asserts the claim returned the run with exactly these flags.
@@ -536,14 +591,14 @@ func swNot(t *testing.T, got map[uuid.UUID]store.ClaimSlackCardSweepRow, what st
 
 func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 	t.Run("a current quiet card is not selected", func(t *testing.T) {
-		fx := newWPFixture(t)
+		fx := swFixture(t)
 		id := swRun(fx, "running", "issue")
 		swQuiet(fx, id)
 		swNot(t, swClaim(fx), "a current card", id)
 	})
 
 	t.Run("card clauses", func(t *testing.T) {
-		fx := newWPFixture(t)
+		fx := swFixture(t)
 		mk := func(mod func(id uuid.UUID)) uuid.UUID {
 			id := swRun(fx, "running", "issue")
 			swRunSet(fx, id, "last_seq = 5")
@@ -567,7 +622,7 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 	})
 
 	t.Run("managed terminal not final is a card candidate", func(t *testing.T) {
-		fx := newWPFixture(t)
+		fx := swFixture(t)
 		id := swRun(fx, "completed", "issue")
 		swQuiet(fx, id)
 		swSet(fx, id, "card_rendered_status = 'running|ok'") // the final edit never landed
@@ -575,7 +630,7 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 	})
 
 	t.Run("invalidated is always selected", func(t *testing.T) {
-		fx := newWPFixture(t)
+		fx := swFixture(t)
 		live := swRun(fx, "running", "issue")
 		swQuiet(fx, live)
 		finalCard := swRun(fx, "completed", "issue")
@@ -592,7 +647,7 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 	})
 
 	t.Run("exclusions", func(t *testing.T) {
-		fx := newWPFixture(t)
+		fx := swFixture(t)
 		target := fx.run(wpRun{status: "running"})
 		for _, kind := range sweepExcludedKinds {
 			// An issue-shaped run reshaped to the kind, every other selection clause set: only the kind excludes it.
@@ -619,7 +674,7 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 	})
 
 	t.Run("the excluded kinds are the caller's list", func(t *testing.T) {
-		fx := newWPFixture(t)
+		fx := swFixture(t)
 		id := swRun(fx, "running", "issue")
 		rows, err := fx.q.ClaimSlackCardSweep(fx.ctx, []string{"issue"})
 		if err != nil || len(rows) != 0 {
@@ -629,7 +684,7 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 	})
 
 	t.Run("a legacy row of a non-terminal run is selected, a terminal one is not", func(t *testing.T) {
-		fx := newWPFixture(t)
+		fx := swFixture(t)
 		live := swRun(fx, "awaiting_input", "issue")
 		done := swRun(fx, "cancelled", "issue")
 		got := swClaim(fx)
@@ -637,8 +692,108 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 		swNot(t, got, "a never-carded terminal anchor", done)
 	})
 
+	// The reviewer's probe: a never-carded terminal anchor with a gate still recorded and a pending
+	// close is untouched by every clause (its drain would close the gate and mark the card writer into
+	// editing the legacy root); the same row once carded, or invalidated, is claimed.
+	t.Run("a never-carded terminal anchor is untouched by every clause", func(t *testing.T) {
+		fx := swFixture(t)
+		ids := map[string]uuid.UUID{}
+		for _, status := range []string{"completed", "failed", "cancelled"} {
+			id := swRun(fx, status, "issue")
+			swSet(fx, id, "gate_ts = 'g', gate_generation = 1, gate_close_pending = true")
+			ids[status] = id
+		}
+		got := swClaim(fx)
+		for status, id := range ids {
+			swNot(t, got, "a never-carded "+status+" anchor with an open gate and a pending close", id)
+		}
+		carded := swRun(fx, "completed", "issue")
+		swQuiet(fx, carded)
+		swSet(fx, carded, "gate_ts = 'g', gate_generation = 1, gate_close_pending = true, card_final_at = now()")
+		invalidated := swRun(fx, "failed", "issue")
+		swSet(fx, invalidated, "gate_ts = 'g', gate_close_pending = true, delivery_invalidated_at = now()")
+		got = swClaim(fx)
+		swWant(t, got, carded, false, true, false)
+		swWant(t, got, invalidated, true, true, true)
+	})
+
+	t.Run("an undeliverable owner's eligible row is not claimed until the owner relinks", func(t *testing.T) {
+		fx := swFixture(t)
+		id := swRun(fx, "running", "issue")
+		swWant(t, swClaim(fx), id, true, false, false)
+		for name, set := range map[string]string{
+			"unlinked":       `slack_link_confirmed_at = NULL`,
+			"opted out":      `slack_notify = false`,
+			"no resolved id": `slack_resolved_id = NULL`,
+			"deactivated":    `is_active = false`,
+		} {
+			swOwner(fx, `slack_notify = true, slack_resolved_id = 'U-sweep', slack_link_confirmed_at = now(), is_active = true`)
+			swOwner(fx, set)
+			swNot(t, swClaim(fx), name+" owner's row", id)
+		}
+		swOwner(fx, `slack_notify = true, slack_resolved_id = 'U-sweep', slack_link_confirmed_at = now(), is_active = true`)
+		swWant(t, swClaim(fx), id, true, false, false)
+	})
+
+	t.Run("status_changed separates a status or health change from telemetry-only drift", func(t *testing.T) {
+		fx := swFixture(t)
+		mk := func(mod func(id uuid.UUID)) uuid.UUID {
+			id := swRun(fx, "running", "issue")
+			swRunSet(fx, id, "last_seq = 5")
+			swQuiet(fx, id)
+			mod(id)
+			return id
+		}
+		seqBehind := mk(func(id uuid.UUID) { swSet(fx, id, "card_seq = 4") })
+		stale := mk(func(id uuid.UUID) { swSet(fx, id, "card_checked_at = now() - interval '11 minutes'") })
+		statusDiff := mk(func(id uuid.UUID) { swSet(fx, id, "card_rendered_status = 'queued|ok'") })
+		healthDiff := mk(func(id uuid.UUID) { swRunSet(fx, id, "health = 'stalled'") })
+		legacy := swRun(fx, "running", "issue")
+		got := swClaim(fx)
+		for name, c := range map[string]struct {
+			id   uuid.UUID
+			want bool
+		}{"seq behind": {seqBehind, false}, "stale check": {stale, false}, "status differs": {statusDiff, true},
+			"health differs": {healthDiff, true}, "never carded": {legacy, true}} {
+			if r, ok := got[c.id]; !ok || r.StatusChanged != c.want {
+				t.Fatalf("%s: claimed=%v status_changed=%v, want %v", name, ok, r.StatusChanged, c.want)
+			}
+		}
+	})
+
+	t.Run("two concurrent claims never share a row", func(t *testing.T) {
+		fx := swFixture(t)
+		var ids []uuid.UUID
+		for i := 0; i < 120; i++ {
+			ids = append(ids, swRun(fx, "running", "issue"))
+		}
+		q1 := swTx(fx) // holds its 100 claimed rows locked until rollback
+		first := swClaimWith(fx, q1)
+		tx2, err := fx.pool.Begin(fx.ctx)
+		if err != nil {
+			t.Fatalf("begin second: %v", err)
+		}
+		defer func() { _ = tx2.Rollback(context.Background()) }()
+		second := swClaimWith(fx, store.New(tx2))
+		if len(first) != 100 || len(second) != 20 {
+			t.Fatalf("the first claim takes the cap and the second the rest: %d and %d", len(first), len(second))
+		}
+		for id := range second {
+			if _, dup := first[id]; dup {
+				t.Fatalf("run %s was claimed by both transactions", id)
+			}
+		}
+		for _, id := range ids {
+			_, a := first[id]
+			_, b := second[id]
+			if !a && !b {
+				t.Fatalf("run %s was claimed by neither", id)
+			}
+		}
+	})
+
 	t.Run("thread clauses", func(t *testing.T) {
-		fx := newWPFixture(t)
+		fx := swFixture(t)
 		quiet := func(status string) uuid.UUID {
 			id := swRun(fx, status, "issue")
 			swQuiet(fx, id)
@@ -699,7 +854,7 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 	})
 
 	t.Run("the claim marks every returned row and a second claim moves on", func(t *testing.T) {
-		fx := newWPFixture(t)
+		fx := swFixture(t)
 		before := time.Now().Add(-time.Second)
 		var ids []uuid.UUID
 		for i := 0; i < 3; i++ {
@@ -716,7 +871,7 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 	})
 
 	t.Run("ordered by card_checked_at NULLS FIRST, at most 100, two ticks cover all", func(t *testing.T) {
-		fx := newWPFixture(t)
+		fx := swFixture(t)
 		var ids []uuid.UUID
 		for i := 0; i < 102; i++ {
 			ids = append(ids, swRun(fx, "running", "issue"))
@@ -728,14 +883,16 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 		swSet(fx, ids[101], "card_checked_at = now()")
 		// ids[1] is the second newest: both it and ids[101] are the ones a 100-row claim leaves out.
 		swSet(fx, ids[1], "card_checked_at = now() - interval '30 minutes'")
-		first := swClaim(fx)
+		// Opened after the seeding: the transaction's now() is the claim's stamp, later than every seeded one.
+		q := swTx(fx) // only this fixture's anchors compete for the 100 slots
+		first := swClaimWith(fx, q)
 		if len(first) != 100 {
 			t.Fatalf("a claim is bounded to 100 rows, got %d", len(first))
 		}
 		swWant(t, first, ids[0], true, false, false)
 		swNot(t, first, "the newest-checked row", ids[101])
 		swNot(t, first, "the second newest-checked row", ids[1])
-		second := swClaim(fx)
+		second := swClaimWith(fx, q)
 		swWant(t, second, ids[101], true, false, false)
 		swWant(t, second, ids[1], true, false, false)
 		seen := map[uuid.UUID]bool{}
@@ -749,4 +906,154 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 			t.Fatalf("two ticks must cover all 102 rows, covered %d", len(seen))
 		}
 	})
+}
+
+// A first card is stamped checked now, so the sweep does not read a just-posted card as never
+// checked; an anchor posted without render bookkeeping stays unchecked.
+func TestInsertSlackRunAnchorStampsCardCheckedLiveDB(t *testing.T) {
+	fx := swFixture(t)
+	carded, legacy := fx.run(wpRun{status: "running"}), fx.run(wpRun{status: "running"})
+	before := time.Now().Add(-time.Second)
+	row, err := fx.q.InsertSlackRunAnchor(fx.ctx, store.InsertSlackRunAnchorParams{
+		RunID: carded, ChannelID: "D-c", RootTs: "root-c",
+		CardFingerprint: saTxt("fp"), CardSeq: pgtype.Int8{Int64: 1, Valid: true}, CardRenderedStatus: saTxt("running|ok"),
+	})
+	saOK(t, "insert carded anchor", err)
+	if !row.CardCheckedAt.Valid || row.CardCheckedAt.Time.Before(before) {
+		t.Fatalf("a first card must be stamped checked now: %+v", row.CardCheckedAt)
+	}
+	row, err = fx.q.InsertSlackRunAnchor(fx.ctx, store.InsertSlackRunAnchorParams{RunID: legacy, ChannelID: "D-l", RootTs: "root-l"})
+	saOK(t, "insert legacy anchor", err)
+	if row.CardCheckedAt.Valid {
+		t.Fatalf("an anchor with no card must stay unchecked: %+v", row.CardCheckedAt)
+	}
+	if got := swClaim(fx); got[carded].RunID != uuid.Nil {
+		t.Fatalf("a just-posted current card is not a sweep candidate: %+v", got[carded])
+	}
+}
+
+// sweepPlanRows is the part of an EXPLAIN (FORMAT JSON) node the plan guard reads: the planner's
+// estimate of the rows one execution of the node returns.
+type sweepPlanRows struct {
+	NodeType     string          `json:"Node Type"`
+	RelationName string          `json:"Relation Name"`
+	PlanRows     float64         `json:"Plan Rows"`
+	Plans        []sweepPlanRows `json:"Plans"`
+}
+
+// ---- the claim's plan ---------------------------------------------------------------------------
+
+// TestClaimSlackCardSweepPlanLiveDB: the claim runs every 60 seconds and must never read the whole
+// runs table. Over a runs table that is mostly terminal (tens of thousands of terminal runs, a few
+// hundred live ones, the rows interleaved in one INSERT so heap order carries no signal), the
+// EXPLAIN of the claim under both a custom and a generic plan has no Seq Scan on runs: runs is
+// reached through the bounded candidate set (the live runs by their partial index, anchors by
+// run_id). The whole seed, its ANALYZE and the EXPLAINs run inside one transaction that is rolled
+// back, so nothing is left behind (deleting that many runs through their unindexed foreign keys
+// would take minutes).
+func TestClaimSlackCardSweepPlanLiveDB(t *testing.T) {
+	const total = 40000
+	fx := swFixture(t)
+	conn, err := fx.pool.Acquire(fx.ctx)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	defer conn.Release()
+	tx, err := conn.Begin(fx.ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	defer func() { _, _ = conn.Exec(context.Background(), `DEALLOCATE ALL`, pgx.QueryExecModeSimpleProtocol) }()
+
+	owners := []uuid.UUID{fx.userID}
+	for i := 0; i < 3; i++ {
+		id := uuid.New()
+		mustExecTx(fx.ctx, t, tx, `INSERT INTO users (id, email, password_hash, slack_notify, slack_resolved_id, slack_link_confirmed_at, is_active)
+			VALUES ($1, $2, 'x', true, $3, now(), true)`, id, "sweep-plan-"+id.String()+"@e2e", "U"+id.String()[:8])
+		owners = append(owners, id)
+	}
+	// One INSERT interleaves owners, statuses and creation times: a run's neighbours in the heap
+	// are other owners' runs of other statuses.
+	mustExecTx(fx.ctx, t, tx, `INSERT INTO runs (id, user_id, repo_id, issue_iid, issue_title, issue_description, status, kind, created_at, status_since)
+		SELECT gen_random_uuid(), ($1::uuid[])[1 + n % 4], $2, $3::bigint + n, 't', 'd',
+		       CASE WHEN n % 100 = 0 THEN 'running' WHEN n % 100 = 50 THEN 'awaiting_input'
+		            ELSE (ARRAY['completed', 'failed', 'cancelled'])[1 + n % 3] END,
+		       'issue', now() - n * interval '1 minute', now() - n * interval '1 minute'
+		FROM generate_series(1, $4::int) n ORDER BY (n * 7919) % 1009, n`, owners, fx.repoID, fx.iid+1000, total)
+	mustExecTx(fx.ctx, t, tx, `INSERT INTO slack_run_messages (run_id, channel_id, root_ts, card_fingerprint, card_seq, card_rendered_status, card_final_at, card_checked_at, updated_at)
+		SELECT r.id, 'D-' || r.id, 'root-' || r.id, 'fp', r.last_seq, r.status || '|' || r.health,
+		       CASE WHEN r.status IN ('completed', 'failed', 'cancelled') THEN now() END, now(), now()
+		FROM runs r WHERE r.user_id = ANY($1::uuid[])`, owners)
+	for _, tbl := range []string{"runs", "slack_run_messages", "users", "repos"} {
+		mustExecTx(fx.ctx, t, tx, "ANALYZE "+tbl)
+	}
+
+	for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+		t.Run(mode, func(t *testing.T) {
+			simple := func(sql string) {
+				t.Helper()
+				if _, err := tx.Exec(fx.ctx, sql, pgx.QueryExecModeSimpleProtocol); err != nil {
+					t.Fatalf("exec %q: %v", sql, err)
+				}
+			}
+			simple("DEALLOCATE ALL")
+			simple("SET LOCAL plan_cache_mode = " + mode)
+			simple("PREPARE sweep_claim_plan AS " + store.ClaimSlackCardSweepSQL)
+			var raw []byte
+			if err := tx.QueryRow(fx.ctx, `EXPLAIN (FORMAT JSON) EXECUTE sweep_claim_plan(ARRAY['chat', 'cross_check', 'judge', 'self_improve']::text[])`,
+				pgx.QueryExecModeSimpleProtocol).Scan(&raw); err != nil {
+				t.Fatalf("EXPLAIN EXECUTE: %v", err)
+			}
+			var generic, custom int64
+			if err := tx.QueryRow(fx.ctx, `SELECT generic_plans, custom_plans FROM pg_prepared_statements WHERE name = 'sweep_claim_plan'`,
+				pgx.QueryExecModeSimpleProtocol).Scan(&generic, &custom); err != nil {
+				t.Fatalf("read pg_prepared_statements: %v", err)
+			}
+			if (mode == "force_generic_plan") != (generic > 0) || (mode == "force_custom_plan") != (custom > 0) {
+				t.Fatalf("%s planned generic=%d custom=%d: the EXPLAIN did not use the plan this test checks", mode, generic, custom)
+			}
+			var doc []struct {
+				Plan planNode `json:"Plan"`
+			}
+			if err := json.Unmarshal(raw, &doc); err != nil || len(doc) != 1 {
+				t.Fatalf("decode EXPLAIN JSON (%d docs): %v", len(doc), err)
+			}
+			var estimates []struct {
+				Plan sweepPlanRows `json:"Plan"`
+			}
+			if err := json.Unmarshal(raw, &estimates); err != nil {
+				t.Fatalf("decode EXPLAIN row estimates: %v", err)
+			}
+			root := &doc[0].Plan
+			// Every access path of runs: none may be a Seq Scan, and none may expect more than a tenth of
+			// the table per execution (an index scan of all of a linked owner's runs, or of the whole
+			// table in key order, is the same unbounded read as a Seq Scan).
+			var seq, other int
+			var wide []string
+			var walk func(n *sweepPlanRows)
+			walk = func(n *sweepPlanRows) {
+				if n.RelationName == "runs" {
+					if n.NodeType == "Seq Scan" {
+						seq++
+					} else {
+						other++
+					}
+					if n.PlanRows > total/10 {
+						wide = append(wide, fmt.Sprintf("%s on runs expects %.0f rows per execution", n.NodeType, n.PlanRows))
+					}
+				}
+				for i := range n.Plans {
+					walk(&n.Plans[i])
+				}
+			}
+			walk(&estimates[0].Plan)
+			if other == 0 {
+				t.Errorf("%s: no index scan of runs in the plan; the check is vacuous\n%s", mode, renderPlan(root, 0))
+			}
+			if seq != 0 || len(wide) != 0 {
+				t.Errorf("%s: %d Seq Scan node(s) on runs and wide scans %v; the claim must reach runs through its candidate set\n%s", mode, seq, wide, renderPlan(root, 0))
+			}
+		})
+	}
 }
