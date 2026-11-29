@@ -17,7 +17,7 @@ Acceptance examples:
 
 1. `uzi eval create --repo <id> --issue 42 --candidate a=claude:<model> --candidate b=codex:<model> --trials 2` returns a draft with its revision and an admission summary (frozen issue digest, base SHA, four planned trials, estimated spend or "no estimate", the capacity notice) and starts nothing. `uzi eval confirm <eval> --revision 1` starts the trials one at a time. Issue 42 gains no label, comment, branch or merge request, and no checkpoint, held, terminal or salvage ref appears on the forge.
 2. `uzi eval report <eval>` shows, per trial, `completed` or the failure reason, `active_ms`, `elapsed_ms`, `queue_ms`, `limit_wait_count`, cost with the folded `cost_status` (never shown as zero), and `uzi eval patch <eval> <trial>` downloads the frozen patch. A candidate on a custom provider carries a note that its duration reflects the provider endpoint.
-3. An eval created with `--spend-threshold 5` whose first two trials have an estimated spend of 6 USD admits no third trial; the eval ends `completed` with the remaining trials `not_started: spend_threshold`.
+3. An eval created with `--spend-threshold 5` whose first two trials have finalized metered cost of 6 USD admits no third trial; the eval ends `completed` with the remaining trials `not_started: spend_threshold`.
 
 ## Out of scope
 

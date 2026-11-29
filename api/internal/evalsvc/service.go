@@ -98,7 +98,7 @@ type AdmissionSummary struct {
 	ToolPackages      []string             `json:"tool_packages,omitempty"`
 	IssueDigest       string               `json:"issue_digest"`
 	BaseSHA           string               `json:"base_sha"`
-	MaxTrials         int                  `json:"max_trials"`
+	MaxTrials         int32                `json:"max_trials"`
 	TrialWallSeconds  int                  `json:"trial_wall_seconds"`
 	EstimatedSpendUSD *float64             `json:"estimated_spend_usd"`
 	SpendThresholdUSD *float64             `json:"spend_threshold_usd,omitempty"`

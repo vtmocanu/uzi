@@ -247,9 +247,22 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 	}
 
 	workerPost("/runs/claim", "", http.StatusNoContent)
-	if err := h.evalSvc.Maintain(ctx); err != nil {
-		t.Fatal(err)
+	// Independent API instances compete on the same pending trial.
+	progress := make(chan error, 2)
+	for _, svc := range []*evalsvc.Service{h.evalSvc, evalsvc.New(pool, forges, fixture.wsvc)} {
+		go func() { progress <- svc.Advance(ctx, owner, draft.ID) }()
 	}
+	for range 2 {
+		if err := <-progress; err != nil {
+			t.Fatal(err)
+		}
+	}
+	current, err := h.evalSvc.Get(ctx, owner, draft.ID)
+	if err != nil || current.Trials[1].RunID == nil || current.Trials[2].RunID != nil {
+		t.Fatalf("concurrent progression = %+v, %v", current, err)
+	}
+	direct := "/api/runs/" + current.Trials[1].RunID.String() + "/inputs"
+	assertStatus(bearerReqBody(router, http.MethodPost, direct, ownerToken, `{"kind":"cancel"}`), http.StatusConflict)
 	if terminalStatus == "failed" {
 		// The next trial is queued. Owner cancellation settles it without
 		// inventing a worker claim, and never starts the remaining trial.

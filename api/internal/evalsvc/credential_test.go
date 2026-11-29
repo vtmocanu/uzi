@@ -110,8 +110,8 @@ func TestProviderDraftBindingLiveDB(t *testing.T) {
 				t.Fatal(err)
 			}
 			if a := draft.AdmissionSummary.Candidates[0]; a.ProviderRevision == nil || *a.ProviderRevision != 1 ||
-				a.Candidate.ProviderID == nil || *a.Candidate.ProviderID != provider.ID ||
-				(tc.engine == "claude" && a.Candidate.Model != "sonnet") {
+				a.ProviderID == nil || *a.ProviderID != provider.ID ||
+				(tc.engine == "claude" && a.Model != "sonnet") {
 				t.Fatalf("provider disclosure = %+v", a)
 			}
 

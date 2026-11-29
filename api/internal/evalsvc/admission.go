@@ -102,7 +102,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 			revision = &binding.ProviderRevision.Int32
 		}
 		summary.Candidates = append(summary.Candidates, AdmissionCandidate{Candidate: candidate, ProviderRevision: revision})
-		summary.MaxTrials += int(candidate.Trials)
+		summary.MaxTrials += candidate.Trials
 	}
 	freezer, ok := s.harness.(evalSettingsFreezer)
 	if !ok {
@@ -134,7 +134,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	row, err := q.CreateEval(ctx, store.CreateEvalParams{
 		OwnerUserID: ownerID, RepoID: repo.ID, IdempotencyKey: req.IdempotencyKey,
 		IssueIid: req.IssueIID, IssueTitle: issue.Title, IssueBody: issue.Description,
-		IssueDigest: issueDigest, BaseSha: base, MaxTrials: int32(summary.MaxTrials), TrialWallSeconds: trialWallSeconds,
+		IssueDigest: issueDigest, BaseSha: base, MaxTrials: summary.MaxTrials, TrialWallSeconds: trialWallSeconds,
 		SpendThresholdUsd: threshold, AdmissionSummary: raw, TrialSettings: rawSettings,
 	})
 	if err != nil {
