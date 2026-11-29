@@ -150,7 +150,7 @@ else
 fi
 
 # Issue #2665: a ready server exposes the public Docker/Go seams without waiting
-# for real LiveDB tests. Each scenario is bounded to twelve package calls plus the
+# for real LiveDB tests. Each scenario is bounded to thirteen package calls plus the
 # optional handler call; a failed scenario is recorded without blocking siblings.
 READYBIN="$TMP/ready-bin"
 mkdir -p "$READYBIN"
@@ -323,8 +323,8 @@ for scenario in success optional retained-missing-run retained-missing-closure-r
   case "$scenario" in
     success|optional)
       assert_case "successful sweep exits zero" test "$rc" -eq 0
-      assert_case "aggregate log contains all twelve passes" \
-        grep -qF 'LiveDB: 12 passed, 0 skipped' "$case_dir/output"
+      assert_case "aggregate log contains all thirteen passes" \
+        grep -qF 'LiveDB: 13 passed, 0 skipped' "$case_dir/output"
       assert_case "success banner appears" grep -qF 'Store integration tests passed.' "$case_dir/output"
       assert_case "successful log files removed" \
         test -z "$(find "$case_dir" -name '*-log.*' -print)"
@@ -355,7 +355,7 @@ for scenario in success optional retained-missing-run retained-missing-closure-r
           ;;
         top-skip|sub-skip)
           assert_case "aggregate guard retains and rejects an early skip at any depth" \
-            grep -qF 'LiveDB: 12 passed, 1 skipped' "$case_dir/output"
+            grep -qF 'LiveDB: 13 passed, 1 skipped' "$case_dir/output"
           ;;
       esac
       ;;
@@ -446,20 +446,20 @@ for scenario in checkpoint-success checkpoint-disabled checkpoint-go-fail checkp
     fi
     calls="$(wc -l < "$case_dir/go.log")"
     if [ "$enabled" = 1 ]; then
-      assert_case "normal twelve packages plus checkpoint leg" test "$calls" -eq 13
+      assert_case "normal thirteen packages plus checkpoint leg" test "$calls" -eq 14
       assert_case "checkpoint command bounded, uncached, serialized, race-enabled" \
         grep -Fq "$(printf '\ttest\t-buildvcs=false\t-count=1\t-v\t-race\t-p\t1\t-timeout\t15m\t-run\t^TestTaskCheckpointCrossWorkerRecoveryE2E$\t./internal/workersvc/...')" "$case_dir/go.log"
       proof_log="$(awk '/^Task checkpoint recovery proof log: / {print $NF}' "$case_dir/output")"
       assert_case "checkpoint log retained" test -f "$proof_log"
       case "$proof_log" in "$ROOT/.uzi/scratch/"*) rm -f "$proof_log" ;; esac
     else
-      assert_case "non-1 value leaves twelve-package sweep unchanged" test "$calls" -eq 12
+      assert_case "non-1 value leaves thirteen-package sweep unchanged" test "$calls" -eq 13
     fi
   done
 done
 
 # Issue #4232: UZI_STORE_IT_GROUP splits the sweep across CI's two LiveDB jobs.
-# Unset (above, and the explicit `unset` case here) runs all twelve packages; the two
+# Unset (above, and the explicit `unset` case here) runs all thirteen packages; the two
 # named groups partition them; the empty string, any other value, and an opt-in proof
 # with the workersvc group refuse with exit 2 before Docker starts a database.
 group_line() { # $1 dsn, $2 package, $3 timeout
