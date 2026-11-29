@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -33,7 +34,13 @@ import (
 // progress, which ends the loop; bounded by the number of rounds as well.
 func newFolderEnv(t *testing.T) *foldEnv {
 	t.Helper()
-	e := newFoldEnv(t)
+	ctx, pool := openAnalyticsViewsDB(t)
+	return newFolderEnvOn(t, ctx, pool)
+}
+
+func newFolderEnvOn(t *testing.T, ctx context.Context, pool *pgxpool.Pool) *foldEnv {
+	t.Helper()
+	e := newFoldEnvOn(t, ctx, pool)
 	for round := 0; round < 10000; round++ {
 		rows, err := e.pool.Query(e.ctx, `SELECT r.id FROM runs r
 			WHERE r.status IN ('completed','failed','cancelled') AND r.kind <> 'chat' AND r.usage_refolded
@@ -1691,7 +1698,7 @@ func TestUsageFolderContendedRetryStillSelectsLiveDB(t *testing.T) {
 	// in tick 2, and the lane must still select (and queue) the run that appeared after tick 1.
 	for _, name := range []string{"stale", "missing"} {
 		t.Run(name, func(t *testing.T) {
-			e := newFoldEnvOn(t, ctx, pool)
+			e := newFolderEnvOn(t, ctx, pool)
 			k := &laneKit{e: e, name: name}
 			c := e.startContended(t, 3, lane, nil, nil)
 			r := k.retained(t)
@@ -1725,7 +1732,7 @@ func TestUsageFolderContendedRetryStillSelectsLiveDB(t *testing.T) {
 	// not its own fault, so it stays queued, and it goes BEHIND the run selected in the same tick,
 	// which then gets the lane's first materializer call on the next one.
 	t.Run("late-acquire", func(t *testing.T) {
-		e := newFoldEnvOn(t, ctx, pool)
+		e := newFolderEnvOn(t, ctx, pool)
 		k := &laneKit{e: e, name: "missing"}
 		r := k.retained(t)
 		var phase atomic.Int32
@@ -1791,7 +1798,7 @@ func TestUsageFolderContendedRetryStillSelectsLiveDB(t *testing.T) {
 	// whole lane): it IS the run's own fault, so it is skipped, and the run selected in the same
 	// tick is queued, unattempted, for the next one.
 	t.Run("acquire-runs-long", func(t *testing.T) {
-		e := newFoldEnvOn(t, ctx, pool)
+		e := newFolderEnvOn(t, ctx, pool)
 		k := &laneKit{e: e, name: "missing"}
 		r := k.retained(t)
 		var phase atomic.Int32
@@ -1831,7 +1838,7 @@ func TestUsageFolderContendedRetryStillSelectsLiveDB(t *testing.T) {
 	// query phase and its cleanup are bounded by a quarter of the lane, so the pending retries
 	// still start with a live lane context.
 	t.Run("slow-query-leaves-retry-time", func(t *testing.T) {
-		e := newFoldEnvOn(t, ctx, pool)
+		e := newFolderEnvOn(t, ctx, pool)
 		const slowLane = 2 * time.Second
 		ids := e.pinnedMissingRuns(t, 2)
 		db := &slowQueryDB{UsageFolderDB: e.pool, target: "missing"}
@@ -1915,7 +1922,7 @@ func TestUsageFolderContendedRetryStillSelectsLiveDB(t *testing.T) {
 	// An EMPTY capped traversal still starts the missing lane's backoff, and a backed-off lane
 	// still retries what is pending: the gate stops only its query.
 	t.Run("missing-no-new-run", func(t *testing.T) {
-		e := newFoldEnvOn(t, ctx, pool)
+		e := newFolderEnvOn(t, ctx, pool)
 		k := &laneKit{e: e, name: "missing"}
 		c := e.startContended(t, 3, lane, nil, nil)
 		r := k.retained(t)
@@ -1946,7 +1953,7 @@ func TestUsageFolderContendedRetryStillSelectsLiveDB(t *testing.T) {
 	// A failed uncapped query with a full budget starts the backoff, but the retry that was
 	// pending is not held back by it.
 	t.Run("missing-backoff-still-retries", func(t *testing.T) {
-		e := newFoldEnvOn(t, ctx, pool)
+		e := newFolderEnvOn(t, ctx, pool)
 		k := &laneKit{e: e, name: "missing"}
 		var phase atomic.Int32
 		phase.Store(1)
@@ -2008,7 +2015,7 @@ func TestUsageFolderContendedRetryStillSelectsLiveDB(t *testing.T) {
 	// wait hook sees every attempt.
 	for _, name := range []string{"stale", "missing"} {
 		t.Run("uncapped-fresh-turn-"+name, func(t *testing.T) {
-			e := newFoldEnvOn(t, ctx, pool)
+			e := newFolderEnvOn(t, ctx, pool)
 			k := &laneKit{e: e, name: name}
 			waits := &waitLog{}
 			var probe *halfLaneQueryDB
@@ -2085,7 +2092,7 @@ func TestUsageFolderContendedRetryStillSelectsLiveDB(t *testing.T) {
 	// budget hook makes that query start with a short budget (no backoff), so tick C queries.
 	for _, name := range []string{"stale", "missing"} {
 		t.Run("uncapped-fresh-turn-timeout-"+name, func(t *testing.T) {
-			e := newFoldEnvOn(t, ctx, pool)
+			e := newFolderEnvOn(t, ctx, pool)
 			k := &laneKit{e: e, name: name}
 			waits := &waitLog{}
 			var probe *halfLaneQueryDB
@@ -2154,7 +2161,7 @@ func TestUsageFolderContendedRetryStillSelectsLiveDB(t *testing.T) {
 	// (a query for one run, no retry), so neither starves the other.
 	for _, name := range []string{"stale", "missing"} {
 		t.Run("lane-limit-1-"+name, func(t *testing.T) {
-			e := newFoldEnvOn(t, ctx, pool)
+			e := newFolderEnvOn(t, ctx, pool)
 			k := &laneKit{e: e, name: name}
 			c := e.startContended(t, 1, lane, nil, nil)
 			r := k.retained(t)
