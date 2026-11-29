@@ -218,6 +218,7 @@ Tests for a relink while awaiting approval and while awaiting input exist in whi
 
 ### M3: Live card for non-terminal runs
 - Modules 2, 3, 4, the rest of 6, and 7.
+- Module 4's reconcile sweep landed in M4 with the final card (D30).
 - Blocked by: M1, M2.
 - Acceptance:
   - examples 1, 2 and 4;
@@ -270,7 +271,7 @@ Landing obligations (not milestones):
 | D25 | Owner O13: live Slack rendering checks belong to the maintainer in #4851; no new acceptance issue | The worker has no real workspace; #4851 already tracks it | Filing a separate acceptance issue |
 | D26 | Gate buttons act only with `gate_state='open'` plus matching `gate_ts`, channel and a non-invalidated anchor; a press on a reject- or revise-pending gate gets that state's instruction | A replaced or closed gate card can never approve; the owner learns what the pending state expects | Authorizing by `gate_ts` alone |
 | D27 | One additive migration (draft number, renumbered at landing), including the partial index `slack_run_messages_sweep_work_idx` for the sweep claim | One independently usable migration (see "Landing with #4847"); the index keeps the claim off a full anchor scan | Several migrations; an unindexed sweep |
-| D28 | A `ForCard` read skips the reconciliation audit and the other write-side overlays | A card read must record nothing; reads run on every card write | Sharing the full read's audit write |
+| D28 | A `ForCard` read skips the overlays the card never projects (semantic gate and drift, completion-pending, the milestone reconciliation audit read, disk, salvage, landing capture, live milestones, Codex actions, forge cooldowns) | The card never reads them, and a failure in one (the audit read returns a 500) must not blank a card | Running the full read for every card write |
 | D29 | A publication hold renders the live, non-final park card ("publishing held") and never sets `card_final_at` | `publicationParkOf` requires `recovery_wait` and the park queries move only running or queued runs, so a hold is never terminal | A final-card golden for publication held (the original module 5 text) |
 | D30 | Milestone split as executed: M3 the live card for non-terminal runs; M4 the reconcile sweep, the final card and the upgrade of in-flight roots | The sweep's terminal predicate and the final card share the `card_final_at` lifecycle, so they land together | Sweep in M3 without the final-card predicate |
 | D31 | Sweep claim uses `SKIP LOCKED`, which excludes a row only while another claim holds its locks; an after-commit re-claim is accepted | The api is a hard singleton and the drain is serial, so a re-claim only repeats an idempotent check | A persisted claim lease |

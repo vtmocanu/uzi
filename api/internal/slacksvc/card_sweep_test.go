@@ -482,9 +482,9 @@ func TestCardSweepRePostsAMissingGateWhenTheRootEditIsRefused(t *testing.T) {
 }
 
 // A claimed row that is Invalidated AND NeedsThread gets both a card mark and a reconcile. The
-// replacement must move the anchor first, so the plan and the gate land once under the new root and
-// nothing is posted or edited at the old coordinates.
-func TestCardSweepInvalidatedRowWithThreadWorkReplacesBeforeReconciling(t *testing.T) {
+// plan and the gate land once under the new root and nothing is posted or edited at the old
+// coordinates, whichever of the writer and the drain runs first.
+func TestCardSweepInvalidatedRowWithThreadWorkReplacesTheAnchorAndRePostsTheGate(t *testing.T) {
 	e := newCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	sw := e.withSweep()
