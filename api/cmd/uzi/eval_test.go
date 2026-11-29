@@ -310,3 +310,34 @@ func TestEvalConfirmCannotProceedWhenConsentPreviewCannotBeWritten(t *testing.T)
 		})
 	}
 }
+
+func TestEvalCreateCrossReviewerProviders(t *testing.T) {
+	code, _, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/me/providers":
+			_, _ = io.WriteString(w, `{"enabled":true,"providers":[{"id":"`+evalTestID+`","name":"lead gateway","engine":"claude"}]}`)
+		case "/api/evals":
+			var req evalCreateRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode reviewer request: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			lead := &evalReviewerRequest{Harness: "claude", Model: "sonnet", ProviderID: evalTestID}
+			cross := &evalReviewerRequest{Model: "gpt-6-sol", Effort: "medium", ProviderID: evalTestTrial}
+			if !reflect.DeepEqual(req.LeadReviewer, lead) || !reflect.DeepEqual(req.CrossReviewer, cross) {
+				t.Errorf("reviewers = %+v and %+v", req.LeadReviewer, req.CrossReviewer)
+			}
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			t.Errorf("unexpected request to %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}, false, "create", "--repo", evalTestRepo, "--issue", "7",
+		"--candidate", "a=claude:sonnet", "--candidate", "b=codex:gpt-6-sol",
+		"--lead-reviewer", "claude:sonnet", "--lead-reviewer-provider", "lead gateway",
+		"--cross-reviewer", "gpt-6-sol", "--cross-reviewer-provider", evalTestTrial, "--cross-reviewer-effort", "medium")
+	if code != uzicli.ExitOK {
+		t.Fatalf("create exit=%d, stderr=%q", code, stderr)
+	}
+}

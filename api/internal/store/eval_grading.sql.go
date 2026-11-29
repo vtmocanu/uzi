@@ -14,25 +14,37 @@ import (
 
 const admitLeadEvalGrade = `-- name: AdmitLeadEvalGrade :one
 WITH grade_run AS (
-    INSERT INTO runs (user_id, repo_id, kind, issue_title, issue_description, report_only, harness, model, effort, auto_approve, wait_on_limit)
-    SELECT e.owner_user_id, e.repo_id, 'eval_grade', 'Eval grade', '', true, $3, $4, $5, false, false
+    INSERT INTO runs (
+        user_id, repo_id, kind, issue_title, issue_description, report_only, harness, model, effort, auto_approve, wait_on_limit,
+        model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev
+    )
+    SELECT e.owner_user_id, e.repo_id, 'eval_grade', 'Eval grade', '', true, $4, $5, $6, false, false,
+        $7::uuid, $8::int,
+        CASE WHEN $7::uuid IS NOT NULL THEN 'user_key' END,
+        $9::uuid, $10::bigint
     FROM evals e JOIN eval_trials t ON t.eval_id = e.id
     WHERE e.id = $1 AND t.id = $2 AND e.status IN ('running', 'grading')
       AND e.confirmed_at IS NOT NULL AND t.status = 'completed' AND t.usage_finalized_at IS NOT NULL
+      AND ($3::text IS DISTINCT FROM 'cross' OR e.grade_config ? 'cross_reviewer')
     RETURNING id
 )
 INSERT INTO eval_gradings (eval_id, trial_id, reviewer, run_id, deadline_at)
-SELECT $1, $2, 'lead', id, clock_timestamp() + interval '15 minutes'
+SELECT $1, $2, COALESCE($3::text, 'lead'), id, clock_timestamp() + interval '15 minutes'
 FROM grade_run
 RETURNING run_id
 `
 
 type AdmitLeadEvalGradeParams struct {
-	EvalID  uuid.UUID   `json:"eval_id"`
-	TrialID uuid.UUID   `json:"trial_id"`
-	Harness string      `json:"harness"`
-	Model   pgtype.Text `json:"model"`
-	Effort  pgtype.Text `json:"effort"`
+	EvalID              uuid.UUID   `json:"eval_id"`
+	TrialID             uuid.UUID   `json:"trial_id"`
+	Reviewer            pgtype.Text `json:"reviewer"`
+	Harness             string      `json:"harness"`
+	Model               pgtype.Text `json:"model"`
+	Effort              pgtype.Text `json:"effort"`
+	ProviderID          pgtype.UUID `json:"provider_id"`
+	ProviderRevision    pgtype.Int4 `json:"provider_revision"`
+	ProviderKeySecretID pgtype.UUID `json:"provider_key_secret_id"`
+	ProviderKeyRev      pgtype.Int8 `json:"provider_key_rev"`
 }
 
 // The caller holds the eval lock and checks the activation gate, spend, and
@@ -42,36 +54,46 @@ func (q *Queries) AdmitLeadEvalGrade(ctx context.Context, arg AdmitLeadEvalGrade
 	row := q.db.QueryRow(ctx, admitLeadEvalGrade,
 		arg.EvalID,
 		arg.TrialID,
+		arg.Reviewer,
 		arg.Harness,
 		arg.Model,
 		arg.Effort,
+		arg.ProviderID,
+		arg.ProviderRevision,
+		arg.ProviderKeySecretID,
+		arg.ProviderKeyRev,
 	)
 	var run_id pgtype.UUID
 	err := row.Scan(&run_id)
 	return run_id, err
 }
 
-const finishEvalAfterLeadGrades = `-- name: FinishEvalAfterLeadGrades :exec
+const finishEvalAfterGrades = `-- name: FinishEvalAfterGrades :exec
 UPDATE evals e
 SET status = 'completed', finished_at = clock_timestamp()
 WHERE e.id = $1 AND e.status = 'grading'
   AND NOT EXISTS (
       SELECT 1 FROM eval_trials t
+      CROSS JOIN (VALUES ('lead'::text), ('cross'::text)) AS expected(reviewer)
       WHERE t.eval_id = e.id AND t.status = 'completed' AND t.patch_size > 0
+        AND (expected.reviewer = 'lead' OR e.grade_config ? 'cross_reviewer')
         AND NOT EXISTS (
             SELECT 1 FROM eval_gradings g
-            WHERE g.eval_id = e.id AND g.trial_id = t.id AND g.reviewer = 'lead' AND g.finished_at IS NOT NULL
+            WHERE g.eval_id = e.id AND g.trial_id = t.id AND g.reviewer = expected.reviewer AND g.finished_at IS NOT NULL
         )
   )
 `
 
-func (q *Queries) FinishEvalAfterLeadGrades(ctx context.Context, evalID uuid.UUID) error {
-	_, err := q.db.Exec(ctx, finishEvalAfterLeadGrades, evalID)
+func (q *Queries) FinishEvalAfterGrades(ctx context.Context, evalID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, finishEvalAfterGrades, evalID)
 	return err
 }
 
 const getClaimedEvalGrade = `-- name: GetClaimedEvalGrade :one
-SELECT e.grade_config, g.deadline_at
+SELECT (CASE WHEN g.reviewer = 'cross' THEN e.grade_config -> 'cross_binding'
+             ELSE e.grade_config END)::jsonb AS grade_config, g.deadline_at,
+       COALESCE(CASE WHEN g.reviewer = 'cross' THEN e.grade_config ->> 'cross_endpoint'
+                     ELSE e.grade_config ->> 'endpoint' END, '')::text AS endpoint
 FROM eval_gradings g
 JOIN evals e ON e.id = g.eval_id
 JOIN runs r ON r.id = g.run_id
@@ -85,6 +107,12 @@ WHERE r.id = $1 AND r.kind = 'eval_grade' AND r.user_id = $2 AND e.owner_user_id
   AND r.pause_requested_at IS NULL AND r.credential_switch_requested_at IS NULL
   AND r.status IN ('claimed', 'running') AND e.status IN ('running', 'grading')
   AND g.finished_at IS NULL AND g.deadline_at > clock_timestamp()
+  AND (r.model_provider_id IS NULL OR (
+      CASE WHEN g.reviewer = 'cross' THEN e.grade_config -> 'cross_reviewer' ->> 'provider'
+           ELSE e.grade_config -> 'lead_reviewer' ->> 'provider' END = r.model_provider_id::text
+      AND CASE WHEN g.reviewer = 'cross' THEN e.grade_config ->> 'cross_provider_revision'
+               ELSE e.grade_config ->> 'lead_provider_revision' END = r.model_provider_revision::text
+  ))
 `
 
 type GetClaimedEvalGradeParams struct {
@@ -98,6 +126,7 @@ type GetClaimedEvalGradeParams struct {
 type GetClaimedEvalGradeRow struct {
 	GradeConfig []byte             `json:"grade_config"`
 	DeadlineAt  pgtype.Timestamptz `json:"deadline_at"`
+	Endpoint    string             `json:"endpoint"`
 }
 
 func (q *Queries) GetClaimedEvalGrade(ctx context.Context, arg GetClaimedEvalGradeParams) (GetClaimedEvalGradeRow, error) {
@@ -109,15 +138,99 @@ func (q *Queries) GetClaimedEvalGrade(ctx context.Context, arg GetClaimedEvalGra
 		arg.WorkerTokenHash,
 	)
 	var i GetClaimedEvalGradeRow
-	err := row.Scan(&i.GradeConfig, &i.DeadlineAt)
+	err := row.Scan(&i.GradeConfig, &i.DeadlineAt, &i.Endpoint)
 	return i, err
+}
+
+const listEvalGradeIdentities = `-- name: ListEvalGradeIdentities :many
+SELECT g.trial_id, g.reviewer,
+       c.harness AS trial_harness, (c.provider_id IS NOT NULL)::boolean AS trial_provider_bound,
+       lc.requested_model AS trial_requested_model, lc.observed_model AS trial_observed_model,
+       tp.base_url AS trial_provider_url, tp.model_map AS trial_provider_models,
+       COALESCE(gr.harness, '')::text AS grade_harness,
+       (gr.model_provider_id IS NOT NULL)::boolean AS grade_provider_bound,
+       gr.model AS grade_requested_model, g.resolved_model AS grade_observed_model,
+       gp.base_url AS grade_provider_url, gp.model_map AS grade_provider_models
+FROM eval_gradings g
+JOIN evals e ON e.id = g.eval_id
+JOIN eval_trials t ON t.eval_id = e.id AND t.id = g.trial_id
+JOIN eval_candidates c ON c.eval_id = e.id AND c.id = t.candidate_id
+LEFT JOIN runs tr ON tr.id = t.run_id
+LEFT JOIN runs gr ON gr.id = g.run_id
+LEFT JOIN LATERAL (
+    SELECT requested_model, observed_model
+    FROM run_lead_configs
+    WHERE run_id = tr.id AND claim_generation = tr.claim_generation AND phase = 'implement'
+    ORDER BY seq DESC LIMIT 1
+) lc ON true
+LEFT JOIN model_provider_revisions tp ON tp.provider_id = tr.model_provider_id AND tp.revision = tr.model_provider_revision
+LEFT JOIN model_provider_revisions gp ON gp.provider_id = gr.model_provider_id AND gp.revision = gr.model_provider_revision
+WHERE e.id = $1 AND e.owner_user_id = $2
+`
+
+type ListEvalGradeIdentitiesParams struct {
+	EvalID  uuid.UUID `json:"eval_id"`
+	OwnerID uuid.UUID `json:"owner_id"`
+}
+
+type ListEvalGradeIdentitiesRow struct {
+	TrialID             uuid.UUID   `json:"trial_id"`
+	Reviewer            string      `json:"reviewer"`
+	TrialHarness        string      `json:"trial_harness"`
+	TrialProviderBound  bool        `json:"trial_provider_bound"`
+	TrialRequestedModel pgtype.Text `json:"trial_requested_model"`
+	TrialObservedModel  pgtype.Text `json:"trial_observed_model"`
+	TrialProviderUrl    pgtype.Text `json:"trial_provider_url"`
+	TrialProviderModels []byte      `json:"trial_provider_models"`
+	GradeHarness        string      `json:"grade_harness"`
+	GradeProviderBound  bool        `json:"grade_provider_bound"`
+	GradeRequestedModel pgtype.Text `json:"grade_requested_model"`
+	GradeObservedModel  pgtype.Text `json:"grade_observed_model"`
+	GradeProviderUrl    pgtype.Text `json:"grade_provider_url"`
+	GradeProviderModels []byte      `json:"grade_provider_models"`
+}
+
+// Each identity is read through its owner-scoped eval and the actual run's frozen provider revision.
+func (q *Queries) ListEvalGradeIdentities(ctx context.Context, arg ListEvalGradeIdentitiesParams) ([]ListEvalGradeIdentitiesRow, error) {
+	rows, err := q.db.Query(ctx, listEvalGradeIdentities, arg.EvalID, arg.OwnerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListEvalGradeIdentitiesRow{}
+	for rows.Next() {
+		var i ListEvalGradeIdentitiesRow
+		if err := rows.Scan(
+			&i.TrialID,
+			&i.Reviewer,
+			&i.TrialHarness,
+			&i.TrialProviderBound,
+			&i.TrialRequestedModel,
+			&i.TrialObservedModel,
+			&i.TrialProviderUrl,
+			&i.TrialProviderModels,
+			&i.GradeHarness,
+			&i.GradeProviderBound,
+			&i.GradeRequestedModel,
+			&i.GradeObservedModel,
+			&i.GradeProviderUrl,
+			&i.GradeProviderModels,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listEvalGradings = `-- name: ListEvalGradings :many
 SELECT g.trial_id, g.reviewer, g.result, g.finished_at, g.cost_usd, g.usage_snapshot
 FROM eval_gradings g JOIN evals e ON e.id = g.eval_id
 WHERE g.eval_id = $1 AND e.owner_user_id = $2
-ORDER BY g.trial_id, g.reviewer
+ORDER BY g.trial_id, CASE g.reviewer WHEN 'lead' THEN 1 ELSE 2 END
 `
 
 type ListEvalGradingsParams struct {
@@ -161,44 +274,58 @@ func (q *Queries) ListEvalGradings(ctx context.Context, arg ListEvalGradingsPara
 	return items, nil
 }
 
-const nextLeadEvalGrade = `-- name: NextLeadEvalGrade :one
-SELECT t.id, t.patch
+const nextEvalGrade = `-- name: NextEvalGrade :one
+WITH expected AS (
+    SELECT 'lead'::text AS reviewer, 1 AS priority
+    UNION ALL SELECT 'cross'::text, 2
+)
+SELECT t.id, t.patch, expected.reviewer
 FROM eval_trials t
 JOIN eval_candidates c ON c.id = t.candidate_id
+JOIN evals e ON e.id = t.eval_id
+CROSS JOIN expected
 WHERE t.eval_id = $1 AND t.status = 'completed' AND t.usage_finalized_at IS NOT NULL
   AND t.patch_size > 0
+  AND (expected.reviewer = 'lead' OR e.grade_config ? 'cross_reviewer')
   AND NOT EXISTS (
       SELECT 1 FROM eval_gradings g WHERE g.eval_id = t.eval_id
-      AND (g.trial_id = t.id AND g.reviewer = 'lead' OR g.run_id IS NOT NULL AND g.finished_at IS NULL)
+      AND (g.trial_id = t.id AND g.reviewer = expected.reviewer OR g.run_id IS NOT NULL AND g.finished_at IS NULL)
   )
-ORDER BY t.ordinal, c.label
+ORDER BY t.ordinal, c.label, expected.priority
 LIMIT 1
 `
 
-type NextLeadEvalGradeRow struct {
-	ID    uuid.UUID `json:"id"`
-	Patch []byte    `json:"patch"`
+type NextEvalGradeRow struct {
+	ID       uuid.UUID `json:"id"`
+	Patch    []byte    `json:"patch"`
+	Reviewer string    `json:"reviewer"`
 }
 
-func (q *Queries) NextLeadEvalGrade(ctx context.Context, evalID uuid.UUID) (NextLeadEvalGradeRow, error) {
-	row := q.db.QueryRow(ctx, nextLeadEvalGrade, evalID)
-	var i NextLeadEvalGradeRow
-	err := row.Scan(&i.ID, &i.Patch)
+func (q *Queries) NextEvalGrade(ctx context.Context, evalID uuid.UUID) (NextEvalGradeRow, error) {
+	row := q.db.QueryRow(ctx, nextEvalGrade, evalID)
+	var i NextEvalGradeRow
+	err := row.Scan(&i.ID, &i.Patch, &i.Reviewer)
 	return i, err
 }
 
-const recordSkippedLeadEvalGrade = `-- name: RecordSkippedLeadEvalGrade :exec
+const recordSkippedEvalGrade = `-- name: RecordSkippedEvalGrade :exec
 INSERT INTO eval_gradings (eval_id, trial_id, reviewer, result, finished_at)
-VALUES ($1, $2, 'lead', $3, clock_timestamp())
+VALUES ($1, $2, $3, $4, clock_timestamp())
 `
 
-type RecordSkippedLeadEvalGradeParams struct {
-	EvalID  uuid.UUID `json:"eval_id"`
-	TrialID uuid.UUID `json:"trial_id"`
-	Result  []byte    `json:"result"`
+type RecordSkippedEvalGradeParams struct {
+	EvalID   uuid.UUID `json:"eval_id"`
+	TrialID  uuid.UUID `json:"trial_id"`
+	Reviewer string    `json:"reviewer"`
+	Result   []byte    `json:"result"`
 }
 
-func (q *Queries) RecordSkippedLeadEvalGrade(ctx context.Context, arg RecordSkippedLeadEvalGradeParams) error {
-	_, err := q.db.Exec(ctx, recordSkippedLeadEvalGrade, arg.EvalID, arg.TrialID, arg.Result)
+func (q *Queries) RecordSkippedEvalGrade(ctx context.Context, arg RecordSkippedEvalGradeParams) error {
+	_, err := q.db.Exec(ctx, recordSkippedEvalGrade,
+		arg.EvalID,
+		arg.TrialID,
+		arg.Reviewer,
+		arg.Result,
+	)
 	return err
 }

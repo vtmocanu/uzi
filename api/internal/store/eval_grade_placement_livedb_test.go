@@ -75,3 +75,48 @@ func TestEvalGradeSaturationLiveDB(t *testing.T) {
 	mustExec(fx.ctx, t, fx.pool, "UPDATE workers SET protocol_capabilities=$2 WHERE id=$1", idle, gradeCaps)
 	check("full grader and idle grader", false)
 }
+
+func TestEvalGradeProviderCapacityLiveDB(t *testing.T) {
+	for _, tc := range []struct {
+		engine   string
+		common   []string
+		reviewer string
+	}{
+		{"claude", []string{capability.EvalGradeV1, capability.ClaudeProviderV1}, capability.ClaudeProviderJudgeV1},
+		{"codex", []string{capability.EvalGradeV1, capability.CodexProviderV1, capability.CodexHarnessV1,
+			capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexCustomModelV1}, capability.CodexProviderCheckerV1},
+	} {
+		t.Run(tc.engine, func(t *testing.T) {
+			fx := newFleetFixture(t)
+			optInEphemeral(fx)
+			run := queuedGradeForPlacement(fx)
+			mustExec(fx.ctx, t, fx.pool, `UPDATE runs SET harness=$2, model_provider_id=$3, model_provider_revision=1,
+				model_provider_key_mode='user_key', model_provider_key_secret_id=$4, model_provider_key_rev=1
+				WHERE id=$1`, run, tc.engine, uuid.New(), uuid.New())
+			worker := fx.jobWorker("provider", capOf(1), false, tc.common...)
+			lease := leaseInterval(leaseTwoHours)
+			if row := claimableRow(fx, run); row.StrictEligible != 0 || row.Claimable != 0 {
+				t.Fatalf("worker without reviewer protocol counted: %+v", row)
+			}
+			if !phaseListedUnplaceable(fx, lease)[run] {
+				t.Fatal("no worker has the reviewer protocol")
+			}
+			fx.holdActive(worker, 1)
+			if phaseListedSaturation(fx, lease)[run] {
+				t.Fatal("busy worker without reviewer protocol counted for saturation")
+			}
+			full := append(append([]string{}, tc.common...), tc.reviewer)
+			mustExec(fx.ctx, t, fx.pool, "UPDATE workers SET protocol_capabilities=$2 WHERE id=$1", worker, full)
+			if !phaseListedSaturation(fx, lease)[run] {
+				t.Fatal("eligible full worker did not count for saturation")
+			}
+			fx.jobWorker("provider-idle", capOf(1), false, full...)
+			if row := claimableRow(fx, run); row.Claimable != 1 {
+				t.Fatalf("eligible idle worker unavailable: %+v", row)
+			}
+			if phaseListedUnplaceable(fx, lease)[run] || phaseListedSaturation(fx, lease)[run] {
+				t.Fatal("eligible idle worker did not satisfy provisioning")
+			}
+		})
+	}
+}

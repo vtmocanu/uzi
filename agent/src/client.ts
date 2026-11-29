@@ -1565,6 +1565,7 @@ export class WorkerClient {
   private hasMemoryAuthorityClaimCapability = false;
   /** Whether this registration advertised claude_provider_v1; a provider claim is refused without it. */
   private hasClaudeProviderCapability = false;
+  private hasEvalGradeCapability = false;
   private hasClaudeProviderJudgeCapability = false;
   private hasCodexProviderJudgeCapability = false;
   private hasCodexProviderCheckerCapability = false;
@@ -2164,6 +2165,7 @@ export class WorkerClient {
     this.registeredWorkerId = undefined;
     this.hasExactHoldCapability = false;
     this.hasClaudeProviderCapability = false;
+    this.hasEvalGradeCapability = false;
     this.hasClaudeProviderJudgeCapability = false;
     this.hasCodexProviderJudgeCapability = false;
     this.hasCodexProviderCheckerCapability = false;
@@ -2252,6 +2254,7 @@ export class WorkerClient {
     this.hasBindinglessHoldCapability = originalCapabilities?.includes("recovery_bindingless_closed_v1") ?? false;
     this.hasMemoryAuthorityClaimCapability = originalCapabilities?.includes("worker_memory_authority_claim_v1") ?? false;
     this.hasClaudeProviderCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_CAPABILITY) ?? false;
+    this.hasEvalGradeCapability = originalCapabilities?.includes("eval_grade_v1") ?? false;
     this.hasClaudeProviderJudgeCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_JUDGE_CAPABILITY) ?? false;
     this.hasCodexProviderJudgeCapability = originalCapabilities?.includes(CODEX_PROVIDER_JUDGE_CAPABILITY) ?? false;
     this.hasCodexProviderCheckerCapability = originalCapabilities?.includes(CODEX_PROVIDER_CHECKER_CAPABILITY) ?? false;
@@ -2920,14 +2923,17 @@ export class WorkerClient {
  *  additionally needs codex_provider_judge_v1, and a Codex CROSS-CHECK claim (issue #4574 M2)
  *  codex_provider_checker_v1. */
   private requireProviderCapability(engine: "claude" | "codex", kind?: string): void {
+    if (kind === "eval_grade" && !this.hasEvalGradeCapability) {
+      throw new ProviderBindingError("eval grade capability not advertised");
+    }
     if (engine === "codex") {
       if (!this.hasCodexProviderCapability) throw new ProviderLaneUnsupportedError();
       if (kind === "judge" && !this.hasCodexProviderJudgeCapability) throw new ProviderBindingError("judge capability not advertised");
-      if (kind === "cross_check" && !this.hasCodexProviderCheckerCapability) throw new ProviderBindingError("checker capability not advertised");
+      if ((kind === "cross_check" || kind === "eval_grade") && !this.hasCodexProviderCheckerCapability) throw new ProviderBindingError("checker capability not advertised");
       return;
     }
     if (!this.hasClaudeProviderCapability) throw new ProviderBindingError("capability not advertised");
-    if (kind === "judge" && !this.hasClaudeProviderJudgeCapability) throw new ProviderBindingError("judge capability not advertised");
+    if ((kind === "judge" || kind === "eval_grade") && !this.hasClaudeProviderJudgeCapability) throw new ProviderBindingError("judge capability not advertised");
     if (kind === "job" && !this.hasClaudeProviderJobCapability) throw new ProviderBindingError("job capability not advertised");
   }
 

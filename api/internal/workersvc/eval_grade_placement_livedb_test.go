@@ -12,14 +12,28 @@ import (
 )
 
 func TestEvalGradePeerPlacementLiveDB(t *testing.T) {
+	t.Run("native", func(t *testing.T) { testEvalGradePeerPlacement(t, false) })
+	t.Run("provider", func(t *testing.T) { testEvalGradePeerPlacement(t, true) })
+}
+
+func testEvalGradePeerPlacement(t *testing.T, provider bool) {
 	e := setupInterlockLiveDB(t)
 	gradeCaps := []string{capability.EvalTrialV1, capability.EvalGradeV1}
+	partialCaps := []string{capability.EvalTrialV1}
+	if provider {
+		partialCaps = append(partialCaps, capability.EvalGradeV1, capability.ClaudeProviderV1)
+		gradeCaps = append(append([]string{}, partialCaps...), capability.ClaudeProviderJudgeV1)
+	}
 	claimant := e.seedSpreadWorker(t, gradeCaps, 2)
 	peer := e.seedSpreadWorker(t, gradeCaps, 2)
 	e.seedActiveRunOwnedBy(t, claimant)
 	e.exec(t, "UPDATE workers SET snapshot_register_nonce='grade-placement' WHERE id=$1", claimant)
 	run := e.seedQueuedRun(t, nil, nil)
 	e.exec(t, "UPDATE runs SET kind='eval_grade', issue_iid=NULL, harness='claude', report_only=true WHERE id=$1", run)
+	if provider {
+		e.exec(t, `UPDATE runs SET model_provider_id=$2, model_provider_revision=1, model_provider_key_mode='user_key',
+			model_provider_key_secret_id=$3, model_provider_key_rev=1 WHERE id=$1`, run, uuid.New(), uuid.New())
+	}
 	e.exec(t, `WITH parent AS (
 		INSERT INTO evals (owner_user_id, repo_id, idempotency_key, issue_iid, issue_title, issue_body,
 			issue_digest, base_sha, max_trials, admission_summary, status, confirmed_at)
@@ -43,9 +57,9 @@ func TestEvalGradePeerPlacementLiveDB(t *testing.T) {
 	if got, err := e.q.ClaimRun(e.ctx, params); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("busy grader with an idle grading peer claimed %s, err=%v, want deferral", got.ID, err)
 	}
-	e.exec(t, "UPDATE workers SET protocol_capabilities=$2 WHERE id=$1", peer, []string{capability.EvalTrialV1})
+	e.exec(t, "UPDATE workers SET protocol_capabilities=$2 WHERE id=$1", peer, partialCaps)
 	if got, err := e.q.ClaimRun(e.ctx, params); err != nil || got.ID != run {
-		t.Fatalf("busy grader with an idle trial-only peer claimed %s, err=%v, want %s", got.ID, err, run)
+		t.Fatalf("busy grader with an incompatible idle peer claimed %s, err=%v, want %s", got.ID, err, run)
 	}
 }
 
@@ -68,5 +82,12 @@ func TestEvalGradeQueuedHealthLiveDB(t *testing.T) {
 	}
 	check("no worker that supports eval grading is online")
 	e.seedSpreadWorker(t, []string{capability.EvalGradeV1}, 2)
+	check(reasonWaitingWorker)
+
+	e.exec(t, `UPDATE runs SET model_provider_id=$2, model_provider_revision=1, model_provider_key_mode='user_key',
+		model_provider_key_secret_id=$3, model_provider_key_rev=1 WHERE id=$1`, run, uuid.New(), uuid.New())
+	e.seedSpreadWorker(t, []string{capability.EvalGradeV1, capability.ClaudeProviderV1}, 2)
+	check("no worker that supports eval grading is online")
+	e.seedSpreadWorker(t, []string{capability.EvalGradeV1, capability.ClaudeProviderV1, capability.ClaudeProviderJudgeV1}, 2)
 	check(reasonWaitingWorker)
 }

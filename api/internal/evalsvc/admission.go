@@ -137,7 +137,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if err != nil {
 		return View{}, err
 	}
-	grading, err := s.freezeGrading(ctx, q, ownerID, *req.LeadReviewer, summary.MaxTrials)
+	grading, err := s.freezeGrading(ctx, q, ownerID, *req.LeadReviewer, req.CrossReviewer, summary.MaxTrials)
 	if err != nil {
 		return View{}, err
 	}
@@ -269,7 +269,7 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if row.Revision != revision {
 		return View{}, ErrRevisionConflict
 	}
-	if err := checkGradingConsent(ctx, tx, q, row, confirmGrading); err != nil {
+	if err := s.checkGradingConsent(ctx, q, row, confirmGrading); err != nil {
 		return View{}, err
 	}
 	if row.Status != "draft" {

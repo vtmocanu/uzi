@@ -86,6 +86,8 @@ func (h *Handler) workerEvalGradeResult(w http.ResponseWriter, r *http.Request) 
 
 func writeEvalGradeError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, evalsvc.ErrCredentialUnavailable):
+		httpx.Error(w, http.StatusUnprocessableEntity, "eval reviewer is unavailable")
 	case errors.Is(err, evalsvc.ErrNotFound):
 		httpx.Error(w, http.StatusNotFound, "eval grade not found")
 	case errors.Is(err, evalsvc.ErrStaleClaim), errors.Is(err, evalsvc.ErrArtifactConflict):

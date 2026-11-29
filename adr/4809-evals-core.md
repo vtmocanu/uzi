@@ -177,7 +177,11 @@ verify worker registration on the provisioned image.
 After the cutover, enable grade admission using `UZI_EVAL_GRADING_ENABLED`.
 It defaults to false. With it off, the progression worker leaves expected
 grades pending without creating a run or starting the grade clock. Grade
-workers must advertise `eval_grade_v1`.
+workers must advertise `eval_grade_v1`. A provider-bound reviewer also
+requires the engine's provider protocol together with `claude_provider_judge_v1`
+or `codex_provider_checker_v1`. Grades use ordinary run slots, including when
+the live checker pool is busy. A provider binding that becomes unusable
+settles as reviewer unavailable without sending the diff to another endpoint.
 
 From the first reviewer-bearing draft onward, the complete #4810 release is
 the API rollback floor, including when admission is disabled or evals have

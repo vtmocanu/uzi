@@ -5,7 +5,7 @@ import type { ClaudeCrossCheck } from "./claude-cross-check.js";
 import type { CodexCrossCheck } from "./codex/cross-check.js";
 import type { GitCache } from "./git.js";
 import type { Logger } from "./log.js";
-import { InvalidEvalGradeResult, type EvalGradeClaim } from "./eval-grade-contract.js";
+import { EVAL_GRADE_RESULT_LIMIT, InvalidEvalGradeResult, type EvalGradeClaim } from "./eval-grade-contract.js";
 import { EvalGradeArtifactMismatch, reconstructEvalGradeTree } from "./eval-grade-tree.js";
 import { RunResidueBlockedError, assertResidueQuarantineOpen, latchResidueQuarantine } from "./residue-quarantine.js";
 import { rmHomeTree } from "./rmtree.js";
@@ -17,7 +17,7 @@ function unknown(reason: "artifact_mismatch" | "reviewer_unavailable"): string {
   return JSON.stringify({ rubric_version: 1, verdict: "unknown", reason });
 }
 
-/** Execute one native grade and post one generation-fenced result. Dispatch and terminal state belong to the caller. */
+/** Execute one grade and post one generation-fenced result. Dispatch and terminal state belong to the caller. */
 export async function runEvalGrade(claim: EvalGradeClaim, options: {
   client: Pick<WorkerClient, "fetchEvalGradeInput" | "postEvalGradeResult">;
   git: GitCache;
@@ -41,9 +41,12 @@ export async function runEvalGrade(claim: EvalGradeClaim, options: {
   signal.throwIfAborted();
   assertResidueQuarantineOpen("claim");
   const { run_id: id, secrets } = claim;
-  const checker = secrets.provider || secrets.codex ? undefined
-    : claim.eval_grade.harness === "codex" && !secrets.anthropic_oauth_token ? options.codex
-    : claim.eval_grade.harness === "claude" && secrets.anthropic_oauth_token ? options.claude : undefined;
+  const harness = claim.eval_grade.harness;
+  const provider = secrets.provider;
+  const checker = secrets.codex || (provider && (provider.engine !== harness || secrets.anthropic_oauth_token))
+    ? undefined
+    : harness === "codex" && !secrets.anthropic_oauth_token ? options.codex
+    : harness === "claude" && (provider || secrets.anthropic_oauth_token) ? options.claude : undefined;
   if (!checker) {
     await options.client.postEvalGradeResult(id, generation, unknown("reviewer_unavailable"), signal);
     return;
@@ -66,8 +69,17 @@ export async function runEvalGrade(claim: EvalGradeClaim, options: {
     signal.throwIfAborted();
     assertResidueQuarantineOpen("provider_turn");
     safeToRemove = false;
+    let observedModel: string | undefined;
     result = await checker.runGrade(claim, input.prompt, checkout, home, signal, options.postUsage,
-      () => { safeToRemove = true; });
+      () => { safeToRemove = true; }, model => {
+        if (/^[a-zA-Z0-9._:/@-]{1,256}$/.test(model) && !["opus", "sonnet", "haiku", "fable", "inherit"].includes(model)) {
+          observedModel = model;
+        }
+      });
+    if (observedModel) {
+      const envelope = `{"resolved_model":${JSON.stringify(observedModel)},"result":${result}}`;
+      if (Buffer.byteLength(envelope) <= EVAL_GRADE_RESULT_LIMIT) result = envelope;
+    }
   } catch (error) {
     if (!safeToRemove) {
       latchResidueQuarantine({ runId: id, site: "eval_grade", cause: "eval grade checker cleanup unconfirmed" }, options.log);

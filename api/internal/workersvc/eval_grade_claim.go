@@ -67,12 +67,54 @@ func verifyGradeVendor(ctx context.Context, q evalVendorCredentialReader, row st
 }
 
 func (s *Service) assembleGradeClaim(ctx context.Context, worker store.Worker, run store.Run) (*ClaimPayload, error) {
+	payload, err := s.readGradePayload(ctx, worker, run)
+	if err == nil || !providerBoundRun(run) {
+		return payload, err
+	}
+	_, refused := isProviderClaimRefusal(err)
+	if !refused && !errors.Is(err, ErrProviderBindingStale) && !errors.Is(err, ErrProviderLaneUnsupported) &&
+		!errors.Is(err, errCredentialUnavailable) && !errors.Is(err, errVaultLocked) {
+		return nil, err
+	}
+	if markErr := s.failUnavailableGradeClaim(ctx, worker, run); markErr != nil {
+		return nil, markErr
+	}
+	return nil, nil
+}
+
+// No payload was delivered. Keep the existing grade reconciler responsible for
+// the usage snapshot and slot release after observing this exact claim failure.
+func (s *Service) failUnavailableGradeClaim(ctx context.Context, worker store.Worker, run store.Run) error {
+	if s.txBeginner == nil {
+		return errClaimRecoveryNoTx
+	}
+	tx, err := s.beginReadCommitted(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := store.New(tx)
+	if _, err := q.GetWorkerForUpdate(ctx, worker.ID); err != nil {
+		return err
+	}
+	if _, err := q.GetRunByIDForUpdate(ctx, run.ID); err != nil {
+		return err
+	}
+	if _, err := readGradeClaim(ctx, q, worker, run.ID); err != nil {
+		return err
+	}
+	if _, err := q.FailClaimAssemblyExact(ctx, store.FailClaimAssemblyExactParams{
+		ID: run.ID, WorkerID: pgconv.UUID(worker.ID), ClaimGeneration: run.ClaimGeneration,
+		FailureReason: pgconv.Text("reviewer_unavailable"), FailOrigin: pgconv.Text("credential_unavailable"),
+	}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Service) readGradePayload(ctx context.Context, worker store.Worker, run store.Run) (*ClaimPayload, error) {
 	if !slices.Contains(worker.ProtocolCapabilities, capability.EvalGradeV1) || run.ClaimGeneration != 1 {
 		return nil, ErrRunNotOwned
-	}
-	readers, ok := s.q.(evalVendorCredentialReader)
-	if !ok {
-		return nil, ErrNoCredentialForHarness
 	}
 	row, err := readGradeClaim(ctx, s.q, worker, run.ID)
 	if err != nil {
@@ -93,40 +135,125 @@ func (s *Service) assembleGradeClaim(ctx context.Context, worker store.Worker, r
 		Secrets:   ClaimSecrets{ForgeFetchPAT: string(botPAT), ForgeUsername: rc.BotUsername},
 		Config:    ClaimConfig{DefaultModel: textPtr(run.Model), DefaultEffort: textPtr(run.Effort)},
 	}
+	if providerBoundRun(run) {
+		binding, err := s.gradeProviderBinding(ctx, worker, run, row)
+		if err != nil {
+			return nil, err
+		}
+		payload.Secrets.Provider = binding
+	} else if err := s.bindGradeVendor(ctx, worker, run, row, payload); err != nil {
+		return nil, err
+	}
+	if payload.Secrets.Provider != nil {
+		if err := s.fenceGradeProviderDelivery(ctx, worker, run); err != nil {
+			return nil, err
+		}
+	} else if _, err := readGradeClaim(ctx, s.q, worker, run.ID); err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+// Recheck after opening the key. Provider mutations that won the race must
+// prevent delivery, and a new registration cannot inherit the old claim.
+func (s *Service) fenceGradeProviderDelivery(ctx context.Context, worker store.Worker, run store.Run) error {
+	if s.txBeginner == nil {
+		return errClaimRecoveryNoTx
+	}
+	tx, err := s.beginReadCommitted(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := store.New(tx)
+	current, err := q.GetWorkerForUpdate(ctx, worker.ID)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(current.ProtocolCapabilities, capability.EvalGradeV1) || !workerSupportsProvider(current, run.Harness, run.Kind) {
+		return ErrProviderLaneUnsupported
+	}
+	locked, err := q.GetRunByIDForUpdate(ctx, run.ID)
+	if err != nil {
+		return err
+	}
+	if locked.Harness != run.Harness || locked.ModelProviderID != run.ModelProviderID ||
+		locked.ModelProviderRevision != run.ModelProviderRevision || locked.ModelProviderKeyMode != run.ModelProviderKeyMode ||
+		locked.ModelProviderKeySecretID != run.ModelProviderKeySecretID || locked.ModelProviderKeyRev != run.ModelProviderKeyRev {
+		return ErrProviderBindingStale
+	}
+	reason, err := s.lockedProviderRefusal(ctx, q, locked)
+	if err != nil {
+		return err
+	}
+	if reason != "" {
+		return &providerClaimRefusal{Reason: reason}
+	}
+	if _, err := readGradeClaim(ctx, q, worker, run.ID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Service) gradeProviderBinding(ctx context.Context, worker store.Worker, run store.Run, row store.GetClaimedEvalGradeRow) (*ClaimProviderBinding, error) {
+	var pin struct {
+		KeyID  *uuid.UUID `json:"provider_key_secret_id"`
+		KeyRev *int64     `json:"provider_key_rev"`
+	}
+	if err := json.Unmarshal(row.GradeConfig, &pin); err != nil {
+		return nil, err
+	}
+	if pin.KeyID == nil || pin.KeyRev == nil || run.ModelProviderKeySecretID != pgconv.UUID(*pin.KeyID) ||
+		!run.ModelProviderKeyRev.Valid || run.ModelProviderKeyRev.Int64 != *pin.KeyRev {
+		return nil, ErrProviderBindingStale
+	}
+	binding, err := s.assembleProviderBinding(ctx, worker, run)
+	if err != nil {
+		return nil, err
+	}
+	endpoint, allowed := s.providerAllow(row.Endpoint)
+	if !allowed || endpoint != binding.BaseURL {
+		return nil, ErrProviderBindingStale
+	}
+	return binding, nil
+}
+
+func (s *Service) bindGradeVendor(ctx context.Context, worker store.Worker, run store.Run, row store.GetClaimedEvalGradeRow, payload *ClaimPayload) error {
+	readers, ok := s.q.(evalVendorCredentialReader)
+	if !ok {
+		return ErrNoCredentialForHarness
+	}
 	switch run.Harness {
 	case harnessClaude:
 		if err := verifyGradeVendor(ctx, readers, row, run.UserID, run.Harness, run.CredentialOverrideSecretID); err != nil {
-			return nil, err
+			return err
 		}
 		token, err := secretopen.OpenByIDOfKind(ctx, s.q, s.vlt, s.box, run.UserID, uuid.UUID(run.CredentialOverrideSecretID.Bytes), store.KindAnthropicToken)
 		if err != nil {
-			return nil, errCredentialUnavailable
+			return errCredentialUnavailable
 		}
 		payload.Secrets.AnthropicOAuthToken = string(token)
 	case harnessCodex:
 		q, ok := s.codexStore()
 		if !ok {
-			return nil, errCodexStoreUnavailable
+			return errCodexStoreUnavailable
 		}
 		if err := verifyGradeVendor(ctx, readers, row, run.UserID, run.Harness, run.CodexSecretID); err != nil {
-			return nil, err
+			return err
 		}
 		plaintext, hash := mintCodexCapability()
 		epoch, err := q.SetRunCodexClaimCapability(ctx, store.SetRunCodexClaimCapabilityParams{
 			Hash: hash, ID: run.ID, WorkerID: pgconv.UUID(worker.ID), ClaimGeneration: run.ClaimGeneration,
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
 		payload.EvalGrade.CodexCapability = formatCodexCapability(epoch, plaintext)
 		payload.EvalGrade.CodexAuthMode = run.CodexAuthMode.String
 	default:
-		return nil, ErrNoCredentialForHarness
+		return ErrNoCredentialForHarness
 	}
-	if _, err := readGradeClaim(ctx, s.q, worker, run.ID); err != nil {
-		return nil, err
-	}
-	return payload, nil
+	return nil
 }
 
 func authorizeGradeCodexRelease(ctx context.Context, q codexAuthzStore, wkr store.Worker, runID uuid.UUID, row store.GetRunCodexAuthContextRow, scope CodexOpScope) error {

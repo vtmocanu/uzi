@@ -92,6 +92,7 @@ type CreateRequest struct {
 	SpendThresholdUSD *float64         `json:"spend_threshold_usd,omitempty"`
 	Candidates        []Candidate      `json:"candidates"`
 	LeadReviewer      *ReviewerRequest `json:"lead_reviewer,omitempty"`
+	CrossReviewer     *ReviewerRequest `json:"cross_reviewer,omitempty"`
 }
 
 type AdmissionSummary struct {
@@ -175,11 +176,27 @@ func normalize(req CreateRequest) (CreateRequest, error) {
 		}
 	}
 	if req.LeadReviewer != nil {
-		reviewer, err := normalizeReviewer(*req.LeadReviewer)
+		reviewer, err := normalizeReviewer(*req.LeadReviewer, "lead_reviewer")
 		if err != nil {
 			return req, err
 		}
 		req.LeadReviewer = &reviewer
+	}
+	if req.CrossReviewer != nil {
+		if req.LeadReviewer == nil {
+			return req, fmt.Errorf("%w: cross_reviewer requires lead_reviewer", ErrInvalidRequest)
+		}
+		reviewer := *req.CrossReviewer
+		opposite, _ := workersvc.OppositeHarness(req.LeadReviewer.Harness)
+		if reviewer.Harness != "" && reviewer.Harness != string(opposite) {
+			return req, fmt.Errorf("%w: cross_reviewer must use the opposite harness", ErrInvalidRequest)
+		}
+		reviewer.Harness = string(opposite)
+		reviewer, err := normalizeReviewer(reviewer, "cross_reviewer")
+		if err != nil {
+			return req, err
+		}
+		req.CrossReviewer = &reviewer
 	}
 	return req, nil
 }

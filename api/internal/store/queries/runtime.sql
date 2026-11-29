@@ -1644,7 +1644,7 @@ WITH checker_template_pins AS MATERIALIZED (
       -- This protocol fence is independent of the ordinary capability override.
       AND (r.kind <> 'eval_trial' OR (r.claim_generation = 0 AND 'eval_trial_v1' = ANY(@worker_protocol_caps::text[])))
       AND (r.kind <> 'eval_grade' OR (
-          r.claim_generation = 0 AND 'eval_grade_v1' = ANY(@worker_protocol_caps::text[])
+          r.claim_generation = 0 AND fn_eval_grade_protocol_admits(@worker_protocol_caps::text[], r.harness, r.model_provider_key_mode IS NOT NULL)
           AND EXISTS (SELECT 1 FROM eval_gradings eg WHERE eg.run_id = r.id
                       AND eg.finished_at IS NULL AND eg.deadline_at > clock_timestamp())
       ))
@@ -1897,7 +1897,7 @@ WITH checker_template_pins AS MATERIALIZED (
       AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
            OR 'cross_check_codex_lead_v1' = ANY(p.protocol_capabilities))
       AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(p.protocol_capabilities))
-      AND (r.kind <> 'eval_grade' OR 'eval_grade_v1' = ANY(p.protocol_capabilities))
+      AND (r.kind <> 'eval_grade' OR fn_eval_grade_protocol_admits(p.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL))
       AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
            OR 'cross_check_semantic_plan_v1' = ANY(p.protocol_capabilities))
       AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -12374,7 +12374,7 @@ WHERE run.id = @run_id
       AND (NOT (run.plan_cross_check_required OR (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(w.protocol_capabilities))
       AND (run.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
-      AND (run.kind <> 'eval_grade' OR 'eval_grade_v1' = ANY(w.protocol_capabilities))
+      AND (run.kind <> 'eval_grade' OR fn_eval_grade_protocol_admits(w.protocol_capabilities, run.harness, run.model_provider_key_mode IS NOT NULL))
       AND (NOT (run.kind = 'cross_check' AND run.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
            OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
       AND (NOT (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = run.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
@@ -12736,6 +12736,7 @@ WHERE w.user_id = @user_id
   -- The lane half of ClaimRun's isolated-lane clause: these rungs only run for an UNBOUND run, and a
   -- lane worker never claims an unbound run, so it is never a satisfier here.
   AND NOT w.isolated_lane
+  AND (@kind::text <> 'eval_grade' OR fn_eval_grade_protocol_admits(w.protocol_capabilities, @engine::text, true))
   AND (
     (@engine::text = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (@kind::text <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (@kind::text <> 'job' OR 'claude_provider_job_v1' = ANY(w.protocol_capabilities)))
     OR (@engine::text = 'codex'
@@ -13019,7 +13020,7 @@ WHERE r.status = 'queued'
         AND NOT w.maintenance_fenced
         AND w.hibernation_state = 'none'
         AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
-        AND (r.kind <> 'eval_grade' OR 'eval_grade_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_grade' OR fn_eval_grade_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL))
         AND ((fn_worker_accepts_new_intake(w))
              OR (r.kind = 'cross_check' AND r.worker_id = w.id))
   )
@@ -13291,7 +13292,7 @@ WHERE r.status = 'queued'
         AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
         AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
-        AND (r.kind <> 'eval_grade' OR 'eval_grade_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_grade' OR fn_eval_grade_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -13415,7 +13416,7 @@ WHERE r.status = 'queued'
         AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
         AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
-        AND (r.kind <> 'eval_grade' OR 'eval_grade_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_grade' OR fn_eval_grade_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))

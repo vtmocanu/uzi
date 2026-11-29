@@ -1607,7 +1607,9 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 			slog.Error("health: list eval workers", "run_id", r.ID, "error", err)
 		} else if !slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
 			return w.Status == "online" && !w.IsolatedLane &&
-				slices.Contains(w.ProtocolCapabilities, protocol)
+				slices.Contains(w.ProtocolCapabilities, protocol) &&
+				(r.Kind != runkind.EvalGrade || !r.ModelProviderKeyMode.Valid ||
+					workerSupportsProvider(store.Worker{ProtocolCapabilities: w.ProtocolCapabilities}, r.Harness, r.Kind))
 		}) {
 			return unavailable
 		}

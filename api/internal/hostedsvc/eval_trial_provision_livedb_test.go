@@ -13,18 +13,27 @@ import (
 )
 
 func TestEvalTrialReplacesLegacyBoundWorkerLiveDB(t *testing.T) {
-	testEvalReplacesLegacyBoundWorker(t, "eval_trial", "eval_trial_v1")
+	testEvalReplacesLegacyBoundWorker(t, "eval_trial", nil, []string{"eval_trial_v1"})
 }
 
 func TestEvalGradeReplacesLegacyBoundWorkerLiveDB(t *testing.T) {
-	testEvalReplacesLegacyBoundWorker(t, "eval_grade", "eval_grade_v1")
+	testEvalReplacesLegacyBoundWorker(t, "eval_grade", nil, []string{"eval_grade_v1"})
 }
 
-func testEvalReplacesLegacyBoundWorker(t *testing.T, kind, capability string) {
+func TestEvalGradeReplacesWorkerMissingReviewerProtocolLiveDB(t *testing.T) {
+	partial := []string{"eval_grade_v1", "claude_provider_v1"}
+	testEvalReplacesLegacyBoundWorker(t, "eval_grade", partial, append(append([]string{}, partial...), "claude_provider_judge_v1"))
+}
+
+func testEvalReplacesLegacyBoundWorker(t *testing.T, kind string, legacyCaps, caps []string) {
 	t.Helper()
 	e := newWakeEnv(t, true)
 	run := e.queuedRun()
 	e.exec("UPDATE runs SET kind=$2, issue_iid=NULL, branch=NULL, harness='claude', report_only=true WHERE id=$1", run, kind)
+	if len(legacyCaps) != 0 {
+		e.exec(`UPDATE runs SET model_provider_id=$2, model_provider_revision=1, model_provider_key_mode='user_key',
+			model_provider_key_secret_id=$3, model_provider_key_rev=1 WHERE id=$1`, run, uuid.New(), uuid.New())
+	}
 	if kind == "eval_grade" {
 		e.exec(`WITH parent AS (
 			INSERT INTO evals (owner_user_id, repo_id, idempotency_key, issue_iid, issue_title, issue_body,
@@ -72,8 +81,8 @@ func testEvalReplacesLegacyBoundWorker(t *testing.T, kind, capability string) {
 	if got := boundWorker(); got != legacy {
 		t.Fatalf("unregistered worker changed: got %s, want %s", got, legacy)
 	}
-	e.exec("UPDATE workers SET status='online', online_since=now(), last_heartbeat_at=now() WHERE id=$1", legacy)
-	if _, err := tryClaim(legacy, []string{}); !errors.Is(err, pgx.ErrNoRows) {
+	e.exec("UPDATE workers SET status='online', online_since=now(), last_heartbeat_at=now(), protocol_capabilities=$2 WHERE id=$1", legacy, append([]string{}, legacyCaps...))
+	if _, err := tryClaim(legacy, append([]string{}, legacyCaps...)); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("legacy bound worker claim = %v, want no rows", err)
 	}
 	if _, err := e.prov.ReapPass(e.ctx); err != nil {
@@ -86,7 +95,6 @@ func testEvalReplacesLegacyBoundWorker(t *testing.T, kind, capability string) {
 	if replacement == legacy {
 		t.Fatal("replacement reused legacy worker identity")
 	}
-	caps := []string{capability}
 	e.exec("UPDATE workers SET status='online', online_since=now(), last_heartbeat_at=now(), protocol_capabilities=$2, snapshot_register_nonce='eval-fixture' WHERE id=$1", replacement, caps)
 	if _, err := e.prov.ReapPass(e.ctx); err != nil {
 		t.Fatalf("reap with capable worker: %v", err)

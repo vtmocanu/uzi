@@ -564,9 +564,9 @@ WHERE w.id = ANY($1::uuid[])
                       AND r.status = 'queued'
                       AND r.claim_generation = 0))
       OR (w.last_heartbeat_at IS NOT NULL
-          AND NOT ('eval_grade_v1' = ANY(w.protocol_capabilities))
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
                       AND r.kind = 'eval_grade'
+                      AND NOT fn_eval_grade_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL)
                       AND r.status = 'queued'
                       AND r.claim_generation = 0))
       OR (w.online_since IS NOT NULL
@@ -1078,9 +1078,9 @@ WHERE w.ephemeral
                       AND r.status = 'queued'
                       AND r.claim_generation = 0))
       OR (w.last_heartbeat_at IS NOT NULL
-          AND NOT ('eval_grade_v1' = ANY(w.protocol_capabilities))
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
                       AND r.kind = 'eval_grade'
+                      AND NOT fn_eval_grade_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL)
                       AND r.status = 'queued'
                       AND r.claim_generation = 0))
       OR (w.online_since IS NOT NULL

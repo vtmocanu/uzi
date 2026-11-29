@@ -305,7 +305,7 @@ func workerSupportsProvider(w store.Worker, engine, kind string) bool {
 	switch engine {
 	case harnessClaude:
 		return slices.Contains(w.ProtocolCapabilities, capability.ClaudeProviderV1) &&
-			(kind != runkind.Judge || slices.Contains(w.ProtocolCapabilities, capability.ClaudeProviderJudgeV1)) &&
+			((kind != runkind.Judge && kind != runkind.EvalGrade) || slices.Contains(w.ProtocolCapabilities, capability.ClaudeProviderJudgeV1)) &&
 			(kind != runkind.Job || slices.Contains(w.ProtocolCapabilities, capability.ClaudeProviderJobV1))
 	case harnessCodex:
 		return slices.Contains(w.ProtocolCapabilities, capability.CodexProviderV1) &&
@@ -313,7 +313,7 @@ func workerSupportsProvider(w store.Worker, engine, kind string) bool {
 			slices.Contains(w.ProtocolCapabilities, capability.CodexRuntimeV2) &&
 			slices.Contains(w.ProtocolCapabilities, capability.CodexRuntimeV3) &&
 			(kind != runkind.Judge || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderJudgeV1)) &&
-			(kind != runkind.CrossCheck || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderCheckerV1))
+			((kind != runkind.CrossCheck && kind != runkind.EvalGrade) || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderCheckerV1))
 	default:
 		return false
 	}

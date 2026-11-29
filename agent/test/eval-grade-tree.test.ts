@@ -62,7 +62,7 @@ test("rejects malformed patches, tree mismatches, escaping links and aborted wor
   assert.deepEqual(await fs.readdir(directory), ["tree"]);
 });
 
-test("worker fixture grades from fenced HTTP input with an unchanged blinded Claude prompt", async t => {
+for (const provider of [false, true]) test(`worker fixture grades an unchanged blinded Claude prompt (${provider ? "provider" : "native"})`, async t => {
   const { fixture, git, cache, baseSha, directory } = await setup(t);
   await fs.writeFile(path.join(fixture.originPath, "README.md"), "Graded tree\n");
   git("add", "README.md");
@@ -90,6 +90,8 @@ test("worker fixture grades from fenced HTTP input with an unchanged blinded Cla
   });
   let calls = 0;
   let malformed = false;
+  const key = "fixture-gateway-credential";
+  const observedModel = provider ? "gateway/reviewer" : "sonnet";
   const queryFn = (async function* ({ prompt: stream, options }) {
     calls++;
     assert.notEqual(typeof stream, "string");
@@ -99,15 +101,24 @@ test("worker fixture grades from fenced HTTP input with an unchanged blinded Cla
     });
     assert.equal(await fs.readFile(path.join(options!.cwd!, "README.md"), "utf8"), "Graded tree\n");
     assert.deepEqual(await fs.readdir(options!.cwd!), ["README.md"]);
+    assert.equal(options!.env!.ANTHROPIC_BASE_URL, provider ? "https://gateway.example.test" : undefined);
+    assert.equal(options!.env!.ANTHROPIC_API_KEY, provider ? key : undefined);
+    assert.equal(options!.env!.CLAUDE_CODE_OAUTH_TOKEN, provider ? undefined : "fixture-claude-token");
+    assert.equal(options!.model, "sonnet");
     assert.deepEqual(options!.outputFormat?.schema.properties &&
       Object.keys(options!.outputFormat.schema.properties), ["rubric_version", "criteria", "verdict", "findings"]);
-    yield { type: "system", subtype: "init", session_id: "grade", model: "sonnet", tools: ["Read", "Grep", "Glob"],
+    yield { type: "system", subtype: "init", session_id: "grade", model: observedModel, tools: ["Read", "Grep", "Glob"],
       mcp_servers: [], plugins: [], agents: ["claude", "general-purpose", "statusline-setup"], skills: ["doctor"] };
     yield { type: "result", subtype: "success", is_error: false, structured_output: malformed ? { verdict: "approve" } : grade };
   }) as SdkQueryFn;
   const claude = new ClaudeCrossCheck(log, { secretPaths: ["/run/secrets"], queryFn });
   const claim = { kind: "eval_grade", run_id: "frozen", repo: { clone_url: fixture.originPath },
-    claim_generation: 3, secrets: { forge_pat: "", anthropic_oauth_token: "fixture-claude-token" },
+    claim_generation: 3, config: { default_model: "sonnet" },
+    secrets: { forge_pat: "", ...(provider ? { provider: {
+      engine: "claude", provider_id: "gateway-fixture", revision: 2, base_url: "https://gateway.example.test",
+      protocol: "anthropic_messages", auth_style: "x_api_key", credential: key,
+      model_map: { haiku: { model: "gateway/haiku" }, opus: { model: "gateway/opus" }, sonnet: { model: "gateway/reviewer" } },
+    } } : { anthropic_oauth_token: "fixture-claude-token" }) },
     eval_grade: { mode: "single", harness: "claude", wall_deadline_at: new Date(Date.now() + 10_000).toISOString() },
     issue_description: "candidate identity must stay out of the prompt",
   } as EvalGradeClaim;
@@ -122,7 +133,7 @@ test("worker fixture grades from fenced HTTP input with an unchanged blinded Cla
   offeredTree = "f".repeat(40);
   await run();
   assert.equal(calls, 2);
-  assert.deepEqual(results, [grade, {}, { rubric_version: 1, verdict: "unknown", reason: "artifact_mismatch" }]);
+  assert.deepEqual(results, [provider ? { resolved_model: observedModel, result: grade } : grade, {}, { rubric_version: 1, verdict: "unknown", reason: "artifact_mismatch" }]);
   assert.deepEqual(requests, Array.from({ length: 3 }, () => [
     "GET /api/worker/runs/frozen/eval-grade-input", "POST /api/worker/runs/frozen/eval-grade-result",
   ]).flat());

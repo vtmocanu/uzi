@@ -268,7 +268,15 @@ func TestEvalsMigrationCatalogAndDownLiveDB(t *testing.T) {
 		VALUES ($1, $2, 'gitlab', 'https://forge.example.test', 'bot', 1, $3)`, connID, fx.userID, []byte{1})
 	mustExec(ctx, t, pool, `INSERT INTO repos (id, connection_id, forge_project_id, path_with_namespace, web_url, default_branch)
 		VALUES ($1, $2, 1, 'g/r', 'https://forge.example.test/g/r', 'main')`, fx.repoID, connID)
+	// The fixture uses current generated queries. Return to the original
+	// migration before probing its constraints and rollback guard.
+	if err := store.Migrate(ctx, dsn); err != nil {
+		t.Fatal(err)
+	}
 	trial := createAdmittedEvalTrial(t, fx)
+	if err := store.MigrateDownTo(ctx, dsn, evalsMigration); err != nil {
+		t.Fatal(err)
+	}
 	assertEvalSchemaChecks(t, ctx, pool, trial.EvalID)
 	if _, err := pool.Exec(ctx, `UPDATE runs SET issue_iid = 42 WHERE id = $1`, trial.RunID); !isCheckViolation(err) {
 		t.Fatalf("eval trial with live issue reference: %v", err)

@@ -189,13 +189,13 @@ func (s *Service) reconcileGrade(ctx context.Context, owner, runID uuid.UUID) er
 		return err
 	}
 	reason := "reviewer_unavailable"
-	if expired {
+	if expired && run.ClaimGeneration > 0 && run.FailureReason.String != "reviewer_unavailable" {
 		reason = "deadline_exceeded"
 	}
 	if err := closeGradeWithoutResult(ctx, tx, q, run, grade, reason); err != nil {
 		return err
 	}
-	if err := q.FinishEvalAfterLeadGrades(ctx, eval.ID); err != nil {
+	if err := q.FinishEvalAfterGrades(ctx, eval.ID); err != nil {
 		return err
 	}
 	if err := trimIfEvalTerminal(ctx, tx, eval.ID, owner); err != nil {

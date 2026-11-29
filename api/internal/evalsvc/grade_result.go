@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"regexp"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -11,6 +15,7 @@ import (
 
 	"github.com/vtmocanu/uzi/api/internal/evalgrade"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/providers"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -89,7 +94,28 @@ func (s *Service) withGradeClaim(ctx context.Context, presented store.Worker, ru
 
 func (s *Service) ReadGradeInput(ctx context.Context, worker store.Worker, runID uuid.UUID, generation int64) (GradeInput, error) {
 	var input GradeInput
-	err := s.withGradeClaim(ctx, worker, runID, generation, func(tx pgx.Tx, _ *store.Queries, eval store.Eval, _ store.Run, trialID uuid.UUID) error {
+	unavailable := false
+	err := s.withGradeClaim(ctx, worker, runID, generation, func(tx pgx.Tx, q *store.Queries, eval store.Eval, run store.Run, trialID uuid.UUID) error {
+		if run.ModelProviderID.Valid {
+			err := s.recheckGradeProviderInput(ctx, q, worker, run)
+			if errors.Is(err, ErrCredentialUnavailable) {
+				unavailable = true
+				grade, err := lockGradeLifecycle(ctx, tx, eval.ID, run.ID)
+				if err != nil {
+					return err
+				}
+				if err := closeGradeWithoutResult(ctx, tx, q, run, grade, "reviewer_unavailable"); err != nil {
+					return err
+				}
+				if err := q.FinishEvalAfterGrades(ctx, eval.ID); err != nil {
+					return err
+				}
+				return trimIfEvalTerminal(ctx, tx, eval.ID, eval.OwnerUserID)
+			}
+			if err != nil {
+				return err
+			}
+		}
 		err := tx.QueryRow(ctx, `SELECT base_sha, tree_sha, patch FROM eval_trials
 			WHERE id=$1 AND eval_id=$2 AND status='completed' AND usage_finalized_at IS NOT NULL`,
 			trialID, eval.ID).Scan(&input.BaseSHA, &input.TreeSHA, &input.Patch)
@@ -106,12 +132,72 @@ func (s *Service) ReadGradeInput(ctx context.Context, worker store.Worker, runID
 	if err != nil {
 		return GradeInput{}, err
 	}
+	if unavailable {
+		return GradeInput{}, ErrCredentialUnavailable
+	}
 	return input, nil
+}
+
+// Recheck the frozen destination and key under the live input fence. NOWAIT
+// matches claim delivery and avoids waiting on provider deletion under the run lock.
+func (s *Service) recheckGradeProviderInput(ctx context.Context, q *store.Queries, worker store.Worker, run store.Run) error {
+	params := store.GetClaimedEvalGradeParams{
+		RunID: run.ID, OwnerID: run.UserID, WorkerID: run.WorkerID,
+		RegistrationNonce: worker.SnapshotRegisterNonce, WorkerTokenHash: worker.TokenHash,
+	}
+	grade, err := q.GetClaimedEvalGrade(ctx, params)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrStaleClaim
+	}
+	if err != nil {
+		return err
+	}
+	var pin frozenReviewerBinding
+	if err := json.Unmarshal(grade.GradeConfig, &pin); err != nil {
+		return err
+	}
+	if pin.ProviderKeySecretID == nil || pin.ProviderKeyRev == nil ||
+		run.ModelProviderKeySecretID != pgconv.UUID(*pin.ProviderKeySecretID) ||
+		!run.ModelProviderKeyRev.Valid || run.ModelProviderKeyRev.Int64 != *pin.ProviderKeyRev ||
+		run.ModelProviderKeyMode.String != "user_key" {
+		return ErrCredentialUnavailable
+	}
+	key, err := q.LockProviderBindingKeyForShareNowait(ctx, store.LockProviderBindingKeyForShareNowaitParams{
+		ID: *pin.ProviderKeySecretID, UserID: run.UserID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrCredentialUnavailable
+	}
+	if err != nil {
+		return err
+	}
+	if key.ProviderID != run.ModelProviderID || key.DisabledAt.Valid || key.EnablementRev != *pin.ProviderKeyRev {
+		return ErrCredentialUnavailable
+	}
+	revision, err := q.LockProviderBindingRevisionForKeyShareNowait(ctx, store.LockProviderBindingRevisionForKeyShareNowaitParams{
+		ProviderID: uuid.UUID(run.ModelProviderID.Bytes), Revision: run.ModelProviderRevision.Int32, OwnerUserID: run.UserID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrCredentialUnavailable
+	}
+	if err != nil {
+		return err
+	}
+	destination, err := providers.NormalizeBaseURL(grade.Endpoint, true)
+	if err != nil || revision.Engine != run.Harness || destination != revision.BaseUrl ||
+		s.validateProviderProfile(run.Harness, run.Model.String, revision.Protocol, revision.AuthStyle, revision.BaseUrl, revision.ModelMap) != nil {
+		return ErrCredentialUnavailable
+	}
+	if _, err := q.GetClaimedEvalGrade(ctx, params); errors.Is(err, pgx.ErrNoRows) {
+		return ErrStaleClaim
+	} else {
+		return err
+	}
 }
 
 func (s *Service) IngestGradeResult(ctx context.Context, worker store.Worker, runID uuid.UUID, generation int64, raw []byte) error {
 	return s.withGradeClaim(ctx, worker, runID, generation, func(tx pgx.Tx, q *store.Queries, eval store.Eval, run store.Run, _ uuid.UUID) error {
-		result, err := evalgrade.DecodeSingleResult(raw)
+		result, resolvedModel, err := decodeGradeSubmission(raw)
 		if err != nil {
 			result = evalgrade.Result{RubricVersion: evalgrade.RubricVersion, Verdict: "unknown", Reason: "malformed_result"}
 		}
@@ -125,14 +211,43 @@ func (s *Service) IngestGradeResult(ctx context.Context, worker store.Worker, ru
 		if count != 1 {
 			return ErrStaleClaim
 		}
-		if err := settleGradeResult(ctx, tx, run, worker.SnapshotRegisterNonce, result, true); err != nil {
+		if err := settleGradeResult(ctx, tx, run, worker.SnapshotRegisterNonce, result, resolvedModel, true); err != nil {
 			return err
 		}
-		if err := q.FinishEvalAfterLeadGrades(ctx, eval.ID); err != nil {
+		if err := q.FinishEvalAfterGrades(ctx, eval.ID); err != nil {
 			return err
 		}
 		return trimIfEvalTerminal(ctx, tx, eval.ID, eval.OwnerUserID)
 	})
+}
+
+var resolvedGradeModel = regexp.MustCompile(`^[a-zA-Z0-9._:/@-]{1,256}$`)
+
+// Older workers send the bare rubric result. New workers can attach observed
+// model identity outside the model-authored JSON.
+func decodeGradeSubmission(raw []byte) (evalgrade.Result, string, error) {
+	var submission struct {
+		Result        json.RawMessage `json:"result"`
+		ResolvedModel string          `json:"resolved_model,omitempty"`
+	}
+	if len(raw) <= evalgrade.MaxResultBytes && utf8.Valid(raw) {
+		d := json.NewDecoder(bytes.NewReader(raw))
+		d.DisallowUnknownFields()
+		if d.Decode(&submission) == nil && len(submission.Result) > 0 && d.Decode(new(any)) == io.EOF {
+			result, err := evalgrade.DecodeSingleResult(submission.Result)
+			model := submission.ResolvedModel
+			if err != nil || result.Reason != "" || !resolvedGradeModel.MatchString(model) {
+				model = ""
+			}
+			switch model {
+			case "opus", "sonnet", "haiku", "fable", "inherit", "default":
+				model = ""
+			}
+			return result, model, err
+		}
+	}
+	result, err := evalgrade.DecodeSingleResult(raw)
+	return result, "", err
 }
 
 type gradeLifecycle struct {
@@ -165,12 +280,12 @@ func closeGradeWithoutResult(ctx context.Context, tx pgx.Tx, q *store.Queries, r
 	}
 	return settleGradeResult(ctx, tx, run, grade.nonce, evalgrade.Result{
 		RubricVersion: evalgrade.RubricVersion, Verdict: "unknown", Reason: reason,
-	}, transitioned)
+	}, "", transitioned)
 }
 
 // Snapshot cost under the usage lock. A queued run has no claim to release.
 // For an unreleased claim, revoke the capability against the original registration.
-func settleGradeResult(ctx context.Context, tx pgx.Tx, run store.Run, nonce pgtype.Text, result evalgrade.Result, stampRun bool) error {
+func settleGradeResult(ctx context.Context, tx pgx.Tx, run store.Run, nonce pgtype.Text, result evalgrade.Result, resolvedModel string, stampRun bool) error {
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		return err
@@ -190,7 +305,7 @@ func settleGradeResult(ctx context.Context, tx pgx.Tx, run store.Run, nonce pgty
 		FROM stamp WHERE r.id=$1 AND r.kind='eval_grade'
 		RETURNING r.id, stamp.at
 	)
-	UPDATE eval_gradings g SET result=$5, finished_at=closed.at,
+	UPDATE eval_gradings g SET result=$5, resolved_model=$6, finished_at=closed.at,
 		cost_usd=(SELECT cost_usd FROM run_usage_totals WHERE run_id=$1 AND cost_status='metered'),
 		usage_snapshot=COALESCE((SELECT jsonb_build_object(
 		    'input_tokens', input_tokens, 'output_tokens', output_tokens,
@@ -198,7 +313,7 @@ func settleGradeResult(ctx context.Context, tx pgx.Tx, run store.Run, nonce pgty
 		    'cost_status', cost_status)
 		FROM run_usage_totals WHERE run_id=$1), '{"cost_status":"unreported"}'::jsonb)
 	FROM closed WHERE g.run_id=closed.id AND g.finished_at IS NULL`
-	tag, err := tx.Exec(ctx, settle, run.ID, run.ClaimGeneration > 0, nonce, stampRun, encoded)
+	tag, err := tx.Exec(ctx, settle, run.ID, run.ClaimGeneration > 0, nonce, stampRun, encoded, pgconv.TextOrNull(resolvedModel))
 	if err != nil {
 		return err
 	}

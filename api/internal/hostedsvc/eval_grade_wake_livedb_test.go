@@ -13,13 +13,26 @@ import (
 )
 
 func TestEvalGradeHibernationWakeLiveDB(t *testing.T) {
+	t.Run("native", func(t *testing.T) { testEvalGradeHibernationWake(t, false) })
+	t.Run("provider", func(t *testing.T) { testEvalGradeHibernationWake(t, true) })
+}
+
+func testEvalGradeHibernationWake(t *testing.T, provider bool) {
 	e := newWakeEnv(t, false)
 	trialCaps := []string{capability.EvalTrialV1}
 	gradeCaps := []string{capability.EvalTrialV1, capability.EvalGradeV1}
+	if provider {
+		trialCaps = append(trialCaps, capability.EvalGradeV1, capability.ClaudeProviderV1)
+		gradeCaps = append(gradeCaps, capability.ClaudeProviderV1, capability.ClaudeProviderJudgeV1)
+	}
 	old := e.sleeper(nil, trialCaps, 2*time.Hour)
 	run := e.queuedRun()
 	e.exec(`UPDATE runs SET kind='eval_grade', issue_iid=NULL, branch=NULL,
 		harness='claude', report_only=true WHERE id=$1`, run)
+	if provider {
+		e.exec(`UPDATE runs SET model_provider_id=$2, model_provider_revision=1, model_provider_key_mode='user_key',
+			model_provider_key_secret_id=$3, model_provider_key_rev=1 WHERE id=$1`, run, uuid.New(), uuid.New())
+	}
 
 	checkDemand := func(want uuid.UUID) {
 		t.Helper()

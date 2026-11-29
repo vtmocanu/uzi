@@ -28,25 +28,45 @@ func (s *Service) advanceGradeLocked(ctx context.Context, tx pgx.Tx, q *store.Qu
 	}
 	// Only an eval with no outstanding expected grades can finish while closed.
 	if !s.gradeAdmissionEnabled {
-		return q.FinishEvalAfterLeadGrades(ctx, row.ID)
+		return q.FinishEvalAfterGrades(ctx, row.ID)
 	}
-	trial, err := q.NextLeadEvalGrade(ctx, row.ID)
+	trial, err := q.NextEvalGrade(ctx, row.ID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return q.FinishEvalAfterLeadGrades(ctx, row.ID)
+		return q.FinishEvalAfterGrades(ctx, row.ID)
 	}
 	if err != nil {
 		return err
 	}
 	if len(trial.Patch) == 0 {
-		return skipGrade(ctx, q, row.ID, trial.ID, "artifact_mismatch")
+		return skipGrade(ctx, q, row.ID, trial.ID, trial.Reviewer, "artifact_mismatch")
 	}
 	if _, ok := evalgrade.SinglePrompt(row.IssueTitle, row.IssueBody, trial.Patch); !ok {
-		return skipGrade(ctx, q, row.ID, trial.ID, "diff_exceeds_budget")
+		return skipGrade(ctx, q, row.ID, trial.ID, trial.Reviewer, "diff_exceeds_budget")
 	}
 
 	var frozen frozenGradeConfig
 	if err := json.Unmarshal(row.GradeConfig, &frozen); err != nil {
 		return err
+	}
+	reviewer, revision, pin, err := frozen.reviewer(trial.Reviewer)
+	if err != nil {
+		return err
+	}
+	params := store.AdmitLeadEvalGradeParams{
+		EvalID: row.ID, TrialID: trial.ID, Reviewer: pgconv.Text(trial.Reviewer),
+		Harness: reviewer.Harness, Model: pgconv.Text(reviewer.Model), Effort: pgconv.Text(reviewer.Effort),
+	}
+	if reviewer.ProviderID != nil {
+		if err := s.validateFrozenReviewer(ctx, q, row.OwnerUserID, reviewer, revision, pin); err != nil {
+			if permanentAdmissionError(err) || errors.Is(err, ErrCredentialBinding) {
+				return skipGrade(ctx, q, row.ID, trial.ID, trial.Reviewer, "reviewer_unavailable")
+			}
+			return err
+		}
+		params.ProviderID = pgconv.UUID(*reviewer.ProviderID)
+		params.ProviderRevision = pgtype.Int4{Int32: *revision, Valid: true}
+		params.ProviderKeySecretID = pgconv.UUID(*pin.ProviderKeySecretID)
+		params.ProviderKeyRev = pgtype.Int8{Int64: *pin.ProviderKeyRev, Valid: true}
 	}
 	attempt, err := tx.Begin(ctx)
 	if err != nil {
@@ -54,16 +74,16 @@ func (s *Service) advanceGradeLocked(ctx context.Context, tx pgx.Tx, q *store.Qu
 	}
 	defer func() { _ = attempt.Rollback(ctx) }()
 	gradeQ := s.q.WithTx(attempt)
-	reviewer := frozen.LeadReviewer
-	runID, err := gradeQ.AdmitLeadEvalGrade(ctx, store.AdmitLeadEvalGradeParams{
-		EvalID: row.ID, TrialID: trial.ID, Harness: reviewer.Harness, Model: pgconv.Text(reviewer.Model), Effort: pgconv.Text(reviewer.Effort),
-	})
+	runID, err := gradeQ.AdmitLeadEvalGrade(ctx, params)
 	if err != nil {
 		return err
 	}
+	if reviewer.ProviderID != nil {
+		return attempt.Commit(ctx)
+	}
 	binding := store.EvalCandidate{
-		Harness: reviewer.Harness, VendorSecretID: pgconv.UUID(frozen.VendorSecretID), VendorAuthMode: pgconv.Text(frozen.VendorAuthMode),
-		VendorEnablementRev: pgtype.Int8{Int64: frozen.VendorEnablementRev, Valid: true},
+		Harness: reviewer.Harness, VendorSecretID: pgconv.UUID(pin.VendorSecretID), VendorAuthMode: pgconv.Text(pin.VendorAuthMode),
+		VendorEnablementRev: pgtype.Int8{Int64: pin.VendorEnablementRev, Valid: true},
 	}
 	if err := s.harness.BindEvalVendorCredential(ctx, gradeQ, row.OwnerUserID, uuid.UUID(runID.Bytes), binding); err != nil {
 		if !errors.Is(err, workersvc.ErrNoCredentialForHarness) {
@@ -72,17 +92,17 @@ func (s *Service) advanceGradeLocked(ctx context.Context, tx pgx.Tx, q *store.Qu
 		if err := attempt.Rollback(ctx); err != nil {
 			return err
 		}
-		return skipGrade(ctx, q, row.ID, trial.ID, "reviewer_unavailable")
+		return skipGrade(ctx, q, row.ID, trial.ID, trial.Reviewer, "reviewer_unavailable")
 	}
 	return attempt.Commit(ctx)
 }
 
-func skipGrade(ctx context.Context, q *store.Queries, evalID, trialID uuid.UUID, reason string) error {
+func skipGrade(ctx context.Context, q *store.Queries, evalID, trialID uuid.UUID, reviewer, reason string) error {
 	raw, err := json.Marshal(evalgrade.Result{RubricVersion: evalgrade.RubricVersion, Verdict: "unknown", Reason: reason})
 	if err != nil {
 		return err
 	}
-	return q.RecordSkippedLeadEvalGrade(ctx, store.RecordSkippedLeadEvalGradeParams{EvalID: evalID, TrialID: trialID, Result: raw})
+	return q.RecordSkippedEvalGrade(ctx, store.RecordSkippedEvalGradeParams{EvalID: evalID, TrialID: trialID, Reviewer: reviewer, Result: raw})
 }
 
 // Stop admission under the owner and eval locks. Leave admitted work in custody
@@ -109,11 +129,14 @@ func (s *Service) stopGradedEvalAtSpendThreshold(ctx context.Context, tx pgx.Tx,
 			return false, err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO eval_gradings (eval_id,trial_id,reviewer,result,finished_at)
-			SELECT eval_id,id,'lead',$2,clock_timestamp() FROM eval_trials
-			WHERE eval_id=$1 AND status='completed' AND usage_finalized_at IS NOT NULL AND patch_size>0
+			SELECT t.eval_id,t.id,expected.reviewer,$2,clock_timestamp()
+			FROM eval_trials t JOIN evals e ON e.id=t.eval_id
+			CROSS JOIN (VALUES ('lead'), ('cross')) AS expected(reviewer)
+			WHERE t.eval_id=$1 AND t.status='completed' AND t.usage_finalized_at IS NOT NULL AND t.patch_size>0
+			  AND (expected.reviewer='lead' OR e.grade_config ? 'cross_reviewer')
 			ON CONFLICT (eval_id,trial_id,reviewer) DO NOTHING`, row.ID, result); err != nil {
 			return false, err
 		}
 	}
-	return true, q.FinishEvalAfterLeadGrades(ctx, row.ID)
+	return true, q.FinishEvalAfterGrades(ctx, row.ID)
 }

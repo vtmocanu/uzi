@@ -27,9 +27,10 @@ type evalCandidateRequest struct {
 }
 
 type evalReviewerRequest struct {
-	Harness string `json:"harness"`
-	Model   string `json:"model"`
-	Effort  string `json:"effort,omitempty"`
+	Harness    string `json:"harness,omitempty"`
+	Model      string `json:"model"`
+	Effort     string `json:"effort,omitempty"`
+	ProviderID string `json:"provider,omitempty"`
 }
 
 type evalCreateRequest struct {
@@ -40,6 +41,7 @@ type evalCreateRequest struct {
 	SpendThresholdUSD *float64               `json:"spend_threshold_usd,omitempty"`
 	Candidates        []evalCandidateRequest `json:"candidates"`
 	LeadReviewer      *evalReviewerRequest   `json:"lead_reviewer,omitempty"`
+	CrossReviewer     *evalReviewerRequest   `json:"cross_reviewer,omitempty"`
 }
 
 type evalConfirmRequest struct {
@@ -62,7 +64,9 @@ func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 	var specs, efforts, providers []string
 	var trials int
 	var threshold float64
-	var reviewerSpec, reviewerEffort string
+	var reviewerSpec, reviewerEffort, reviewerProvider string
+	var crossModel, crossEffort, crossProvider string
+	var noCross bool
 	cmd := &cobra.Command{
 		Use:   "create",
 		Short: "Create an eval draft for review before confirming",
@@ -76,11 +80,37 @@ func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 					return uzicli.Exitf(uzicli.ExitUsage, "--lead-reviewer requires harness:model")
 				}
 				req.LeadReviewer = &evalReviewerRequest{Harness: harness, Model: model, Effort: reviewerEffort}
-			} else if cmd.Flags().Changed("lead-reviewer-effort") {
-				return uzicli.Exitf(uzicli.ExitUsage, "--lead-reviewer-effort requires --lead-reviewer")
+			} else if cmd.Flags().Changed("lead-reviewer-effort") || cmd.Flags().Changed("lead-reviewer-provider") {
+				return uzicli.Exitf(uzicli.ExitUsage, "lead reviewer overrides require --lead-reviewer")
+			}
+			if cmd.Flags().Changed("cross-reviewer") {
+				crossModel := strings.TrimSpace(crossModel)
+				if noCross || req.LeadReviewer == nil || crossModel == "" {
+					return uzicli.Exitf(uzicli.ExitUsage, "--cross-reviewer requires a model, --lead-reviewer, and no --no-cross-reviewer")
+				}
+				req.CrossReviewer = &evalReviewerRequest{Model: crossModel, Effort: crossEffort}
+			} else if cmd.Flags().Changed("cross-reviewer-effort") || cmd.Flags().Changed("cross-reviewer-provider") {
+				return uzicli.Exitf(uzicli.ExitUsage, "cross reviewer overrides require --cross-reviewer")
 			}
 			if err := req.prepare(specs, efforts, providers, trials, cmd.Flags().Changed("spend-threshold"), threshold); err != nil {
 				return err
+			}
+			for _, reviewer := range []struct {
+				request *evalReviewerRequest
+				value   string
+				flag    string
+			}{
+				{req.LeadReviewer, reviewerProvider, "lead-reviewer-provider"},
+				{req.CrossReviewer, crossProvider, "cross-reviewer-provider"},
+			} {
+				if !cmd.Flags().Changed(reviewer.flag) {
+					continue
+				}
+				id, err := resolveEvalReviewerProvider(cmd, env, gf, reviewer.value)
+				if err != nil {
+					return err
+				}
+				reviewer.request.ProviderID = id
 			}
 			return requestEval(cmd, env, gf, http.MethodPost, evalPath, req)
 		},
@@ -90,14 +120,41 @@ func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 	f.Int64Var(&req.IssueIID, "issue", 0, "open issue number")
 	f.StringVar(&req.BaseSHA, "base", "", "base commit SHA (defaults to the default branch head)")
 	f.StringArrayVar(&specs, "candidate", nil, "candidate as label=harness:model")
-	f.StringVar(&reviewerSpec, "lead-reviewer", "", "native reviewer as harness:model (required for a new eval)")
+	f.StringVar(&reviewerSpec, "lead-reviewer", "", "lead reviewer as harness:model (required for a new eval)")
 	f.StringVar(&reviewerEffort, "lead-reviewer-effort", "", "lead reviewer reasoning effort")
+	f.StringVar(&reviewerProvider, "lead-reviewer-provider", "", "lead reviewer provider name or UUID")
+	f.StringVar(&crossModel, "cross-reviewer", "", "reviewer model on the opposite harness")
+	f.BoolVar(&noCross, "no-cross-reviewer", false, "disable the cross reviewer (the default)")
+	f.StringVar(&crossProvider, "cross-reviewer-provider", "", "cross reviewer provider name or UUID")
+	f.StringVar(&crossEffort, "cross-reviewer-effort", "", "cross reviewer reasoning effort")
 	f.IntVar(&trials, "trials", 1, "trials per candidate (1–3)")
 	f.StringArrayVar(&efforts, "effort", nil, "candidate reasoning effort as label=value")
 	f.StringArrayVar(&providers, "provider-id", nil, "candidate custom provider as label=UUID")
 	f.StringVar(&req.IdempotencyKey, "idempotency-key", "", "reuse this key to retry draft creation (defaults to a generated UUID)")
 	f.Float64Var(&threshold, "spend-threshold", 0, "optional spend threshold in USD")
 	return cmd
+}
+
+func resolveEvalReviewerProvider(cmd *cobra.Command, env Env, gf *globalFlags, raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", uzicli.Exitf(uzicli.ExitUsage, "reviewer provider requires a name or UUID")
+	}
+	if id, err := uuid.Parse(raw); err == nil {
+		if id == uuid.Nil {
+			return "", uzicli.Exitf(uzicli.ExitUsage, "reviewer provider requires a nonzero UUID")
+		}
+		return id.String(), nil
+	}
+	client, err := env.client(gf)
+	if err != nil {
+		return "", err
+	}
+	target, err := resolveProvider(cmd, client, raw, resolveVisible)
+	if err != nil {
+		return "", err
+	}
+	return target.ID, nil
 }
 
 func (req *evalCreateRequest) prepare(specs, efforts, providers []string, trials int, hasThreshold bool, threshold float64) error {
@@ -219,6 +276,7 @@ func previewEvalGrading(cmd *cobra.Command, env Env, gf *globalFlags, id string,
 		Admission struct {
 			Grading *struct {
 				Endpoint        string `json:"endpoint"`
+				CrossEndpoint   string `json:"cross_endpoint"`
 				MaxRuns         int32  `json:"max_runs"`
 				AdmissionNotice string `json:"admission_notice"`
 			} `json:"grading"`
@@ -239,8 +297,12 @@ func previewEvalGrading(cmd *cobra.Command, env Env, gf *globalFlags, id string,
 			return false, false, err
 		}
 	}
+	endpoints := uzicli.CellText(grading.Endpoint)
+	if grading.CrossEndpoint != "" {
+		endpoints += " (lead) and " + uzicli.CellText(grading.CrossEndpoint) + " (cross)"
+	}
 	if _, err := fmt.Fprintf(env.Stderr, "Revision %d allows up to %d grading runs and sends trial diffs to %s. Continue? [y/N] ",
-		rev, grading.MaxRuns, uzicli.CellText(grading.Endpoint)); err != nil {
+		rev, grading.MaxRuns, endpoints); err != nil {
 		return false, false, err
 	}
 	var answer string

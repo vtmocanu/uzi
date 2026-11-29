@@ -8,9 +8,11 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/agenttmpl"
 	"github.com/vtmocanu/uzi/api/internal/evalgrade"
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
@@ -19,50 +21,100 @@ type ReviewerRequest struct {
 	Harness    string     `json:"harness"`
 	Model      string     `json:"model"`
 	Effort     string     `json:"effort,omitempty"`
-	ProviderID *uuid.UUID `json:"provider_id,omitempty"`
+	ProviderID *uuid.UUID `json:"provider,omitempty"`
 }
 
 type GradingConsent struct {
-	LeadReviewer    ReviewerRequest `json:"lead_reviewer"`
-	Endpoint        string          `json:"endpoint"`
-	RubricVersion   int             `json:"rubric_version"`
-	AdmissionNotice string          `json:"admission_notice"`
-	MaxRuns         int32           `json:"max_runs"`
+	LeadReviewer          ReviewerRequest  `json:"lead_reviewer"`
+	Endpoint              string           `json:"endpoint"`
+	LeadProviderRevision  *int32           `json:"lead_provider_revision,omitempty"`
+	CrossReviewer         *ReviewerRequest `json:"cross_reviewer,omitempty"`
+	CrossEndpoint         string           `json:"cross_endpoint,omitempty"`
+	CrossProviderRevision *int32           `json:"cross_provider_revision,omitempty"`
+	RubricVersion         int              `json:"rubric_version"`
+	AdmissionNotice       string           `json:"admission_notice"`
+	MaxRuns               int32            `json:"max_runs"`
 }
 
+// Keep the lead vendor fields at the top level for existing drafts and claims.
 type frozenGradeConfig struct {
 	GradingConsent
-	VendorSecretID      uuid.UUID `json:"vendor_secret_id"`
-	VendorAuthMode      string    `json:"vendor_auth_mode"`
-	VendorEnablementRev int64     `json:"vendor_enablement_rev"`
+	frozenReviewerBinding
+	CrossBinding *frozenReviewerBinding `json:"cross_binding,omitempty"`
 }
 
-func normalizeReviewer(reviewer ReviewerRequest) (ReviewerRequest, error) {
-	if reviewer.ProviderID != nil {
-		return reviewer, fmt.Errorf("%w: lead_reviewer requires a native endpoint", ErrInvalidRequest)
+type frozenReviewerBinding struct {
+	VendorSecretID      uuid.UUID  `json:"vendor_secret_id"`
+	VendorAuthMode      string     `json:"vendor_auth_mode"`
+	VendorEnablementRev int64      `json:"vendor_enablement_rev"`
+	ProviderKeySecretID *uuid.UUID `json:"provider_key_secret_id,omitempty"`
+	ProviderKeyRev      *int64     `json:"provider_key_rev,omitempty"`
+}
+
+func normalizeReviewer(reviewer ReviewerRequest, field string) (ReviewerRequest, error) {
+	if reviewer.ProviderID != nil && *reviewer.ProviderID == uuid.Nil {
+		return reviewer, fmt.Errorf("%w: invalid %s provider", ErrInvalidRequest, field)
 	}
 	model, err := agenttmpl.ValidateFamilyModel(reviewer.Harness, reviewer.Model)
 	if err != nil || model == "" || model == "inherit" {
-		return reviewer, fmt.Errorf("%w: lead_reviewer requires a valid harness and explicit model", ErrInvalidRequest)
+		return reviewer, fmt.Errorf("%w: %s requires a valid harness and explicit model", ErrInvalidRequest, field)
 	}
 	effort, err := agenttmpl.ValidateFamilyEffort(reviewer.Harness, reviewer.Effort)
 	if err != nil {
-		return reviewer, fmt.Errorf("%w: invalid lead_reviewer effort", ErrInvalidRequest)
+		return reviewer, fmt.Errorf("%w: invalid %s effort", ErrInvalidRequest, field)
 	}
 	reviewer.Model, reviewer.Effort = model, effort
 	return reviewer, nil
 }
 
-func (s *Service) freezeGrading(ctx context.Context, q *store.Queries, ownerID uuid.UUID, reviewer ReviewerRequest, maxRuns int32) (frozenGradeConfig, error) {
+func (s *Service) freezeGrading(ctx context.Context, q *store.Queries, ownerID uuid.UUID, lead ReviewerRequest, cross *ReviewerRequest, maxRuns int32) (frozenGradeConfig, error) {
+	config := frozenGradeConfig{GradingConsent: GradingConsent{
+		RubricVersion: evalgrade.RubricVersion, MaxRuns: maxRuns,
+		AdmissionNotice: "If grade admission is disabled, trials can incur charges while their grades remain pending until admission opens.",
+	}}
+	var err error
+	config.LeadReviewer, config.Endpoint, config.LeadProviderRevision, config.frozenReviewerBinding, err = s.freezeReviewer(ctx, q, ownerID, lead)
+	if err != nil || cross == nil {
+		return config, err
+	}
+	reviewer, endpoint, revision, binding, err := s.freezeReviewer(ctx, q, ownerID, *cross)
+	if err != nil {
+		return frozenGradeConfig{}, err
+	}
+	config.CrossReviewer, config.CrossEndpoint, config.CrossProviderRevision, config.CrossBinding = &reviewer, endpoint, revision, &binding
+	config.MaxRuns += maxRuns
+	return config, nil
+}
+
+func (s *Service) freezeReviewer(ctx context.Context, q *store.Queries, ownerID uuid.UUID, reviewer ReviewerRequest) (ReviewerRequest, string, *int32, frozenReviewerBinding, error) {
+	var pin frozenReviewerBinding
+	if reviewer.Effort == "" {
+		reviewer.Effort = agenttmpl.CrossCheckDefaultEffort
+	}
+	if reviewer.ProviderID != nil {
+		frozen, err := s.freezeCandidate(ctx, q, ownerID, Candidate{Harness: reviewer.Harness, Model: reviewer.Model, ProviderID: reviewer.ProviderID})
+		if err != nil {
+			return reviewer, "", nil, pin, err
+		}
+		rev, err := q.GetModelProviderRevisionForOwner(ctx, store.GetModelProviderRevisionForOwnerParams{
+			ProviderID: *reviewer.ProviderID, Revision: frozen.ProviderRevision.Int32, OwnerUserID: ownerID,
+		})
+		if err != nil {
+			return reviewer, "", nil, pin, mapNotFound(err)
+		}
+		key := uuid.UUID(frozen.ProviderKeySecretID.Bytes)
+		pin.ProviderKeySecretID, pin.ProviderKeyRev = &key, &frozen.ProviderKeyRev.Int64
+		return reviewer, rev.BaseUrl, &frozen.ProviderRevision.Int32, pin, nil
+	}
 	if s.harness == nil {
-		return frozenGradeConfig{}, ErrCredentialBinding
+		return reviewer, "", nil, pin, ErrCredentialBinding
 	}
 	binding, err := s.harness.ResolveEvalVendorCredential(ctx, q, ownerID, workersvc.Harness(reviewer.Harness))
 	if errors.Is(err, workersvc.ErrNoCredentialForHarness) || errors.Is(err, workersvc.ErrCodexPoolUnavailable) {
-		return frozenGradeConfig{}, ErrCredentialUnavailable
+		err = ErrCredentialUnavailable
 	}
 	if err != nil {
-		return frozenGradeConfig{}, err
+		return reviewer, "", nil, pin, err
 	}
 	var endpoint string
 	switch {
@@ -73,26 +125,48 @@ func (s *Service) freezeGrading(ctx context.Context, q *store.Queries, ownerID u
 	case reviewer.Harness == "codex" && binding.AuthMode == "subscription":
 		endpoint = "https://chatgpt.com/backend-api/codex"
 	default:
-		return frozenGradeConfig{}, ErrCredentialBinding
+		return reviewer, "", nil, pin, ErrCredentialBinding
 	}
 	if binding.SecretID == uuid.Nil {
-		return frozenGradeConfig{}, ErrCredentialBinding
+		return reviewer, "", nil, pin, ErrCredentialBinding
 	}
-	if reviewer.Effort == "" {
-		reviewer.Effort = agenttmpl.CrossCheckDefaultEffort
-	}
-	return frozenGradeConfig{
-		GradingConsent: GradingConsent{LeadReviewer: reviewer, Endpoint: endpoint, RubricVersion: evalgrade.RubricVersion, MaxRuns: maxRuns, AdmissionNotice: "If grade admission is disabled, trials can incur charges while their grades remain pending until admission opens."},
-		VendorSecretID: binding.SecretID, VendorAuthMode: binding.AuthMode, VendorEnablementRev: binding.EnablementRev,
-	}, nil
+	pin = frozenReviewerBinding{VendorSecretID: binding.SecretID, VendorAuthMode: binding.AuthMode, VendorEnablementRev: binding.EnablementRev}
+	return reviewer, endpoint, nil, pin, nil
 }
 
-func checkGradingConsent(ctx context.Context, tx pgx.Tx, q *store.Queries, row store.Eval, confirmGrading bool) error {
-	var raw []byte
-	if err := tx.QueryRow(ctx, `SELECT grade_config FROM evals WHERE id = $1 AND owner_user_id = $2`, row.ID, row.OwnerUserID).Scan(&raw); err != nil {
-		return err
+func (f frozenGradeConfig) reviewer(role string) (ReviewerRequest, *int32, frozenReviewerBinding, error) {
+	switch {
+	case role == "lead":
+		return f.LeadReviewer, f.LeadProviderRevision, f.frozenReviewerBinding, nil
+	case role == "cross" && f.CrossReviewer != nil && f.CrossBinding != nil:
+		return *f.CrossReviewer, f.CrossProviderRevision, *f.CrossBinding, nil
+	default:
+		return ReviewerRequest{}, nil, frozenReviewerBinding{}, ErrCredentialBinding
 	}
-	if raw == nil {
+}
+
+func (s *Service) validateFrozenReviewer(ctx context.Context, q *store.Queries, ownerID uuid.UUID, reviewer ReviewerRequest, revision *int32, pin frozenReviewerBinding) error {
+	secretID, enablement := pin.VendorSecretID, pin.VendorEnablementRev
+	if reviewer.ProviderID != nil {
+		if revision == nil || pin.ProviderKeySecretID == nil || pin.ProviderKeyRev == nil {
+			return ErrCredentialBinding
+		}
+		frozen := store.EvalCandidate{Harness: reviewer.Harness, Model: reviewer.Model,
+			ProviderID: pgconv.UUID(*reviewer.ProviderID), ProviderRevision: pgtype.Int4{Int32: *revision, Valid: true}}
+		if err := s.validateFrozenCredential(ctx, q, ownerID, frozen); err != nil {
+			return err
+		}
+		secretID, enablement = *pin.ProviderKeySecretID, *pin.ProviderKeyRev
+	}
+	meta, err := q.GetSecretEnablement(ctx, store.GetSecretEnablementParams{ID: secretID, UserID: ownerID})
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && (meta.DisabledAt.Valid || meta.EnablementRev != enablement)) {
+		return ErrAdmissionChanged
+	}
+	return err
+}
+
+func (s *Service) checkGradingConsent(ctx context.Context, q *store.Queries, row store.Eval, confirmGrading bool) error {
+	if len(row.GradeConfig) == 0 {
 		return nil
 	}
 	if !confirmGrading {
@@ -102,12 +176,18 @@ func checkGradingConsent(ctx context.Context, tx pgx.Tx, q *store.Queries, row s
 		return nil
 	}
 	var config frozenGradeConfig
-	if err := json.Unmarshal(raw, &config); err != nil {
+	if err := json.Unmarshal(row.GradeConfig, &config); err != nil {
 		return err
 	}
-	meta, err := q.GetSecretEnablement(ctx, store.GetSecretEnablementParams{ID: config.VendorSecretID, UserID: row.OwnerUserID})
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && (meta.DisabledAt.Valid || meta.EnablementRev != config.VendorEnablementRev)) {
-		return ErrAdmissionChanged
+	if err := s.validateFrozenReviewer(ctx, q, row.OwnerUserID, config.LeadReviewer, config.LeadProviderRevision, config.frozenReviewerBinding); err != nil {
+		return err
 	}
-	return err
+	if config.CrossReviewer != nil {
+		reviewer, revision, pin, err := config.reviewer("cross")
+		if err != nil {
+			return err
+		}
+		return s.validateFrozenReviewer(ctx, q, row.OwnerUserID, reviewer, revision, pin)
+	}
+	return nil
 }

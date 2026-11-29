@@ -24,6 +24,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/jointoken"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
@@ -58,6 +59,9 @@ func TestEvalWorkerFlowLiveDB(t *testing.T) {
 }
 
 func TestEvalGradeWorkerFlowLiveDB(t *testing.T) {
+	for _, scenario := range []string{"grade_provider_claude", "grade_provider_codex", "grade_provider_revoked"} {
+		t.Run(scenario, func(t *testing.T) { testEvalWorkerFlow(t, scenario, "completed", "") })
+	}
 	t.Run("result", func(t *testing.T) {
 		testEvalWorkerFlow(t, "grade_claim", "completed", "")
 	})
@@ -70,6 +74,9 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 	t.Helper()
 	fixture, _, pool := cliLiveDB(t)
 	ctx := t.Context()
+	providerGrade := strings.HasPrefix(scenario, "grade_provider_")
+	grading := providerGrade || scenario == "grade_claim" || scenario == "grade_cancel"
+	const reviewerEndpoint = "https://reviewer.example.test"
 	forgeCalls := forgetest.NewRecorder(&evalFlowForge{})
 	// Each create reads the issue and the base commit; confirm rechecks the issue before admitting.
 	var wantForgeCalls []string
@@ -87,6 +94,7 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 		svc := workersvc.New(fixture.q, fixture.box, workersvc.Params{
 			CustodyHoldLimit: defaultCustodyLimit(), RunMaxIterations: iterations, PlanMaxRevisions: revisions,
 			SkillMaxBytes: 65536, SkillsMaxPerRun: 20,
+			ProviderAllowedBaseURLs: []string{reviewerEndpoint},
 		})
 		svc.SetVault(fixture.vault)
 		svc.SetTxBeginner(pool)
@@ -154,10 +162,42 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 		}
 		return view
 	}
+	reviewer := `{"harness":"claude","model":"opus"}`
+	var reviewerProvider, reviewerKey uuid.UUID
+	providerCaps := ""
+	if providerGrade {
+		engine, model, protocol := "claude", "opus", "anthropic_messages"
+		models := `{"sonnet":{"model":"gateway-sonnet"},"haiku":{"model":"gateway-haiku"},"opus":{"model":"gateway-opus"}}`
+		providerCaps = `,"claude_provider_v1"`
+		if scenario != "grade_provider_claude" {
+			engine, model, protocol = "codex", "gpt-6-sol", "openai_responses"
+			models = `{"default":{"model":"gateway-default"},"gpt-6-sol":{"model":"gateway-reviewer"}}`
+			providerCaps = `,"codex_provider_v1","codex_harness_v1","codex_runtime_v2","codex_runtime_v3","codex_custom_model_v1"`
+		}
+		provider, err := fixture.q.InsertModelProvider(ctx, store.InsertModelProviderParams{
+			OwnerUserID: owner, Name: "eval-reviewer", Engine: engine,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.q.InsertModelProviderRevision(ctx, store.InsertModelProviderRevisionParams{
+			ProviderID: provider.ID, Revision: 1, Protocol: protocol, BaseUrl: reviewerEndpoint, AuthStyle: "bearer", ModelMap: []byte(models),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		key, err := fixture.q.InsertProviderKeySecret(ctx, store.InsertProviderKeySecretParams{
+			UserID: owner, Label: "reviewer key", SealedWith: "master", Ciphertext: credential, ProviderID: pgconv.UUID(provider.ID),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reviewerProvider, reviewerKey = provider.ID, key.ID
+		reviewer = fmt.Sprintf(`{"harness":%q,"model":%q,"provider":%q}`, engine, model, reviewerProvider)
+	}
 	createEval := func(key string) *httptest.ResponseRecorder {
 		wantForgeCalls = append(wantForgeCalls, "GetIssue(1, 42)", fmt.Sprintf("LookupCommit(1, %q)", evalFlowBase))
 		body := fmt.Sprintf(`{"repo_id":%q,"issue_iid":42,"base_sha":%q,"idempotency_key":%q,
-			"candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":2},{"label":"b","harness":"claude","model":"inherit","trials":1}],"lead_reviewer":{"harness":"claude","model":"opus"},"spend_threshold_usd":5}`, repo, evalFlowBase, key)
+			"candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":2},{"label":"b","harness":"claude","model":"inherit","trials":1}],"lead_reviewer":%s,"spend_threshold_usd":5}`, repo, evalFlowBase, key, reviewer)
 		return bearerReqBody(router, http.MethodPost, "/api/evals", ownerToken, body)
 	}
 	if scenario == "revoked_frozen_package" {
@@ -172,7 +212,7 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 	cliMustExec(t, pool, "UPDATE agent_templates SET prompt_body='changed prompt' WHERE id=$1", templateID)
 
 	// Keep the existing #4809 fixture scenarios on the legacy trial-only lifecycle.
-	if scenario != "grade_claim" && scenario != "grade_cancel" {
+	if !grading {
 		cliMustExec(t, pool, `UPDATE evals SET grade_config=NULL, admission_summary=admission_summary-'grading' WHERE id=$1`, draft.ID)
 	}
 	evalPath := "/api/evals/" + draft.ID.String()
@@ -286,7 +326,7 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 		t.Fatalf("duplicate usage frame changed coverage: %d, %v", covered, err)
 	}
 
-	if scenario == "grade_claim" || scenario == "grade_cancel" {
+	if grading {
 		cliMustExec(t, pool, `UPDATE eval_trials SET failure_reason='cancelled'
 			WHERE eval_id=$1 AND status='not_started'`, draft.ID)
 		patch := uploadEvalFlowArtifact(t, router, runID, token, claim.ClaimGeneration)
@@ -325,13 +365,28 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 			t.Fatal(err)
 		}
 		workerPost("/runs/claim", "", http.StatusNoContent)
-		register(`["eval_trial_v1","eval_grade_v1","run_env_v1"]`)
+		gradeCaps := `["eval_trial_v1","eval_grade_v1","run_env_v1"` + providerCaps
+		if providerGrade {
+			register(gradeCaps + "]")
+			workerPost("/runs/claim", "", http.StatusNoContent)
+			if scenario == "grade_provider_claude" {
+				gradeCaps += `,"claude_provider_judge_v1"`
+			} else {
+				gradeCaps += `,"codex_provider_checker_v1"`
+			}
+		}
+		register(gradeCaps + "]")
 		claimed := workerPost("/runs/claim", "", http.StatusOK)
 		var grade workersvc.ClaimPayload
 		if err := json.Unmarshal(claimed.Body.Bytes(), &grade); err != nil || grade.EvalGrade == nil ||
 			grade.Kind != "eval_grade" || grade.Secrets.ForgePAT != "" || grade.Secrets.ForgeFetchPAT == "" ||
 			grade.EvalTrial != nil || grade.IssueDescription != "" || grade.Branch != nil {
 			t.Fatalf("incorrect grade claim (kind=%s): %v", grade.Kind, err)
+		}
+		if providerGrade && (grade.Secrets.Provider == nil || grade.Secrets.Provider.ProviderID != reviewerProvider.String() ||
+			grade.Secrets.Provider.Revision != 1 || grade.Secrets.Provider.BaseURL != reviewerEndpoint ||
+			grade.Secrets.AnthropicOAuthToken != "" || grade.Secrets.Codex != nil || grade.EvalGrade.CodexCapability != "") {
+			t.Fatal("provider grade claim omitted or mixed its frozen authority")
 		}
 		gradePath := "/api/worker/runs/" + grade.RunID
 		makeRequest := func(method, suffix, body string, gen int64, want int) *httptest.ResponseRecorder {
@@ -344,6 +399,15 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 			assertStatus(rec, want)
 			return rec
 		}
+		if scenario == "grade_provider_revoked" {
+			cliMustExec(t, pool, "UPDATE user_secrets SET enablement_rev=enablement_rev+1 WHERE id=$1", reviewerKey)
+			makeRequest(http.MethodGet, "/eval-grade-input", "", 1, http.StatusUnprocessableEntity)
+			report := readReport()
+			if report.Status != "completed" || len(report.Grades) != 1 || !strings.Contains(string(report.Grades[0].Result), "reviewer_unavailable") {
+				t.Fatalf("revoked reviewer was not settled as unavailable: %+v", report)
+			}
+			return
+		}
 		input := makeRequest(http.MethodGet, "/eval-grade-input", "", 1, http.StatusOK)
 		var wire evalsvc.GradeInput
 		if err := json.Unmarshal(input.Body.Bytes(), &wire); err != nil || string(wire.Patch) != patch || wire.BaseSHA != evalFlowBase ||
@@ -351,6 +415,15 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 			t.Fatalf("grade input did not carry the frozen artifact: %v", err)
 		}
 		makeRequest(http.MethodPost, "/publish", "{}", 1, http.StatusForbidden)
+		if providerGrade {
+			makeRequest(http.MethodPost, "/codex/refresh", "{}", 1, http.StatusForbidden)
+			makeRequest(http.MethodPost, "/eval-grade-result", "{", 1, http.StatusNoContent)
+			report := readReport()
+			if report.Status != "completed" || len(report.Grades) != 1 || !strings.Contains(string(report.Grades[0].Result), "malformed_result") {
+				t.Fatalf("provider grade did not settle: %+v", report)
+			}
+			return
+		}
 		workerPost("/runs/"+grade.RunID+"/messages", `{"claim_generation":1,"messages":[
 			{"seq":1,"kind":"status","agent":"eval-grader","payload":{"event":"init","model":"opus","harness":"claude"}},
 			{"seq":2,"kind":"status","agent":"eval-grader","payload":{"event":"result","modelUsage":{"opus":{"inputTokens":7,"outputTokens":2,"costUSD":0.25}}}}]}`, http.StatusNoContent)

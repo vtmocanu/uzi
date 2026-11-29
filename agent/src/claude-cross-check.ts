@@ -27,7 +27,8 @@ import type { ActivitySettle, CheckActivityRecorder } from "./cross-check-activi
 import type { EffortLevel, HookInput, HookJSONOutput, Options as SdkOptions, SpawnOptions, SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 
 import type { ClaimResponse } from "./protocol.js";
-import { PROVIDER_LANE_UNSUPPORTED } from "./provider-binding.js";
+import { PROVIDER_LANE_UNSUPPORTED, resolveProviderModel, sdkCredentialFromBinding, stripProviderCost } from "./provider-binding.js";
+import { providerKeyForms } from "./redact.js";
 import type { Logger } from "./log.js";
 import type { SdkQueryFn } from "./sdk-executor.js";
 import { CODE_VERDICT_SCHEMA, PLAN_VERDICT_SCHEMA, codeCrossCheckBrief, codeCrossCheckBriefWithGuidance, codeGuidanceOf, crossCheckBrief, crossCheckPrompt, CrossCheckMalformedError, validateCodeFindings, validateVerdict } from "./codex/cross-check.js";
@@ -42,7 +43,7 @@ import {
   type InitGate,
   type IsolationSurface,
 } from "./isolated-executor.js";
-import { buildSdkEnv } from "./sdk-env.js";
+import { buildSdkEnv, type SdkCredential } from "./sdk-env.js";
 import { crossCheckExecutionError } from "./cross-check-diagnostic.js";
 import { defaultQueryFn, isErrorResult, isResult, mapSdkMessage, promptStream } from "./sdk-messages.js";
 import { killProcessGroup, killProcessGroupOnly, processGroupPresent, spawnDetached } from "./sdk-spawn.js";
@@ -151,7 +152,8 @@ function buildCheckerPatternGuard(log: Logger, grading?: boolean): (input: HookI
 export function buildClaudeCrossCheckOptions(input: {
   cwd: string;
   homeDir: string;
-  oauthToken: string;
+  oauthToken?: string;
+  credential?: SdkCredential;
   log: Logger;
   secretPaths: readonly string[];
   gate: InitGate;
@@ -170,7 +172,7 @@ export function buildClaudeCrossCheckOptions(input: {
   const options: SdkOptions = {
     cwd: input.cwd,
     // A full replacement: only these keys reach the SDK child (sdk-env.ts).
-    env: isolateSdkEnv(buildSdkEnv({ kind: "oauth", token: input.oauthToken }, input.homeDir)) as unknown as Record<string, string | undefined>,
+    env: isolateSdkEnv(buildSdkEnv(input.credential ?? { kind: "oauth", token: input.oauthToken ?? "" }, input.homeDir)) as unknown as Record<string, string | undefined>,
     // Guardrail invariant #6 (semgrep/settings-sources-isolation.yml): nothing from disk, so a
     // cloned repo's .claude/ can grant the checker nothing. Keep this a LITERAL.
     settingSources: [],
@@ -447,25 +449,27 @@ export class ClaudeCrossCheck {
   }
 
   async runGrade(claim: ClaimResponse, prompt: string, checkout: string, home: string, signal: AbortSignal,
-    postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup: () => void): Promise<string> {
-    return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, undefined, prompt);
+    postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup: () => void,
+    observeModel?: (model: string) => void): Promise<string> {
+    return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, undefined, prompt, observeModel);
   }
 
   private async runChecker(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
     postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
-    activity?: CheckActivityRecorder, gradePrompt?: string): Promise<string> {
+    activity?: CheckActivityRecorder, gradePrompt?: string, observeModel?: (model: string) => void): Promise<string> {
     const grading = gradePrompt !== undefined;
     if (claim.kind !== (grading ? "eval_grade" : "cross_check")) throw new Error("cross-check requires a cross_check claim");
     if (claim.secrets.codex) {
       if (grading) confirmNativeCleanup?.();
       throw new Error("cross-check Claude path refuses a Codex credential");
     }
-    if (claim.secrets.provider) {
+    const provider = claim.secrets.provider;
+    const token = claim.secrets.anthropic_oauth_token?.trim();
+    if (provider && (!grading || provider.engine !== "claude" || token)) {
       if (grading) confirmNativeCleanup?.();
       throw new Error(PROVIDER_LANE_UNSUPPORTED);
     }
-    const token = claim.secrets.anthropic_oauth_token?.trim();
-    if (!token) {
+    if (!provider && !token) {
       if (grading) confirmNativeCleanup?.();
       throw new CrossCheckCheckerUnavailableError();
     }
@@ -478,7 +482,17 @@ export class ClaudeCrossCheck {
     const model = claim.config?.default_model?.trim();
     const modelPinned = grading || claim.cross_check?.model_source === "pin";
 
-    this.log.addSecret(token);
+    let credential: SdkCredential;
+    let resolvedModel = model;
+    try {
+      credential = provider ? sdkCredentialFromBinding(provider) : { kind: "oauth", token: token! };
+      if (provider) resolvedModel = resolveProviderModel(model, provider.model_map);
+    } catch {
+      confirmNativeCleanup?.();
+      throw new CrossCheckCheckerUnavailableError();
+    }
+    const protectedValues = provider ? providerKeyForms(provider.credential) : [token!];
+    for (const value of protectedValues) this.log.addSecret(value);
     const gate: InitGate = { passed: false };
     const abort = new AbortController();
     const onCancel = (): void => abort.abort(signal.reason);
@@ -501,11 +515,11 @@ export class ClaudeCrossCheck {
     let nativeClean = false;
     try {
       const options = buildClaudeCrossCheckOptions({
-        cwd: checkout, homeDir: home, oauthToken: token, log: this.log, secretPaths: this.opts.secretPaths, gate,
+        cwd: checkout, homeDir: home, credential, log: this.log, secretPaths: this.opts.secretPaths, gate,
         grading, brief: grading ? EVAL_GRADE_BRIEF : code ? codeCrossCheckBriefWithGuidance("Read, Grep and Glob", codeGuidanceOf(claim)) : crossCheckBrief("Read, Grep and Glob"), maxTurns: this.opts.maxTurns,
         outputSchema: schema,
         ...(budget ? { toolBudgetHook: budget.hook } : {}),
-        ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+        ...(resolvedModel ? { model: resolvedModel } : {}), ...(effort ? { effort } : {}),
         spawn: (spawnOpts) => {
           const proc = this.spawn(spawnOpts);
           if (Number.isSafeInteger(proc.pid) && proc.pid! > 0) pids.add(proc.pid!);
@@ -535,6 +549,10 @@ export class ClaudeCrossCheck {
         budget?.observe(frame);
         if (frame?.["type"] === "system" && frame["subtype"] === "init") {
           // The validated init frame is the first evidence that the model session started.
+          const observedModel = frame["model"];
+          if (grading && typeof observedModel === "string" && !protectedValues.some(value => observedModel.includes(value))) {
+            observeModel?.(observedModel);
+          }
           try { activity?.modelStarted(); } catch { /* telemetry only */ }
           for (const em of mapSdkMessage(msg)) {
             if (em.payload["event"] === "init") { await postUsage({ ...em.payload, harness: "claude" }); usageInit = true; }
@@ -559,7 +577,11 @@ export class ClaudeCrossCheck {
       if (!gate.passed) throw new CrossCheckConfinementError("no_init");
       if (!resultFrame) throw crossCheckExecutionError("transport_ended");
       for (const em of mapSdkMessage(resultFrame)) {
-        if (em.payload["event"] === "result") { resultPosted = true; await postUsage({ ...em.payload, is_error: isErrorResult(resultFrame) }); }
+        if (em.payload["event"] === "result") {
+          resultPosted = true;
+          const usage = provider ? stripProviderCost(em) : em;
+          await postUsage({ ...usage.payload, is_error: isErrorResult(resultFrame) });
+        }
       }
       if (resultFrame["subtype"] === "error_max_structured_output_retries" && typeof resultFrame["is_error"] === "boolean") {
         // The thrown error carries a fixed message and only the fixed subreason; the SDK's errors[]
@@ -578,7 +600,10 @@ export class ClaudeCrossCheck {
         if (grading) throw new InvalidEvalGradeResult();
         throw new CrossCheckMalformedError("cross-check requires one bounded complete verdict", "result_cap");
       }
-      if (grading) validateEvalGradeResult(text);
+      if (grading) {
+        if (protectedValues.some(value => text.includes(value))) throw new InvalidEvalGradeResult();
+        validateEvalGradeResult(text);
+      }
       else if (code) validateCodeFindings(text);
       else validateVerdict(text);
       failed = false;
@@ -625,7 +650,7 @@ export class ClaudeCrossCheck {
       } catch (error) {
         failure ??= { error };
       } finally {
-        this.log.removeSecret(token);
+        for (const value of protectedValues) this.log.removeSecret(value);
       }
     }
     if ((code || confirmNativeCleanup) && !nativeClean) throw new CrossCheckConfinementError("cleanup_unconfirmed", failure ? priorCrossCheckFailure(failure.error) : undefined);

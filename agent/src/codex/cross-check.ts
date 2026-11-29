@@ -385,18 +385,23 @@ export class CodexCrossCheck {
  }
 
  async runGrade(claim: EvalGradeClaim, prompt: string, checkout: string, home: string, signal: AbortSignal,
-  postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup: () => void): Promise<string> {
+  postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup: () => void,
+  observeModel?: (model: string) => void): Promise<string> {
   const capability = claim.eval_grade?.codex_capability;
   const authMode = claim.eval_grade?.codex_auth_mode;
-  if (claim.kind !== "eval_grade" || claim.eval_grade?.harness !== "codex" || !capability ||
-      (authMode !== "api_key" && authMode !== "subscription") ||
-      claim.secrets.provider || claim.secrets.codex || claim.secrets.anthropic_oauth_token || !this.client.releaseEvalGradeCodex) {
+  const provider = claim.secrets.provider;
+  const allowed = provider
+   ? provider.engine === "codex" && !capability && !authMode
+   : capability && (authMode === "api_key" || authMode === "subscription") && this.client.releaseEvalGradeCodex;
+  if (claim.kind !== "eval_grade" || claim.eval_grade?.harness !== "codex" ||
+      claim.secrets.codex || claim.secrets.anthropic_oauth_token || !allowed) {
    confirmNativeCleanup();
    throw new CrossCheckCheckerUnavailableError();
   }
+  const grade = provider ? { prompt } : { prompt, capability: capability!, authMode: authMode as "api_key" | "subscription" };
   try {
    return await this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, undefined,
-    { prompt, capability, authMode });
+    grade, observeModel);
   } catch (error) {
    if (error instanceof CrossCheckMalformedError) throw new InvalidEvalGradeResult();
    throw error;
@@ -405,9 +410,16 @@ export class CodexCrossCheck {
 
  private async runChecker(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
   postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
-  activity?: CheckActivityRecorder, grade?: { prompt: string; capability: string; authMode: "api_key" | "subscription" }): Promise<string> {
+  activity?: CheckActivityRecorder, grade?: { prompt: string; capability?: undefined; authMode?: undefined } | { prompt: string; capability: string; authMode: "api_key" | "subscription" },
+  observeModel?: (model: string) => void): Promise<string> {
   const grading = grade !== undefined;
-  const selected = grading ? undefined : selectCodexExecutionAuthority(claim.secrets);
+  let selected: ReturnType<typeof selectCodexExecutionAuthority> | undefined;
+  try {
+   if (!grading || claim.secrets.provider) selected = selectCodexExecutionAuthority(claim.secrets);
+  } catch (error) {
+   if (grading) confirmNativeCleanup?.();
+   throw error;
+  }
   if (!grading && (claim.kind !== "cross_check" || selected?.kind !== "codex")) throw new Error("cross-check requires Codex");
   const prompt = grade?.prompt ?? crossCheckPrompt(claim);
   const verdictLimit = grading ? EVAL_GRADE_RESULT_LIMIT : claim.cross_check?.stage === "code" ? CODE_COVERAGE_LIMITS.verdictBytes : 64 * 1024;
@@ -444,7 +456,7 @@ export class CodexCrossCheck {
   const registerToken = (token: string): void => {
    if (!secrets.has(token)) { secrets.add(token); this.log.addSecret(token); }
   };
-  if (grade) registerToken(grade.capability);
+  if (grade?.capability !== undefined) registerToken(grade.capability);
   if (binding) {
    registerToken(binding.accessToken);
    registerToken(binding.capability);
@@ -534,7 +546,7 @@ export class CodexCrossCheck {
    const ready = await fileopHandle.client.op({ op: "stat", path: "." });
    signal.throwIfAborted();
    if (!ready.ok) throw new Error("cross-check fileop confinement unverified");
-   if (grade) {
+   if (grade?.capability !== undefined) {
     assertResidueQuarantineOpen("provider_turn");
     const released = await this.client.releaseEvalGradeCodex!(claim.run_id, grade.capability, grade.authMode, signal);
     signal.throwIfAborted();
@@ -619,7 +631,7 @@ export class CodexCrossCheck {
     spawnCommand: async () => { throw new Error("checker has no command authority"); },
     delegate: async () => { throw new Error("checker has no delegation authority"); },
    });
-   const thread = await startupRequest<{ thread?: { id?: string } }>("thread/start", {
+   const thread = await startupRequest<{ thread?: { id?: string }; model?: string }>("thread/start", {
     model, modelProvider: providerAuthority ? codexCustomProviderName(providerAuthority.providerBinding) : "openai",
     cwd: checkout, approvalPolicy: "never", ephemeral: true,
     environments: [], dynamicTools: buildCodexDynamicTools(GRANTS), developerInstructions: grading ? EVAL_GRADE_BRIEF : claim.cross_check?.stage === "code"
@@ -629,6 +641,10 @@ export class CodexCrossCheck {
    });
    threadId = thread.thread?.id;
    if (typeof threadId !== "string" || !threadId) throw new Error("cross-check missing thread");
+   const observedModel = thread.model;
+   if (grading && typeof observedModel === "string" && !Array.from(secrets).some(secret => observedModel.includes(secret))) {
+    observeModel?.(observedModel);
+   }
    accountant.registerThread(threadId, model, false);
    await postUsage({ event: "init", model, harness: "codex" });
    usageInit = true;
@@ -783,6 +799,7 @@ export class CodexCrossCheck {
       throw new Error("cross-check terminal turn has no complete verdict");
      }
      if (grading) {
+      if (Array.from(secrets).some(secret => verdictText!.includes(secret))) throw new InvalidEvalGradeResult();
       validateEvalGradeResult(verdictText);
      } else if (claim.cross_check?.stage === "code") {
       validateCodeFindings(verdictText);

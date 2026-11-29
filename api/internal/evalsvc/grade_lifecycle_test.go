@@ -54,7 +54,7 @@ func TestGradeLifecycleReconciliationLiveDB(t *testing.T) {
 		name, status, reason string
 		claimed, released    bool
 	}{
-		{name: "queued expiry", status: "cancelled", reason: "deadline_exceeded"},
+		{name: "queued expiry", status: "cancelled", reason: "reviewer_unavailable"},
 		{name: "claimed expiry", status: "cancelled", reason: "deadline_exceeded", claimed: true},
 		{name: "terminal unreleased", status: "failed", reason: "reviewer_unavailable", claimed: true},
 		{name: "already released", status: "cancelled", reason: "reviewer_unavailable", claimed: true, released: true},
@@ -65,7 +65,7 @@ func TestGradeLifecycleReconciliationLiveDB(t *testing.T) {
 			if tc.claimed {
 				claimLifecycleGrade(t, f, id)
 			}
-			if tc.reason == "deadline_exceeded" {
+			if tc.reason == "deadline_exceeded" || !tc.claimed {
 				gradeLifecycleExec(t, f, `UPDATE eval_gradings SET deadline_at=now()-interval '1 second' WHERE run_id=$1`, id)
 			} else if tc.released {
 				gradeLifecycleExec(t, f, `UPDATE runs SET claim_released_at=now(), released_worker_id=worker_id,

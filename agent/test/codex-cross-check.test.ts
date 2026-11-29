@@ -1950,6 +1950,40 @@ it("native Codex grade sends the exact frozen prompt and refuses a subscription 
  assert.deepEqual(turn.outputSchema.required, ["rubric_version", "criteria", "verdict", "findings"]);
 });
 
+it("provider Codex grade uses the frozen gateway without a vendor release and refuses contradictory authority", async () => {
+ const text = JSON.stringify({ rubric_version: 1, verdict: "pass", findings: [],
+  criteria: Object.fromEntries(["solves_issue", "acceptance_criteria", "correctness", "tests", "scope_discipline",
+   "maintainability"].map(name => [name, { score: null, evidence: "No evidence in the diff" }])),
+ });
+ const r = rig({ notes: emit => r.terminal(emit, text) });
+ const grade = {
+  ...claim(), kind: "eval_grade", config: { default_model: "default" },
+  eval_grade: { mode: "single", harness: "codex", wall_deadline_at: new Date(Date.now() + 10_000).toISOString() },
+  secrets: { forge_pat: "", provider: { provider_id: "gateway-fixture", revision: 2, engine: "codex",
+   protocol: "openai_responses", base_url: "https://gateway.example.test/v1", auth_style: "bearer",
+   credential: "fixture-gateway-credential", model_map: { default: { model: "gateway/reviewer" } },
+  } },
+ } as const;
+ const signal = new AbortController().signal;
+ assert.equal(await r.checker.runGrade(grade, "Frozen proposal", "/checkout", "/owned", signal,
+  async () => {}, () => {}), text);
+ assert.equal(r.releases, 0);
+ assert.deepEqual(r.refreshes, []);
+ const launch = r.specs.find(spec => "providerBinding" in spec);
+ assert.ok(launch && "providerBinding" in launch);
+ assert.equal(launch.providerBinding?.base_url, grade.secrets.provider.base_url);
+ const turn = r.requests.find(frame => frame.method === "turn/start")!.params!;
+ assert.equal(turn.model, "gateway/reviewer");
+ const refused = rig();
+ let cleaned = false;
+ await assert.rejects(refused.checker.runGrade({
+  ...grade, eval_grade: { ...grade.eval_grade, codex_capability: "contradictory" },
+ }, "Frozen proposal", "/checkout", "/owned", signal, async () => {}, () => { cleaned = true; }));
+ assert.equal(cleaned, true);
+ assert.deepEqual(refused.specs, []);
+ assert.equal(refused.releases, 0);
+});
+
 it("classifies a streamed grade larger than the result budget as malformed", async () => {
  const r = rig({ subscription: true, notes: emit => {
   emit(diagnosticDelta({ delta: "é".repeat(32768) }));
