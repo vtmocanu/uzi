@@ -2011,30 +2011,11 @@ func (g gateSubmitter) SubmitAnswers(ctx context.Context, userID, runID uuid.UUI
 		mode = workersvc.AnswerRecordOnly
 	}
 	_, err := g.svc.SubmitAnswers(ctx, userID, runID, questionID, answers, workersvc.AnswerOptions{
-		Precondition: anchorPrecondition(opts),
+		Precondition: workersvc.SlackAnswerAnchorPrecondition(opts.ChannelID, opts.RootTS, opts.QuestionTS, opts.QuestionID),
 		Mode:         mode,
 		Label:        opts.Label,
 	})
 	return translateAnswerErr(err)
-}
-
-// anchorPrecondition builds the in-transaction anchor check for SubmitAnswers.
-func anchorPrecondition(opts slacksvc.AnswerOptions) func(context.Context, *store.Queries, store.Run) error {
-	return func(ctx context.Context, q *store.Queries, run store.Run) error {
-		m, err := q.LockSlackRunMessageForUpdate(ctx, run.ID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return workersvc.ErrAnswerCardReplaced
-		}
-		if err != nil {
-			return err
-		}
-		if m.ChannelID != opts.ChannelID || m.RootTs != opts.RootTS ||
-			!m.QuestionTs.Valid || m.QuestionTs.String != opts.QuestionTS ||
-			!m.QuestionID.Valid || m.QuestionID.String != opts.QuestionID {
-			return workersvc.ErrAnswerCardReplaced
-		}
-		return nil
-	}
 }
 
 // translateAnswerErr maps workersvc's answer sentinels onto slacksvc's. ErrCommitUncertain is
@@ -2120,7 +2101,7 @@ func (g gateSubmitter) ContinueChat(ctx context.Context, userID, runID uuid.UUID
 // (PRD #191 Decision 5): it rides SubmitChatMessage (turn cap + terminal 409 enforced
 // at the boundary), drops the result the replier does not use, and translates the two
 // user-facing sentinels into the slacksvc ones so the replier can say which happened —
-// the same translate-in-main pattern SubmitInput/SubmitApproval/SubmitAnswer use to
+// the same translate-in-main pattern SubmitInput/SubmitApproval/SubmitAnswers use to
 // keep slacksvc free of a workersvc import.
 func (g gateSubmitter) SubmitChatMessage(ctx context.Context, userID, runID uuid.UUID, message string) error {
 	_, err := g.svc.SubmitChatMessage(ctx, userID, runID, message)

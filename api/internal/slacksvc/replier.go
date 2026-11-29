@@ -473,6 +473,8 @@ func (r *Replier) answer(ctx context.Context, m MessageReply, userID uuid.UUID, 
 		// Lost a race to another surface between the status read and this submit. Surfaced
 		// rather than dropped: no ✅, and a notice that says which way it went.
 		r.ephemeral(ctx, m, "The run already moved on from that question — open it in uzi to see where it is.")
+	case errors.Is(err, ErrAnswerInvalid):
+		r.ephemeral(ctx, m, "That answer is too long or invalid — shorten it and reply again.")
 	default:
 		r.logf("submit answer", err)
 		r.ephemeral(ctx, m, "Couldn't record your answer — try again, or answer from uzi.")

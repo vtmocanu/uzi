@@ -185,6 +185,68 @@ func TestAnswerSubmitInputWritesNoReceiptLiveDB(t *testing.T) {
 	a.wantCounts(t, "q-web", 1, 0)
 }
 
+// anchor seeds the run's slack_run_messages row with the given question coordinates.
+func (a *answerFix) anchor(t *testing.T, channel, root, questionTS, questionID string) {
+	t.Helper()
+	if _, err := a.q.UpsertSlackRunMessage(a.ctx, store.UpsertSlackRunMessageParams{RunID: a.run, ChannelID: channel, RootTs: root}); err != nil {
+		t.Fatal(err)
+	}
+	a.exec(`UPDATE slack_run_messages SET question_ts = $2, question_id = $3 WHERE run_id = $1`, a.run, questionTS, questionID)
+}
+
+func TestSlackAnswerAnchorPreconditionLiveDB(t *testing.T) {
+	const ch, root, qts, qid = "D1", "100.1", "100.2", "q-anchor"
+	submit := func(a *answerFix, c, r, ts, id string) error {
+		_, err := a.svc.SubmitAnswers(a.ctx, a.userID, a.run, qid, []string{"yes"}, AnswerOptions{
+			Mode: AnswerRequired, Precondition: SlackAnswerAnchorPrecondition(c, r, ts, id),
+		})
+		return err
+	}
+
+	t.Run("re-carded anchor refuses the old coordinates", func(t *testing.T) {
+		a := newAnswerFix(t, qid)
+		a.anchor(t, ch, root, qts, qid)
+		a.anchor(t, ch, root, "100.9", "q-new") // a re-card replaced the question
+		if err := submit(a, ch, root, qts, qid); !errors.Is(err, ErrAnswerCardReplaced) {
+			t.Fatalf("answer against a replaced card = %v, want ErrAnswerCardReplaced", err)
+		}
+		a.wantCounts(t, qid, 0, 0)
+	})
+
+	for name, c := range map[string][4]string{
+		"channel":     {"D2", root, qts, qid},
+		"root_ts":     {ch, "100.0", qts, qid},
+		"question_ts": {ch, root, "100.3", qid},
+		"question_id": {ch, root, qts, "q-other"},
+	} {
+		t.Run("mismatched "+name, func(t *testing.T) {
+			a := newAnswerFix(t, qid)
+			a.anchor(t, ch, root, qts, qid)
+			if err := submit(a, c[0], c[1], c[2], c[3]); !errors.Is(err, ErrAnswerCardReplaced) {
+				t.Fatalf("mismatched %s = %v, want ErrAnswerCardReplaced", name, err)
+			}
+			a.wantCounts(t, qid, 0, 0)
+		})
+	}
+
+	t.Run("no anchor", func(t *testing.T) {
+		a := newAnswerFix(t, qid)
+		if err := submit(a, ch, root, qts, qid); !errors.Is(err, ErrAnswerCardReplaced) {
+			t.Fatalf("no anchor = %v, want ErrAnswerCardReplaced", err)
+		}
+		a.wantCounts(t, qid, 0, 0)
+	})
+
+	t.Run("matching coordinates succeed", func(t *testing.T) {
+		a := newAnswerFix(t, qid)
+		a.anchor(t, ch, root, qts, qid)
+		if err := submit(a, ch, root, qts, qid); err != nil {
+			t.Fatalf("matching coordinates: %v", err)
+		}
+		a.wantCounts(t, qid, 1, 1)
+	})
+}
+
 // failingCommitBeginner commits for real and then reports the given error, modelling a
 // COMMIT whose outcome the caller cannot know.
 type failingCommitBeginner struct {
