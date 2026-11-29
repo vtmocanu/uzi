@@ -12,7 +12,7 @@ import { ActiveRunRegistry } from "../src/active-run-registry.js";
 import type { StateRequest } from "../src/protocol.js";
 import { api, client, fakeGitlab, fx, git, gitlabClaim, installHarness } from "./runner-harness.js";
 import { backendServer } from "./git-http-backend-server.js";
-import { nullLogger } from "./helpers.js";
+import { nullLogger, recordingLogger } from "./helpers.js";
 
 // Issue #4838: an enrolled run whose git hop the forge refuses for authentication parks for its owner with a
 // typed publication hold instead of failing, and the worker confirms that hold only from positive evidence.
@@ -86,6 +86,9 @@ function challengeGit(sub: string, origin: string, match: (args: string[]) => bo
 
 const ENV = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
 const gitIn = (dir: string, args: string[]) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", env: ENV }).trim();
+const originBranch = (iid: number): string | undefined => {
+  try { return gitIn(fx.originPath, ["rev-parse", "--verify", "--quiet", `refs/heads/agent/issue-${iid}`]); } catch { return undefined; }
+};
 
 /**
  * A claim cloned from the fixture origin by path (the run's clone slug cannot carry a port), whose publication
@@ -437,4 +440,44 @@ it("a capture that keeps failing retains the work: no terminal report", async ()
   });
   assert.equal(failed(h.claim.run_id).length, 0, "a capture failure never becomes a terminal report for the hold");
   assert.equal(parks(h.claim.run_id).length, 0, "no park without a verified capture");
+});
+
+// ---- the next claim adopts the retained clone --------------------------------------------------------------------
+
+it("an owner Resume that raced the park: nothing is reported at G and the same worker's G+1 publication-only claim publishes the retained candidate", async () => {
+  client.protocolFeatures = FEATURES;
+  ackIntents();
+  const outbox = await mkOutbox();
+  const realPush = git.pushBranch.bind(git);
+  const iid = nextIid++;
+  const { server, claim, seen } = await httpClaim(iid);
+  const registry = new ActiveRunRegistry();
+  api.stateAckWire = (body, run) => body.publication_hold_reason === HOLD
+    ? { status: 200, body: { run: { ...run, status: "queued" } } } : undefined;
+  api.ownershipWire.set(claim.run_id, ownershipAfterPark(claim.run_id,
+    { status: "queued", claim_generation: GEN, claim_released: false, publication_auth_hold_generation: GEN }));
+  const first = build(outbox, { activeRuns: registry });
+  try { await first.execute(claim); } finally { await server.close(); }
+  assert.equal(parks(claim.run_id).length, 1, "the park was sent once");
+  assert.equal(failed(claim.run_id).length, 0, "nothing is reported at G");
+  assert.equal(registry.has(claim.run_id), false);
+  assert.equal(originBranch(iid), undefined, "the push was refused: nothing is published yet");
+
+  // The owner resumed: the next claim is G+1 and carries the enrollment. The forge is reachable again.
+  const intent = (api.publicationIntentRequests.filter(q => q.runId === claim.run_id).at(-1)!.body as { intent: Record<string, unknown> }).intent;
+  git.pushBranch = realPush;
+  gitIn(seen.bare, ["config", "remote.origin.url", fx.originPath]);
+  const resumed = { ...claim, claim_generation: GEN + 1, publication_resume: { enrollment_seq: 1, candidate_seq: 1, intent } } as unknown as typeof claim;
+  api.setOwnershipStatus(resumed.run_id, "running", GEN + 1, resumed.inventory_guarded);
+  api.ownershipWire.delete(claim.run_id);
+  api.stateAckWire = undefined;
+  const diagnostic = recordingLogger();
+  const second = build(outbox, { activeRuns: registry });
+  (second as unknown as { log: unknown }).log = diagnostic.logger;
+  await second.execute(resumed);
+  assert.equal(failed(claim.run_id).length, 0, JSON.stringify(states(claim.run_id).map(s => s.status)));
+  assert.equal(states(claim.run_id).filter(b => b.status === "completed").length, 1, JSON.stringify(states(claim.run_id).map(s => [s.status, s.claim_generation])));
+  assert.equal(originBranch(iid), (intent as { candidate: string }).candidate, "the retained candidate is what landed");
+  assert.ok(diagnostic.lines.length > 0, "the second flight's diagnostics were captured");
+  assert.ok(!JSON.stringify(diagnostic.lines).includes("retained recovery stopped"), "the retained clone was adopted, not stopped");
 });

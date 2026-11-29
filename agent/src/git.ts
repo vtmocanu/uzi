@@ -549,7 +549,10 @@ export class ScratchPublicationError extends Error {
 // no output-limit failure. A signal death (reported as 128 inside a boundary scope) leaves it undefined.
 const retainedGitDiagnostics = new WeakMap<Error, { stderr: string; context: string; exit?: number }>();
 
-/** Exit evidence of an exec failure: the numeric code only when nothing says the child was cut short. */
+/** Exit evidence of an exec failure: the numeric code only when nothing says the child was cut short.
+ *  Boundary scopes: the tick spawner reports a signal death as 128 plus `signal` (carried onto the failure by
+ *  execScoped); the Codex supervisor reports its own normalization (`terminalWaitCode` in codex/supervisor/main.go),
+ *  128+signal for a signal death, which is never exactly 128, so only a natural exit 128 reaches the classifier. */
 function knownGitExit(err: unknown): number | undefined {
   const e = err as { code?: unknown; killed?: unknown; signal?: unknown; outputExceeded?: unknown } | null;
   if (typeof e !== "object" || e === null) return undefined;

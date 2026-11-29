@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { PassThrough } from "node:stream";
 import { GitCache, ScratchPublicationError, type PublicationFloor } from "../src/git.js";
 import { RunResidueBlockedError } from "../src/residue-quarantine.js";
 import { makeFixture } from "./fixture-repo.js";
@@ -456,3 +457,40 @@ it("does not mark a challenge when insteadOf points the remote at another host",
     assert.ok(server.arrivals.length > 0);
   } finally { await server.close(); f.fx.cleanup(); }
 });
+
+// ---- #4838: exit evidence through a real boundary scope ----------------------------------------------------
+// The Claude tick spawner reports a signal death as code 128 plus `signal`; the Codex supervisor reports a signal
+// death as 128+signal (always above 128) and a natural git fatal as exactly 128. Only a natural 128 may classify.
+for (const row of [
+  { name: "natural exit 128 (either harness)", result: { code: 128 }, expect: true },
+  { name: "tick spawner signal death mapped to 128", result: { code: 128, signal: "SIGTERM" }, expect: false },
+  { name: "Codex supervisor signal death (128 + SIGTERM)", result: { code: 128 + 15 }, expect: false },
+  { name: "Codex supervisor signal death (128 + SIGKILL)", result: { code: 128 + 9 }, expect: false },
+]) {
+  it(`boundary scope: ${row.name} ${row.expect ? "classifies" : "does not classify"} an auth challenge`, async () => {
+    const f = await authFixture();
+    const origin = "http://127.0.0.1:45998";
+    const scopeUrl = `${origin}/remote.git`;
+    git(f.bare, "config", "remote.origin.url", scopeUrl);
+    const spawner = async (request: { argv: readonly string[]; cwd?: string; env?: NodeJS.ProcessEnv }) => {
+      if (request.argv.includes("ls-remote")) {
+        const stdout = new PassThrough(), stderr = new PassThrough();
+        stderr.end(`${CHALLENGE(origin)}\n`); stdout.end();
+        return { stdin: null, stdout, stderr, completed: Promise.resolve(row.result), cancel: async () => {} };
+      }
+      const child = spawn(request.argv[0]!, request.argv.slice(1), {
+        cwd: request.cwd, env: request.env, stdio: ["pipe", "pipe", "pipe"],
+      });
+      const completed = new Promise<{ code: number; signal?: string }>((resolve) =>
+        child.once("close", (code, signal) => resolve({ code: code ?? 128, ...(signal ? { signal } : {}) })));
+      return { stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, completed,
+        cancel: async () => { child.kill(); await completed; } };
+    };
+    try {
+      const error = await f.cache.withBoundaryProcessSpawner(spawner as never, new AbortController().signal,
+        () => f.push(scopeUrl, true)).then(() => undefined, (e: unknown) => e);
+      assert.ok(error instanceof Error, "the refresh failed");
+      assert.equal(marked(error), row.expect, String(error));
+    } finally { f.fx.cleanup(); }
+  });
+}

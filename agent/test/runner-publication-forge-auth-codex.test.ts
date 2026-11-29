@@ -1,0 +1,155 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, it } from "node:test";
+import assert from "node:assert/strict";
+import { StubExecutor } from "../src/executor.js";
+import { Outbox } from "../src/outbox.js";
+import { RunRunner } from "../src/runner.js";
+import { ActiveRunRegistry } from "../src/active-run-registry.js";
+import { CodexBoundaryError } from "../src/codex/safety.js";
+import type { StateRequest } from "../src/protocol.js";
+import { api, client, fakeGitlab, fx, git, gitlabClaim, installHarness } from "./runner-harness.js";
+import { backendServer } from "./git-http-backend-server.js";
+import { codexRig, FakeCodexExecutor } from "./runner-codex-sinks-fixture.js";
+import { nullLogger } from "./helpers.js";
+
+// Issue #4838: the publication forge-auth owner hold under a Codex run. The hold goes through the Codex capture
+// region (never around it), a capture failure inside that region retains instead of failing the run, and the
+// Codex deferral rewrite keeps its existing authority.
+
+installHarness();
+
+const REPO_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const GEN = 4;
+const HOLD = "publication_forge_auth_rejected";
+const FEATURES = ["publication_resume_v1", "recovery_park_cause", "claim_generation_fence", "publication_hold_forge_auth_v1"];
+const CODEX = { auth_mode: "api_key", access_token: "fixture-access", capability: "fixture-cap" };
+
+const roots: string[] = [];
+afterEach(async () => {
+  for (const r of roots.splice(0)) await fsp.rm(r, { recursive: true, force: true }).catch(() => undefined);
+});
+
+async function mkOutbox(): Promise<Outbox> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "runner-forge-auth-codex-"));
+  roots.push(dir);
+  const outbox = new Outbox({
+    root: path.join(dir, "outbox"), log: nullLogger(), runMaxBytes: 64 * 1024 * 1024, maxBytes: 512 * 1024 * 1024,
+    retentionMs: 7 * 86_400_000,
+  });
+  await outbox.init();
+  return outbox;
+}
+
+const ENV = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
+const gitIn = (dir: string, args: string[]) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", env: ENV }).trim();
+const states = (runId: string) => api.states.filter(s => s.runId === runId).map(s => s.body);
+const parks = (runId: string) => states(runId).filter(b => b.status === "recovery_wait");
+const failed = (runId: string) => states(runId).filter(b => b.status === "failed");
+const announced = (runId: string): boolean => JSON.stringify(api.messages(runId)).includes("rejected this run's credentials");
+
+const receiptWire = (body: StateRequest, run: Record<string, unknown>) =>
+  body.publication_hold_reason === HOLD
+    ? { status: 200, body: { run: { ...run, status: "recovery_wait" }, publication_hold_receipt: { reason: HOLD, claim_generation: GEN } } }
+    : undefined;
+
+type Proto = Record<string, (...a: unknown[]) => Promise<unknown>>;
+let nextIid = 5600;
+
+/** One Codex run whose publication push is refused by a real 401 challenge; `arrange` can wrap the runner. */
+async function codexAuthRun(arrange: (r: RunRunner, claim: { run_id: string }) => void = () => {}) {
+  client.protocolFeatures = FEATURES;
+  api.publicationIntentWire = (req) => ({ status: 200, body: {
+    enrollment_seq: (req.body.enrollment_seq as number | undefined) ?? 1,
+    candidate_seq: (req.body.candidate_seq as number | undefined) ?? 1, state: "active" } });
+  api.stateAckWire = receiptWire;
+  const iid = nextIid++;
+  const server = await backendServer(path.dirname(fx.originPath));
+  const url = `${server.origin}/${path.basename(fx.originPath)}`;
+  const claim = gitlabClaim(iid, {
+    claim_generation: GEN, repo: { id: REPO_ID, url: "https://gitlab.example.test/org/repo", clone_url: fx.originPath, default_branch: "main" },
+    secrets: { forge_pat: "fixture-forge-pat-000000", codex: CODEX },
+  });
+  const realPush = git.pushBranch.bind(git);
+  const seen = { bare: "" };
+  git.pushBranch = async (bare, branch, pat, _repoUrl, ...rest) => {
+    seen.bare = bare;
+    gitIn(bare, ["config", "remote.origin.url", url]);
+    return realPush(bare, branch, pat, url, ...rest);
+  };
+  const rig = codexRig({ authMode: "api_key" });
+  const executor = Object.assign(
+    new FakeCodexExecutor(rig.safety, ctx => new StubExecutor(nullLogger()).run(ctx), rig.settle, rig.capture),
+    { sandboxesCommands: true });
+  const outbox = await mkOutbox();
+  const registry = new ActiveRunRegistry();
+  const r = new RunRunner(client, git, () => ({ executor }), nullLogger(), 20, undefined, {
+    pollMs: 5, planApprovalTimeoutMs: 0, prDescriptionHeadLagMs: 0, recoveryRetryMs: 5,
+    checkpointTestHooks: { retryBackoffMs: [0, 0] }, gitlab: fakeGitlab().gitlab, outbox, activeRuns: registry,
+  });
+  const seams = r as unknown as { forgeRetrySleep: (ms: number) => Promise<void>; publicationRetry: unknown };
+  seams.forgeRetrySleep = async () => {};
+  seams.publicationRetry = { retryDelaysMs: [0, 0, 0], sleep: async () => {} };
+  arrange(r, claim);
+  try { await r.execute(claim); } finally { await server.close(); }
+  return { claim, outbox, registry, rig, bare: seen.bare, server };
+}
+
+it("a Codex run refused for authentication at finalize goes through the Codex capture gate and ends in the auth hold", async () => {
+  let region = 0;
+  const h = await codexAuthRun(r => {
+    const original = (r as unknown as Proto).runCaptureRegion!.bind(r);
+    (r as unknown as Proto).runCaptureRegion = async (...a) => { region++; return original(...a); };
+  });
+  assert.equal(region, 1, "the hold entered the Codex capture region exactly once");
+  const park = parks(h.claim.run_id);
+  assert.equal(park.length, 1, "one park, sent once");
+  assert.deepEqual([park[0]!.status, park[0]!.recovery_cause, park[0]!.recovery_phase, park[0]!.publication_hold_reason, park[0]!.claim_generation],
+    ["recovery_wait", "forge_unreachable", "publication", HOLD, GEN]);
+  assert.equal(failed(h.claim.run_id).length, 0);
+  assert.ok(announced(h.claim.run_id));
+  assert.ok(h.server.arrivals.some(a => a.includes("git-receive-pack")), "the real receive-pack challenge arrived");
+  assert.equal((await h.outbox.loadPublicationRecord(h.claim.run_id, GEN)).kind, "ok", "the intent stays active");
+  assert.equal(h.registry.has(h.claim.run_id), false, "the flight ended");
+  const config = gitIn(h.bare, ["config", "--list"]);
+  assert.doesNotMatch(config, /uzi-stopped/);
+  assert.match(config, /uzi-recovery\./, "the retained clone is still journaled");
+});
+
+it("a capture failure inside the Codex continuation region retains the work: no failed report, no park", async () => {
+  let failedCapture = 0;
+  const h = await codexAuthRun(r => {
+    (r as unknown as Proto).captureRecoveryRestorePoint = async () => {
+      failedCapture++;
+      return { verified: false, published: false, residueBlocked: true, residueDetail: "synthetic blocked proof" };
+    };
+  });
+  assert.ok(failedCapture >= 1, "the capture was attempted and failed");
+  assert.equal(failed(h.claim.run_id).length, 0, "the region never reports `failed` for the hold");
+  assert.equal(parks(h.claim.run_id).length, 0, "no park without a verified capture");
+  assert.equal(announced(h.claim.run_id), false);
+  assert.equal((await h.outbox.loadPublicationRecord(h.claim.run_id, GEN)).kind, "ok", "the intent is kept");
+  const config = gitIn(h.bare, ["config", "--list"]);
+  assert.match(config, /uzi-recovery\./, "the clone custody is kept");
+  assert.doesNotMatch(config, /uzi-stopped/);
+});
+
+it("a Codex deferral raised during the hold's capture keeps the existing deferral rewrite: the typed deferral park, never failed and never the hold", async () => {
+  const h = await codexAuthRun(r => {
+    const original = (r as unknown as Proto).captureRecoveryRestorePoint!.bind(r);
+    let thrown = false;
+    (r as unknown as Proto).captureRecoveryRestorePoint = async (...a) => {
+      if (!thrown) { thrown = true; throw new CodexBoundaryError("reconcile", [], undefined, "vault_locked"); }
+      return original(...a);
+    };
+  });
+  assert.equal(failed(h.claim.run_id).length, 0, "a deferral never fails the run");
+  assert.equal(announced(h.claim.run_id), false, "the hold announcement is not issued for a deferred capture");
+  const park = parks(h.claim.run_id);
+  assert.equal(park.length, 1, "the deferral parks once");
+  assert.equal(park[0]!.publication_hold_reason, undefined, "the deferral rewrite replaced the hold cause");
+  assert.notEqual(park[0]!.recovery_phase, "publication", "the park is the deferral's, not the publication hold's");
+});
