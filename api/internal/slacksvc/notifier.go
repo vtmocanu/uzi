@@ -43,7 +43,7 @@ type NotifierStore interface {
 	// (issue #1675): called once the DM is posted, or when the owner has no Slack link.
 	MarkNotificationSlackDelivered(ctx context.Context, id uuid.UUID) error
 	GetSlackRunMessage(ctx context.Context, runID uuid.UUID) (store.SlackRunMessage, error)
-	UpsertSlackRunMessage(ctx context.Context, arg store.UpsertSlackRunMessageParams) (store.SlackRunMessage, error)
+	InsertSlackRunAnchor(ctx context.Context, arg store.InsertSlackRunAnchorParams) (store.SlackRunMessage, error)
 	// SetSlackRunGate records/clears the open-gate anchor (PRD #25 M4): the notifier
 	// sets it when a run enters awaiting_approval and clears it when the run is
 	// resolved from EITHER surface (cross-surface idempotency).

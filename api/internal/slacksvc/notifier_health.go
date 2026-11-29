@@ -117,7 +117,7 @@ func (n *Notifier) ensureRoot(ctx context.Context, rc store.GetSlackRunContextRo
 			return store.SlackRunMessage{}, false
 		}
 		n.rememberRoot(rc, channel, ts, fallback, blocks)
-		saved, uerr := n.store.UpsertSlackRunMessage(ctx, store.UpsertSlackRunMessageParams{
+		saved, uerr := n.store.InsertSlackRunAnchor(ctx, store.InsertSlackRunAnchorParams{
 			RunID: rc.ID, ChannelID: channel, RootTs: ts,
 		})
 		if uerr != nil {

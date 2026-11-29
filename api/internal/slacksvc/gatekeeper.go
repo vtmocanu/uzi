@@ -193,10 +193,10 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 	// server never receives a client-supplied source string. The legacy/no-roster
 	// id maps to "own".
 	case ActionGateApprove, ActionGateApproveOwn:
-		g.approve(ctx, a, user.ID, runID, "own", anchorGateRevision(anchor))
+		g.approve(ctx, a, user.ID, anchor, "own", anchorGateRevision(anchor))
 
 	case ActionGateApproveRepo:
-		g.approve(ctx, a, user.ID, runID, "repo", anchorGateRevision(anchor))
+		g.approve(ctx, a, user.ID, anchor, "repo", anchorGateRevision(anchor))
 
 	case ActionGateReject:
 		// Enter reject-pending via compare-and-swap: keep the run parked (still
@@ -208,7 +208,8 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 		// message and orphan the live gate (PRD #41 Decision 10d). The threaded reply that
 		// carries the reason is handled by the replier.
 		if _, err := g.store.SetSlackRunGateIf(ctx, store.SetSlackRunGateIfParams{
-			RunID: runID, GateTs: pgconv.Text(a.MessageTS), GateState: pgconv.Text(gateStateRejectPending),
+			RunID: runID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
+			GateTs: pgconv.Text(a.MessageTS), GateState: pgconv.Text(gateStateRejectPending),
 			ExpectedGateTs: pgconv.Text(a.MessageTS), ExpectedGateState: pgconv.Text(gateStateOpen),
 		}); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -233,7 +234,8 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 		// the live gate (PRD #41 Decision 10d). The threaded feedback reply is accepted by
 		// the replier's own compare-and-swap.
 		if _, err := g.store.SetSlackRunGateIf(ctx, store.SetSlackRunGateIfParams{
-			RunID: runID, GateTs: pgconv.Text(a.MessageTS), GateState: pgconv.Text(gateStateRevisePending),
+			RunID: runID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
+			GateTs: pgconv.Text(a.MessageTS), GateState: pgconv.Text(gateStateRevisePending),
 			ExpectedGateTs: pgconv.Text(a.MessageTS), ExpectedGateState: pgconv.Text(gateStateOpen),
 		}); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -258,7 +260,7 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 			g.ephemeral(ctx, a, "Couldn't record the rejection — try again from uzi.")
 			return
 		}
-		g.resolveGate(ctx, a, runID, "❌ Plan rejected.")
+		g.resolveGate(ctx, a, anchor, "❌ Plan rejected.")
 	}
 }
 
@@ -272,8 +274,8 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 // card). The anchor check above proves the click is on the anchor's CURRENT card; the revision
 // proves that card still shows the server's current gate. A mismatch (a newer plan was
 // presented before the notifier re-carded) answers the superseded notice and leaves the card.
-func (g *Gatekeeper) approve(ctx context.Context, a BlockAction, userID, runID uuid.UUID, source string, expected *int64) {
-	if err := g.svc.SubmitApproval(ctx, userID, runID, source, expected); err != nil {
+func (g *Gatekeeper) approve(ctx context.Context, a BlockAction, userID uuid.UUID, anchor store.SlackRunMessage, source string, expected *int64) {
+	if err := g.svc.SubmitApproval(ctx, userID, anchor.RunID, source, expected); err != nil {
 		if errors.Is(err, ErrGateRevisionMismatch) {
 			g.ephemeral(ctx, a, gateSupersededText)
 			return
@@ -290,17 +292,17 @@ func (g *Gatekeeper) approve(ctx context.Context, a BlockAction, userID, runID u
 		g.ephemeral(ctx, a, "Couldn't record the approval — try again from uzi.")
 		return
 	}
-	g.resolveGate(ctx, a, runID, "✅ Plan approved — the run is continuing.")
+	g.resolveGate(ctx, a, anchor, "✅ Plan approved — the run is continuing.")
 }
 
 // resolveGate edits the gate message to a terminal (button-free) state and clears
 // the gate anchor, so a later stale click (or the notifier consuming the run's
 // transition) is a no-op. Best-effort.
-func (g *Gatekeeper) resolveGate(ctx context.Context, a BlockAction, runID uuid.UUID, text string) {
+func (g *Gatekeeper) resolveGate(ctx context.Context, a BlockAction, anchor store.SlackRunMessage, text string) {
 	if err := g.poster.UpdateBlocks(ctx, a.ChannelID, a.MessageTS, text, gateResolvedBlocks(text)); err != nil {
 		g.logf("edit gate to resolved", err)
 	}
-	if _, err := g.store.SetSlackRunGate(ctx, store.SetSlackRunGateParams{RunID: runID}); err != nil {
+	if _, err := g.store.SetSlackRunGate(ctx, store.SetSlackRunGateParams{RunID: anchor.RunID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs}); err != nil {
 		g.logf("clear gate", err)
 	}
 }

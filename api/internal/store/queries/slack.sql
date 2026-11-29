@@ -78,25 +78,30 @@ WHERE slack_notify = true AND slack_link_confirmed_at IS NOT NULL AND slack_reso
 
 -- name: GetSlackDeliveryForUser :one
 -- The delivery target for one run owner: the confirmed, notify-on resolved id, or
--- no row when the user is unlinked / opted out (the notifier then drops silently).
+-- no row when the user is unlinked / opted out / deactivated (the notifier then drops
+-- silently). is_active matches ListUsersNeedingVaultLockNotice: a deactivated owner is never
+-- DMed, so a card can never be posted to or replaced for an inactive account.
 SELECT slack_resolved_id
 FROM users
-WHERE id = $1 AND slack_notify = true AND slack_link_confirmed_at IS NOT NULL AND slack_resolved_id IS NOT NULL;
+WHERE id = $1 AND is_active = true AND slack_notify = true AND slack_link_confirmed_at IS NOT NULL AND slack_resolved_id IS NOT NULL;
 
--- name: UpsertSlackRunMessage :one
--- Record (or refresh) a run's DM anchor: the DM channel + root message ts. First
--- notified transition inserts; later edits keep the same row.
-INSERT INTO slack_run_messages (run_id, channel_id, root_ts, updated_at)
-VALUES (@run_id, @channel_id, @root_ts, now())
-ON CONFLICT (run_id) DO UPDATE
-    SET channel_id = EXCLUDED.channel_id,
-        root_ts    = EXCLUDED.root_ts,
-        updated_at = now()
+-- name: InsertSlackRunAnchor :one
+-- Record a run's DM anchor: the DM channel + root message ts, plus the first card's render
+-- metadata (nullable: a caller that posted without render bookkeeping passes NULLs). INSERT
+-- ONLY, never a re-pointer: ON CONFLICT DO NOTHING returns no row (pgx.ErrNoRows) when the run
+-- already has an anchor, so a concurrent or redelivered first-post can never repoint an
+-- existing anchor at a second message. Moving an anchor goes through SwapSlackRunAnchor, which
+-- requires the old anchor to be invalidated first.
+INSERT INTO slack_run_messages (run_id, channel_id, root_ts, card_fingerprint, card_seq,
+                                card_rendered_status, card_final_at, updated_at)
+VALUES (@run_id, @channel_id, @root_ts, sqlc.narg('card_fingerprint'), sqlc.narg('card_seq'),
+        sqlc.narg('card_rendered_status'), sqlc.narg('card_final_at'), now())
+ON CONFLICT (run_id) DO NOTHING
 RETURNING *;
 
 -- name: InsertSlackChatAnchor :one
 -- The DM anchor for a Slack-originated chat (PRD #191 M2). Distinct from
--- UpsertSlackRunMessage in two ways rooted in Decision 2: root_ts is the USER's
+-- InsertSlackRunAnchor in two ways rooted in Decision 2: root_ts is the USER's
 -- top-level message (what a thread reply's thread_ts resolves against), and status_ts
 -- is the bot's OWN editable status message (the chat state path edits it; nothing
 -- edits a chat row's root_ts). status_ts may be NULL when the status post failed. No
@@ -245,9 +250,12 @@ SELECT * FROM slack_run_messages WHERE channel_id = $1 AND root_ts = $2;
 -- transition (or a clear during the revise round) preserves the plan generation the
 -- notifier compares against — only a fresh-gate post (SetSlackRunGateGen) advances it
 -- (PRD #41 Decision 10). Kept here so the anchor table has one owner.
+-- FENCED (PRD #4845): the write lands only on the anchor the caller holds (@channel_id +
+-- @root_ts) and only while its delivery is not invalidated; no row = the anchor moved or died.
 UPDATE slack_run_messages
 SET gate_ts = @gate_ts, gate_state = @gate_state, updated_at = now()
 WHERE run_id = @run_id
+  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
 RETURNING *;
 
 -- name: SetSlackRunGateGen :one
@@ -263,6 +271,10 @@ RETURNING *;
 -- revision (a pre-#1795 publication); a verdict from such a card sends no expected revision.
 -- DISTINCT from gate_generation, which counts plan messages, not gate presentations.
 --
+-- FENCED (PRD #4845): also bound to the caller's anchor (@channel_id + @root_ts) and refused on an
+-- invalidated delivery. A fresh gate card supersedes any pending close, so gate_close_pending is
+-- cleared in the same statement.
+--
 -- An EQUAL generation is also admitted when it carries a higher revision than the stamped one
 -- (PRD #1795 M5 review): a state event read between the worker saving plan N+1's message and
 -- reporting the N+1 gate stamps a plan-N card at generation N+1, and the real N+1 gate re-cards
@@ -270,8 +282,9 @@ RETURNING *;
 -- and an older or equal revision at an equal generation is still refused.
 UPDATE slack_run_messages
 SET gate_ts = @gate_ts, gate_state = @gate_state, gate_generation = @gate_generation,
-    gate_revision = sqlc.narg(gate_revision)::bigint, updated_at = now()
+    gate_revision = sqlc.narg(gate_revision)::bigint, gate_close_pending = false, updated_at = now()
 WHERE run_id = @run_id
+  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
   AND (gate_generation IS NULL OR gate_generation < @gate_generation
        OR (gate_generation = @gate_generation AND gate_revision IS NOT NULL
            AND sqlc.narg(gate_revision)::bigint > gate_revision))
@@ -289,9 +302,11 @@ RETURNING *;
 -- DISTINCT from gate_generation on purpose: that column is the PLAN gate's own counter
 -- (the count of kind='plan' run_messages), actively read/written by handleGate. A
 -- milestone advance must not touch it, or it would swallow the next plan version's gate.
+-- FENCED (PRD #4845): bound to the caller's anchor and refused on an invalidated delivery.
 UPDATE slack_run_messages
 SET milestones_notified_completed = @count, updated_at = now()
 WHERE run_id = @run_id AND (milestones_notified_completed IS NULL OR milestones_notified_completed < @count)
+  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
 RETURNING *;
 
 -- name: SetSlackRunGateIf :one
@@ -301,9 +316,11 @@ RETURNING *;
 -- they back off. gate_generation is preserved (see SetSlackRunGate). Used by the
 -- replier to make a revise-feedback reply a single-winner accept even though the run
 -- stays awaiting_approval (so a plain status guard cannot dedupe two replies).
+-- FENCED (PRD #4845): the CAS additionally requires the caller's anchor and a live delivery.
 UPDATE slack_run_messages
 SET gate_ts = @gate_ts, gate_state = @gate_state, updated_at = now()
 WHERE run_id = @run_id AND gate_ts = @expected_gate_ts AND gate_state = @expected_gate_state
+  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
 RETURNING *;
 
 -- name: SetSlackRunLimitPause :one
@@ -320,9 +337,11 @@ RETURNING *;
 -- queued -> recovery_wait without a running report in between, and a timed publication wait's
 -- marker is deliberately kept across its automatic retries. The replaced marker's resume line is
 -- dropped, which is the intended reading (the newest park is the one the owner must act on).
+-- FENCED (PRD #4845): bound to the caller's anchor and refused on an invalidated delivery.
 UPDATE slack_run_messages
 SET limit_paused_at = @at, park_kind = sqlc.narg('park_kind'), updated_at = now()
 WHERE run_id = @run_id
+  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
 RETURNING *;
 
 -- name: ClearSlackRunLimitPause :one
@@ -333,9 +352,12 @@ RETURNING *;
 -- park's marker. Post-then-clear gives at-least-once delivery: a crash between posting the
 -- `▶️ Resumed` line and this clear duplicates one line on the next event rather than losing
 -- the resume. Its own column for the same reason SetSlackRunLimitPause states.
+-- FENCED (PRD #4845): the @at CAS is kept, and the clear also needs the caller's anchor and a
+-- live delivery.
 UPDATE slack_run_messages
 SET limit_paused_at = NULL, updated_at = now()
 WHERE run_id = @run_id AND limit_paused_at = @at
+  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
 RETURNING *;
 
 -- name: CountRunPlanMessages :one
@@ -390,9 +412,92 @@ ORDER BY seq DESC LIMIT 1;
 -- The ts is what an inbound reply is ordered against — see the 00092 migration for why
 -- "whichever question is open right now" is the wrong derivation.
 --
--- Unguarded on purpose: the notifier drains its queue in ONE goroutine, so there is no
--- concurrent writer to compare against, unlike the gate's cross-surface button clicks.
+-- FENCED (PRD #4845): there is no value compare-and-swap here (the notifier drains in one
+-- goroutine), but the write is bound to the caller's anchor (@channel_id + @root_ts) and refused
+-- on an invalidated delivery, so a write racing an anchor swap cannot land on the new root.
 UPDATE slack_run_messages
 SET question_id = @question_id, question_ts = @question_ts, updated_at = now()
 WHERE run_id = @run_id
+  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
+RETURNING *;
+
+-- name: ClearSlackRunGateIf :one
+-- Close the gate anchor ONLY while it still shows the gate the caller closed (PRD #4845):
+-- gate_ts must equal @expected_gate_ts and gate_generation must match
+-- @expected_gate_generation (NULL matches a legacy NULL generation). Clears gate_ts, gate_state
+-- and gate_close_pending; leaves gate_generation and gate_revision. Fenced to the caller's
+-- anchor. No row = the gate moved on (a newer card), the anchor moved, or delivery is invalidated.
+UPDATE slack_run_messages
+SET gate_ts = NULL, gate_state = NULL, gate_close_pending = false, updated_at = now()
+WHERE run_id = @run_id
+  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
+  AND gate_ts = @expected_gate_ts
+  AND gate_generation IS NOT DISTINCT FROM sqlc.narg('expected_gate_generation')::int
+RETURNING *;
+
+-- name: SetSlackGateClosePendingIf :one
+-- Mark a gate close as decided-but-undelivered, bound to the same gate as ClearSlackRunGateIf
+-- (gate_ts + gate_generation, NULL-safe) and fenced to the caller's anchor, so a close for an
+-- old gate can never flag a newer card. No row = nothing to mark.
+UPDATE slack_run_messages
+SET gate_close_pending = true, updated_at = now()
+WHERE run_id = @run_id
+  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
+  AND gate_ts = @expected_gate_ts
+  AND gate_generation IS NOT DISTINCT FROM sqlc.narg('expected_gate_generation')::int
+RETURNING *;
+
+-- name: InvalidateSlackRunDelivery :one
+-- Mark the run's anchor undeliverable (PRD #4845): every fenced write then matches nothing until
+-- SwapSlackRunAnchor installs a new root. Idempotent: COALESCE keeps the FIRST invalidation time,
+-- and an already-invalidated row still matches (deliberately no invalidated clause), so a retry
+-- returns the row instead of looking like a lost race. Bound to the caller's coordinates.
+UPDATE slack_run_messages
+SET delivery_invalidated_at = COALESCE(delivery_invalidated_at, now()), updated_at = now()
+WHERE run_id = @run_id AND channel_id = @channel_id AND root_ts = @root_ts
+RETURNING *;
+
+-- name: SwapSlackRunAnchor :one
+-- Replace an invalidated anchor with a fresh root (PRD #4845). Requires the OLD coordinates AND
+-- delivery_invalidated_at IS NOT NULL, so a live anchor is never repointed. Installs the new
+-- channel/root and render metadata, and resets everything bound to the old message: the gate
+-- (ts, state, generation, revision, close-pending), the question anchor and the card check time,
+-- and clears the invalidation. Keeps what describes the RUN rather than the message:
+-- milestones_notified_completed, limit_paused_at, park_kind and status_ts.
+UPDATE slack_run_messages
+SET channel_id = @new_channel_id, root_ts = @new_root_ts,
+    card_fingerprint = sqlc.narg('card_fingerprint'), card_seq = sqlc.narg('card_seq'),
+    card_rendered_status = sqlc.narg('card_rendered_status'), card_final_at = sqlc.narg('card_final_at'),
+    card_checked_at = NULL,
+    gate_ts = NULL, gate_state = NULL, gate_generation = NULL, gate_revision = NULL,
+    gate_close_pending = false, question_id = NULL, question_ts = NULL,
+    delivery_invalidated_at = NULL, updated_at = now()
+WHERE run_id = @run_id AND channel_id = @old_channel_id AND root_ts = @old_root_ts
+  AND delivery_invalidated_at IS NOT NULL
+RETURNING *;
+
+-- name: RecordSlackCardRender :one
+-- Record a delivered card render (PRD #4845): fingerprint, sequence and the composite
+-- `status|health` the card now shows, stamping card_checked_at. @final marks the card's final
+-- form: card_final_at is set once (COALESCE keeps the first time) and never cleared here.
+-- Fenced to the caller's anchor and refused on an invalidated delivery.
+UPDATE slack_run_messages
+SET card_fingerprint = @card_fingerprint, card_seq = @card_seq,
+    card_rendered_status = @card_rendered_status, card_checked_at = now(),
+    card_final_at = CASE WHEN @final::boolean THEN COALESCE(card_final_at, now()) ELSE card_final_at END,
+    updated_at = now()
+WHERE run_id = @run_id
+  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
+RETURNING *;
+
+-- name: RecordSlackCardCheck :one
+-- Record that the card was compared against the run and found current (no edit made): the
+-- sequence and composite `status|health`, stamping card_checked_at, with the same @final rule as
+-- RecordSlackCardRender. card_fingerprint is deliberately untouched. Same fence.
+UPDATE slack_run_messages
+SET card_seq = @card_seq, card_rendered_status = @card_rendered_status, card_checked_at = now(),
+    card_final_at = CASE WHEN @final::boolean THEN COALESCE(card_final_at, now()) ELSE card_final_at END,
+    updated_at = now()
+WHERE run_id = @run_id
+  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
 RETURNING *;

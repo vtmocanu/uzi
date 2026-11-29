@@ -12,27 +12,37 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const clearSlackRunLimitPause = `-- name: ClearSlackRunLimitPause :one
+const clearSlackRunGateIf = `-- name: ClearSlackRunGateIf :one
 UPDATE slack_run_messages
-SET limit_paused_at = NULL, updated_at = now()
-WHERE run_id = $1 AND limit_paused_at = $2
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+SET gate_ts = NULL, gate_state = NULL, gate_close_pending = false, updated_at = now()
+WHERE run_id = $1
+  AND channel_id = $2 AND root_ts = $3 AND delivery_invalidated_at IS NULL
+  AND gate_ts = $4
+  AND gate_generation IS NOT DISTINCT FROM $5::int
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
-type ClearSlackRunLimitPauseParams struct {
-	RunID uuid.UUID          `json:"run_id"`
-	At    pgtype.Timestamptz `json:"at"`
+type ClearSlackRunGateIfParams struct {
+	RunID                  uuid.UUID   `json:"run_id"`
+	ChannelID              string      `json:"channel_id"`
+	RootTs                 string      `json:"root_ts"`
+	ExpectedGateTs         pgtype.Text `json:"expected_gate_ts"`
+	ExpectedGateGeneration pgtype.Int4 `json:"expected_gate_generation"`
 }
 
-// Consume the park marker on the run's next transition (PRD #1116). The `AND limit_paused_at
-// = @at` guard is the compare-and-swap: no row returned (pgx.ErrNoRows) means the clear was
-// REFUSED because a newer park (a different @at, stamped by a later SetSlackRunLimitPause) or
-// an already-cleared marker (NULL) does not match, so a stale clear can never wipe a newer
-// park's marker. Post-then-clear gives at-least-once delivery: a crash between posting the
-// `▶️ Resumed` line and this clear duplicates one line on the next event rather than losing
-// the resume. Its own column for the same reason SetSlackRunLimitPause states.
-func (q *Queries) ClearSlackRunLimitPause(ctx context.Context, arg ClearSlackRunLimitPauseParams) (SlackRunMessage, error) {
-	row := q.db.QueryRow(ctx, clearSlackRunLimitPause, arg.RunID, arg.At)
+// Close the gate anchor ONLY while it still shows the gate the caller closed (PRD #4845):
+// gate_ts must equal @expected_gate_ts and gate_generation must match
+// @expected_gate_generation (NULL matches a legacy NULL generation). Clears gate_ts, gate_state
+// and gate_close_pending; leaves gate_generation and gate_revision. Fenced to the caller's
+// anchor. No row = the gate moved on (a newer card), the anchor moved, or delivery is invalidated.
+func (q *Queries) ClearSlackRunGateIf(ctx context.Context, arg ClearSlackRunGateIfParams) (SlackRunMessage, error) {
+	row := q.db.QueryRow(ctx, clearSlackRunGateIf,
+		arg.RunID,
+		arg.ChannelID,
+		arg.RootTs,
+		arg.ExpectedGateTs,
+		arg.ExpectedGateGeneration,
+	)
 	var i SlackRunMessage
 	err := row.Scan(
 		&i.RunID,
@@ -49,6 +59,71 @@ func (q *Queries) ClearSlackRunLimitPause(ctx context.Context, arg ClearSlackRun
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
+	)
+	return i, err
+}
+
+const clearSlackRunLimitPause = `-- name: ClearSlackRunLimitPause :one
+UPDATE slack_run_messages
+SET limit_paused_at = NULL, updated_at = now()
+WHERE run_id = $1 AND limit_paused_at = $2
+  AND channel_id = $3 AND root_ts = $4 AND delivery_invalidated_at IS NULL
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
+`
+
+type ClearSlackRunLimitPauseParams struct {
+	RunID     uuid.UUID          `json:"run_id"`
+	At        pgtype.Timestamptz `json:"at"`
+	ChannelID string             `json:"channel_id"`
+	RootTs    string             `json:"root_ts"`
+}
+
+// Consume the park marker on the run's next transition (PRD #1116). The `AND limit_paused_at
+// = @at` guard is the compare-and-swap: no row returned (pgx.ErrNoRows) means the clear was
+// REFUSED because a newer park (a different @at, stamped by a later SetSlackRunLimitPause) or
+// an already-cleared marker (NULL) does not match, so a stale clear can never wipe a newer
+// park's marker. Post-then-clear gives at-least-once delivery: a crash between posting the
+// `▶️ Resumed` line and this clear duplicates one line on the next event rather than losing
+// the resume. Its own column for the same reason SetSlackRunLimitPause states.
+// FENCED (PRD #4845): the @at CAS is kept, and the clear also needs the caller's anchor and a
+// live delivery.
+func (q *Queries) ClearSlackRunLimitPause(ctx context.Context, arg ClearSlackRunLimitPauseParams) (SlackRunMessage, error) {
+	row := q.db.QueryRow(ctx, clearSlackRunLimitPause,
+		arg.RunID,
+		arg.At,
+		arg.ChannelID,
+		arg.RootTs,
+	)
+	var i SlackRunMessage
+	err := row.Scan(
+		&i.RunID,
+		&i.ChannelID,
+		&i.RootTs,
+		&i.GateTs,
+		&i.GateState,
+		&i.UpdatedAt,
+		&i.GateGeneration,
+		&i.QuestionID,
+		&i.QuestionTs,
+		&i.MilestonesNotifiedCompleted,
+		&i.StatusTs,
+		&i.LimitPausedAt,
+		&i.ParkKind,
+		&i.GateRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
 	)
 	return i, err
 }
@@ -282,11 +357,13 @@ func (q *Queries) GetSlackChatContext(ctx context.Context, id uuid.UUID) (GetSla
 const getSlackDeliveryForUser = `-- name: GetSlackDeliveryForUser :one
 SELECT slack_resolved_id
 FROM users
-WHERE id = $1 AND slack_notify = true AND slack_link_confirmed_at IS NOT NULL AND slack_resolved_id IS NOT NULL
+WHERE id = $1 AND is_active = true AND slack_notify = true AND slack_link_confirmed_at IS NOT NULL AND slack_resolved_id IS NOT NULL
 `
 
 // The delivery target for one run owner: the confirmed, notify-on resolved id, or
-// no row when the user is unlinked / opted out (the notifier then drops silently).
+// no row when the user is unlinked / opted out / deactivated (the notifier then drops
+// silently). is_active matches ListUsersNeedingVaultLockNotice: a deactivated owner is never
+// DMed, so a card can never be posted to or replaced for an inactive account.
 func (q *Queries) GetSlackDeliveryForUser(ctx context.Context, id uuid.UUID) (pgtype.Text, error) {
 	row := q.db.QueryRow(ctx, getSlackDeliveryForUser, id)
 	var slack_resolved_id pgtype.Text
@@ -500,7 +577,7 @@ func (q *Queries) GetSlackRunContext(ctx context.Context, id uuid.UUID) (GetSlac
 }
 
 const getSlackRunMessage = `-- name: GetSlackRunMessage :one
-SELECT run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision FROM slack_run_messages WHERE run_id = $1
+SELECT run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending FROM slack_run_messages WHERE run_id = $1
 `
 
 // The DM anchor for a run (threading + edit target). Absent = not yet notified.
@@ -522,12 +599,19 @@ func (q *Queries) GetSlackRunMessage(ctx context.Context, runID uuid.UUID) (Slac
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
 	)
 	return i, err
 }
 
 const getSlackRunMessageByRoot = `-- name: GetSlackRunMessageByRoot :one
-SELECT run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision FROM slack_run_messages WHERE channel_id = $1 AND root_ts = $2
+SELECT run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending FROM slack_run_messages WHERE channel_id = $1 AND root_ts = $2
 `
 
 type GetSlackRunMessageByRootParams struct {
@@ -556,6 +640,13 @@ func (q *Queries) GetSlackRunMessageByRoot(ctx context.Context, arg GetSlackRunM
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
 	)
 	return i, err
 }
@@ -593,7 +684,7 @@ func (q *Queries) GetUserSlackLink(ctx context.Context, id uuid.UUID) (GetUserSl
 const insertSlackChatAnchor = `-- name: InsertSlackChatAnchor :one
 INSERT INTO slack_run_messages (run_id, channel_id, root_ts, status_ts, updated_at)
 VALUES ($1, $2, $3, $4, now())
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type InsertSlackChatAnchorParams struct {
@@ -604,7 +695,7 @@ type InsertSlackChatAnchorParams struct {
 }
 
 // The DM anchor for a Slack-originated chat (PRD #191 M2). Distinct from
-// UpsertSlackRunMessage in two ways rooted in Decision 2: root_ts is the USER's
+// InsertSlackRunAnchor in two ways rooted in Decision 2: root_ts is the USER's
 // top-level message (what a thread reply's thread_ts resolves against), and status_ts
 // is the bot's OWN editable status message (the chat state path edits it; nothing
 // edits a chat row's root_ts). status_ts may be NULL when the status post failed. No
@@ -633,6 +724,121 @@ func (q *Queries) InsertSlackChatAnchor(ctx context.Context, arg InsertSlackChat
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
+	)
+	return i, err
+}
+
+const insertSlackRunAnchor = `-- name: InsertSlackRunAnchor :one
+INSERT INTO slack_run_messages (run_id, channel_id, root_ts, card_fingerprint, card_seq,
+                                card_rendered_status, card_final_at, updated_at)
+VALUES ($1, $2, $3, $4, $5,
+        $6, $7, now())
+ON CONFLICT (run_id) DO NOTHING
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
+`
+
+type InsertSlackRunAnchorParams struct {
+	RunID              uuid.UUID          `json:"run_id"`
+	ChannelID          string             `json:"channel_id"`
+	RootTs             string             `json:"root_ts"`
+	CardFingerprint    pgtype.Text        `json:"card_fingerprint"`
+	CardSeq            pgtype.Int8        `json:"card_seq"`
+	CardRenderedStatus pgtype.Text        `json:"card_rendered_status"`
+	CardFinalAt        pgtype.Timestamptz `json:"card_final_at"`
+}
+
+// Record a run's DM anchor: the DM channel + root message ts, plus the first card's render
+// metadata (nullable: a caller that posted without render bookkeeping passes NULLs). INSERT
+// ONLY, never a re-pointer: ON CONFLICT DO NOTHING returns no row (pgx.ErrNoRows) when the run
+// already has an anchor, so a concurrent or redelivered first-post can never repoint an
+// existing anchor at a second message. Moving an anchor goes through SwapSlackRunAnchor, which
+// requires the old anchor to be invalidated first.
+func (q *Queries) InsertSlackRunAnchor(ctx context.Context, arg InsertSlackRunAnchorParams) (SlackRunMessage, error) {
+	row := q.db.QueryRow(ctx, insertSlackRunAnchor,
+		arg.RunID,
+		arg.ChannelID,
+		arg.RootTs,
+		arg.CardFingerprint,
+		arg.CardSeq,
+		arg.CardRenderedStatus,
+		arg.CardFinalAt,
+	)
+	var i SlackRunMessage
+	err := row.Scan(
+		&i.RunID,
+		&i.ChannelID,
+		&i.RootTs,
+		&i.GateTs,
+		&i.GateState,
+		&i.UpdatedAt,
+		&i.GateGeneration,
+		&i.QuestionID,
+		&i.QuestionTs,
+		&i.MilestonesNotifiedCompleted,
+		&i.StatusTs,
+		&i.LimitPausedAt,
+		&i.ParkKind,
+		&i.GateRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
+	)
+	return i, err
+}
+
+const invalidateSlackRunDelivery = `-- name: InvalidateSlackRunDelivery :one
+UPDATE slack_run_messages
+SET delivery_invalidated_at = COALESCE(delivery_invalidated_at, now()), updated_at = now()
+WHERE run_id = $1 AND channel_id = $2 AND root_ts = $3
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
+`
+
+type InvalidateSlackRunDeliveryParams struct {
+	RunID     uuid.UUID `json:"run_id"`
+	ChannelID string    `json:"channel_id"`
+	RootTs    string    `json:"root_ts"`
+}
+
+// Mark the run's anchor undeliverable (PRD #4845): every fenced write then matches nothing until
+// SwapSlackRunAnchor installs a new root. Idempotent: COALESCE keeps the FIRST invalidation time,
+// and an already-invalidated row still matches (deliberately no invalidated clause), so a retry
+// returns the row instead of looking like a lost race. Bound to the caller's coordinates.
+func (q *Queries) InvalidateSlackRunDelivery(ctx context.Context, arg InvalidateSlackRunDeliveryParams) (SlackRunMessage, error) {
+	row := q.db.QueryRow(ctx, invalidateSlackRunDelivery, arg.RunID, arg.ChannelID, arg.RootTs)
+	var i SlackRunMessage
+	err := row.Scan(
+		&i.RunID,
+		&i.ChannelID,
+		&i.RootTs,
+		&i.GateTs,
+		&i.GateState,
+		&i.UpdatedAt,
+		&i.GateGeneration,
+		&i.QuestionID,
+		&i.QuestionTs,
+		&i.MilestonesNotifiedCompleted,
+		&i.StatusTs,
+		&i.LimitPausedAt,
+		&i.ParkKind,
+		&i.GateRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
 	)
 	return i, err
 }
@@ -708,26 +914,37 @@ func (q *Queries) ListUsersForSlackLink(ctx context.Context) ([]ListUsersForSlac
 	return items, nil
 }
 
-const setSlackRunGate = `-- name: SetSlackRunGate :one
+const recordSlackCardCheck = `-- name: RecordSlackCardCheck :one
 UPDATE slack_run_messages
-SET gate_ts = $1, gate_state = $2, updated_at = now()
-WHERE run_id = $3
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+SET card_seq = $1, card_rendered_status = $2, card_checked_at = now(),
+    card_final_at = CASE WHEN $3::boolean THEN COALESCE(card_final_at, now()) ELSE card_final_at END,
+    updated_at = now()
+WHERE run_id = $4
+  AND channel_id = $5 AND root_ts = $6 AND delivery_invalidated_at IS NULL
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
-type SetSlackRunGateParams struct {
-	GateTs    pgtype.Text `json:"gate_ts"`
-	GateState pgtype.Text `json:"gate_state"`
-	RunID     uuid.UUID   `json:"run_id"`
+type RecordSlackCardCheckParams struct {
+	CardSeq            pgtype.Int8 `json:"card_seq"`
+	CardRenderedStatus pgtype.Text `json:"card_rendered_status"`
+	Final              bool        `json:"final"`
+	RunID              uuid.UUID   `json:"run_id"`
+	ChannelID          string      `json:"channel_id"`
+	RootTs             string      `json:"root_ts"`
 }
 
-// Set/clear the open-gate anchor (M4 approval flow): gate_ts + gate_state. NULLs
-// clear it. Deliberately does NOT touch gate_generation, so a reject/revise-pending
-// transition (or a clear during the revise round) preserves the plan generation the
-// notifier compares against — only a fresh-gate post (SetSlackRunGateGen) advances it
-// (PRD #41 Decision 10). Kept here so the anchor table has one owner.
-func (q *Queries) SetSlackRunGate(ctx context.Context, arg SetSlackRunGateParams) (SlackRunMessage, error) {
-	row := q.db.QueryRow(ctx, setSlackRunGate, arg.GateTs, arg.GateState, arg.RunID)
+// Record that the card was compared against the run and found current (no edit made): the
+// sequence and composite `status|health`, stamping card_checked_at, with the same @final rule as
+// RecordSlackCardRender. card_fingerprint is deliberately untouched. Same fence.
+func (q *Queries) RecordSlackCardCheck(ctx context.Context, arg RecordSlackCardCheckParams) (SlackRunMessage, error) {
+	row := q.db.QueryRow(ctx, recordSlackCardCheck,
+		arg.CardSeq,
+		arg.CardRenderedStatus,
+		arg.Final,
+		arg.RunID,
+		arg.ChannelID,
+		arg.RootTs,
+	)
 	var i SlackRunMessage
 	err := row.Scan(
 		&i.RunID,
@@ -744,6 +961,189 @@ func (q *Queries) SetSlackRunGate(ctx context.Context, arg SetSlackRunGateParams
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
+	)
+	return i, err
+}
+
+const recordSlackCardRender = `-- name: RecordSlackCardRender :one
+UPDATE slack_run_messages
+SET card_fingerprint = $1, card_seq = $2,
+    card_rendered_status = $3, card_checked_at = now(),
+    card_final_at = CASE WHEN $4::boolean THEN COALESCE(card_final_at, now()) ELSE card_final_at END,
+    updated_at = now()
+WHERE run_id = $5
+  AND channel_id = $6 AND root_ts = $7 AND delivery_invalidated_at IS NULL
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
+`
+
+type RecordSlackCardRenderParams struct {
+	CardFingerprint    pgtype.Text `json:"card_fingerprint"`
+	CardSeq            pgtype.Int8 `json:"card_seq"`
+	CardRenderedStatus pgtype.Text `json:"card_rendered_status"`
+	Final              bool        `json:"final"`
+	RunID              uuid.UUID   `json:"run_id"`
+	ChannelID          string      `json:"channel_id"`
+	RootTs             string      `json:"root_ts"`
+}
+
+// Record a delivered card render (PRD #4845): fingerprint, sequence and the composite
+// `status|health` the card now shows, stamping card_checked_at. @final marks the card's final
+// form: card_final_at is set once (COALESCE keeps the first time) and never cleared here.
+// Fenced to the caller's anchor and refused on an invalidated delivery.
+func (q *Queries) RecordSlackCardRender(ctx context.Context, arg RecordSlackCardRenderParams) (SlackRunMessage, error) {
+	row := q.db.QueryRow(ctx, recordSlackCardRender,
+		arg.CardFingerprint,
+		arg.CardSeq,
+		arg.CardRenderedStatus,
+		arg.Final,
+		arg.RunID,
+		arg.ChannelID,
+		arg.RootTs,
+	)
+	var i SlackRunMessage
+	err := row.Scan(
+		&i.RunID,
+		&i.ChannelID,
+		&i.RootTs,
+		&i.GateTs,
+		&i.GateState,
+		&i.UpdatedAt,
+		&i.GateGeneration,
+		&i.QuestionID,
+		&i.QuestionTs,
+		&i.MilestonesNotifiedCompleted,
+		&i.StatusTs,
+		&i.LimitPausedAt,
+		&i.ParkKind,
+		&i.GateRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
+	)
+	return i, err
+}
+
+const setSlackGateClosePendingIf = `-- name: SetSlackGateClosePendingIf :one
+UPDATE slack_run_messages
+SET gate_close_pending = true, updated_at = now()
+WHERE run_id = $1
+  AND channel_id = $2 AND root_ts = $3 AND delivery_invalidated_at IS NULL
+  AND gate_ts = $4
+  AND gate_generation IS NOT DISTINCT FROM $5::int
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
+`
+
+type SetSlackGateClosePendingIfParams struct {
+	RunID                  uuid.UUID   `json:"run_id"`
+	ChannelID              string      `json:"channel_id"`
+	RootTs                 string      `json:"root_ts"`
+	ExpectedGateTs         pgtype.Text `json:"expected_gate_ts"`
+	ExpectedGateGeneration pgtype.Int4 `json:"expected_gate_generation"`
+}
+
+// Mark a gate close as decided-but-undelivered, bound to the same gate as ClearSlackRunGateIf
+// (gate_ts + gate_generation, NULL-safe) and fenced to the caller's anchor, so a close for an
+// old gate can never flag a newer card. No row = nothing to mark.
+func (q *Queries) SetSlackGateClosePendingIf(ctx context.Context, arg SetSlackGateClosePendingIfParams) (SlackRunMessage, error) {
+	row := q.db.QueryRow(ctx, setSlackGateClosePendingIf,
+		arg.RunID,
+		arg.ChannelID,
+		arg.RootTs,
+		arg.ExpectedGateTs,
+		arg.ExpectedGateGeneration,
+	)
+	var i SlackRunMessage
+	err := row.Scan(
+		&i.RunID,
+		&i.ChannelID,
+		&i.RootTs,
+		&i.GateTs,
+		&i.GateState,
+		&i.UpdatedAt,
+		&i.GateGeneration,
+		&i.QuestionID,
+		&i.QuestionTs,
+		&i.MilestonesNotifiedCompleted,
+		&i.StatusTs,
+		&i.LimitPausedAt,
+		&i.ParkKind,
+		&i.GateRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
+	)
+	return i, err
+}
+
+const setSlackRunGate = `-- name: SetSlackRunGate :one
+UPDATE slack_run_messages
+SET gate_ts = $1, gate_state = $2, updated_at = now()
+WHERE run_id = $3
+  AND channel_id = $4 AND root_ts = $5 AND delivery_invalidated_at IS NULL
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
+`
+
+type SetSlackRunGateParams struct {
+	GateTs    pgtype.Text `json:"gate_ts"`
+	GateState pgtype.Text `json:"gate_state"`
+	RunID     uuid.UUID   `json:"run_id"`
+	ChannelID string      `json:"channel_id"`
+	RootTs    string      `json:"root_ts"`
+}
+
+// Set/clear the open-gate anchor (M4 approval flow): gate_ts + gate_state. NULLs
+// clear it. Deliberately does NOT touch gate_generation, so a reject/revise-pending
+// transition (or a clear during the revise round) preserves the plan generation the
+// notifier compares against — only a fresh-gate post (SetSlackRunGateGen) advances it
+// (PRD #41 Decision 10). Kept here so the anchor table has one owner.
+// FENCED (PRD #4845): the write lands only on the anchor the caller holds (@channel_id +
+// @root_ts) and only while its delivery is not invalidated; no row = the anchor moved or died.
+func (q *Queries) SetSlackRunGate(ctx context.Context, arg SetSlackRunGateParams) (SlackRunMessage, error) {
+	row := q.db.QueryRow(ctx, setSlackRunGate,
+		arg.GateTs,
+		arg.GateState,
+		arg.RunID,
+		arg.ChannelID,
+		arg.RootTs,
+	)
+	var i SlackRunMessage
+	err := row.Scan(
+		&i.RunID,
+		&i.ChannelID,
+		&i.RootTs,
+		&i.GateTs,
+		&i.GateState,
+		&i.UpdatedAt,
+		&i.GateGeneration,
+		&i.QuestionID,
+		&i.QuestionTs,
+		&i.MilestonesNotifiedCompleted,
+		&i.StatusTs,
+		&i.LimitPausedAt,
+		&i.ParkKind,
+		&i.GateRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
 	)
 	return i, err
 }
@@ -751,12 +1151,13 @@ func (q *Queries) SetSlackRunGate(ctx context.Context, arg SetSlackRunGateParams
 const setSlackRunGateGen = `-- name: SetSlackRunGateGen :one
 UPDATE slack_run_messages
 SET gate_ts = $1, gate_state = $2, gate_generation = $3,
-    gate_revision = $4::bigint, updated_at = now()
+    gate_revision = $4::bigint, gate_close_pending = false, updated_at = now()
 WHERE run_id = $5
+  AND channel_id = $6 AND root_ts = $7 AND delivery_invalidated_at IS NULL
   AND (gate_generation IS NULL OR gate_generation < $3
        OR (gate_generation = $3 AND gate_revision IS NOT NULL
            AND $4::bigint > gate_revision))
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type SetSlackRunGateGenParams struct {
@@ -765,6 +1166,8 @@ type SetSlackRunGateGenParams struct {
 	GateGeneration pgtype.Int4 `json:"gate_generation"`
 	GateRevision   pgtype.Int8 `json:"gate_revision"`
 	RunID          uuid.UUID   `json:"run_id"`
+	ChannelID      string      `json:"channel_id"`
+	RootTs         string      `json:"root_ts"`
 }
 
 // Generation-guarded fresh-gate anchor write (PRD #41 Decision 10d): stamp gate_ts +
@@ -779,6 +1182,10 @@ type SetSlackRunGateGenParams struct {
 // revision (a pre-#1795 publication); a verdict from such a card sends no expected revision.
 // DISTINCT from gate_generation, which counts plan messages, not gate presentations.
 //
+// FENCED (PRD #4845): also bound to the caller's anchor (@channel_id + @root_ts) and refused on an
+// invalidated delivery. A fresh gate card supersedes any pending close, so gate_close_pending is
+// cleared in the same statement.
+//
 // An EQUAL generation is also admitted when it carries a higher revision than the stamped one
 // (PRD #1795 M5 review): a state event read between the worker saving plan N+1's message and
 // reporting the N+1 gate stamps a plan-N card at generation N+1, and the real N+1 gate re-cards
@@ -791,6 +1198,8 @@ func (q *Queries) SetSlackRunGateGen(ctx context.Context, arg SetSlackRunGateGen
 		arg.GateGeneration,
 		arg.GateRevision,
 		arg.RunID,
+		arg.ChannelID,
+		arg.RootTs,
 	)
 	var i SlackRunMessage
 	err := row.Scan(
@@ -808,6 +1217,13 @@ func (q *Queries) SetSlackRunGateGen(ctx context.Context, arg SetSlackRunGateGen
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
 	)
 	return i, err
 }
@@ -816,7 +1232,8 @@ const setSlackRunGateIf = `-- name: SetSlackRunGateIf :one
 UPDATE slack_run_messages
 SET gate_ts = $1, gate_state = $2, updated_at = now()
 WHERE run_id = $3 AND gate_ts = $4 AND gate_state = $5
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+  AND channel_id = $6 AND root_ts = $7 AND delivery_invalidated_at IS NULL
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type SetSlackRunGateIfParams struct {
@@ -825,6 +1242,8 @@ type SetSlackRunGateIfParams struct {
 	RunID             uuid.UUID   `json:"run_id"`
 	ExpectedGateTs    pgtype.Text `json:"expected_gate_ts"`
 	ExpectedGateState pgtype.Text `json:"expected_gate_state"`
+	ChannelID         string      `json:"channel_id"`
+	RootTs            string      `json:"root_ts"`
 }
 
 // Compare-and-swap gate-anchor write (PRD #41 Decision 10c): update ONLY when the
@@ -833,6 +1252,7 @@ type SetSlackRunGateIfParams struct {
 // they back off. gate_generation is preserved (see SetSlackRunGate). Used by the
 // replier to make a revise-feedback reply a single-winner accept even though the run
 // stays awaiting_approval (so a plain status guard cannot dedupe two replies).
+// FENCED (PRD #4845): the CAS additionally requires the caller's anchor and a live delivery.
 func (q *Queries) SetSlackRunGateIf(ctx context.Context, arg SetSlackRunGateIfParams) (SlackRunMessage, error) {
 	row := q.db.QueryRow(ctx, setSlackRunGateIf,
 		arg.GateTs,
@@ -840,6 +1260,8 @@ func (q *Queries) SetSlackRunGateIf(ctx context.Context, arg SetSlackRunGateIfPa
 		arg.RunID,
 		arg.ExpectedGateTs,
 		arg.ExpectedGateState,
+		arg.ChannelID,
+		arg.RootTs,
 	)
 	var i SlackRunMessage
 	err := row.Scan(
@@ -857,6 +1279,13 @@ func (q *Queries) SetSlackRunGateIf(ctx context.Context, arg SetSlackRunGateIfPa
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
 	)
 	return i, err
 }
@@ -865,13 +1294,16 @@ const setSlackRunLimitPause = `-- name: SetSlackRunLimitPause :one
 UPDATE slack_run_messages
 SET limit_paused_at = $1, park_kind = $2, updated_at = now()
 WHERE run_id = $3
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+  AND channel_id = $4 AND root_ts = $5 AND delivery_invalidated_at IS NULL
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type SetSlackRunLimitPauseParams struct {
-	At       pgtype.Timestamptz `json:"at"`
-	ParkKind pgtype.Text        `json:"park_kind"`
-	RunID    uuid.UUID          `json:"run_id"`
+	At        pgtype.Timestamptz `json:"at"`
+	ParkKind  pgtype.Text        `json:"park_kind"`
+	RunID     uuid.UUID          `json:"run_id"`
+	ChannelID string             `json:"channel_id"`
+	RootTs    string             `json:"root_ts"`
 }
 
 // Stamp the pending park's start on the run's anchor (PRD #1116, generalised by PRD #1190):
@@ -887,8 +1319,15 @@ type SetSlackRunLimitPauseParams struct {
 // queued -> recovery_wait without a running report in between, and a timed publication wait's
 // marker is deliberately kept across its automatic retries. The replaced marker's resume line is
 // dropped, which is the intended reading (the newest park is the one the owner must act on).
+// FENCED (PRD #4845): bound to the caller's anchor and refused on an invalidated delivery.
 func (q *Queries) SetSlackRunLimitPause(ctx context.Context, arg SetSlackRunLimitPauseParams) (SlackRunMessage, error) {
-	row := q.db.QueryRow(ctx, setSlackRunLimitPause, arg.At, arg.ParkKind, arg.RunID)
+	row := q.db.QueryRow(ctx, setSlackRunLimitPause,
+		arg.At,
+		arg.ParkKind,
+		arg.RunID,
+		arg.ChannelID,
+		arg.RootTs,
+	)
 	var i SlackRunMessage
 	err := row.Scan(
 		&i.RunID,
@@ -905,6 +1344,13 @@ func (q *Queries) SetSlackRunLimitPause(ctx context.Context, arg SetSlackRunLimi
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
 	)
 	return i, err
 }
@@ -913,12 +1359,15 @@ const setSlackRunMilestoneNotified = `-- name: SetSlackRunMilestoneNotified :one
 UPDATE slack_run_messages
 SET milestones_notified_completed = $1, updated_at = now()
 WHERE run_id = $2 AND (milestones_notified_completed IS NULL OR milestones_notified_completed < $1)
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+  AND channel_id = $3 AND root_ts = $4 AND delivery_invalidated_at IS NULL
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type SetSlackRunMilestoneNotifiedParams struct {
-	Count pgtype.Int4 `json:"count"`
-	RunID uuid.UUID   `json:"run_id"`
+	Count     pgtype.Int4 `json:"count"`
+	RunID     uuid.UUID   `json:"run_id"`
+	ChannelID string      `json:"channel_id"`
+	RootTs    string      `json:"root_ts"`
 }
 
 // Milestone thread-line dedup counter for the Slack notifier (PRD #122 M4). Records the
@@ -932,8 +1381,14 @@ type SetSlackRunMilestoneNotifiedParams struct {
 // DISTINCT from gate_generation on purpose: that column is the PLAN gate's own counter
 // (the count of kind='plan' run_messages), actively read/written by handleGate. A
 // milestone advance must not touch it, or it would swallow the next plan version's gate.
+// FENCED (PRD #4845): bound to the caller's anchor and refused on an invalidated delivery.
 func (q *Queries) SetSlackRunMilestoneNotified(ctx context.Context, arg SetSlackRunMilestoneNotifiedParams) (SlackRunMessage, error) {
-	row := q.db.QueryRow(ctx, setSlackRunMilestoneNotified, arg.Count, arg.RunID)
+	row := q.db.QueryRow(ctx, setSlackRunMilestoneNotified,
+		arg.Count,
+		arg.RunID,
+		arg.ChannelID,
+		arg.RootTs,
+	)
 	var i SlackRunMessage
 	err := row.Scan(
 		&i.RunID,
@@ -950,6 +1405,13 @@ func (q *Queries) SetSlackRunMilestoneNotified(ctx context.Context, arg SetSlack
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
 	)
 	return i, err
 }
@@ -958,13 +1420,16 @@ const setSlackRunQuestion = `-- name: SetSlackRunQuestion :one
 UPDATE slack_run_messages
 SET question_id = $1, question_ts = $2, updated_at = now()
 WHERE run_id = $3
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+  AND channel_id = $4 AND root_ts = $5 AND delivery_invalidated_at IS NULL
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type SetSlackRunQuestionParams struct {
 	QuestionID pgtype.Text `json:"question_id"`
 	QuestionTs pgtype.Text `json:"question_ts"`
 	RunID      uuid.UUID   `json:"run_id"`
+	ChannelID  string      `json:"channel_id"`
+	RootTs     string      `json:"root_ts"`
 }
 
 // Record which question the run's thread already carries, and the ts of the message
@@ -978,10 +1443,17 @@ type SetSlackRunQuestionParams struct {
 // The ts is what an inbound reply is ordered against — see the 00092 migration for why
 // "whichever question is open right now" is the wrong derivation.
 //
-// Unguarded on purpose: the notifier drains its queue in ONE goroutine, so there is no
-// concurrent writer to compare against, unlike the gate's cross-surface button clicks.
+// FENCED (PRD #4845): there is no value compare-and-swap here (the notifier drains in one
+// goroutine), but the write is bound to the caller's anchor (@channel_id + @root_ts) and refused
+// on an invalidated delivery, so a write racing an anchor swap cannot land on the new root.
 func (q *Queries) SetSlackRunQuestion(ctx context.Context, arg SetSlackRunQuestionParams) (SlackRunMessage, error) {
-	row := q.db.QueryRow(ctx, setSlackRunQuestion, arg.QuestionID, arg.QuestionTs, arg.RunID)
+	row := q.db.QueryRow(ctx, setSlackRunQuestion,
+		arg.QuestionID,
+		arg.QuestionTs,
+		arg.RunID,
+		arg.ChannelID,
+		arg.RootTs,
+	)
 	var i SlackRunMessage
 	err := row.Scan(
 		&i.RunID,
@@ -998,6 +1470,13 @@ func (q *Queries) SetSlackRunQuestion(ctx context.Context, arg SetSlackRunQuesti
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
 	)
 	return i, err
 }
@@ -1107,26 +1586,50 @@ func (q *Queries) SetUserSlackResolvedID(ctx context.Context, arg SetUserSlackRe
 	return i, err
 }
 
-const upsertSlackRunMessage = `-- name: UpsertSlackRunMessage :one
-INSERT INTO slack_run_messages (run_id, channel_id, root_ts, updated_at)
-VALUES ($1, $2, $3, now())
-ON CONFLICT (run_id) DO UPDATE
-    SET channel_id = EXCLUDED.channel_id,
-        root_ts    = EXCLUDED.root_ts,
-        updated_at = now()
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+const swapSlackRunAnchor = `-- name: SwapSlackRunAnchor :one
+UPDATE slack_run_messages
+SET channel_id = $1, root_ts = $2,
+    card_fingerprint = $3, card_seq = $4,
+    card_rendered_status = $5, card_final_at = $6,
+    card_checked_at = NULL,
+    gate_ts = NULL, gate_state = NULL, gate_generation = NULL, gate_revision = NULL,
+    gate_close_pending = false, question_id = NULL, question_ts = NULL,
+    delivery_invalidated_at = NULL, updated_at = now()
+WHERE run_id = $7 AND channel_id = $8 AND root_ts = $9
+  AND delivery_invalidated_at IS NOT NULL
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
-type UpsertSlackRunMessageParams struct {
-	RunID     uuid.UUID `json:"run_id"`
-	ChannelID string    `json:"channel_id"`
-	RootTs    string    `json:"root_ts"`
+type SwapSlackRunAnchorParams struct {
+	NewChannelID       string             `json:"new_channel_id"`
+	NewRootTs          string             `json:"new_root_ts"`
+	CardFingerprint    pgtype.Text        `json:"card_fingerprint"`
+	CardSeq            pgtype.Int8        `json:"card_seq"`
+	CardRenderedStatus pgtype.Text        `json:"card_rendered_status"`
+	CardFinalAt        pgtype.Timestamptz `json:"card_final_at"`
+	RunID              uuid.UUID          `json:"run_id"`
+	OldChannelID       string             `json:"old_channel_id"`
+	OldRootTs          string             `json:"old_root_ts"`
 }
 
-// Record (or refresh) a run's DM anchor: the DM channel + root message ts. First
-// notified transition inserts; later edits keep the same row.
-func (q *Queries) UpsertSlackRunMessage(ctx context.Context, arg UpsertSlackRunMessageParams) (SlackRunMessage, error) {
-	row := q.db.QueryRow(ctx, upsertSlackRunMessage, arg.RunID, arg.ChannelID, arg.RootTs)
+// Replace an invalidated anchor with a fresh root (PRD #4845). Requires the OLD coordinates AND
+// delivery_invalidated_at IS NOT NULL, so a live anchor is never repointed. Installs the new
+// channel/root and render metadata, and resets everything bound to the old message: the gate
+// (ts, state, generation, revision, close-pending), the question anchor and the card check time,
+// and clears the invalidation. Keeps what describes the RUN rather than the message:
+// milestones_notified_completed, limit_paused_at, park_kind and status_ts.
+func (q *Queries) SwapSlackRunAnchor(ctx context.Context, arg SwapSlackRunAnchorParams) (SlackRunMessage, error) {
+	row := q.db.QueryRow(ctx, swapSlackRunAnchor,
+		arg.NewChannelID,
+		arg.NewRootTs,
+		arg.CardFingerprint,
+		arg.CardSeq,
+		arg.CardRenderedStatus,
+		arg.CardFinalAt,
+		arg.RunID,
+		arg.OldChannelID,
+		arg.OldRootTs,
+	)
 	var i SlackRunMessage
 	err := row.Scan(
 		&i.RunID,
@@ -1143,6 +1646,13 @@ func (q *Queries) UpsertSlackRunMessage(ctx context.Context, arg UpsertSlackRunM
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
 	)
 	return i, err
 }

@@ -23,8 +23,8 @@ func sgrAnchor(t *testing.T, fx *wpFixture, gateRevision int64) uuid.UUID {
 	t.Helper()
 	id := fx.run(wpRun{status: "awaiting_approval"})
 	mustExec(fx.ctx, t, fx.pool, `UPDATE runs SET gate_revision = $2 WHERE id = $1`, id, gateRevision)
-	if _, err := fx.q.UpsertSlackRunMessage(fx.ctx, store.UpsertSlackRunMessageParams{RunID: id, ChannelID: "D1", RootTs: "root-" + id.String()}); err != nil {
-		t.Fatalf("UpsertSlackRunMessage: %v", err)
+	if _, err := fx.q.InsertSlackRunAnchor(fx.ctx, store.InsertSlackRunAnchorParams{RunID: id, ChannelID: "D1", RootTs: "root-" + id.String()}); err != nil {
+		t.Fatalf("InsertSlackRunAnchor: %v", err)
 	}
 	return id
 }
@@ -32,7 +32,7 @@ func sgrAnchor(t *testing.T, fx *wpFixture, gateRevision int64) uuid.UUID {
 // sgrWrite runs the guarded fresh-gate write; rev 0 passes a NULL revision.
 func sgrWrite(fx *wpFixture, id uuid.UUID, ts string, gen int32, rev int64) (store.SlackRunMessage, error) {
 	p := store.SetSlackRunGateGenParams{
-		RunID: id, GateTs: pgtype.Text{String: ts, Valid: true}, GateState: pgtype.Text{String: "open", Valid: true},
+		RunID: id, ChannelID: "D1", RootTs: "root-" + id.String(), GateTs: pgtype.Text{String: ts, Valid: true}, GateState: pgtype.Text{String: "open", Valid: true},
 		GateGeneration: pgtype.Int4{Int32: gen, Valid: true},
 	}
 	if rev > 0 {

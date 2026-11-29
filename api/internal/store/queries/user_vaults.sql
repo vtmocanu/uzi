@@ -48,8 +48,8 @@ DELETE FROM user_vaults WHERE user_id = $1;
 -- A user qualifies when ALL hold:
 --   • they have a user_vaults row (they actually use personal secrets);
 --   • they are Slack-deliverable — the same gate GetSlackDeliveryForUser uses:
---     slack_notify = true AND slack_link_confirmed_at IS NOT NULL AND
---     slack_resolved_id IS NOT NULL;
+--     is_active = true AND slack_notify = true AND slack_link_confirmed_at IS NOT NULL AND
+--     slack_resolved_id IS NOT NULL (a deactivated account is never DMed);
 --   • they have NOT already been notified for this lock-episode
 --     (user_vaults.lock_notified_at IS NULL — the dedup key);
 --   • they have work the lock actually blocks — mirroring what the claim gates
@@ -71,6 +71,7 @@ SELECT
 FROM user_vaults v
 JOIN users u ON u.id = v.user_id
 WHERE v.lock_notified_at IS NULL
+  AND u.is_active = true
   AND u.slack_notify = true
   AND u.slack_link_confirmed_at IS NOT NULL
   AND u.slack_resolved_id IS NOT NULL

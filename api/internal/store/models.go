@@ -2176,6 +2176,13 @@ type SlackRunMessage struct {
 	LimitPausedAt               pgtype.Timestamptz `json:"limit_paused_at"`
 	ParkKind                    pgtype.Text        `json:"park_kind"`
 	GateRevision                pgtype.Int8        `json:"gate_revision"`
+	CardFingerprint             pgtype.Text        `json:"card_fingerprint"`
+	CardSeq                     pgtype.Int8        `json:"card_seq"`
+	CardRenderedStatus          pgtype.Text        `json:"card_rendered_status"`
+	CardCheckedAt               pgtype.Timestamptz `json:"card_checked_at"`
+	CardFinalAt                 pgtype.Timestamptz `json:"card_final_at"`
+	DeliveryInvalidatedAt       pgtype.Timestamptz `json:"delivery_invalidated_at"`
+	GateClosePending            bool               `json:"gate_close_pending"`
 }
 
 type TaskReview struct {

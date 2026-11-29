@@ -43,7 +43,7 @@ type fakeNotifStore struct {
 	deliveryErr  error
 	msg          store.SlackRunMessage
 	msgErr       error
-	upserted     []store.UpsertSlackRunMessageParams
+	upserted     []store.InsertSlackRunAnchorParams
 	gateSet      []store.SetSlackRunGateParams
 	gateSetGen   []store.SetSlackRunGateGenParams
 	planCount    int64
@@ -179,7 +179,7 @@ func (f *fakeNotifStore) GetSlackDeliveryForUser(context.Context, uuid.UUID) (pg
 func (f *fakeNotifStore) GetSlackRunMessage(context.Context, uuid.UUID) (store.SlackRunMessage, error) {
 	return f.msg, f.msgErr
 }
-func (f *fakeNotifStore) UpsertSlackRunMessage(_ context.Context, arg store.UpsertSlackRunMessageParams) (store.SlackRunMessage, error) {
+func (f *fakeNotifStore) InsertSlackRunAnchor(_ context.Context, arg store.InsertSlackRunAnchorParams) (store.SlackRunMessage, error) {
 	f.upserted = append(f.upserted, arg)
 	return store.SlackRunMessage{RunID: arg.RunID, ChannelID: arg.ChannelID, RootTs: arg.RootTs}, nil
 }

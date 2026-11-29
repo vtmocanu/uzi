@@ -241,7 +241,8 @@ func (r *Replier) HandleMessage(ctx context.Context, m MessageReply) {
 		// next plan version (a higher generation); the gate_ts is cleared so the
 		// notifier's cross-surface close can't fire during the revise turn.
 		if _, err := r.store.SetSlackRunGateIf(ctx, store.SetSlackRunGateIfParams{
-			RunID: anchor.RunID, GateTs: pgtype.Text{}, GateState: pgtype.Text{},
+			RunID: anchor.RunID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
+			GateTs: pgtype.Text{}, GateState: pgtype.Text{},
 			ExpectedGateTs: anchor.GateTs, ExpectedGateState: anchor.GateState,
 		}); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -490,7 +491,7 @@ func (r *Replier) resolveGate(ctx context.Context, anchor store.SlackRunMessage,
 			r.logf("edit gate to resolved", err)
 		}
 	}
-	if _, err := r.store.SetSlackRunGate(ctx, store.SetSlackRunGateParams{RunID: anchor.RunID}); err != nil {
+	if _, err := r.store.SetSlackRunGate(ctx, store.SetSlackRunGateParams{RunID: anchor.RunID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs}); err != nil {
 		r.logf("clear gate", err)
 	}
 }
