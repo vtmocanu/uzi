@@ -99,6 +99,10 @@
 #      forms (e.g. "Fixes: #12") that the release oracle's body grammar rejects, and a PR
 #      number citation satisfies the oracle only when it recognises the PR as the released
 #      commit's identity (default squash subject "(#PR)").
+#  16  STACKED_BASE: the merge would delete the head branch while open PRs use it as their
+#      base (GitHub then closes them, and refuses to reopen them). Retarget each listed PR
+#      first (`gh pr edit N --base main`), or pass --no-delete-branch. An unreadable PR list
+#      also refuses (exit 2). Not checked with --no-delete-branch.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -733,6 +737,20 @@ if [ "$MAIN_CI_GATE" -eq 1 ]; then
     allowed) : ;;
     *) echo 'MAIN_CI_GATE_REFUSED: unknown eligibility; not merging'; exit 2 ;;
   esac
+fi
+# Deleting a branch other open PRs use as their base closes them (#4825). Refuse first.
+if [ "$DELETE" -eq 1 ]; then
+  head_ref=$(printf '%s' "$pj" | jq -r 'if (.headRefName|type) == "string" then .headRefName else empty end')
+  [ -n "$head_ref" ] || { echo 'STACKED_BASE_UNKNOWN: head branch unreadable; not merging (or pass --no-delete-branch)'; exit 2; }
+  if ! stacked=$(gh pr list --repo "$REPO" --state open --base "$head_ref" --limit 1000 --json number 2>/dev/null) ||
+     ! stacked=$(printf '%s' "$stacked" | jq -er 'if type == "array" then map(.number|tostring)|join(" ") else error end' 2>/dev/null); then
+    echo "STACKED_BASE_UNKNOWN: open PRs based on $head_ref unreadable; not merging (or pass --no-delete-branch)"
+    exit 2
+  fi
+  if [ -n "$stacked" ]; then
+    echo "STACKED_BASE: open PR(s) based on $head_ref: $stacked; deleting it would close them. Retarget first (gh pr edit N --repo $REPO --base $base), or pass --no-delete-branch; not merging"
+    exit 16
+  fi
 fi
 # --match-head-commit makes GitHub itself refuse a push after preflight. Keep the writer
 # recheck last so the optional eligibility reads add no delay between it and the merge.

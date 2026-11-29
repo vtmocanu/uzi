@@ -189,6 +189,12 @@ if [ "\${1:-}" = run ] && [ "\${2:-}" = list ]; then
   fi
   exit 0
 fi
+# Open PRs stacked on the head branch: STACKED_JSON (default none), STACKED_FAIL=1 = unreadable.
+if [ "\${1:-}" = pr ] && [ "\${2:-}" = list ]; then
+  echo "\$*" >> "$WORK/list.log"
+  [ "\${STACKED_FAIL:-0}" != 1 ] || exit 1
+  printf '%s\n' "\${STACKED_JSON:-[]}"; exit 0
+fi
 if [ "\${1:-}" = pr ] && [ "\${2:-}" = merge ]; then echo "\$*" >> "$WORK/merge.log"; exit 0; fi
 echo "unexpected gh call: \$*" >&2
 exit 1
@@ -432,6 +438,25 @@ grep -q -- '--match-head-commit' "$WORK/merge.log" 2>/dev/null || fail "pass+ski
 CHECKS_JSON='[{"name":"ci","bucket":"pass"}]' CHECKS_RC=0
 merge_run green
 grep -q -- '--match-head-commit' "$WORK/merge.log" 2>/dev/null || fail "a green required-checks list did not reach the merge: $(cat "$WORK/m.green")"
+grep -qF -- '--base agent/issue-42' "$WORK/list.log" || fail "merge did not look for PRs stacked on the head branch"
+# Deleting a branch that open PRs use as their base closes them (#4825): refuse with 16 and
+# name them; an unreadable list refuses with 2; --no-delete-branch skips the lookup.
+export STACKED_JSON='[{"number":7},{"number":9}]'
+merge_run stacked
+[ "$rc" -eq 16 ] || fail "stacked base returned rc=$rc, want 16: $(cat "$WORK/m.stacked")"
+grep -q 'STACKED_BASE: open PR(s) based on agent/issue-42: 7 9' "$WORK/m.stacked" || fail "stacked PRs not named: $(cat "$WORK/m.stacked")"
+[ ! -e "$WORK/merge.log" ] || fail "merged while deleting a stacked base"
+MERGE_ARGS=(--expect-head deadbee --no-delete-branch); rm -f "$WORK/list.log"
+merge_run stacked_keep
+grep -q -- '--match-head-commit' "$WORK/merge.log" 2>/dev/null || fail "--no-delete-branch did not merge: $(cat "$WORK/m.stacked_keep")"
+! grep -q -- '--delete-branch' "$WORK/merge.log" || fail "--no-delete-branch still deleted the branch"
+[ ! -e "$WORK/list.log" ] || fail "--no-delete-branch still listed stacked PRs"
+MERGE_ARGS=(--expect-head deadbee); unset STACKED_JSON; STACKED_FAIL=1; export STACKED_FAIL
+merge_run stacked_unknown
+[ "$rc" -eq 2 ] || fail "unreadable stacked list returned rc=$rc, want 2: $(cat "$WORK/m.stacked_unknown")"
+grep -q 'STACKED_BASE_UNKNOWN' "$WORK/m.stacked_unknown" || fail "unreadable stacked list not named"
+[ ! -e "$WORK/merge.log" ] || fail "merged with an unreadable stacked list"
+unset STACKED_FAIL
 # A green head is still owned by an active helper. The second lookup models a
 # helper appearing while the other merge preflights run; no real factory is used.
 export HELPER_CALLS="$WORK/helper.calls" WRITERS_CALLS="$WORK/writers.calls" WRITERS_ARGS="$WORK/writers.args" CONFIRM_AFTER_MERGE=1
