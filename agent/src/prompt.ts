@@ -243,6 +243,19 @@ const LEAD_GO_CACHE_RULE = [
 const SUBAGENT_GO_CLEAN_RULE =
   "Never run `go clean` in any form; report Go build cache or disk pressure to the lead, who decides on cleanup.";
 
+/**
+ * Self-improve: cold Go module cache. Advisory, model-dependent guidance with no worker
+ * enforcement. Deliberately no prefetch step (`go mod download`), no `&&` chain and no
+ * manifest snapshot: a clean-before status cannot attribute changes in a shared worktree,
+ * and a failed fetch on the left of `&&` would stop the required check. The timing
+ * constants live in the command-lifetime appends (CLAUDE_LONG_COMMAND_APPEND,
+ * CLAUDE_GUARDED_COMMAND_APPEND, CODEX_LONG_COMMAND_APPEND). A shell is needed to read
+ * dependency source because file tools deny paths outside the worktree (guardrails.ts
+ * classifyResolvedPath) and the module cache is outside it.
+ */
+const GO_MODULE_FETCH_RULE =
+  "During implementation or validation, give a required Go build, test, vet or lint command enough time for a cold module cache and a possible toolchain download, within the harness limits and remaining turn budget. Run no Go command just to warm the cache, and report a fetch failure or timeout without skipping, weakening or claiming success for a required check. If you need dependency source during that work, locate it with `go list -m -f '{{.Dir}}' <module>` and read that directory through the permitted shell; an empty or failed lookup does not establish that the source is missing.";
+
 /** Shared across customized leads and every subagent on both harnesses. Issue #3721: owner-only
  *  items are plan sections, never milestones, so a run no longer parks at completion for them. */
 const COMPLETION_DELIVERY_GUIDANCE = [
@@ -276,6 +289,7 @@ const LEAD_GUARDRAIL_PREFIX = [
   RUN_SCRATCH_GUIDANCE,
   LEAD_EXPORT_SLOT_RULE,
   LEAD_GO_CACHE_RULE,
+  GO_MODULE_FETCH_RULE,
   COMMAND_LIFETIME_RULE,
   WORKER_TOOLBOX_RULE,
   "Work only inside the checked-out worktree and make local commits on the",
@@ -570,6 +584,7 @@ export const WORKER_RUNTIME_APPEND = [
   "reinstalling, and either command races that background install. If a targeted test",
   "fails on a missing module, report it rather than installing.",
   SUBAGENT_GO_CLEAN_RULE,
+  GO_MODULE_FETCH_RULE,
   COMMAND_LIFETIME_RULE,
   WORKER_TOOLBOX_RULE,
 ].join("\n");
