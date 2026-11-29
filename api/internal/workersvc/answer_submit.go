@@ -50,6 +50,28 @@ type AnswerOptions struct {
 	Label string
 }
 
+// SlackAnswerAnchorPrecondition builds the AnswerOptions.Precondition for a Slack answer. It
+// locks the run's slack_run_messages row and refuses with ErrAnswerCardReplaced unless
+// channel, root ts, question ts and question id all still match the coordinates the answer
+// was written against (a missing anchor or a re-card counts as replaced).
+func SlackAnswerAnchorPrecondition(channelID, rootTS, questionTS, questionID string) func(context.Context, *store.Queries, store.Run) error {
+	return func(ctx context.Context, q *store.Queries, run store.Run) error {
+		m, err := q.LockSlackRunMessageForUpdate(ctx, run.ID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrAnswerCardReplaced
+		}
+		if err != nil {
+			return err
+		}
+		if m.ChannelID != channelID || m.RootTs != rootTS ||
+			!m.QuestionTs.Valid || m.QuestionTs.String != questionTS ||
+			!m.QuestionID.Valid || m.QuestionID.String != questionID {
+			return ErrAnswerCardReplaced
+		}
+		return nil
+	}
+}
+
 // SubmitAnswers records an answer to the run's open clarification question together with
 // its receipt in ONE read-committed transaction (PRD #4847 module 2):
 //

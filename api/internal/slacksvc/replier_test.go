@@ -1053,6 +1053,7 @@ func TestReplierAnswerFailureTextsAndNoCardRefresh(t *testing.T) {
 	}{
 		{"card replaced", ErrAnswerCardReplaced, "This card was replaced, answer in the newer thread."},
 		{"commit uncertain", ErrAnswerUncertain, "This may not have been recorded. Check the thread before trying again."},
+		{"invalid or oversize", ErrAnswerInvalid, "That answer is too long or invalid — shorten it and reply again."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runID, user := uuid.New(), store.User{ID: uuid.New()}

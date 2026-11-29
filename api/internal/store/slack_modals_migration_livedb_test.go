@@ -3,8 +3,6 @@ package store_test
 import (
 	"context"
 	"errors"
-	"os"
-	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -131,21 +129,15 @@ func TestSlackModalsDownRowClassesLiveDB(t *testing.T) {
 	legacy := sgrAnchor(t, fx, 2) // a pre-claim pending row, never submitting
 	mustExec(fx.ctx, t, fx.pool, `UPDATE slack_run_messages SET gate_ts = 'legacy-ts', gate_state = 'revise_pending' WHERE run_id = $1`, legacy)
 
-	b, err := os.ReadFile("migrations/00561_slack_modals.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, down, ok := strings.Cut(string(b), "-- +goose Down")
-	if !ok {
-		t.Fatal("00561 has no Down section")
-	}
 	tx, err := fx.pool.Begin(fx.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(fx.ctx) }()
-	if _, err := tx.Exec(fx.ctx, down); err != nil {
-		t.Fatalf("00561 Down: %v", err)
+	for _, stmt := range migrationDownStatements(t, "00561_slack_modals.sql") {
+		if _, err := tx.Exec(fx.ctx, stmt); err != nil {
+			t.Fatalf("00561 Down: %v\n%s", err, stmt)
+		}
 	}
 	readAnchorState(t, fx.ctx, tx, landed).want(t, "landed verdict", "", "")
 	readAnchorState(t, fx.ctx, tx, left).want(t, "run left awaiting_approval", "", "")
@@ -157,5 +149,21 @@ func TestSlackModalsDownRowClassesLiveDB(t *testing.T) {
 	  WHERE (table_name = 'slack_run_messages' AND column_name LIKE 'gate_claim%')
 	     OR (table_name = 'run_user_inputs' AND column_name = 'client_ref')`).Scan(&cols); err != nil || cols != 0 {
 		t.Fatalf("columns left after Down = %d (err %v)", cols, err)
+	}
+	var left2 int
+	if err := tx.QueryRow(fx.ctx, `SELECT count(*) FROM information_schema.columns
+	  WHERE table_name = 'slack_run_messages' AND column_name = 'gate_decided_revision'`).Scan(&left2); err != nil || left2 != 0 {
+		t.Fatalf("gate_decided_revision left after Down = %d (err %v)", left2, err)
+	}
+	var checks int
+	if err := tx.QueryRow(fx.ctx, `SELECT count(*) FROM pg_constraint
+	  WHERE conrelid = 'slack_run_messages'::regclass AND conname IN (
+	    'slack_run_messages_gate_state_check', 'slack_run_messages_gate_claim_kind_check',
+	    'slack_run_messages_gate_claim_prior_state_check', 'slack_run_messages_gate_submitting_claim_check')`).Scan(&checks); err != nil || checks != 0 {
+		t.Fatalf("gate CHECKs left after Down = %d (err %v)", checks, err)
+	}
+	var tbl *string
+	if err := tx.QueryRow(fx.ctx, `SELECT to_regclass('answer_submission_receipts')::text`).Scan(&tbl); err != nil || tbl != nil {
+		t.Fatalf("answer_submission_receipts left after Down: %v (err %v)", tbl, err)
 	}
 }
