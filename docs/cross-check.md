@@ -616,6 +616,36 @@ the run's current attempt has arrived. Before then, or when it never arrives:
   worker's outbox (the API was unreachable) never counts as delivered, even
   after the outbox drains, because a replay can deliver a dropped-message
   marker in its place: a would-be success fails `model_error`.
+- A Codex checker also posts bounded cumulative usage checkpoints (event
+  `codex_usage_checkpoint`) while it holds its claim, so usage observed before
+  a server-side expiry, supersession or cancellation is recorded in run usage
+  (Spend, analytics and the lead's cross-check summary). The recorded usage of
+  an expired or cancelled check is a lower bound: only frames committed before
+  the claim was released count, with no fixed bound on what is missing.
+  Checkpoints are sent only on a healthy, idle message channel once the leg's
+  init frame is delivered, and stay off for the rest of the leg after the
+  channel spills to the outbox.
+- Checkpoint delivery does not change the verdict: an undelivered checkpoint
+  alone never fails a check, while an undelivered init, activity or final
+  result still fails as described above. If the API rejects a checkpoint (413,
+  or a permanent 400/422) in a batch with a required frame behind it, the
+  checkpoint is replaced by a same-sequence marker so the required frames still
+  deliver. A lone rejected checkpoint with nothing behind it stays undelivered
+  and is retried with backoff until the next frame or close.
+- Known residuals: if the API also permanently rejects that replacement marker,
+  the channel's breaker trips and the check fails even if the required frame
+  alone would have been accepted. A superseded checker may retry a held
+  checkpoint at backoff until it closes; every such write is refused by the
+  claim fence.
+- Mixed versions: an older API ignores checkpoints (no usage is recorded from
+  them), and an older CLI prints them as raw rows. Deploy the API before
+  workers.
+- The run page's usage panel does not fold `codex_usage_checkpoint` events. Its
+  totals come from result frames plus the existing accounting-only frames
+  (`progress_note`, `summary_usage`, `codex_response_usage`) and per-call
+  assistant usage, so a checker cancelled with only checkpoints recorded can
+  show usage in Spend and analytics while its own run page shows no usage
+  panel. Ordinary Codex, CI-fix and Claude runs are unchanged.
 - Activity lands on the checker child run, not the lead. The lead's
   stalled-health warning during a code-check wait is unchanged.
 

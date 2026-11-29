@@ -1,4 +1,4 @@
-import { isAccountingStatus, isProgressNote, isSummaryUsage } from "../lib/accountingStatus";
+import { isAccountingStatus, isProgressNote, isSummaryUsage, isUsageCheckpoint } from "../lib/accountingStatus";
 import { activityStatusLine } from "../lib/checkActivity";
 import { PlanCrossCheckEvent } from "./PlanCrossCheck";
 import type { PlanCrossCheckSummary } from "../lib/apiTypes";
@@ -1081,7 +1081,7 @@ export const RunEventRow = memo(function RunEventRow({
   phaseUsage?: PhaseUsage;
   onFindingMutation?: () => void;
 }) {
-  if (isAccountingStatus(msg) || isProgressNote(msg) || isSummaryUsage(msg)) return null;
+  if (isAccountingStatus(msg) || isProgressNote(msg) || isSummaryUsage(msg) || isUsageCheckpoint(msg)) return null;
   const rec = asRecord(msg.payload);
   switch (msg.kind) {
     case "text": {
