@@ -1207,13 +1207,17 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
     );
   });
 
-  it("advertises run_env_v1 only under the uid split", async () => {
+  it("advertises run_env_v1 and run_env_v2 only under the uid split", async () => {
     const prior = process.env.UZI_UID_SPLIT;
     try {
       process.env.UZI_UID_SPLIT = "1";
-      assert.ok((await advertisedCapabilities(fakeConfig()))?.includes("run_env_v1"), "advertised with the split active");
+      const on = await advertisedCapabilities(fakeConfig());
+      assert.ok(on?.includes("run_env_v1"), "v1 advertised with the split active");
+      assert.ok(on?.includes("run_env_v2"), "v2 advertised with the split active");
       delete process.env.UZI_UID_SPLIT;
-      assert.ok(!(await advertisedCapabilities(fakeConfig()))?.includes("run_env_v1"), "not advertised without the split");
+      const off = await advertisedCapabilities(fakeConfig());
+      assert.ok(!off?.includes("run_env_v1"), "v1 not advertised without the split");
+      assert.ok(!off?.includes("run_env_v2"), "v2 not advertised without the split");
     } finally {
       if (prior === undefined) delete process.env.UZI_UID_SPLIT;
       else process.env.UZI_UID_SPLIT = prior;

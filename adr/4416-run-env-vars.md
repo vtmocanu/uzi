@@ -1,6 +1,6 @@
 # ADR-4416: Run environment variables reach lead-lane runs, redacted and scanned
 
-**Status**: Implemented (PRD #4416 M2: runs receive the variables; M3: a per-run Docker client configuration directory, implemented, pending landing); M4 (user-level variables) pending; exact-head CI, the landing-head compose E2E scenarios for M2 and live-fleet acceptance pending
+**Status**: Implemented (PRD #4416 M2: runs receive the variables; M3: a per-run Docker client configuration directory, landed in #4768); M4 (user-level variables) implemented, pending landing; exact-head CI, the landing-head compose E2E scenarios for M2 and live-fleet acceptance pending
 **Date**: 2026-11-21
 **Related**: PRD #4416 (`prds/4416-repo-env-vars.md`); [ADR-319](0319-env-read-diagnostic-allowlist.md); [ADR-285](0285-worker-egress-tier-trust-model.md); [ADR-91](0091-runner-cross-run-persistence-residual.md); [ADR-3507](3507-optional-credential-vault.md); user doc `docs/run-env-vars.md`
 
@@ -11,7 +11,7 @@ A repo's variables (M1 stores and manages them) are delivered on the claim of a
 executes. Each variable is plain or secret. Secret values are redacted from run output and
 every publish is searched for them, failing closed. Delivery is checked
 against a snapshot at claim finish, recorded as receipts, and gated on a new worker
-capability, `run_env_v1`.
+capability, `run_env_v1` (`run_env_v2` when a user-level variable is in effect, see "M4: variables for all of a user's repos").
 
 ## Lead lane only
 
@@ -134,9 +134,13 @@ later rule denies can still be removed.
 - `run_env_v1` (`api/internal/capability`) is required by `ClaimRun` for a lead-lane run whose
   repo has an enabled live variable or that holds a secret receipt, as a standalone clause in
   `api/internal/store/queries/runtime.sql`. The same condition is mirrored in fleet-aware placement
-  (migration `00544_run_env_placement.sql`) and in run health, which reports "no online worker supports
-  repo variables (run_env_v1); repo variables need a current two-uid worker (UZI_UID_SPLIT, or
-  UZI_WORKER_UID_SPLIT on hosted workers)" while no capable worker is connected. A worker
+  (migration `00544_run_env_placement.sql`) and in run health. Since M4 the clause is
+  `fn_run_env_capability_ok` and the effective set includes user-level variables, which need
+  `run_env_v2` (see the M4 section); the health text is `reasonNoRunEnvCapableWorker` in
+  `api/internal/workersvc/health.go`: "no online worker supports run environment variables: repo
+  variables need a worker reporting run_env_v1, and user-level variables need one reporting
+  run_env_v2 (a current worker image); both need the two-uid worker split (UZI_UID_SPLIT, or
+  UZI_WORKER_UID_SPLIT on hosted workers)", shown while no capable worker is connected. A worker
   advertises `run_env_v1` only under the uid split, so a single-uid worker never counts as capable
   (see "Single-uid posture" below). The claim
   response is `Cache-Control: no-store`, and the snapshot is unexported so no outbox, journal or
@@ -218,7 +222,7 @@ delivered them: a restart, a held or terminal publication, a recovery upload. It
 A `cross_check` child never receives `run_env` and writes no receipts, but its checker reads the
 lead's code and output, so it must mask what the lead was given. Its claim carries
 `run_env_redact` with the **lead's** secret versions only, opened for the run's owner. A worker
-without `run_env_v1`, or a lead version that cannot be opened, ends the child as
+reporting neither `run_env_v1` nor `run_env_v2` (v2 implies v1), or a lead version that cannot be opened, ends the child as
 `checker_unavailable` (a non-pass that forces a human gate) rather than parking it. The redact
 route answers the child with its lead's set, for as long as the route is open for the child
 (see the bound above).
@@ -707,7 +711,7 @@ exact-match redaction with an 8-character floor, values reaching the model provi
   version could be swept while a child still needs it. The child then fails closed (the claim
   cannot open the version and ends `checker_unavailable`); unlikely, and not fixed here.
 - **Placement and cross-check children** (deferred). Placement does not steer a cross-check child
-  to a `run_env_v1` worker. During a rolling deploy a child claimed by an old worker ends
+  to a `run_env_v1` (or `run_env_v2`) worker. During a rolling deploy a child claimed by an old worker ends
   `checker_unavailable`, which forces a human gate.
 - Neither of the last two is a leak: both withhold or force a human decision.
 
@@ -841,9 +845,68 @@ Residuals:
 - (i) The PRD says the grant applies "with and without the uid split". That is moot: Codex is
   advertised only under the uid split (`agent/src/codex/codex-capability.ts`).
 
+## M4: variables for all of a user's repos
+
+M4 adds the user-level scope (`run_env_vars` rows with no `repo_id`, in the schema since M1). A
+user writes them in Settings and reads them with `uzi env list [--json]`. The API is
+`GET /api/me/env` (cookie or CLI token) and `PUT`/`DELETE /api/me/env/{name}` plus
+`POST .../disable` and `.../enable` (cookie and CSRF only, behind the per-user secret-write
+limiter). The rules are the repo rules: names and values, secret or plain, 50 variables and 262144
+value bytes per scope, a retired-history budget per user across both scopes, `vault_locked`,
+pending deletion, and Disable never refused for budget.
+
+Decisions:
+
+- **One definition of the effective set.** `fn_run_env_effective_versions(user, repo)` (migration
+  `00560_run_env_user_scope.sql`, a draft number renumbered at merge) returns the enabled live
+  versions of the repo plus the enabled live user versions whose name no live repo variable of that
+  repo holds. A repo variable of the same name wins; a **disabled** repo variable still hides the
+  user one for that repo; one pending deletion or retired does not. Claim, placement, run health
+  and the four claim queries all read this function, so the gate and the delivered set cannot
+  disagree. The user arm has no repo-ownership predicate: it relies on `runs.repo_id` belonging to
+  `runs.user_id`, which run creation is expected to guarantee (no database constraint enforces it; the code path was not traced here).
+- **`run_env_v2` and doubled claim bounds.** Released rc.29 workers report only `run_env_v1` and
+  decode at most 50 variables and 262144 bytes per claim, so sending them a user variable would
+  break them for the whole API roll. A new capability, `run_env_v2`, marks a worker whose decoder
+  accepts scope `user` and the doubled bounds (100 variables, 524288 bytes;
+  `fixtures/run-env/claim-limits.json`, `runenv.MaxClaimVars`, `runenv.MaxClaimValueBytes`). A run
+  with any user-level variable in effect is claimed only by a `run_env_v2` worker:
+  `fn_run_env_capability_ok` plus a call-site clause in SQL, and a Go check at claim assembly and
+  at finish. New workers advertise both capabilities under the uid split. Run health names the
+  reason with the text quoted above.
+- **Form budget.** A user-scope save checks the budget against the user's worst repo (user-scope
+  secret bytes plus the largest repo's secret bytes). The repo DTO's variable count stays repo-only.
+- **Disable and Enable on the user scope.** The PRD's Access list names only `PUT` and `DELETE`,
+  but its Disable rule and the `env_history_full` answer need a way to suspend a variable without
+  spending history budget, so the user scope has `POST .../disable` and `.../enable`.
+- **`run_env_redact` can carry user secrets to a v1 worker.** A user secret delivered to a run and
+  later shadowed reaches that run's `run_env_redact` at the next claim, and redact is not gated on
+  `run_env_v2`. The plaintext is mask-only, for the same owner, and the v1 decoder accepts scope
+  `user`. The "v2 only" rule applies to `run_env`.
+- **A duplicate name in the effective set parks.** Claim assembly and claim finish return
+  `errRunEnvDuplicateName` (`run_env_history_unavailable`, so the run parks), and the worker
+  decoder also rejects a duplicate name. The unique indexes and the shadow rule make it
+  unreachable today; it is a fail-closed guard.
+
+Rollout and residuals:
+
+- During the API rollout an old api pod claims without user variables. That is safe for masking: a
+  receipted user secret lands in `run_env_redact`. Runs with user variables wait until a worker
+  image with `run_env_v2` is deployed, and run health says so.
+- `fn_run_env_capability_ok` is a non-inlinable scalar SQL function evaluated per (run, worker
+  without `run_env_v2`) at claim, placement and demand sites. Its cost is unmeasured.
+- Rollback: roll the application back before the migration's Down, because the new queries call
+  the functions Down drops.
+- User-scope secret plaintext can reach a v1 worker through `run_env_redact` (above).
+- Deferred review notes, not done: the web form's fixed DOM ids, the label prop shape, the mock's
+  reserved-key leak, the user card title not being a heading, two handler helpers now used only by
+  tests, and an optional repo-ownership predicate in the user arm.
+
+Evidence is in the PRD (Delivery 2026-11-28). Live acceptance on both harnesses is pending.
+
 ## Not shipped
 
-M4 (user-level variables) is not implemented. M3 is implemented and pending landing; it is not
-accepted on a hosted deployment. The compose E2E scenarios are authored and run at landing; they
+M3 has landed (#4768) and M4 is implemented and pending landing; neither is accepted on a hosted deployment (for M4
+the hosted check on both harnesses, with a user-level variable and repo precedence, is pending). The compose E2E scenarios are authored and run at landing; they
 are not evidence here, and the M3 compose scenario is replaced by the disposable harness above
 (see the PRD Decision Log).

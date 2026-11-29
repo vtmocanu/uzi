@@ -2040,6 +2040,9 @@ into `file`/`dismiss`/`resolve`. `undo` keys on the `disposition_id` field (read
   `vault_locked` (the vault is locked or its state could not be checked), the table
   path prints a note to stderr suggesting `uzi vault unlock`, carrying the same
   `--context`/`--url` flags; `--json` prints no note. Variables are written in the web UI only; the CLI has no write verb.
+  `uzi env list` — your user-level run variables (PRD #4416), the set every repo of
+  yours inherits (a repo variable of the same name wins for that repo's runs).
+  **Read-only**, same columns, `--json` and vault-locked note as `uzi repo env list`.
 - `uzi issue-tracker list` — your issue tracker connections (kind, base URL, account,
   created, last verified). `uzi repo issue-tracker-states <repo>` — a linked repo's
   State mapping (open, closed, each column's State) and its project's States with

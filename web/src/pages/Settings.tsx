@@ -22,6 +22,7 @@ import { SettingsShell } from "../components/SettingsShell";
 import { RateLimitCard } from "../components/RateLimitMeters";
 import { CodexRateLimitCard } from "../components/CodexRateLimitMeters";
 import { VaultSettings, VaultIntroduction } from "../components/VaultSettings";
+import { RunEnvPanel } from "../components/RepoEnvPanel";
 import { SlackNotifications } from "../components/SlackNotifications";
 import { prefs } from "../lib/prefs";
 import { emitSidebarTokensChanged } from "../lib/sidebarTokens";
@@ -196,6 +197,13 @@ export function Settings() {
       <RateLimitCard allDisabled={secrets.length > 0 && secrets.every((s) => s.enabled === false)} />
 
       <VaultSettings key={`vault-${user?.id}`} onChanged={reload} settings={data?.userId === user?.id ? data?.settings : undefined} settingsLoading={loading} settingsError={loadError} />
+
+      {/* User-level run environment variables (PRD #4416 M4), after the vault card: plain values are withheld while it is locked. */}
+      {user && (
+        <Card>
+          <RunEnvPanel key={`env-${user.id}`} scope={{ kind: "user" }} />
+        </Card>
+      )}
 
       <SlackNotifications />
 

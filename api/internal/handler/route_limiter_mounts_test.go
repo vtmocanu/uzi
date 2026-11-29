@@ -229,7 +229,9 @@ var limiterNames = [...]string{
 // PUT and DELETE /api/repos/{id}/env/{name}, POST .../disable and .../enable; local DB reads and
 // writes with no forge call), making 421 rows; re-tallied at that change. M2 puts the four writes
 // under authLimiter (the per-user secret-write budget) and adds the noLimiter worker route
-// GET /api/worker/runs/{id}/run-env-redact (422 rows).
+// GET /api/worker/runs/{id}/run-env-redact (422 rows). M4 adds the five user-level routes
+// (GET /api/me/env/, PUT and DELETE /api/me/env/{name}, POST .../disable and .../enable), five more rows; re-tallied at this change, len(wantRouteMounts) is 489 (the 422 figure above predates other
+// routes added since and was not carried forward row by row).
 // THIS SENTENCE IS DOWNSTREAM OF ANY NEW ROUTE — see the note above wantRouteMounts for
 // which lines a mount-adder owns.
 //
@@ -360,6 +362,8 @@ var wantRouteMounts = []routeMount{
 	// owner-scoped DB write → noLimiter, like the CLI-token revoke above.
 	{"DELETE", "/api/me/product-tokens/{id}", noLimiter},
 	{"DELETE", "/api/me/memory/{id}", noLimiter},
+	// PRD #4416 M4: the user-level environment variable writes, limAuth like the repo ones.
+	{"DELETE", "/api/me/env/{name}", limAuth},
 	{"DELETE", "/api/me/secrets/anthropic_token", noLimiter},
 	{"DELETE", "/api/me/secrets/anthropic_token/{id}", noLimiter},
 	// PRD #1147 M1 codex credential deletes: owner-scoped DB delete, no forge call, no
@@ -593,6 +597,7 @@ var wantRouteMounts = []routeMount{
 	{"GET", "/api/repos/{id}/ci/runs/{run_id}", limForge},
 	{"GET", "/api/repos/{id}/tool-profile", noLimiter},
 	{"GET", "/api/repos/{id}/env", noLimiter},
+	{"GET", "/api/me/env/", noLimiter},
 	// Issue #3811: owner-only bounded local history reads, no forge call or token spend.
 	{"GET", "/api/cross-checks", noLimiter},
 	{"GET", "/api/cross-checks/availability", noLimiter},
@@ -856,6 +861,8 @@ var wantRouteMounts = []routeMount{
 	// follow-up): relocated from /admin to owner-or-admin /repos (D4). Adopt/provision
 	// make forge calls but are infrequent manual actions, not user-spammable proxying,
 	// so they wear no per-user limiter → noLimiter, as in the admin write group they left.
+	{"POST", "/api/me/env/{name}/disable", limAuth},
+	{"POST", "/api/me/env/{name}/enable", limAuth},
 	{"POST", "/api/repos/{id}/env/{name}/disable", limAuth},
 	{"POST", "/api/repos/{id}/env/{name}/enable", limAuth},
 	{"POST", "/api/repos/{id}/github-project-sync", noLimiter},
@@ -1201,6 +1208,7 @@ var wantRouteMounts = []routeMount{
 	{"GET", "/api/repos/{id}/issue-tracker-link/states", limForge},
 	{"PUT", "/api/repos/{id}/issue-tracker-link/states", limForge},
 	{"PUT", "/api/repos/{id}/tool-profile", noLimiter},
+	{"PUT", "/api/me/env/{name}", limAuth},
 	{"PUT", "/api/repos/{id}/env/{name}", limAuth},
 	// PRD #35 Decision 7, the per-run toggle. noLimiter for the same reason as
 	// /me/wait-on-limit: one owner-scoped boolean UPDATE, no spend, no forge write,

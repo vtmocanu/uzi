@@ -453,6 +453,7 @@ func newRootCmd(env Env) *cobra.Command {
 		newProviderCmd(env, gf),
 		newRateLimitsCmd(env, gf),
 		newMemoryCmd(env, gf),
+		newEnvCmd(env, gf),
 		newDocsCmd(env, gf),
 		newRepoCmd(env, gf),
 		newIssueTrackerCmd(env, gf),

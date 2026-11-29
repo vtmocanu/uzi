@@ -57,7 +57,7 @@ func (t *fakeClaimFinishTx) LockUserVaultStateForKeyShareNowait(context.Context,
 func (t *fakeClaimFinishTx) ListRunEnvEffectiveKeysForRun(context.Context, uuid.UUID) ([]store.ListRunEnvEffectiveKeysForRunRow, error) {
 	var out []store.ListRunEnvEffectiveKeysForRunRow
 	for _, r := range t.f.runEnv.effective {
-		out = append(out, store.ListRunEnvEffectiveKeysForRunRow{VarID: r.VarID, Rev: r.Rev, Name: r.Name, Secret: r.Secret})
+		out = append(out, store.ListRunEnvEffectiveKeysForRunRow{VarID: r.VarID, Rev: r.Rev, Name: r.Name, Secret: r.Secret, UserScope: !r.RepoID.Valid})
 	}
 	return out, nil
 }
