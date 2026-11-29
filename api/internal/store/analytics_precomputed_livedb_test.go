@@ -1576,7 +1576,7 @@ func TestAnalyticsPrecomputeFailureResetVisibilityLiveDB(t *testing.T) {
 // Mutation it must catch: a revision upsert that runs outside the publish transaction (the writer then
 // would not wait on the uncommitted upsert), or a failure record that deadlocks with a publisher.
 // A concurrent RecordAnalyticsPrecomputeFailure for the section waits on the publisher's uncommitted
-// delete of the row; the barrier is pg_blocking_pids, not elapsed time.
+// upsert of the row; the barrier is pg_blocking_pids, not elapsed time.
 func TestAnalyticsPrecomputeFailureRecordVsPublishLiveDB(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
