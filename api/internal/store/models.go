@@ -545,6 +545,11 @@ type EvalPublication struct {
 	PrID                  pgtype.Int8        `json:"pr_id"`
 	PrNodeID              pgtype.Text        `json:"pr_node_id"`
 	CleanupVerified       bool               `json:"cleanup_verified"`
+	CiDeadlineAt          pgtype.Timestamptz `json:"ci_deadline_at"`
+	CiNextPollAt          pgtype.Timestamptz `json:"ci_next_poll_at"`
+	CiLastPolledAt        pgtype.Timestamptz `json:"ci_last_polled_at"`
+	CiPollCount           int32              `json:"ci_poll_count"`
+	CiBaseDrift           bool               `json:"ci_base_drift"`
 }
 
 type EvalPublicationPolicy struct {
@@ -605,16 +610,20 @@ type EvalTrial struct {
 }
 
 type EvalTrialCheck struct {
-	PublicationID     uuid.UUID          `json:"publication_id"`
-	AppID             int64              `json:"app_id"`
-	CheckName         string             `json:"check_name"`
-	State             string             `json:"state"`
-	CheckRunID        pgtype.Int8        `json:"check_run_id"`
-	ObservedPrNumber  pgtype.Int8        `json:"observed_pr_number"`
-	ObservedHeadSha   pgtype.Text        `json:"observed_head_sha"`
-	ObservedBaseSha   pgtype.Text        `json:"observed_base_sha"`
-	ObservedTargetRef pgtype.Text        `json:"observed_target_ref"`
-	ObservedAt        pgtype.Timestamptz `json:"observed_at"`
+	PublicationID              uuid.UUID          `json:"publication_id"`
+	AppID                      int64              `json:"app_id"`
+	CheckName                  string             `json:"check_name"`
+	State                      string             `json:"state"`
+	CheckRunID                 pgtype.Int8        `json:"check_run_id"`
+	ObservedPrNumber           pgtype.Int8        `json:"observed_pr_number"`
+	ObservedHeadSha            pgtype.Text        `json:"observed_head_sha"`
+	ObservedBaseSha            pgtype.Text        `json:"observed_base_sha"`
+	ObservedTargetRef          pgtype.Text        `json:"observed_target_ref"`
+	ObservedAt                 pgtype.Timestamptz `json:"observed_at"`
+	ObservedPrID               pgtype.Int8        `json:"observed_pr_id"`
+	ObservedSourceRepositoryID pgtype.Int8        `json:"observed_source_repository_id"`
+	ObservedTargetRepositoryID pgtype.Int8        `json:"observed_target_repository_id"`
+	ObservedSourceRef          pgtype.Text        `json:"observed_source_ref"`
 }
 
 type FindingDisposition struct {

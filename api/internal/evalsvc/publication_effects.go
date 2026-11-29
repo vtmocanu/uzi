@@ -34,6 +34,7 @@ type publicationResult struct {
 	base            string
 	cleanupVerified bool
 	baseDrift       bool
+	invalidateCI    bool
 	send            bool
 }
 
@@ -93,6 +94,25 @@ func (r publicationRuntime) advance(ctx context.Context, observed store.EvalPubl
 	next, err := q.AdvanceEvalPublicationIntent(ctx, params)
 	if err != nil {
 		return store.EvalPublication{}, false, err
+	}
+	if row.Stage == pubDraftPending && result.pr.ID > 0 && (next.Stage == pubPublished || next.Stage == pubCleanup) {
+		if err := q.SeedEvalPublicationChecks(ctx, next.ID); err != nil {
+			return store.EvalPublication{}, false, err
+		}
+		next, err = q.ScheduleEvalPublicationCI(ctx, store.ScheduleEvalPublicationCIParams{
+			ID:         next.ID,
+			DeadlineAt: publicationTime(result.pr.CreatedAt.Add(publicationCIWindow)),
+		})
+		if err != nil {
+			return store.EvalPublication{}, false, err
+		}
+	}
+	if next.Stage == pubCleanup || next.Stage == pubManual || next.Stage == pubReleased || next.CiBaseDrift {
+		if err := q.SettleEvalPublicationChecks(ctx, store.SettleEvalPublicationChecksParams{
+			PublicationID: next.ID, Invalidate: next.CiBaseDrift || result.invalidateCI,
+		}); err != nil {
+			return store.EvalPublication{}, false, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return store.EvalPublication{}, false, err
@@ -416,7 +436,12 @@ func publicationBaseChanged(createBase, observedBase string) bool {
 	return createBase != "" && observedBase != "" && createBase != observedBase
 }
 
-func (e publicationEffect) cleanup(ctx context.Context) publicationResult {
+func (e publicationEffect) cleanup(ctx context.Context) (result publicationResult) {
+	var drift, invalidate bool
+	defer func() {
+		result.baseDrift = drift
+		result.invalidateCI = invalidate
+	}()
 	row := e.row
 	tip, exists, err := e.tip(ctx)
 	if err != nil || (exists && tip != row.NeutralSha) {
@@ -424,6 +449,10 @@ func (e publicationEffect) cleanup(ctx context.Context) publicationResult {
 	}
 	if row.PrNumber.Valid {
 		pr, err := e.code.GetDraftMergeRequest(ctx, e.repo, row.PrNumber.Int64)
+		if err == nil {
+			drift = publicationCIBaseDrift(row, pr)
+			invalidate = matchesStoredPublicationPR(row, pr) && !e.matchesPR(pr)
+		}
 		if err != nil || !e.matchesPR(pr) || !matchesStoredPublicationPR(row, pr) {
 			return publicationNext(pubManual, "cleanup_draft_changed")
 		}
@@ -431,7 +460,12 @@ func (e publicationEffect) cleanup(ctx context.Context) publicationResult {
 		case pr.State == forge.MRStateClosed:
 			// Includes readback after a close whose acknowledgment was lost.
 		case pr.State == forge.MRStateOpened && !row.CleanupVerified && exists:
-			if !e.closeDraft(ctx, pr) {
+			closed, readback, observed := e.closeDraft(ctx, pr)
+			if observed {
+				drift = drift || publicationCIBaseDrift(row, readback)
+				invalidate = invalidate || (matchesStoredPublicationPR(row, readback) && !e.matchesPR(readback))
+			}
+			if !closed {
 				return publicationNext(pubManual, "cleanup_close_unverified")
 			}
 		default:
@@ -467,9 +501,9 @@ func (e publicationEffect) cleanup(ctx context.Context) publicationResult {
 	return publicationNext(pubReleased, reason)
 }
 
-func (e publicationEffect) closeDraft(ctx context.Context, pr forge.DraftMergeRequest) bool {
+func (e publicationEffect) closeDraft(ctx context.Context, pr forge.DraftMergeRequest) (bool, forge.DraftMergeRequest, bool) {
 	// The close may have completed even after an error. Require positive readback.
 	_, _ = e.code.CloseMergeRequest(ctx, e.repo, pr)
 	closed, err := e.code.GetDraftMergeRequest(ctx, e.repo, pr.IID)
-	return err == nil && e.matchesPR(closed) && samePublicationPR(pr, closed) && closed.State == forge.MRStateClosed
+	return err == nil && e.matchesPR(closed) && samePublicationPR(pr, closed) && closed.State == forge.MRStateClosed, closed, err == nil
 }

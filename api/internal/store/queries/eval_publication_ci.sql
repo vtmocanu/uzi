@@ -1,0 +1,68 @@
+-- name: SeedEvalPublicationChecks :exec
+-- Called while recording the confirmed draft, under the publication lock.
+INSERT INTO eval_trial_checks (publication_id, app_id, check_name, state)
+SELECT DISTINCT p.id, c.app_id, c.name,
+    CASE WHEN p.stage = 'published' AND p.published_base_sha IS NOT NULL AND NOT p.ci_base_drift
+         THEN 'pending' ELSE 'no_evidence' END
+FROM eval_publications p
+JOIN eval_publication_settings s ON s.eval_id = p.eval_id AND s.eval_revision = p.eval_revision
+CROSS JOIN LATERAL jsonb_to_recordset(s.expected_checks) AS c(app_id bigint, name text)
+WHERE p.id = @publication_id AND c.app_id > 0 AND c.name <> ''
+ON CONFLICT DO NOTHING;
+
+-- name: ScheduleEvalPublicationCI :one
+UPDATE eval_publications
+SET ci_deadline_at = sqlc.arg(deadline_at)::timestamptz,
+    ci_next_poll_at = CASE WHEN EXISTS (
+        SELECT 1 FROM eval_trial_checks c WHERE c.publication_id = @id AND c.state = 'pending'
+    ) THEN LEAST(clock_timestamp(), sqlc.arg(deadline_at)::timestamptz) END
+WHERE id = @id
+RETURNING *;
+
+-- name: ListDueEvalPublicationCI :many
+SELECT * FROM eval_publications
+WHERE ci_next_poll_at IS NOT NULL AND stage = 'published' AND ci_next_poll_at <= @due_at
+ORDER BY ci_next_poll_at, id
+LIMIT sqlc.arg(batch_limit)::int;
+
+-- name: ListEvalPublicationChecks :many
+SELECT * FROM eval_trial_checks
+WHERE publication_id = $1
+ORDER BY app_id, check_name;
+
+-- name: ListEvalTrialChecksForOwner :many
+SELECT c.* FROM eval_trial_checks c
+JOIN eval_publications p ON p.id = c.publication_id
+WHERE p.eval_id = @eval_id AND p.owner_user_id = @owner_user_id
+ORDER BY p.trial_id, c.app_id, c.check_name;
+
+-- name: RecordEvalPublicationCIPoll :exec
+UPDATE eval_publications
+SET ci_last_polled_at = @polled_at,
+    ci_next_poll_at = sqlc.narg(next_poll_at),
+    ci_poll_count = ci_poll_count + 1,
+    ci_base_drift = ci_base_drift OR sqlc.arg(base_drift)::boolean,
+    next_attempt_at = CASE WHEN sqlc.arg(closed)::boolean
+        THEN LEAST(next_attempt_at, clock_timestamp()) ELSE next_attempt_at END
+WHERE id = @id;
+
+-- name: RecordEvalTrialCheck :exec
+UPDATE eval_trial_checks
+SET state = @state,
+    check_run_id = sqlc.narg(check_run_id),
+    observed_at = @observed_at,
+    observed_pr_id = sqlc.narg(observed_pr_id),
+    observed_pr_number = sqlc.narg(observed_pr_number),
+    observed_source_repository_id = sqlc.narg(observed_source_repository_id),
+    observed_target_repository_id = sqlc.narg(observed_target_repository_id),
+    observed_source_ref = sqlc.narg(observed_source_ref),
+    observed_target_ref = sqlc.narg(observed_target_ref),
+    observed_head_sha = sqlc.narg(observed_head_sha),
+    observed_base_sha = sqlc.narg(observed_base_sha)
+WHERE publication_id = @publication_id AND app_id = @app_id AND check_name = @check_name;
+
+-- name: SettleEvalPublicationChecks :exec
+UPDATE eval_trial_checks
+SET state = 'no_evidence', check_run_id = NULL
+WHERE publication_id = @publication_id
+  AND (state = 'pending' OR sqlc.arg(invalidate)::boolean);

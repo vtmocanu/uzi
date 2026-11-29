@@ -35,10 +35,16 @@ type publicationRuntime struct {
 	ciPaths    []string
 }
 
-// RunPublications owns the serial server-side due loop. Work is bounded by
-// the batch limit and independent per-item deadlines.
+// RunPublications runs separate due loops for publication effects and CI.
+// Each loop bounds its work with a batch limit and per-item deadlines.
 func (s *Service) RunPublications(ctx context.Context, credential PublicationCredential, ciPaths []string) {
 	r := publicationRuntime{Service: s, credential: credential, ciPaths: ciPaths}
+	ciDone := make(chan struct{})
+	go func() {
+		defer close(ciDone)
+		r.runCI(ctx)
+	}()
+	defer func() { <-ciDone }()
 	for ctx.Err() == nil {
 		r.tick(ctx)
 		timer := time.NewTimer(publicationPoll)

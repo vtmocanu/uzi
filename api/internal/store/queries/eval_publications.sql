@@ -250,7 +250,7 @@ SET stage = sqlc.arg(next_stage)::text,
     slot = CASE WHEN sqlc.arg(next_stage)::text = 'released' THEN NULL ELSE slot END,
     next_attempt_at = @next_attempt_at,
     reason = CASE
-        WHEN sqlc.arg(base_drift)::boolean THEN 'publication_base_drift'
+        WHEN sqlc.arg(base_drift)::boolean AND stage = 'draft_pending' THEN 'publication_base_drift'
         WHEN reason = 'publication_base_drift' AND sqlc.narg(reason)::text IS NULL THEN reason
         ELSE sqlc.narg(reason)::text
     END,
@@ -259,10 +259,10 @@ SET stage = sqlc.arg(next_stage)::text,
     pr_node_id = COALESCE(sqlc.narg(pr_node_id), pr_node_id),
     pr_url = COALESCE(sqlc.narg(pr_url), pr_url),
     review_expires_at = COALESCE(review_expires_at, sqlc.narg(review_expires_at)),
-    -- A changed initial base invalidates the evidence baseline permanently.
-    -- Only the original create acknowledgment can populate it.
+    ci_next_poll_at = CASE WHEN sqlc.arg(next_stage)::text = 'published' THEN ci_next_poll_at END,
+    ci_base_drift = ci_base_drift OR sqlc.arg(base_drift)::boolean OR COALESCE(reason = 'publication_base_drift', false),
+    -- Only the original create acknowledgment can populate the baseline.
     published_base_sha = CASE
-        WHEN sqlc.arg(base_drift)::boolean OR reason = 'publication_base_drift' THEN NULL
         WHEN stage = 'draft_pending' AND pr_id IS NULL THEN
             COALESCE(published_base_sha, sqlc.narg(published_base_sha))
         ELSE published_base_sha
