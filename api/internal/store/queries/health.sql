@@ -114,8 +114,8 @@ ORDER BY latest_per_branch.repo_id;
 -- excluded, matching workersvc usageCostLane, which always folds its cost as unreported: no
 -- built-in price ever applies to it, so its model must not prompt an operator to add one. The
 -- validated runs_model_provider_binding_check sets all five binding columns together, so the
--- model_provider_id predicate selects the same runs and lets the partial idx_runs_model_provider
--- serve the probe. Usage rows themselves are untouched.
+-- extra model_provider_id predicate selects the same runs (it only keeps the partial
+-- idx_runs_model_provider eligible; no plan is pinned). Usage rows themselves are untouched.
 SELECT base AS model, COUNT(DISTINCT run_id) AS runs
 FROM (
   SELECT ru.run_id,
