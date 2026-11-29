@@ -663,6 +663,11 @@ func (s *Service) providerHoldRefusal(ctx context.Context, q *store.Queries, run
 
 // operatorHoldRefusal is the operator_key arm of providerHoldRefusal.
 func (s *Service) operatorHoldRefusal(ctx context.Context, q *store.Queries, run store.Run) (string, error) {
+	// The shape fence comes before any read, as at the claim's assembly and final decision: a partial or
+	// non-Claude operator_key binding is stale and reads nothing.
+	if _, _, ok := frozenOperatorKey(run); !ok {
+		return holdProviderBindingStale, nil
+	}
 	pid := uuid.UUID(run.ModelProviderID.Bytes)
 	var revp *store.GetOperatorBindingRevisionRow
 	rev, err := q.GetOperatorBindingRevision(ctx, store.GetOperatorBindingRevisionParams{ProviderID: pid, Revision: run.ModelProviderRevision.Int32})
