@@ -237,7 +237,9 @@ const (
 // row's lock and parks the undelivered claim instead. A 55P03 (the credential row is held by a
 // concurrent disable) rolls back and retries, bounded like finishRunClaim, and past the budget
 // returns the error with no payload and no mutation. With no transaction source (fake-store
-// unit tests) there is no fenced re-check and the payload is delivered as assembled.
+// unit tests) there is no fenced re-check: a per-user-key or vendor chat is delivered as assembled, and an
+// organization-funded chat (a payload binding or a frozen row in operator mode) is refused with
+// errClaimRecoveryNoTx and delivers nothing.
 func (s *Service) finishChatClaim(ctx context.Context, wkr store.Worker, run store.Run, payload *ChatClaimPayload) (*ChatClaimPayload, error) {
 	if s.txBeginner == nil {
 		// PRD #4540 R9: an organization-funded chat's final decision needs the definition-row fence, which

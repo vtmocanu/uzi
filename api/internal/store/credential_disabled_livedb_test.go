@@ -336,3 +336,42 @@ func TestCredentialDisabledUsersWorklistLiveDB(t *testing.T) {
 		}
 	}
 }
+
+// TestCredentialDisabledWorklistExcludesProviderParksLiveDB: the promoter's worklist admits the three holds it
+// can undo and no organization-provider park. A run parked provider_not_granted (an owner Resume, or a new
+// grant plus a requeue, is its only exit) or provider_binding_stale (final) is never listed, so the promoter
+// never releases it; the three admitted holds are listed, which makes the exclusion a property of the hold
+// reason and not of the fixture.
+func TestCredentialDisabledWorklistExcludesProviderParksLiveDB(t *testing.T) {
+	ctx, pool, q, user := codexLiveDB(t)
+	repo, worker := codexRunFixture(ctx, t, pool, user)
+	admitted := map[uuid.UUID]string{}
+	excluded := map[uuid.UUID]string{}
+	for i, hold := range []string{"credential_disabled", "credentials_reset", "provider_destination_not_allowed", "provider_not_granted", "provider_binding_stale"} {
+		run := insertCodexRun(ctx, t, pool, user, repo, worker, int64(940+i), "claimed", "worklist "+hold)
+		mustExec(ctx, t, pool, `UPDATE runs SET status='paused', hold_reason=$2, claim_released_at=now() WHERE id=$1`, run, hold)
+		if i < 3 {
+			admitted[run] = hold
+		} else {
+			excluded[run] = hold
+		}
+	}
+	list, err := q.ListCredentialDisabledRuns(ctx, store.ListCredentialDisabledRunsParams{UserID: user, PageSize: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := map[uuid.UUID]bool{}
+	for _, r := range list {
+		listed[r.ID] = true
+	}
+	for id, hold := range admitted {
+		if !listed[id] {
+			t.Errorf("the worklist dropped a %s park", hold)
+		}
+	}
+	for id, hold := range excluded {
+		if listed[id] {
+			t.Errorf("the worklist admitted a %s park: the promoter would release it", hold)
+		}
+	}
+}

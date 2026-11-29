@@ -427,7 +427,8 @@ type revisionEdit struct {
 // providers_admin.go). The provider row is row-locked (by the rename or by the bump)
 // before the new immutable revision is inserted; the whole edit runs under the per-user
 // secret-mutation lock, and a run-create must take LockSecretMutationShared before it takes
-// LockModelProviderForShare on the provider row, or the two lock orders would cycle. Unreferenced
+// LockSelectedProviderForFreeze (the freeze lock that replaced LockModelProviderForShare there) on the
+// provider row, or the two lock orders would cycle. Unreferenced
 // old revisions are pruned in a separate statement after the commit.
 func (h *Handler) editProvider(w http.ResponseWriter, r *http.Request, userID, id uuid.UUID, rename *string, edit *revisionEdit) {
 	var row providerRow
