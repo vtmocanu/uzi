@@ -737,7 +737,10 @@ export class CodexCrossCheck {
      if (item?.type === "agentMessage") bindAssistant("start", item.id, item.phase, bound);
     } else if (note.method === "item/agentMessage/delta") {
      const item = bindAssistant("delta", params?.itemId, params?.phase, bound);
-     if (typeof params?.delta !== "string" || Buffer.byteLength(params.delta) > verdictLimit - textBytes) throw new CrossCheckMalformedError("cross-check verdict text budget exceeded", "stream_cap");
+     if (typeof params?.delta !== "string" || Buffer.byteLength(params.delta) > verdictLimit - textBytes) {
+      if (grading) throw new InvalidEvalGradeResult();
+      throw new CrossCheckMalformedError("cross-check verdict text budget exceeded", "stream_cap");
+     }
      textBytes += Buffer.byteLength(params.delta);
      item.streamed = true;
      streamedText += params.delta;

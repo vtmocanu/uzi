@@ -23,10 +23,11 @@ type ReviewerRequest struct {
 }
 
 type GradingConsent struct {
-	LeadReviewer  ReviewerRequest `json:"lead_reviewer"`
-	Endpoint      string          `json:"endpoint"`
-	RubricVersion int             `json:"rubric_version"`
-	MaxRuns       int32           `json:"max_runs"`
+	LeadReviewer    ReviewerRequest `json:"lead_reviewer"`
+	Endpoint        string          `json:"endpoint"`
+	RubricVersion   int             `json:"rubric_version"`
+	AdmissionNotice string          `json:"admission_notice"`
+	MaxRuns         int32           `json:"max_runs"`
 }
 
 type frozenGradeConfig struct {
@@ -81,7 +82,7 @@ func (s *Service) freezeGrading(ctx context.Context, q *store.Queries, ownerID u
 		reviewer.Effort = agenttmpl.CrossCheckDefaultEffort
 	}
 	return frozenGradeConfig{
-		GradingConsent: GradingConsent{LeadReviewer: reviewer, Endpoint: endpoint, RubricVersion: evalgrade.RubricVersion, MaxRuns: maxRuns},
+		GradingConsent: GradingConsent{LeadReviewer: reviewer, Endpoint: endpoint, RubricVersion: evalgrade.RubricVersion, MaxRuns: maxRuns, AdmissionNotice: "If grade admission is disabled, trials can incur charges while their grades remain pending until admission opens."},
 		VendorSecretID: binding.SecretID, VendorAuthMode: binding.AuthMode, VendorEnablementRev: binding.EnablementRev,
 	}, nil
 }

@@ -1,3 +1,4 @@
+import { deflateSync } from "node:zlib";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs/promises";
@@ -8,7 +9,7 @@ import { ClaudeCrossCheck } from "../src/claude-cross-check.js";
 import { WorkerClient } from "../src/client.js";
 import { runEvalGrade } from "../src/eval-grade.js";
 import type { SdkQueryFn } from "../src/sdk-executor.js";
-import type { EvalGradeClaim } from "../src/eval-grade-contract.js";
+import { decodeEvalGradeInput, EVAL_GRADE_BRIEF, type EvalGradeClaim } from "../src/eval-grade-contract.js";
 import { GitCache, gitEnv } from "../src/git.js";
 import { makeFixture } from "./fixture-repo.js";
 import { latchResidueQuarantine, resetResidueQuarantineForTests } from "../src/residue-quarantine.js";
@@ -172,4 +173,60 @@ test("a grade waiting on a warm bare rechecks the residue latch after acquiring 
   } finally {
     resetResidueQuarantineForTests();
   }
+});
+
+test("checks advertised binary delta output before invoking the cache", async t => {
+  const { cache, baseSha, directory } = await setup(t);
+  const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+  // Source size 1, target size 2^28. There is no blob or delta operation to execute.
+  const delta = Buffer.from([1, 128, 128, 128, 128, 1]);
+  const compressed = deflateSync(delta);
+  const padded = Buffer.alloc(Math.ceil(compressed.length / 4) * 4);
+  compressed.copy(padded);
+  let encoded = String.fromCharCode(64 + compressed.length);
+  for (let offset = 0; offset < padded.length; offset += 4) {
+    let word = padded.readUInt32BE(offset);
+    let group = "";
+    for (let digit = 0; digit < 5; digit++) {
+      group = alphabet[word % 85]! + group;
+      word = Math.floor(word / 85);
+    }
+    encoded += group;
+  }
+  const patch = Buffer.from("GIT binary patch\ndelta 6\n" + encoded + "\n\n");
+  const fetch = t.mock.method(cache, "ensureEvalBase", async () => {
+    assert.fail("oversized expanded blob reached the cache");
+  });
+  await assert.rejects(reconstructEvalGradeTree(cache, {
+    repoUrl: "/fixture", baseSha, treeSha: baseSha, patch,
+  }, directory, Date.now() + 10_000, new AbortController().signal), /artifact_mismatch/);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+
+test("counts UTF-8 user content and the system brief toward the same prompt budget", () => {
+  const prefix = "a".repeat(512 * 1024 - Buffer.byteLength(EVAL_GRADE_BRIEF) - 2);
+  const input = { base_sha: "a".repeat(40), tree_sha: "b".repeat(40), patch: "YQ==", prompt: prefix + "é" };
+  assert.equal(decodeEvalGradeInput(input).prompt, input.prompt);
+  assert.throws(() => decodeEvalGradeInput({ ...input, prompt: input.prompt + "a" }), /invalid eval grade input/);
+});
+
+test("accepts the bounded binary delta Git generated from a pinned base", async t => {
+  const { fixture, git, cache, directory } = await setup(t);
+  const data = Buffer.alloc(8_192);
+  for (let i = 0; i < data.length; i++) data[i] = (31 * i + (i >>> 3)) & 255;
+  const blob = path.join(fixture.originPath, "binary");
+  await fs.writeFile(blob, data);
+  git("add", "binary");
+  git("commit", "-m", "Base binary");
+  const baseSha = git("rev-parse", "HEAD").toString().trim();
+  data[20] = data[20]! ^ 255;
+  await fs.writeFile(blob, data);
+  git("add", "binary");
+  const treeSha = git("write-tree").toString().trim();
+  const patch = git("diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "--full-index", baseSha);
+  assert.match(patch.toString(), /^delta \d+$/m);
+  const checkout = await reconstructEvalGradeTree(cache, { repoUrl: fixture.originPath, baseSha, treeSha, patch },
+    directory, Date.now() + 10_000, new AbortController().signal);
+  assert.deepEqual(await fs.readFile(path.join(checkout, "binary")), data);
 });

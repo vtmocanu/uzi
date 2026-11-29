@@ -95,7 +95,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 		IssueDigest: issueDigest, BaseSHA: base, TrialWallSeconds: trialWallSeconds,
 		SpendThresholdUSD: req.SpendThresholdUSD, HasRepoEnv: hasEnv,
 		CapacityNotice: "Each trial uses an ordinary run slot at normal priority.",
-		SpendNotice:    "Only metered costs from prior trials count. Subscription and unreported costs are unknown. The threshold provides no hard cost ceiling.",
+		SpendNotice:    "Only metered costs from prior trials and grades count. Subscription and unreported costs are unknown. The threshold provides no hard cost ceiling.",
 	}
 	frozen := make([]store.CreateEvalCandidateParams, 0, len(req.Candidates))
 	for _, candidate := range req.Candidates {

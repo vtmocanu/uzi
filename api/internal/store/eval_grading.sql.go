@@ -114,7 +114,7 @@ func (q *Queries) GetClaimedEvalGrade(ctx context.Context, arg GetClaimedEvalGra
 }
 
 const listEvalGradings = `-- name: ListEvalGradings :many
-SELECT g.trial_id, g.reviewer, g.result, g.finished_at, g.cost_usd
+SELECT g.trial_id, g.reviewer, g.result, g.finished_at, g.cost_usd, g.usage_snapshot
 FROM eval_gradings g JOIN evals e ON e.id = g.eval_id
 WHERE g.eval_id = $1 AND e.owner_user_id = $2
 ORDER BY g.trial_id, g.reviewer
@@ -126,11 +126,12 @@ type ListEvalGradingsParams struct {
 }
 
 type ListEvalGradingsRow struct {
-	TrialID    uuid.UUID          `json:"trial_id"`
-	Reviewer   string             `json:"reviewer"`
-	Result     []byte             `json:"result"`
-	FinishedAt pgtype.Timestamptz `json:"finished_at"`
-	CostUsd    pgtype.Numeric     `json:"cost_usd"`
+	TrialID       uuid.UUID          `json:"trial_id"`
+	Reviewer      string             `json:"reviewer"`
+	Result        []byte             `json:"result"`
+	FinishedAt    pgtype.Timestamptz `json:"finished_at"`
+	CostUsd       pgtype.Numeric     `json:"cost_usd"`
+	UsageSnapshot []byte             `json:"usage_snapshot"`
 }
 
 func (q *Queries) ListEvalGradings(ctx context.Context, arg ListEvalGradingsParams) ([]ListEvalGradingsRow, error) {
@@ -148,6 +149,7 @@ func (q *Queries) ListEvalGradings(ctx context.Context, arg ListEvalGradingsPara
 			&i.Result,
 			&i.FinishedAt,
 			&i.CostUsd,
+			&i.UsageSnapshot,
 		); err != nil {
 			return nil, err
 		}

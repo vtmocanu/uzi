@@ -2111,6 +2111,20 @@ forge_ok AS MATERIALIZED (
               WHERE l.origin = t.forge_api_origin AND l.incarnation = t.forge_api_incarnation
                 AND l.observation_version = t.forge_api_observation_version
                 AND l.cooled_until <= now() AND l.reservation_run_id IS NULL))
+), forge_ready AS MATERIALIZED (
+    -- Read the clock from the post-lock origin-admission row, not before waiting.
+    SELECT t.id, t.user_id, t.repo_id, t.kind, t.claim_generation, t.egress_profile_id, t.policy_pending_fresh, t.forge_connection_id, t.forge_origin, t.forge_incarnation, t.forge_observation_version, t.forge_api_origin, t.forge_api_incarnation, t.forge_api_observation_version, clock_timestamp() AS grade_gate_at
+    FROM target t JOIN forge_ok ok ON ok.id = t.id
+), grade_claim AS (
+    UPDATE eval_gradings g SET claiming_registration_nonce = w.snapshot_register_nonce
+    FROM forge_ready t, workers w
+    WHERE t.kind = 'eval_grade' AND g.run_id = t.id AND w.id = $1::uuid
+      AND w.snapshot_register_nonce IS NOT NULL AND g.claiming_registration_nonce IS NULL
+      AND g.finished_at IS NULL AND g.deadline_at > t.grade_gate_at
+    RETURNING g.run_id
+), deadline_admitted AS MATERIALIZED (
+    SELECT t.id, t.user_id, t.repo_id, t.kind, t.claim_generation, t.egress_profile_id, t.policy_pending_fresh, t.forge_connection_id, t.forge_origin, t.forge_incarnation, t.forge_observation_version, t.forge_api_origin, t.forge_api_incarnation, t.forge_api_observation_version, t.grade_gate_at FROM forge_ready t
+    WHERE t.kind <> 'eval_grade' OR t.id IN (SELECT run_id FROM grade_claim)
 ),
 forge_reservation AS (
     -- One conditional write, no retry. The existing row is locked only after
@@ -2123,7 +2137,7 @@ forge_reservation AS (
         reservation_incarnation = c.incarnation,
         reservation_version = c.observation_version,
         reservation_observation_version = c.observation_version
-    FROM target t
+    FROM deadline_admitted t
     WHERE c.user_id = t.user_id AND c.worker_id = $1 AND c.origin = t.forge_origin
       AND c.incarnation = t.forge_incarnation
       AND c.observation_version = t.forge_observation_version
@@ -2139,7 +2153,7 @@ forge_api_reservation AS (
         reservation_incarnation = c.incarnation,
         reservation_version = c.observation_version,
         reservation_observation_version = c.observation_version
-    FROM target t
+    FROM deadline_admitted t
     WHERE c.user_id = t.user_id AND c.worker_id = $1 AND c.origin = t.forge_api_origin
       AND t.forge_api_incarnation IS NOT NULL
       AND c.incarnation = t.forge_api_incarnation
@@ -2149,7 +2163,7 @@ forge_api_reservation AS (
     RETURNING c.reservation_run_id AS run_id
 ),
 forge_admitted AS MATERIALIZED (
-    SELECT t.id, t.user_id, t.repo_id, t.kind, t.claim_generation, t.egress_profile_id, t.policy_pending_fresh, t.forge_connection_id, t.forge_origin, t.forge_incarnation, t.forge_observation_version, t.forge_api_origin, t.forge_api_incarnation, t.forge_api_observation_version FROM target t
+    SELECT t.id, t.user_id, t.repo_id, t.kind, t.claim_generation, t.egress_profile_id, t.policy_pending_fresh, t.forge_connection_id, t.forge_origin, t.forge_incarnation, t.forge_observation_version, t.forge_api_origin, t.forge_api_incarnation, t.forge_api_observation_version, t.grade_gate_at FROM deadline_admitted t
     WHERE (t.forge_incarnation IS NULL
            OR EXISTS (SELECT 1 FROM forge_reservation fr WHERE fr.run_id = t.id))
       AND (t.forge_api_incarnation IS NULL
@@ -2189,13 +2203,7 @@ hold AS (
     FROM forge_admitted t
     WHERE t.policy_pending_fresh
     RETURNING 1
-), grade_claim AS (
-    UPDATE eval_gradings g SET claiming_registration_nonce = w.snapshot_register_nonce
-    FROM forge_admitted t, workers w
-    WHERE t.kind = 'eval_grade' AND g.run_id = t.id AND w.id = $1::uuid
-      AND w.snapshot_register_nonce IS NOT NULL AND g.claiming_registration_nonce IS NULL
-      AND g.finished_at IS NULL AND g.deadline_at > clock_timestamp()
-    RETURNING g.run_id
+
 )
 UPDATE runs SET
     forge_admission = jsonb_build_object('generation', runs.claim_generation + 1, 'worker_id', $1::uuid,
@@ -2256,7 +2264,6 @@ UPDATE runs SET
     -- the detector raised (e.g. "no worker online"). health_notified_at is NOT reset.
     health = 'ok', health_reason = NULL, health_since = NULL
 WHERE runs.id = (SELECT id FROM forge_admitted)
-  AND (runs.kind <> 'eval_grade' OR runs.id IN (SELECT run_id FROM grade_claim))
   AND runs.status = 'queued'
   AND runs.claim_generation = (SELECT claim_generation FROM forge_admitted)
 RETURNING runs.id, runs.user_id, runs.repo_id, runs.issue_iid, runs.issue_title, runs.issue_description, runs.status, runs.requeue_count, runs.worker_id, runs.session_id, runs.last_seq, runs.branch, runs.mr_iid, runs.failure_reason, runs.plan_md, runs.iteration_count, runs.claimed_at, runs.started_at, runs.finished_at, runs.created_at, runs.updated_at, runs.origin_column, runs.board_column, runs.move_pending_since, runs.mr_state, runs.auto_approve, runs.autopilot_commented_at, runs.kind, runs.pipeline_id, runs.pipeline_ref, runs.failure_snapshot, runs.fix_verdict, runs.stop_kind, runs.agent_source, runs.agent_exclusions, runs.repo_agents, runs.title, runs.resume_of_run_id, runs.last_activity_at, runs.health, runs.health_reason, runs.health_since, runs.health_notified_at, runs.target_run_id, runs.mr_web_url, runs.prd_done_path, runs.prd_patch_settled_at, runs.anthropic_secret_id, runs.anthropic_secret_label, runs.anthropic_select_reason, runs.anthropic_headroom_pct, runs.wait_on_limit, runs.limit_resets_at, runs.retry_not_before, runs.limit_wait_count, runs.rate_limit_type, runs.open_question_id, runs.revise_count, runs.plan_source, runs.planned_base_commit, runs.require_base_match, runs.milestones_candidate, runs.milestones_frozen, runs.milestones_completed, runs.milestones_in_progress, runs.budget_max_iterations, runs.budget_wall_seconds, runs.schedule_id, runs.limit_dead_secret_id, runs.report_only, runs.report_md, runs.ci_config_paths, runs.model, runs.override_subagent_model, runs.fail_origin, runs.priority, runs.summary_intent, runs.summary_plan, runs.summary_deltas, runs.issue_comments, runs.base_branch, runs.open_mr, runs.dispatched_at, runs.review_target_run_id, runs.review_requested, runs.then_fix_requested, runs.then_fix_of_run_id, runs.preserved_patch, runs.required_capabilities, runs.stop_reason, runs.required_tools, runs.size_class, runs.interactive, runs.open_followup_id, runs.plan_changed_files, runs.scope_ceiling, runs.status_since, runs.review_comments, runs.budget_paused_seconds, runs.mr_rework_enabled, runs.trigger_source, runs.checkpoint_tip, runs.usage_refolded, runs.codex_secret_id, runs.codex_auth_mode, runs.codex_secret_label, runs.codex_account_key, runs.codex_material_revision, runs.codex_account_revision, runs.codex_claim_epoch, runs.codex_cap_hash, runs.pause_requested_at, runs.pause_mode, runs.pause_after_count, runs.checkpoint_tip_at, runs.recovery_wait_count, runs.recovery_retry_not_before, runs.completion_contract_version, runs.contract_revision, runs.completion_contract, runs.completion_attempts, runs.latest_completion_attempt, runs.milestones_agents, runs.hold_reason, runs.hold_captured_head, runs.completion_budget_exhausted_at, runs.completion_question_at, runs.budget_extension_seconds, runs.claim_generation, runs.harness, runs.recovery_wait_cause, runs.forge_park_count, runs.credential_override_mode, runs.credential_override_secret_id, runs.claim_released_at, runs.credential_switch_requested_at, runs.credential_switch_generation, runs.stale_requeue_generation, runs.budget_finalize_seconds, runs.released_worker_id, runs.released_worker_nonce, runs.gate_revision, runs.gate_presentation_id, runs.gate_presented_payload, runs.gate_payload_digest, runs.gate_refusal_count, runs.gate_refusal_generation, runs.disk_park_count, runs.checkpoint_contains_latest, runs.egress_profile_id, runs.egress_snapshot, runs.job_type, runs.finalize_resume_generation, runs.job_protocol, runs.first_started_at, runs.plan_cross_check_required, runs.plan_cross_check_gate_reason, runs.issue_raw_digest, runs.issue_saved_body, runs.issue_input_reason, runs.auto_approve_blocked_reasons, runs.plan_cross_check_diff_refusal, runs.worker_recovery_episode, runs.requeue_episode_baseline, runs.worker_recovery_evidence, runs.cross_check_lane, runs.cross_check_lane_generation, runs.completion_final_head, runs.code_cross_check_required, runs.provider_park_count, runs.provider_park_streak_started_at, runs.ci_config_guard, runs.memory_episode, runs.memory_intervention_count, runs.memory_policy, runs.completion_non_closing_reason, runs.ci_artifact_manifest, runs.checkpoint_attested_source, runs.source_publication_intent, runs.continued_issue_iid, runs.checkpoint_coordinates, runs.retained_park_count, runs.ignored_inferred_capabilities, runs.reserve_hold_reason, runs.reserve_exempt_until, runs.reserve_exempt_granted_at, runs.reserve_exempt_credential_id, runs.reserve_exempt_window_reset, runs.reserve_exempt_prior_pct, runs.hinted_capabilities, runs.capability_inference_evidence, runs.idle_stall_park_count, runs.forge_admission, runs.codex_select_reason, runs.recovery_wait_phase, runs.plan_cross_check_gated, runs.policy_preserve_required, runs.policy_pending_fresh, runs.policy_outcome_id, runs.policy_continuation_mode, runs.policy_resolved_at, runs.policy_applying_worker_id, runs.policy_applying_generation, runs.policy_source_generation, runs.policy_refusal_count, runs.policy_refusal_tag, runs.policy_refusal_phase, runs.policy_refusal_correlation_id, runs.policy_hold_published, runs.harness_preferred, runs.harness_decision_reason, runs.harness_preferred_score, runs.harness_other_score, runs.harness_preferred_measured, runs.harness_other_measured, runs.harness_preferred_held, runs.harness_other_held, runs.harness_preferred_weekly_reset_at, runs.harness_other_weekly_reset_at, runs.registration_evidence_generation, runs.registration_evidence_nonce, runs.registration_evidence_epoch, runs.snapshot_departed_generation, runs.snapshot_departed_nonce, runs.snapshot_departed_epoch, runs.repo_agent_source_commit, runs.repo_agent_source_required, runs.agent_source_requested, runs.agent_source_requested_basis, runs.plan_agent_source, runs.ci_fix_mr_iid, runs.policy_required_head, runs.policy_recovery_verified_generation, runs.policy_recovery_verified_head, runs.policy_hold_cause, runs.policy_fresh_consumed_generation, runs.policy_fresh_confirmed_generation, runs.recovery_wait_detail, runs.credential_switch_op_id, runs.credential_switch_hold_op_id, runs.credential_switch_hold_generation, runs.credential_switch_hold_worker_id, runs.credential_switch_hold_register_nonce, runs.effort, runs.model_source, runs.effort_source, runs.checkpoint_withheld_since, runs.checkpoint_withheld_status_since, runs.checkpoint_withheld_worker_id, runs.checkpoint_withheld_generation, runs.checkpoint_withheld_nonce, runs.checkpoint_withheld_report_seq, runs.model_provider_id, runs.model_provider_revision, runs.model_provider_key_mode, runs.model_provider_key_secret_id, runs.model_provider_key_rev, runs.model_provider_limit_streak, runs.claim_provenance_worker_id, runs.claim_provenance_generation, runs.health_owner_hold_since, runs.followup_park_seq, runs.followup_finalize_generation, runs.codex_switch_target_secret_id, runs.codex_switch_target_generation, runs.codex_switch_target_op_id, runs.codex_switch_target_auth_mode, runs.codex_switch_target_material_revision, runs.codex_switch_target_account_key, runs.codex_switch_target_account_revision, runs.ci_autofix_enabled, runs.fresh_hold_version, runs.checkpoint_tip_generation, runs.checkpoint_tip_generation_tip

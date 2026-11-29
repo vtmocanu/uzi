@@ -18,6 +18,7 @@ CREATE TABLE eval_gradings (
     result jsonb CHECK (jsonb_typeof(result) = 'object'),
     finished_at timestamptz,
     cost_usd numeric CHECK (cost_usd >= 0),
+    usage_snapshot jsonb NOT NULL DEFAULT '{"cost_status":"unreported"}',
     PRIMARY KEY (eval_id, trial_id, reviewer),
     CHECK ((result IS NULL) = (finished_at IS NULL)),
     CHECK ((run_id IS NULL) = (deadline_at IS NULL))

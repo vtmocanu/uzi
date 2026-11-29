@@ -2147,6 +2147,20 @@ forge_ok AS MATERIALIZED (
               WHERE l.origin = t.forge_api_origin AND l.incarnation = t.forge_api_incarnation
                 AND l.observation_version = t.forge_api_observation_version
                 AND l.cooled_until <= now() AND l.reservation_run_id IS NULL))
+), forge_ready AS MATERIALIZED (
+    -- Read the clock from the post-lock origin-admission row, not before waiting.
+    SELECT t.*, clock_timestamp() AS grade_gate_at
+    FROM target t JOIN forge_ok ok ON ok.id = t.id
+), grade_claim AS (
+    UPDATE eval_gradings g SET claiming_registration_nonce = w.snapshot_register_nonce
+    FROM forge_ready t, workers w
+    WHERE t.kind = 'eval_grade' AND g.run_id = t.id AND w.id = @worker_id::uuid
+      AND w.snapshot_register_nonce IS NOT NULL AND g.claiming_registration_nonce IS NULL
+      AND g.finished_at IS NULL AND g.deadline_at > t.grade_gate_at
+    RETURNING g.run_id
+), deadline_admitted AS MATERIALIZED (
+    SELECT t.* FROM forge_ready t
+    WHERE t.kind <> 'eval_grade' OR t.id IN (SELECT run_id FROM grade_claim)
 ),
 forge_reservation AS (
     -- One conditional write, no retry. The existing row is locked only after
@@ -2159,7 +2173,7 @@ forge_reservation AS (
         reservation_incarnation = c.incarnation,
         reservation_version = c.observation_version,
         reservation_observation_version = c.observation_version
-    FROM target t
+    FROM deadline_admitted t
     WHERE c.user_id = t.user_id AND c.worker_id = @worker_id AND c.origin = t.forge_origin
       AND c.incarnation = t.forge_incarnation
       AND c.observation_version = t.forge_observation_version
@@ -2175,7 +2189,7 @@ forge_api_reservation AS (
         reservation_incarnation = c.incarnation,
         reservation_version = c.observation_version,
         reservation_observation_version = c.observation_version
-    FROM target t
+    FROM deadline_admitted t
     WHERE c.user_id = t.user_id AND c.worker_id = @worker_id AND c.origin = t.forge_api_origin
       AND t.forge_api_incarnation IS NOT NULL
       AND c.incarnation = t.forge_api_incarnation
@@ -2185,7 +2199,7 @@ forge_api_reservation AS (
     RETURNING c.reservation_run_id AS run_id
 ),
 forge_admitted AS MATERIALIZED (
-    SELECT t.* FROM target t
+    SELECT t.* FROM deadline_admitted t
     WHERE (t.forge_incarnation IS NULL
            OR EXISTS (SELECT 1 FROM forge_reservation fr WHERE fr.run_id = t.id))
       AND (t.forge_api_incarnation IS NULL
@@ -2225,13 +2239,7 @@ hold AS (
     FROM forge_admitted t
     WHERE t.policy_pending_fresh
     RETURNING 1
-), grade_claim AS (
-    UPDATE eval_gradings g SET claiming_registration_nonce = w.snapshot_register_nonce
-    FROM forge_admitted t, workers w
-    WHERE t.kind = 'eval_grade' AND g.run_id = t.id AND w.id = @worker_id::uuid
-      AND w.snapshot_register_nonce IS NOT NULL AND g.claiming_registration_nonce IS NULL
-      AND g.finished_at IS NULL AND g.deadline_at > clock_timestamp()
-    RETURNING g.run_id
+
 )
 UPDATE runs SET
     forge_admission = jsonb_build_object('generation', runs.claim_generation + 1, 'worker_id', @worker_id::uuid,
@@ -2292,7 +2300,6 @@ UPDATE runs SET
     -- the detector raised (e.g. "no worker online"). health_notified_at is NOT reset.
     health = 'ok', health_reason = NULL, health_since = NULL
 WHERE runs.id = (SELECT id FROM forge_admitted)
-  AND (runs.kind <> 'eval_grade' OR runs.id IN (SELECT run_id FROM grade_claim))
   AND runs.status = 'queued'
   AND runs.claim_generation = (SELECT claim_generation FROM forge_admitted)
 RETURNING runs.*;

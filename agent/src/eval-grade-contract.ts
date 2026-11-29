@@ -21,7 +21,7 @@ export function decodeEvalGradeInput(value: unknown) {
   const { base_sha, tree_sha, patch, prompt } = value as Record<string, unknown>;
   if (typeof base_sha !== "string" || !/^[0-9a-f]{40}$/.test(base_sha) ||
       typeof tree_sha !== "string" || !/^[0-9a-f]{40}$/.test(tree_sha) ||
-      typeof prompt !== "string" || !prompt.length || Buffer.byteLength(prompt) > PROMPT_LIMIT ||
+      typeof prompt !== "string" || !prompt.length || Buffer.byteLength(prompt) + Buffer.byteLength(EVAL_GRADE_BRIEF) > PROMPT_LIMIT ||
       typeof patch !== "string" || patch.length > 4 * Math.ceil(EVAL_ARTIFACT_LIMIT / 3)) {
     throw new Error("invalid eval grade input");
   }

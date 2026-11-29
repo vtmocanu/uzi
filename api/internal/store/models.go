@@ -521,6 +521,7 @@ type EvalGrading struct {
 	Result                    []byte             `json:"result"`
 	FinishedAt                pgtype.Timestamptz `json:"finished_at"`
 	CostUsd                   pgtype.Numeric     `json:"cost_usd"`
+	UsageSnapshot             []byte             `json:"usage_snapshot"`
 }
 
 type EvalTrial struct {

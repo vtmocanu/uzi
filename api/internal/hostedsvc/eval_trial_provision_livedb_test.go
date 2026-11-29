@@ -13,9 +13,36 @@ import (
 )
 
 func TestEvalTrialReplacesLegacyBoundWorkerLiveDB(t *testing.T) {
+	testEvalReplacesLegacyBoundWorker(t, "eval_trial", "eval_trial_v1")
+}
+
+func TestEvalGradeReplacesLegacyBoundWorkerLiveDB(t *testing.T) {
+	testEvalReplacesLegacyBoundWorker(t, "eval_grade", "eval_grade_v1")
+}
+
+func testEvalReplacesLegacyBoundWorker(t *testing.T, kind, capability string) {
+	t.Helper()
 	e := newWakeEnv(t, true)
 	run := e.queuedRun()
-	e.exec("UPDATE runs SET kind='eval_trial', issue_iid=NULL, report_only=true WHERE id=$1", run)
+	e.exec("UPDATE runs SET kind=$2, issue_iid=NULL, branch=NULL, harness='claude', report_only=true WHERE id=$1", run, kind)
+	if kind == "eval_grade" {
+		e.exec(`WITH parent AS (
+			INSERT INTO evals (owner_user_id, repo_id, idempotency_key, issue_iid, issue_title, issue_body,
+				issue_digest, base_sha, max_trials, admission_summary, status, confirmed_at)
+			SELECT user_id,repo_id,'reap-grade',1,'fixture','',repeat('b',64),repeat('a',40),1,'{}','grading',now()
+			FROM runs WHERE id=$1 RETURNING id,base_sha
+		), candidate AS (
+			INSERT INTO eval_candidates (eval_id,label,harness,model,effort,trials)
+			SELECT id,'a','claude','haiku','medium',1 FROM parent RETURNING id,eval_id
+		), trial AS (
+			INSERT INTO eval_trials (eval_id,candidate_id,ordinal,base_sha,status,finished_at)
+			SELECT p.id,c.id,1,p.base_sha,'completed',now() FROM parent p JOIN candidate c ON c.eval_id=p.id
+			RETURNING id,eval_id
+		)
+		INSERT INTO eval_gradings (eval_id,trial_id,reviewer,run_id,deadline_at)
+		SELECT eval_id,id,'lead',$1,clock_timestamp()+interval '15 minutes' FROM trial`, run)
+		t.Cleanup(func() { e.exec("DELETE FROM eval_gradings WHERE run_id=$1", run) })
+	}
 	if got := e.provision(); got != 1 {
 		t.Fatalf("initial provision = %d, want 1", got)
 	}
@@ -59,8 +86,8 @@ func TestEvalTrialReplacesLegacyBoundWorkerLiveDB(t *testing.T) {
 	if replacement == legacy {
 		t.Fatal("replacement reused legacy worker identity")
 	}
-	caps := []string{"eval_trial_v1"}
-	e.exec("UPDATE workers SET status='online', online_since=now(), last_heartbeat_at=now(), protocol_capabilities=$2 WHERE id=$1", replacement, caps)
+	caps := []string{capability}
+	e.exec("UPDATE workers SET status='online', online_since=now(), last_heartbeat_at=now(), protocol_capabilities=$2, snapshot_register_nonce='eval-fixture' WHERE id=$1", replacement, caps)
 	if _, err := e.prov.ReapPass(e.ctx); err != nil {
 		t.Fatalf("reap with capable worker: %v", err)
 	}

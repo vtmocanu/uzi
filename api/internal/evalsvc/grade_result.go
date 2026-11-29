@@ -191,7 +191,12 @@ func settleGradeResult(ctx context.Context, tx pgx.Tx, run store.Run, nonce pgty
 		RETURNING r.id, stamp.at
 	)
 	UPDATE eval_gradings g SET result=$5, finished_at=closed.at,
-		cost_usd=(SELECT cost_usd FROM run_usage_totals WHERE run_id=$1 AND cost_status='metered')
+		cost_usd=(SELECT cost_usd FROM run_usage_totals WHERE run_id=$1 AND cost_status='metered'),
+		usage_snapshot=COALESCE((SELECT jsonb_build_object(
+		    'input_tokens', input_tokens, 'output_tokens', output_tokens,
+		    'cache_read_tokens', cache_read_tokens, 'cache_creation_tokens', cache_creation_tokens,
+		    'cost_status', cost_status)
+		FROM run_usage_totals WHERE run_id=$1), '{"cost_status":"unreported"}'::jsonb)
 	FROM closed WHERE g.run_id=closed.id AND g.finished_at IS NULL`
 	tag, err := tx.Exec(ctx, settle, run.ID, run.ClaimGeneration > 0, nonce, stampRun, encoded)
 	if err != nil {

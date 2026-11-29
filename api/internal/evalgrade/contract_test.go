@@ -11,8 +11,8 @@ func TestSinglePromptBudget(t *testing.T) {
 	if !ok {
 		t.Fatal("empty patch did not fit")
 	}
-	patch := []byte(strings.Repeat("a", MaxPromptBytes-len(prefix)-2) + "é")
-	if got, ok := SinglePrompt("Title", "Task", patch); !ok || len(got) != MaxPromptBytes {
+	patch := []byte(strings.Repeat("a", MaxPromptBytes-len(systemBrief)-len(prefix)-2) + "é")
+	if got, ok := SinglePrompt("Title", "Task", patch); !ok || len(got)+len(systemBrief) != MaxPromptBytes {
 		t.Fatalf("exactly at the byte limit: len=%d ok=%t", len(got), ok)
 	}
 	if _, ok := SinglePrompt("Title", "Task", append(patch, 'a')); ok {

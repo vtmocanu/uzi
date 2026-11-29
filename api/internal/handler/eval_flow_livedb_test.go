@@ -323,12 +323,14 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 			!strings.Contains(wire.Prompt, patch) {
 			t.Fatalf("grade input did not carry the frozen artifact: %v", err)
 		}
+		makeRequest(http.MethodPost, "/publish", "{}", 1, http.StatusForbidden)
 		makeRequest(http.MethodPost, "/eval-grade-result", "{", 2, http.StatusConflict)
 		makeRequest(http.MethodPost, "/eval-grade-result", "{", 1, http.StatusNoContent)
 		makeRequest(http.MethodPost, "/eval-grade-result", "{", 1, http.StatusConflict)
 		report := bearerReq(router, http.MethodGet, evalPath+"/report", ownerToken)
 		assertStatus(report, http.StatusOK)
-		if !strings.Contains(report.Body.String(), "malformed_result") || !strings.Contains(report.Body.String(), `"status":"completed"`) {
+		if !strings.Contains(report.Body.String(), "malformed_result") || !strings.Contains(report.Body.String(), `"status":"completed"`) ||
+			!strings.Contains(report.Body.String(), `"cost_status":"unreported"`) {
 			t.Fatalf("grade did not settle the report: %s", report.Body.String())
 		}
 		return

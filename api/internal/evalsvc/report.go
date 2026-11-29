@@ -152,6 +152,7 @@ type Report struct {
 }
 
 type GradeReport struct {
+	Usage    json.RawMessage `json:"usage"`
 	TrialID  uuid.UUID       `json:"trial_id"`
 	Reviewer string          `json:"reviewer"`
 	Result   json.RawMessage `json:"result,omitempty"`
@@ -172,7 +173,7 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 			return Report{}, err
 		}
 		for _, grade := range grades {
-			entry := GradeReport{TrialID: grade.TrialID, Reviewer: grade.Reviewer, Result: grade.Result}
+			entry := GradeReport{TrialID: grade.TrialID, Reviewer: grade.Reviewer, Result: grade.Result, Usage: grade.UsageSnapshot}
 			if grade.CostUsd.Valid {
 				value, err := grade.CostUsd.MarshalJSON()
 				if err != nil {
@@ -207,7 +208,11 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 				continue
 			}
 			if grading {
-				countGradedTrial(&count, t, verdicts[t.ID])
+				verdict := verdicts[t.ID]
+				if verdict == "" && (view.Status == "completed" || view.Status == "cancelled" || view.Status == "failed") {
+					verdict = "unknown"
+				}
+				countGradedTrial(&count, t, verdict)
 				continue
 			}
 			switch t.Status {

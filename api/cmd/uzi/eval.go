@@ -218,8 +218,9 @@ func previewEvalGrading(cmd *cobra.Command, env Env, gf *globalFlags, id string,
 		Revision  int32 `json:"revision"`
 		Admission struct {
 			Grading *struct {
-				Endpoint string `json:"endpoint"`
-				MaxRuns  int32  `json:"max_runs"`
+				Endpoint        string `json:"endpoint"`
+				MaxRuns         int32  `json:"max_runs"`
+				AdmissionNotice string `json:"admission_notice"`
 			} `json:"grading"`
 		} `json:"admission_summary"`
 	}
@@ -232,6 +233,9 @@ func previewEvalGrading(cmd *cobra.Command, env Env, gf *globalFlags, id string,
 	grading := draft.Admission.Grading
 	if grading == nil {
 		return true, false, nil
+	}
+	if grading.AdmissionNotice != "" {
+		fmt.Fprintln(env.Stderr, uzicli.CellText(grading.AdmissionNotice))
 	}
 	fmt.Fprintf(env.Stderr, "Revision %d allows up to %d grading runs and sends trial diffs to %s. Continue? [y/N] ",
 		rev, grading.MaxRuns, uzicli.CellText(grading.Endpoint))
