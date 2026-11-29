@@ -1422,6 +1422,41 @@ describe("lead Go build-cache cleanup rule (issue #4346)", () => {
   });
 });
 
+// Self-improve: cold Go module cache. Advisory guidance carried by the lead guardrail prefix
+// and WORKER_RUNTIME_APPEND; it must never teach a prefetch step.
+describe("Go module fetch rule (cold module cache)", () => {
+  const flat = (s: string): string => s.replace(/\s+/g, " ");
+  const RULE =
+    "During implementation or validation, give a required Go build, test, vet or lint command enough time for a cold module cache and a possible toolchain download, within the harness limits and remaining turn budget. Run no Go command just to warm the cache, and report a fetch failure or timeout without skipping, weakening or claiming success for a required check. If you need dependency source during that work, locate it with `go list -m -f '{{.Dir}}' <module>` and read that directory through the permitted shell; an empty or failed lookup does not establish that the source is missing.";
+  const PHRASES = [
+    "Run no Go command just to warm the cache",
+    "report a fetch failure or timeout without skipping, weakening or claiming success for a required check",
+    "`go list -m -f '{{.Dir}}' <module>`",
+  ];
+  const check = (text: string): void => {
+    const t = flat(text);
+    assert.ok(t.includes(RULE), "carries the full rule");
+    for (const phrase of PHRASES) assert.ok(t.includes(phrase), `missing ${JSON.stringify(phrase)}`);
+    assert.ok(!t.includes("go mod download"), "must not teach a prefetch step");
+  };
+  const cases = [
+    ["builtin lead, claude", undefined, { harness: "claude" }],
+    ["customized lead, claude", "custom lead prompt", { harness: "claude" }],
+    ["builtin lead, claude guarded", undefined, { harness: "claude", guardedCommand: { unavailable: [] } }],
+    ["builtin lead, codex", undefined, { harness: "codex" }],
+    ["customized lead, codex", "custom lead prompt", { harness: "codex" }],
+    ["builtin lead, seeded", undefined, { harness: "claude", seeded: true }],
+  ] as const;
+  for (const [label, body, opts] of cases) {
+    it(`${label}: the composed system prompt carries the module fetch rule`, () => {
+      check(buildLeadSystemPrompt(body, opts).append);
+    });
+  }
+  it("WORKER_RUNTIME_APPEND carries the module fetch rule", () => {
+    check(WORKER_RUNTIME_APPEND);
+  });
+});
+
 describe("buildLeadSystemPrompt", () => {
   it("returns the claude_code preset with an appended reminder (not a bare replace)", () => {
     const sp = buildLeadSystemPrompt(undefined);
