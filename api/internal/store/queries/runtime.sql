@@ -10721,14 +10721,17 @@ WITH locked AS (
            OR (runs.status = 'awaiting_approval' AND runs.gate_revision = sqlc.narg('expected_gate_revision')::bigint))
     FOR UPDATE
 )
-INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision)
+INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision, client_ref)
 SELECT locked.id, 'approve_plan', @body,
        CASE WHEN locked.kind IN ('chat', 'judge') THEN NULL
             WHEN locked.status = 'awaiting_approval' AND locked.gate_revision > 0 THEN 'bound'
             WHEN locked.status = 'awaiting_approval' THEN NULL
             ELSE 'unbound' END,
        CASE WHEN locked.kind NOT IN ('chat', 'judge') AND locked.status = 'awaiting_approval' AND locked.gate_revision > 0
-            THEN locked.gate_revision END
+            THEN locked.gate_revision END,
+       -- PRD #4847 m4: the Slack gate claim id correlating this verdict with its anchor claim
+       -- (NULL for web/CLI; never set on a replay path).
+       sqlc.narg('client_ref')::uuid
 FROM locked
 RETURNING *;
 
@@ -10849,14 +10852,15 @@ WITH bumped AS (
            OR (runs.status = 'awaiting_approval' AND runs.gate_revision = sqlc.narg('expected_gate_revision')::bigint))
     RETURNING runs.id AS run_id, runs.status AS run_status, runs.gate_revision AS run_gate_revision, runs.kind AS run_kind
 )
-INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision)
+INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision, client_ref)
 SELECT bumped.run_id, 'revise_plan', @body,
        CASE WHEN bumped.run_kind IN ('chat', 'judge') THEN NULL
             WHEN bumped.run_status = 'awaiting_approval' AND bumped.run_gate_revision > 0 THEN 'bound'
             WHEN bumped.run_status = 'awaiting_approval' THEN NULL
             ELSE 'unbound' END,
        CASE WHEN bumped.run_kind NOT IN ('chat', 'judge') AND bumped.run_status = 'awaiting_approval' AND bumped.run_gate_revision > 0
-            THEN bumped.run_gate_revision END
+            THEN bumped.run_gate_revision END,
+       sqlc.narg('client_ref')::uuid
 FROM bumped
 RETURNING *;
 
@@ -10969,14 +10973,15 @@ WITH selected AS (
 -- PRD #1795 M2: INSERT ... SELECT FROM the update CTE (not VALUES), so the row is stamped with
 -- the binding of the row the UPDATE locked and exists only when the UPDATE matched. Binding
 -- rules: see CreateGateVerdictInput.
-INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision)
+INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision, client_ref)
 SELECT selected.run_id, 'approve_plan', @body,
        CASE WHEN selected.run_kind IN ('chat', 'judge') THEN NULL
             WHEN selected.run_status = 'awaiting_approval' AND selected.run_gate_revision > 0 THEN 'bound'
             WHEN selected.run_status = 'awaiting_approval' THEN NULL
             ELSE 'unbound' END,
        CASE WHEN selected.run_kind NOT IN ('chat', 'judge') AND selected.run_status = 'awaiting_approval' AND selected.run_gate_revision > 0
-            THEN selected.run_gate_revision END
+            THEN selected.run_gate_revision END,
+       sqlc.narg('client_ref')::uuid
 FROM selected
 RETURNING *;
 
@@ -11035,7 +11040,7 @@ WITH stamped AS (
            OR (runs.status = 'awaiting_approval' AND runs.gate_revision = sqlc.narg('expected_gate_revision')::bigint))
     RETURNING runs.id AS run_id, runs.status AS run_status, runs.gate_revision AS run_gate_revision, runs.kind AS run_kind
 )
-INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision)
+INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision, client_ref)
 SELECT stamped.run_id, @kind, @body,
        CASE WHEN @kind::text <> 'reject_plan' OR stamped.run_kind IN ('chat', 'judge') THEN NULL
             WHEN stamped.run_status = 'awaiting_approval' AND stamped.run_gate_revision > 0 THEN 'bound'
@@ -11043,7 +11048,8 @@ SELECT stamped.run_id, @kind, @body,
             ELSE 'unbound' END,
        CASE WHEN @kind::text = 'reject_plan' AND stamped.run_kind NOT IN ('chat', 'judge')
                  AND stamped.run_status = 'awaiting_approval' AND stamped.run_gate_revision > 0
-            THEN stamped.run_gate_revision END
+            THEN stamped.run_gate_revision END,
+       sqlc.narg('client_ref')::uuid
 FROM stamped
 RETURNING *;
 
@@ -11586,7 +11592,7 @@ ORDER BY id ASC;
 -- model instead of minting a query-specific row type. Dropping a column here is not a
 -- local edit: it re-types this query and breaks the workersvc.Store interface, the
 -- service signature, the handler and its fake.
-SELECT id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported FROM run_user_inputs
+SELECT id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref FROM run_user_inputs
 WHERE run_id = @run_id AND kind IN ('follow_up', 'scope')
 ORDER BY id DESC;
 

@@ -6,6 +6,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -48,25 +49,50 @@ func (s *Service) admitApproval(ctx context.Context, owner, runID uuid.UUID, bod
 	}
 	// Keep the transaction opener local: the bound facade must never open a nested transaction.
 	opener := &Service{txBeginner: beginner}
+	claimed := opts.claimedGate()
 	tx, err := opener.beginReadCommitted(ctx)
 	if err != nil {
+		if claimed {
+			err = gateTxNotStarted(err)
+		}
 		return SubmitInputResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if claimed {
+		// Bound the waits before taking any lock; SET LOCAL ends with the transaction.
+		if err := setClaimedGateTimeouts(ctx, tx); err != nil {
+			return SubmitInputResult{}, gateTxNotStarted(err)
+		}
+	}
 	q := approvalQueries(tx)
 	run, err := q.GetRunByIDForUpdate(ctx, runID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SubmitInputResult{}, ErrRunNotFound
 	}
 	if err != nil {
+		if claimed {
+			err = gateTxNotStarted(err)
+		}
 		return SubmitInputResult{}, err
 	}
 	if run.UserID != owner {
 		return SubmitInputResult{}, ErrRunNotFound
 	}
+	if claimed && run.Kind == runkind.CrossCheck {
+		return SubmitInputResult{}, ErrRunNotFound
+	}
 	// Preserve expected-revision and terminal refusal precedence.
 	if opts.ExpectedGateRevision != nil {
 		if err := checkExpectedGateRevision(run, *opts.ExpectedGateRevision); err != nil {
+			return SubmitInputResult{}, err
+		}
+	}
+	if opts.Precondition != nil {
+		txq, ok := q.(*store.Queries)
+		if !ok {
+			return SubmitInputResult{}, errors.New("gate precondition requires transaction-bound queries")
+		}
+		if err := opts.Precondition(ctx, txq, run); err != nil {
 			return SubmitInputResult{}, err
 		}
 	}
@@ -91,7 +117,7 @@ func (s *Service) admitApproval(ctx context.Context, owner, runID uuid.UUID, bod
 			if err != nil {
 				return SubmitInputResult{}, err
 			}
-			if err = tx.Commit(ctx); err != nil {
+			if err = commitGateTx(ctx, tx, claimed); err != nil {
 				return SubmitInputResult{}, err
 			}
 			return result, nil
@@ -104,7 +130,7 @@ func (s *Service) admitApproval(ctx context.Context, owner, runID uuid.UUID, bod
 	if err != nil {
 		return SubmitInputResult{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := commitGateTx(ctx, tx, claimed); err != nil {
 		return SubmitInputResult{}, err
 	}
 	return result, nil

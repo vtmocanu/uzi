@@ -738,7 +738,7 @@ WITH cancelled AS (
 )
 INSERT INTO run_user_inputs (run_id, kind, body)
 SELECT cancelled.id, 'pause_cancel', NULL::text FROM cancelled
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 // Withdraw a pending pause AND write the kind='pause_cancel' audit row in ONE statement
@@ -766,6 +766,7 @@ func (q *Queries) CancelPauseInput(ctx context.Context, id uuid.UUID) (RunUserIn
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -4118,8 +4119,8 @@ func (q *Queries) CountWorkerNonTerminalRuns(ctx context.Context, arg CountWorke
 const createApprovePlanInput = `-- name: CreateApprovePlanInput :one
 WITH selected AS (
     UPDATE runs SET
-        agent_source     = $2,
-        agent_exclusions = $3,
+        agent_source     = $3,
+        agent_exclusions = $4,
         -- PRD #122 M1: the SERVER-AUTHORITATIVE freeze for the human path. Copy the
         -- approved candidate into the immutable frozen list at approve time, IDEMPOTENTLY
         -- — COALESCE keeps an already-frozen value, so a double-approve (or a re-gate
@@ -4140,7 +4141,7 @@ WITH selected AS (
         completion_contract = CASE
             WHEN runs.completion_contract_version IS NOT NULL AND runs.completion_contract IS NULL
                  AND COALESCE(runs.milestones_frozen, runs.milestones_candidate) IS NOT NULL
-            THEN $4::jsonb
+            THEN $5::jsonb
             ELSE runs.completion_contract END,
         contract_revision = CASE
             WHEN runs.completion_contract_version IS NOT NULL AND runs.completion_contract IS NULL
@@ -4164,32 +4165,32 @@ WITH selected AS (
         budget_max_iterations = COALESCE(runs.budget_max_iterations,
             CASE WHEN COALESCE(jsonb_array_length(COALESCE(runs.milestones_frozen, runs.milestones_candidate)), 0) <= 1
                      THEN CASE runs.size_class
-                              WHEN 'l' THEN $5::int * $6::int
+                              WHEN 'l' THEN $6::int * $7::int
                               ELSE NULL END
-                 ELSE $5::int * LEAST(jsonb_array_length(COALESCE(runs.milestones_frozen, runs.milestones_candidate)), $7::int) END),
+                 ELSE $6::int * LEAST(jsonb_array_length(COALESCE(runs.milestones_frozen, runs.milestones_candidate)), $8::int) END),
         budget_wall_seconds = COALESCE(runs.budget_wall_seconds,
             CASE WHEN COALESCE(jsonb_array_length(COALESCE(runs.milestones_frozen, runs.milestones_candidate)), 0) <= 1
                      THEN CASE runs.size_class
-                              WHEN 'l' THEN LEAST($8::int * $6::int, $9::int)
+                              WHEN 'l' THEN LEAST($9::int * $7::int, $10::int)
                               ELSE NULL END
-                 ELSE LEAST($8::int * LEAST(jsonb_array_length(COALESCE(runs.milestones_frozen, runs.milestones_candidate)), $7::int), $9::int) END),
+                 ELSE LEAST($9::int * LEAST(jsonb_array_length(COALESCE(runs.milestones_frozen, runs.milestones_candidate)), $8::int), $10::int) END),
         updated_at       = now()
-    WHERE runs.id = $10
+    WHERE runs.id = $11
       AND (runs.milestones_frozen IS NULL OR runs.milestones_candidate IS NOT DISTINCT FROM runs.milestones_frozen)
       AND (NOT EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = runs.id)
            OR (runs.status = 'awaiting_approval'
-               AND $11::bigint = runs.gate_revision
-               AND $4::jsonb->>'profile' = 'semantic'
-               AND $4::jsonb->'semantic_presentation' =
+               AND $12::bigint = runs.gate_revision
+               AND $5::jsonb->>'profile' = 'semantic'
+               AND $5::jsonb->'semantic_presentation' =
                    runs.gate_presented_payload->'semantic'
-               AND $4::jsonb->'semantic_presentation'->'candidate' =
+               AND $5::jsonb->'semantic_presentation'->'candidate' =
                    (SELECT sp.candidate FROM semantic_planning sp WHERE sp.run_id = runs.id)
-               AND $4::jsonb->'semantic_approval'->>'presentation_digest' =
+               AND $5::jsonb->'semantic_approval'->>'presentation_digest' =
                    encode(runs.gate_payload_digest, 'hex')))
       -- PRD #1795 M2 (D5): a verdict sent against a revision the run no longer shows writes
       -- NOTHING — no selection, no milestone/contract/budget freeze, no input row.
-      AND ($11::bigint IS NULL
-           OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $11::bigint))
+      AND ($12::bigint IS NULL
+           OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $12::bigint))
       -- Issue #2680: the completion_contract above is built IN GO from a snapshot read of the
       -- milestone source, and this statement freezes the source as it is at WRITE time, so a
       -- candidate republished between the two would freeze list B beside a contract built from
@@ -4207,23 +4208,25 @@ WITH selected AS (
       AND NOT (runs.completion_contract_version IS NOT NULL AND runs.completion_contract IS NULL
                AND COALESCE(runs.milestones_frozen, runs.milestones_candidate) IS NOT NULL
                AND COALESCE(runs.milestones_frozen, runs.milestones_candidate)
-                   IS DISTINCT FROM $12::jsonb)
+                   IS DISTINCT FROM $13::jsonb)
     RETURNING runs.id AS run_id, runs.status AS run_status, runs.gate_revision AS run_gate_revision, runs.kind AS run_kind
 )
-INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision)
+INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision, client_ref)
 SELECT selected.run_id, 'approve_plan', $1,
        CASE WHEN selected.run_kind IN ('chat', 'judge') THEN NULL
             WHEN selected.run_status = 'awaiting_approval' AND selected.run_gate_revision > 0 THEN 'bound'
             WHEN selected.run_status = 'awaiting_approval' THEN NULL
             ELSE 'unbound' END,
        CASE WHEN selected.run_kind NOT IN ('chat', 'judge') AND selected.run_status = 'awaiting_approval' AND selected.run_gate_revision > 0
-            THEN selected.run_gate_revision END
+            THEN selected.run_gate_revision END,
+       $2::uuid
 FROM selected
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateApprovePlanInputParams struct {
 	Body                     pgtype.Text `json:"body"`
+	ClientRef                pgtype.UUID `json:"client_ref"`
 	AgentSource              pgtype.Text `json:"agent_source"`
 	AgentExclusions          []byte      `json:"agent_exclusions"`
 	CompletionContract       []byte      `json:"completion_contract"`
@@ -4254,6 +4257,7 @@ type CreateApprovePlanInputParams struct {
 func (q *Queries) CreateApprovePlanInput(ctx context.Context, arg CreateApprovePlanInputParams) (RunUserInput, error) {
 	row := q.db.QueryRow(ctx, createApprovePlanInput,
 		arg.Body,
+		arg.ClientRef,
 		arg.AgentSource,
 		arg.AgentExclusions,
 		arg.CompletionContract,
@@ -4283,6 +4287,7 @@ func (q *Queries) CreateApprovePlanInput(ctx context.Context, arg CreateApproveP
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -4290,7 +4295,7 @@ func (q *Queries) CreateApprovePlanInput(ctx context.Context, arg CreateApproveP
 const createCompletionDecisionInput = `-- name: CreateCompletionDecisionInput :one
 INSERT INTO run_user_inputs (run_id, kind, body, question_id)
 VALUES ($1, 'completion_decision', $2, $3)
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateCompletionDecisionInputParams struct {
@@ -4322,6 +4327,7 @@ func (q *Queries) CreateCompletionDecisionInput(ctx context.Context, arg CreateC
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -4415,26 +4421,30 @@ const createGateVerdictInput = `-- name: CreateGateVerdictInput :one
 WITH locked AS (
     SELECT runs.id, runs.status, runs.gate_revision, runs.kind
     FROM runs
-    WHERE runs.id = $2
+    WHERE runs.id = $3
       AND (runs.milestones_frozen IS NULL OR runs.milestones_candidate IS NOT DISTINCT FROM runs.milestones_frozen)
-      AND ($3::bigint IS NULL
-           OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $3::bigint))
+      AND ($4::bigint IS NULL
+           OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $4::bigint))
     FOR UPDATE
 )
-INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision)
+INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision, client_ref)
 SELECT locked.id, 'approve_plan', $1,
        CASE WHEN locked.kind IN ('chat', 'judge') THEN NULL
             WHEN locked.status = 'awaiting_approval' AND locked.gate_revision > 0 THEN 'bound'
             WHEN locked.status = 'awaiting_approval' THEN NULL
             ELSE 'unbound' END,
        CASE WHEN locked.kind NOT IN ('chat', 'judge') AND locked.status = 'awaiting_approval' AND locked.gate_revision > 0
-            THEN locked.gate_revision END
+            THEN locked.gate_revision END,
+       -- PRD #4847 m4: the Slack gate claim id correlating this verdict with its anchor claim
+       -- (NULL for web/CLI; never set on a replay path).
+       $2::uuid
 FROM locked
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateGateVerdictInputParams struct {
 	Body                 pgtype.Text `json:"body"`
+	ClientRef            pgtype.UUID `json:"client_ref"`
 	RunID                uuid.UUID   `json:"run_id"`
 	ExpectedGateRevision pgtype.Int8 `json:"expected_gate_revision"`
 }
@@ -4458,7 +4468,12 @@ type CreateGateVerdictInputParams struct {
 // that exact revision of an awaiting_approval gate, so a mismatch writes nothing and returns
 // no row; the caller re-reads the run and answers gate_revision_mismatch.
 func (q *Queries) CreateGateVerdictInput(ctx context.Context, arg CreateGateVerdictInputParams) (RunUserInput, error) {
-	row := q.db.QueryRow(ctx, createGateVerdictInput, arg.Body, arg.RunID, arg.ExpectedGateRevision)
+	row := q.db.QueryRow(ctx, createGateVerdictInput,
+		arg.Body,
+		arg.ClientRef,
+		arg.RunID,
+		arg.ExpectedGateRevision,
+	)
 	var i RunUserInput
 	err := row.Scan(
 		&i.ID,
@@ -4476,6 +4491,7 @@ func (q *Queries) CreateGateVerdictInput(ctx context.Context, arg CreateGateVerd
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -4498,7 +4514,7 @@ WITH paused_req AS (
 )
 INSERT INTO run_user_inputs (run_id, kind, body)
 SELECT paused_req.id, 'pause', $1 FROM paused_req
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreatePauseInputParams struct {
@@ -4544,6 +4560,7 @@ func (q *Queries) CreatePauseInput(ctx context.Context, arg CreatePauseInputPara
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -5353,7 +5370,7 @@ func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (Run, erro
 const createRunAnswerInput = `-- name: CreateRunAnswerInput :one
 INSERT INTO run_user_inputs (run_id, kind, body, question_id)
 VALUES ($1, 'answer', $2, $3)
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateRunAnswerInputParams struct {
@@ -5396,6 +5413,7 @@ func (q *Queries) CreateRunAnswerInput(ctx context.Context, arg CreateRunAnswerI
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -5404,7 +5422,7 @@ const createRunInput = `-- name: CreateRunInput :one
 
 INSERT INTO run_user_inputs (run_id, kind, body)
 VALUES ($1, $2, $3)
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateRunInputParams struct {
@@ -5441,6 +5459,7 @@ func (q *Queries) CreateRunInput(ctx context.Context, arg CreateRunInputParams) 
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -5448,25 +5467,27 @@ func (q *Queries) CreateRunInput(ctx context.Context, arg CreateRunInputParams) 
 const createRunReviseInputIfUnderCap = `-- name: CreateRunReviseInputIfUnderCap :one
 WITH bumped AS (
     UPDATE runs SET revise_count = runs.revise_count + 1
-    WHERE runs.id = $2 AND runs.revise_count < $3::int
-      AND ($4::bigint IS NULL
-           OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $4::bigint))
+    WHERE runs.id = $3 AND runs.revise_count < $4::int
+      AND ($5::bigint IS NULL
+           OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $5::bigint))
     RETURNING runs.id AS run_id, runs.status AS run_status, runs.gate_revision AS run_gate_revision, runs.kind AS run_kind
 )
-INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision)
+INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision, client_ref)
 SELECT bumped.run_id, 'revise_plan', $1,
        CASE WHEN bumped.run_kind IN ('chat', 'judge') THEN NULL
             WHEN bumped.run_status = 'awaiting_approval' AND bumped.run_gate_revision > 0 THEN 'bound'
             WHEN bumped.run_status = 'awaiting_approval' THEN NULL
             ELSE 'unbound' END,
        CASE WHEN bumped.run_kind NOT IN ('chat', 'judge') AND bumped.run_status = 'awaiting_approval' AND bumped.run_gate_revision > 0
-            THEN bumped.run_gate_revision END
+            THEN bumped.run_gate_revision END,
+       $2::uuid
 FROM bumped
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateRunReviseInputIfUnderCapParams struct {
 	Body                 pgtype.Text `json:"body"`
+	ClientRef            pgtype.UUID `json:"client_ref"`
 	RunID                uuid.UUID   `json:"run_id"`
 	MaxRevisions         int32       `json:"max_revisions"`
 	ExpectedGateRevision pgtype.Int8 `json:"expected_gate_revision"`
@@ -5548,6 +5569,7 @@ type CreateRunReviseInputIfUnderCapParams struct {
 func (q *Queries) CreateRunReviseInputIfUnderCap(ctx context.Context, arg CreateRunReviseInputIfUnderCapParams) (RunUserInput, error) {
 	row := q.db.QueryRow(ctx, createRunReviseInputIfUnderCap,
 		arg.Body,
+		arg.ClientRef,
 		arg.RunID,
 		arg.MaxRevisions,
 		arg.ExpectedGateRevision,
@@ -5569,6 +5591,7 @@ func (q *Queries) CreateRunReviseInputIfUnderCap(ctx context.Context, arg Create
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -5588,7 +5611,7 @@ superseded AS (
 )
 INSERT INTO run_user_inputs (run_id, kind, body)
 SELECT capped.id, 'scope', $1 FROM capped
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateScopeCeilingInputParams struct {
@@ -5640,19 +5663,20 @@ func (q *Queries) CreateScopeCeilingInput(ctx context.Context, arg CreateScopeCe
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
 
 const createStopVerdictInput = `-- name: CreateStopVerdictInput :one
 WITH stamped AS (
-    UPDATE runs SET stop_kind = $3, stop_reason = $4, updated_at = now()
-    WHERE runs.id = $5
-      AND ($6::bigint IS NULL
-           OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $6::bigint))
+    UPDATE runs SET stop_kind = $4, stop_reason = $5, updated_at = now()
+    WHERE runs.id = $6
+      AND ($7::bigint IS NULL
+           OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $7::bigint))
     RETURNING runs.id AS run_id, runs.status AS run_status, runs.gate_revision AS run_gate_revision, runs.kind AS run_kind
 )
-INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision)
+INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision, client_ref)
 SELECT stamped.run_id, $1, $2,
        CASE WHEN $1::text <> 'reject_plan' OR stamped.run_kind IN ('chat', 'judge') THEN NULL
             WHEN stamped.run_status = 'awaiting_approval' AND stamped.run_gate_revision > 0 THEN 'bound'
@@ -5660,14 +5684,16 @@ SELECT stamped.run_id, $1, $2,
             ELSE 'unbound' END,
        CASE WHEN $1::text = 'reject_plan' AND stamped.run_kind NOT IN ('chat', 'judge')
                  AND stamped.run_status = 'awaiting_approval' AND stamped.run_gate_revision > 0
-            THEN stamped.run_gate_revision END
+            THEN stamped.run_gate_revision END,
+       $3::uuid
 FROM stamped
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateStopVerdictInputParams struct {
 	Kind                 string      `json:"kind"`
 	Body                 pgtype.Text `json:"body"`
+	ClientRef            pgtype.UUID `json:"client_ref"`
 	StopKind             pgtype.Text `json:"stop_kind"`
 	StopReason           pgtype.Text `json:"stop_reason"`
 	RunID                uuid.UUID   `json:"run_id"`
@@ -5716,6 +5742,7 @@ func (q *Queries) CreateStopVerdictInput(ctx context.Context, arg CreateStopVerd
 	row := q.db.QueryRow(ctx, createStopVerdictInput,
 		arg.Kind,
 		arg.Body,
+		arg.ClientRef,
 		arg.StopKind,
 		arg.StopReason,
 		arg.RunID,
@@ -5738,6 +5765,7 @@ func (q *Queries) CreateStopVerdictInput(ctx context.Context, arg CreateStopVerd
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -13789,7 +13817,7 @@ func (q *Queries) ListDockerBlockedReposForUser(ctx context.Context, arg ListDoc
 }
 
 const listFollowUpInputsForRun = `-- name: ListFollowUpInputsForRun :many
-SELECT id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported FROM run_user_inputs
+SELECT id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref FROM run_user_inputs
 WHERE run_id = $1 AND kind IN ('follow_up', 'scope')
 ORDER BY id DESC
 `
@@ -13835,6 +13863,7 @@ func (q *Queries) ListFollowUpInputsForRun(ctx context.Context, runID uuid.UUID)
 			&i.GateRevision,
 			&i.IncludedAt,
 			&i.InclusionReported,
+			&i.ClientRef,
 		); err != nil {
 			return nil, err
 		}
@@ -31739,7 +31768,7 @@ WITH stamped AS (
 )
 INSERT INTO run_user_inputs (run_id, kind, body)
 SELECT stamped.id, 'cancel', $1::text FROM stamped
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type StampTerminalTargetCancelInputParams struct {
@@ -31780,6 +31809,7 @@ func (q *Queries) StampTerminalTargetCancelInput(ctx context.Context, arg StampT
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }

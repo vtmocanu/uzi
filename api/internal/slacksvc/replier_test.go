@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -24,16 +25,14 @@ type fakeReplierStore struct {
 	userErr   error
 	anchor    store.SlackRunMessage
 	anchorErr error
-	gateSet   []store.SetSlackRunGateParams
 
-	// CAS state (PRD #41 Decision 10c): SetSlackRunGateIf models an atomic
-	// compare-and-swap — the FIRST caller finding the expected state wins (returns a
-	// row); every later caller sees the state changed and gets pgx.ErrNoRows. casErr,
-	// when set, is returned to every caller (a DB error path).
-	mu        sync.Mutex
-	gateSetIf []store.SetSlackRunGateIfParams
-	casWon    int
-	casErr    error
+	// cl, when set, owns the live anchor: both anchor reads serve its row.
+	cl *fakeClaimer
+	// staleByRoot, when set, is what the by-root read returns instead: a handler that read the
+	// anchor before another decision claimed it (both are past their initial reads).
+	staleByRoot *store.SlackRunMessage
+
+	mu sync.Mutex
 
 	// PRD #191 M2: chat anchor inserts.
 	chatAnchors   []store.InsertSlackChatAnchorParams
@@ -44,11 +43,26 @@ func (f *fakeReplierStore) GetConfirmedUserBySlackID(context.Context, pgtype.Tex
 	return f.user, f.userErr
 }
 func (f *fakeReplierStore) GetSlackRunMessageByRoot(context.Context, store.GetSlackRunMessageByRootParams) (store.SlackRunMessage, error) {
+	if f.staleByRoot != nil {
+		return *f.staleByRoot, nil
+	}
+	if f.cl != nil && f.anchorErr == nil {
+		return f.cl.Anchor(), nil
+	}
 	return f.anchor, f.anchorErr
 }
-func (f *fakeReplierStore) SetSlackRunGate(_ context.Context, arg store.SetSlackRunGateParams) (store.SlackRunMessage, error) {
-	f.gateSet = append(f.gateSet, arg)
-	return store.SlackRunMessage{}, nil
+func (f *fakeReplierStore) GetSlackRunMessage(context.Context, uuid.UUID) (store.SlackRunMessage, error) {
+	if f.cl != nil && f.anchorErr == nil {
+		return f.cl.Anchor(), nil
+	}
+	return f.anchor, f.anchorErr
+}
+
+// wireClaims gives the replier store and the submitter one claimer over the store's anchor.
+func (f *fakeReplierStore) wireClaims(sub *fakeSubmitter) *fakeClaimer {
+	f.cl = newFakeClaimer(f.anchor)
+	sub.cl = f.cl
+	return f.cl
 }
 func (f *fakeReplierStore) InsertSlackChatAnchor(_ context.Context, arg store.InsertSlackChatAnchorParams) (store.SlackRunMessage, error) {
 	f.mu.Lock()
@@ -59,20 +73,6 @@ func (f *fakeReplierStore) InsertSlackChatAnchor(_ context.Context, arg store.In
 	}
 	return store.SlackRunMessage{RunID: arg.RunID, ChannelID: arg.ChannelID, RootTs: arg.RootTs, StatusTs: arg.StatusTs}, nil
 }
-func (f *fakeReplierStore) SetSlackRunGateIf(_ context.Context, arg store.SetSlackRunGateIfParams) (store.SlackRunMessage, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.gateSetIf = append(f.gateSetIf, arg)
-	if f.casErr != nil {
-		return store.SlackRunMessage{}, f.casErr
-	}
-	if f.casWon > 0 {
-		return store.SlackRunMessage{}, pgx.ErrNoRows // already taken → loser
-	}
-	f.casWon++
-	return store.SlackRunMessage{RunID: arg.RunID}, nil // winner
-}
-
 func reply(text string) MessageReply {
 	return MessageReply{SlackUserID: "Uauth", ChannelID: "D1", ThreadTS: "root1", MessageTS: "reply1", Text: text}
 }
@@ -90,34 +90,60 @@ func liveRun(runID, userID uuid.UUID, status string) store.Run {
 	return store.Run{ID: runID, UserID: userID, Status: status}
 }
 
-// A reply while the gate is reject-pending IS the reasoned rejection: it submits
-// reject_plan with the reply text, resolves the gate button-free, acks, and never
-// echoes the reason back to Slack.
+// replierEnv is a Replier over one claimer: the anchor the store serves is the one the claim
+// mutates, so a claim one reply makes is what the next handler reads.
+type replierEnv struct {
+	runID uuid.UUID
+	user  store.User
+	fs    *fakeReplierStore
+	sub   *fakeSubmitter
+	fp    *fakePoster
+	cl    *fakeClaimer
+	r     *Replier
+}
+
+func newReplierEnv(t *testing.T, anchor func(uuid.UUID) store.SlackRunMessage) *replierEnv {
+	t.Helper()
+	e := &replierEnv{runID: uuid.New(), user: store.User{ID: uuid.New()}, fp: &fakePoster{}}
+	e.fs = &fakeReplierStore{user: e.user, anchor: anchor(e.runID)}
+	e.sub = &fakeSubmitter{run: awaitingRun(e.runID, e.user.ID)}
+	e.cl = e.fs.wireClaims(e.sub)
+	e.r = NewReplier(e.fs, e.sub, e.fp, nil)
+	return e
+}
+
+func (e *replierEnv) say(text string) { e.r.HandleMessage(context.Background(), reply(text)) }
+
+func pendingAnchor(state string) func(uuid.UUID) store.SlackRunMessage {
+	return func(id uuid.UUID) store.SlackRunMessage { return anchorRow(id, state) }
+}
+
+// A reply while the LEGACY gate is reject-pending IS the reasoned rejection: it claims the gate
+// from reject_pending, submits the claimed reject with the reply text, settles, resolves the card
+// button-free, acks, and never echoes the reason back to Slack.
 func TestReplierRejectPendingSubmitsReasonedReject(t *testing.T) {
-	runID, user := uuid.New(), store.User{ID: uuid.New()}
-	fs := &fakeReplierStore{user: user, anchor: anchorRow(runID, gateStateRejectPending)}
-	sub := &fakeSubmitter{run: awaitingRun(runID, user.ID)}
-	fp := &fakePoster{}
-	r := NewReplier(fs, sub, fp, nil)
+	e := newReplierEnv(t, pendingAnchor(gateStateRejectPending))
+	e.say("wrong approach, use pgx")
 
-	r.HandleMessage(context.Background(), reply("wrong approach, use pgx"))
-
-	if len(sub.submitted) != 1 || sub.submitted[0].kind != "reject_plan" ||
-		sub.submitted[0].body != "wrong approach, use pgx" ||
-		sub.submitted[0].userID != user.ID || sub.submitted[0].runID != runID {
-		t.Fatalf("reject-pending reply must submit reject_plan with the reason: %+v", sub.submitted)
+	if len(e.cl.claims) != 1 || e.cl.claims[0].Kind != GateClaimReject || strings.Join(e.cl.claims[0].Allowed, ",") != gateStateRejectPending {
+		t.Fatalf("a legacy reject reply must claim a reject from {reject_pending}: %+v", e.cl.claims)
 	}
-	if len(fp.updateBlocks) != 1 || len(fp.updateBlocks[0].actionIDs) != 0 {
-		t.Fatalf("gate must be edited button-free: %+v", fp.updateBlocks)
+	if len(e.cl.submits) != 1 || e.cl.submits[0].Kind != GateClaimReject || e.cl.submits[0].Body != "wrong approach, use pgx" ||
+		e.cl.submits[0].UserID != e.user.ID || e.cl.submits[0].RunID != e.runID || e.cl.submits[0].ClaimID != e.cl.claims[0].ClaimID {
+		t.Fatalf("reject-pending reply must submit the claimed reject with the reason: %+v", e.cl.submits)
 	}
-	if strings.Contains(fp.updateBlocks[0].sectionText, "wrong approach") {
-		t.Fatalf("the rejection reason must NOT be echoed back to Slack: %q", fp.updateBlocks[0].sectionText)
+	assertNoLegacyGateVerdict(t, e.sub)
+	if len(e.fp.updateBlocks) != 1 || len(e.fp.updateBlocks[0].actionIDs) != 0 || e.fp.updateBlocks[0].ts != "gate1" {
+		t.Fatalf("gate must be edited button-free: %+v", e.fp.updateBlocks)
 	}
-	if len(fs.gateSet) != 1 || fs.gateSet[0].GateTs.Valid {
-		t.Fatalf("gate anchor must be cleared: %+v", fs.gateSet)
+	if strings.Contains(e.fp.updateBlocks[0].sectionText, "wrong approach") {
+		t.Fatalf("the rejection reason must NOT be echoed back to Slack: %q", e.fp.updateBlocks[0].sectionText)
 	}
-	if len(fp.reactions) != 1 || fp.reactions[0].ts != "reply1" || fp.reactions[0].emoji != ackReaction {
-		t.Fatalf("accepted reply must get a ✅ ack: %+v", fp.reactions)
+	if a := e.cl.Anchor(); a.GateTs.Valid || a.GateClaimID.Valid {
+		t.Fatalf("gate anchor must be settled: %+v", a)
+	}
+	if len(e.fp.reactions) != 1 || e.fp.reactions[0].ts != "reply1" || e.fp.reactions[0].emoji != ackReaction {
+		t.Fatalf("accepted reply must get a ✅ ack: %+v", e.fp.reactions)
 	}
 }
 
@@ -137,8 +163,8 @@ func TestReplierRejectPendingStaleRunFallsThroughToFollowUp(t *testing.T) {
 	if len(sub.submitted) != 1 || sub.submitted[0].kind != "follow_up" || sub.submitted[0].body != "late rejection reason" {
 		t.Fatalf("a stale reject-pending reply on a running run must fall through to follow_up, not reject_plan: %+v", sub.submitted)
 	}
-	if len(fp.updateBlocks) != 0 || len(fs.gateSet) != 0 {
-		t.Fatalf("a stale reply must not resolve the gate: edits=%v gate=%v", fp.updateBlocks, fs.gateSet)
+	if len(fp.updateBlocks) != 0 {
+		t.Fatalf("a stale reply must not resolve the gate: edits=%v", fp.updateBlocks)
 	}
 	if len(fp.reactions) != 1 {
 		t.Fatalf("the fallen-through follow_up should still be acked: %+v", fp.reactions)
@@ -189,8 +215,8 @@ func TestReplierAwaitingFollowupSubmitsFollowUp(t *testing.T) {
 	if len(fp.reactions) != 1 || fp.reactions[0].emoji != ackReaction {
 		t.Fatalf("an accepted follow-up must be acked: %+v", fp.reactions)
 	}
-	if len(fp.ephemerals) != 0 || len(fs.gateSet) != 0 {
-		t.Fatalf("an awaiting_followup reply must not ephemeral or touch the gate: eph=%v gate=%v", fp.ephemerals, fs.gateSet)
+	if len(fp.ephemerals) != 0 || len(fp.updateBlocks) != 0 {
+		t.Fatalf("an awaiting_followup reply must not ephemeral or touch the gate: eph=%v edits=%v", fp.ephemerals, fp.updateBlocks)
 	}
 }
 
@@ -210,8 +236,8 @@ func TestReplierLiveRunSubmitsFollowUp(t *testing.T) {
 	if len(fp.reactions) != 1 {
 		t.Fatalf("a follow_up must get a ✅ ack: %+v", fp.reactions)
 	}
-	if len(fp.ephemerals) != 0 || len(fs.gateSet) != 0 {
-		t.Fatalf("a live-run reply must not ephemeral or touch the gate: eph=%v gate=%v", fp.ephemerals, fs.gateSet)
+	if len(fp.ephemerals) != 0 || len(fp.updateBlocks) != 0 {
+		t.Fatalf("a live-run reply must not ephemeral or touch the gate: eph=%v edits=%v", fp.ephemerals, fp.updateBlocks)
 	}
 }
 
@@ -376,108 +402,185 @@ func TestReplierEmptySteerReplyLeavesPendingArmed(t *testing.T) {
 	}
 }
 
-// A bare reply while the gate is OPEN (not reject-pending) is nudged, never
-// submitted (the worker would queue a follow_up rather than treat it as a verdict).
+// A bare reply while the gate is OPEN (not pending) is nudged with the form-based copy and
+// submits nothing: no claim, no verdict, no ack (R12).
 func TestReplierOpenGateNudges(t *testing.T) {
-	runID, user := uuid.New(), store.User{ID: uuid.New()}
-	fs := &fakeReplierStore{user: user, anchor: anchorRow(runID, gateStateOpen)}
-	sub := &fakeSubmitter{run: awaitingRun(runID, user.ID)}
-	fp := &fakePoster{}
-	r := NewReplier(fs, sub, fp, nil)
+	e := newReplierEnv(t, pendingAnchor(gateStateOpen))
+	e.say("please approve")
 
-	r.HandleMessage(context.Background(), reply("please approve"))
-
-	if len(sub.submitted) != 0 || len(fp.reactions) != 0 {
-		t.Fatalf("a bare reply during an open gate must not submit or ack: submitted=%v acks=%v", sub.submitted, fp.reactions)
+	if len(e.sub.submitted) != 0 || len(e.cl.claims) != 0 || len(e.cl.submits) != 0 || len(e.fp.reactions) != 0 {
+		t.Fatalf("a bare reply during an open gate must not claim, submit or ack: %+v %+v %v", e.sub.submitted, e.cl.claims, e.fp.reactions)
 	}
-	nudge := strings.ToLower(fp.ephemerals[0].text)
-	if len(fp.ephemerals) != 1 || !strings.Contains(nudge, "request changes") || !strings.Contains(nudge, "reject") || !strings.Contains(nudge, "approve") {
-		t.Fatalf("an open-gate reply must be nudged naming all three actions: %+v", fp.ephemerals)
+	const want = "The plan gate takes Approve, Request changes, or Reject — a bare reply isn't a verdict. " +
+		"Press Request changes or Reject to open a form, or open the run in uzi."
+	if len(e.fp.ephemerals) != 1 || e.fp.ephemerals[0].text != want {
+		t.Fatalf("an open-gate reply must get the exact form-based nudge: %+v", e.fp.ephemerals)
+	}
+	if e.cl.Anchor().GateState.String != gateStateOpen {
+		t.Fatal("a reply must never move the gate out of open")
 	}
 }
 
-// A reply while the gate is revise-pending IS the revision feedback: it submits
-// revise_plan with the reply text, acks, and edits the message to a neutral
-// "Revising…" — but does NOT resolve the gate (the run stays parked for the next plan
-// version). The accept rides a compare-and-swap so exactly one reply wins.
+// A reply while the LEGACY gate is revise-pending IS the revision feedback: it claims the gate
+// from revise_pending BEFORE submitting, submits the claimed revise with the reply text, acks, and
+// edits the message to a neutral "Revising…". The settle clears gate_ts without resolving the
+// run's gate; the next plan version re-gates.
 func TestReplierRevisePendingSubmitsRevise(t *testing.T) {
-	runID, user := uuid.New(), store.User{ID: uuid.New()}
-	fs := &fakeReplierStore{user: user, anchor: anchorRow(runID, gateStateRevisePending)}
-	sub := &fakeSubmitter{run: awaitingRun(runID, user.ID)}
-	fp := &fakePoster{}
-	r := NewReplier(fs, sub, fp, nil)
+	e := newReplierEnv(t, pendingAnchor(gateStateRevisePending))
+	e.say("use a worker pool instead")
 
-	r.HandleMessage(context.Background(), reply("use a worker pool instead"))
-
-	if len(sub.submitted) != 1 || sub.submitted[0].kind != "revise_plan" ||
-		sub.submitted[0].body != "use a worker pool instead" ||
-		sub.submitted[0].userID != user.ID || sub.submitted[0].runID != runID {
-		t.Fatalf("revise-pending reply must submit revise_plan with the feedback: %+v", sub.submitted)
+	if len(e.cl.claims) != 1 || e.cl.claims[0].Kind != GateClaimRevise || strings.Join(e.cl.claims[0].Allowed, ",") != gateStateRevisePending {
+		t.Fatalf("a legacy revise reply must claim a revise from {revise_pending}: %+v", e.cl.claims)
 	}
-	if len(fs.gateSetIf) != 1 || fs.gateSetIf[0].ExpectedGateState.String != gateStateRevisePending ||
-		fs.gateSetIf[0].GateState.Valid {
-		t.Fatalf("revise accept must CAS-clear revise_pending: %+v", fs.gateSetIf)
+	if len(e.cl.submits) != 1 || e.cl.submits[0].Kind != GateClaimRevise || e.cl.submits[0].Body != "use a worker pool instead" ||
+		e.cl.submits[0].UserID != e.user.ID || e.cl.submits[0].RunID != e.runID || e.cl.submits[0].ClaimID == uuid.Nil {
+		t.Fatalf("revise-pending reply must submit the claimed revise with the feedback: %+v", e.cl.submits)
 	}
-	if len(fs.gateSet) != 0 {
-		t.Fatalf("revise accept must NOT unconditionally clear the gate (no resolveGate): %+v", fs.gateSet)
+	assertNoLegacyGateVerdict(t, e.sub)
+	if a := e.cl.Anchor(); a.GateTs.Valid || a.GateState.Valid || a.GateClaimID.Valid {
+		t.Fatalf("the settle must clear gate_ts and gate_state and the claim: %+v", a)
 	}
-	if len(fp.updateBlocks) != 1 || len(fp.updateBlocks[0].actionIDs) != 0 ||
-		!strings.Contains(strings.ToLower(fp.updateBlocks[0].sectionText), "revising") {
-		t.Fatalf("gate message must be edited to a neutral 'Revising…' state: %+v", fp.updateBlocks)
+	if len(e.fp.updateBlocks) != 1 || len(e.fp.updateBlocks[0].actionIDs) != 0 ||
+		!strings.Contains(strings.ToLower(e.fp.updateBlocks[0].sectionText), "revising") {
+		t.Fatalf("gate message must be edited to a neutral 'Revising…' state: %+v", e.fp.updateBlocks)
 	}
-	if strings.Contains(fp.updateBlocks[0].sectionText, "worker pool") {
-		t.Fatalf("the feedback must NOT be echoed back to Slack: %q", fp.updateBlocks[0].sectionText)
+	if strings.Contains(e.fp.updateBlocks[0].sectionText, "worker pool") {
+		t.Fatalf("the feedback must NOT be echoed back to Slack: %q", e.fp.updateBlocks[0].sectionText)
 	}
-	if len(fp.reactions) != 1 {
-		t.Fatalf("an accepted revise reply must get a ✅ ack: %+v", fp.reactions)
+	if len(e.fp.reactions) != 1 {
+		t.Fatalf("an accepted revise reply must get a ✅ ack: %+v", e.fp.reactions)
 	}
 }
 
-// Two revise-pending replies (modelled as concurrent via the CAS fake) → exactly ONE
-// revise_plan submitted; the loser is nudged, never a second submit (PRD #41 Decision
-// 10c single-winner).
+// Two revise-pending replies that are both past their initial reads when the first one's write
+// is in flight: exactly ONE revise is submitted, and the loser is told a decision is being sent,
+// never the open-gate nudge and never a second submit (PRD #41 Decision 10c single-winner, now the
+// shared claim).
 func TestReplierRevisePendingSingleWinner(t *testing.T) {
-	runID, user := uuid.New(), store.User{ID: uuid.New()}
-	fs := &fakeReplierStore{user: user, anchor: anchorRow(runID, gateStateRevisePending)}
-	sub := &fakeSubmitter{run: awaitingRun(runID, user.ID)}
-	fp := &fakePoster{}
-	r := NewReplier(fs, sub, fp, nil)
+	e := newReplierEnv(t, pendingAnchor(gateStateRevisePending))
+	pre := e.cl.Anchor()
+	e.cl.beforeSubmit = func(_ *fakeClaimer, _ GateSubmitRequest) {
+		e.cl.beforeSubmit = nil
+		e.fs.staleByRoot = &pre // the second reply read the anchor before the first claimed it
+		defer func() { e.fs.staleByRoot = nil }()
+		e.r.HandleMessage(context.Background(), MessageReply{
+			SlackUserID: "Uauth", ChannelID: "D1", ThreadTS: "root1", MessageTS: "reply2", Text: "second feedback"})
+	}
+	e.say("first feedback")
 
-	r.HandleMessage(context.Background(), reply("first feedback"))
-	r.HandleMessage(context.Background(), reply("second feedback"))
-
-	if len(sub.submitted) != 1 || sub.submitted[0].body != "first feedback" {
-		t.Fatalf("exactly one revise must be submitted (the CAS winner): %+v", sub.submitted)
+	if len(e.cl.submits) != 1 || e.cl.submits[0].Body != "first feedback" {
+		t.Fatalf("exactly one revise must be submitted (the claim winner): %+v", e.cl.submits)
 	}
-	if len(fs.gateSetIf) != 2 {
-		t.Fatalf("both replies must attempt the CAS: %+v", fs.gateSetIf)
+	if len(e.cl.claims) != 2 {
+		t.Fatalf("both replies must attempt the claim: %+v", e.cl.claims)
 	}
-	if len(fp.reactions) != 1 {
-		t.Fatalf("only the winning reply is acked: %+v", fp.reactions)
+	if len(e.fp.reactions) != 1 || e.fp.reactions[0].ts != "reply1" {
+		t.Fatalf("only the winning reply is acked: %+v", e.fp.reactions)
 	}
-	// The loser falls through to the open-gate nudge.
-	if len(fp.ephemerals) != 1 || !strings.Contains(strings.ToLower(fp.ephemerals[0].text), "request changes") {
-		t.Fatalf("the CAS loser must be nudged, not submitted: %+v", fp.ephemerals)
+	if len(e.fp.ephemerals) != 1 || e.fp.ephemerals[0].text != gateSendingText || strings.Contains(e.fp.ephemerals[0].text, "bare reply") {
+		t.Fatalf("the claim loser must be told a decision is being sent, not nudged: %+v", e.fp.ephemerals)
 	}
 }
 
-// Hitting the server-side revision cap: the CAS wins but SubmitInput returns
-// ErrReviseCapReached — the reply is NOT acked, and the user is told the limit was
-// reached (PRD #41).
-func TestReplierRevisePendingCapReached(t *testing.T) {
-	runID, user := uuid.New(), store.User{ID: uuid.New()}
-	fs := &fakeReplierStore{user: user, anchor: anchorRow(runID, gateStateRevisePending)}
-	sub := &fakeSubmitter{run: awaitingRun(runID, user.ID), submitErr: ErrReviseCapReached}
-	fp := &fakePoster{}
-	r := NewReplier(fs, sub, fp, nil)
-
-	r.HandleMessage(context.Background(), reply("one more change please"))
-
-	if len(fp.reactions) != 0 {
-		t.Fatalf("a cap-refused revise must NOT be acked: %+v", fp.reactions)
+// A second legacy reply AFTER the first landed finds a settled anchor (gate_ts cleared): it is a
+// normal open-gate reply, so it is nudged and submits nothing.
+func TestReplierRevisePendingSecondReplyAfterSettle(t *testing.T) {
+	e := newReplierEnv(t, pendingAnchor(gateStateRevisePending))
+	e.say("first feedback")
+	e.say("second feedback")
+	if len(e.cl.submits) != 1 || len(e.fp.reactions) != 1 {
+		t.Fatalf("one revise only: submits=%+v acks=%+v", e.cl.submits, e.fp.reactions)
 	}
-	if len(fp.ephemerals) != 1 || !strings.Contains(strings.ToLower(fp.ephemerals[0].text), "limit") {
-		t.Fatalf("a cap-refused revise must tell the user the limit was reached: %+v", fp.ephemerals)
+}
+
+// Hitting the server-side revision cap: the claimed write is refused with ErrReviseCapReached
+// before COMMIT, the claim is restored (the legacy pending state returns), the card is edited with
+// the exact cap copy only because the restore wrote, the reply is NOT acked, and the user is told
+// the limit was reached (PRD #41).
+func TestReplierRevisePendingCapReached(t *testing.T) {
+	e := newReplierEnv(t, pendingAnchor(gateStateRevisePending))
+	e.cl.submitErr = notWritten(ErrReviseCapReached)
+	e.say("one more change please")
+
+	if len(e.fp.reactions) != 0 {
+		t.Fatalf("a cap-refused revise must NOT be acked: %+v", e.fp.reactions)
+	}
+	if a := e.cl.Anchor(); a.GateState.String != gateStateRevisePending || a.GateClaimID.Valid || e.cl.restored != 1 {
+		t.Fatalf("the cap failure must restore the legacy pending state: %+v", a)
+	}
+	if len(e.fp.updateBlocks) != 1 || e.fp.updateBlocks[0].sectionText != "🔁 Revision limit reached — approve or reject this plan in uzi." {
+		t.Fatalf("the card must carry the exact cap copy: %+v", e.fp.updateBlocks)
+	}
+	if len(e.fp.ephemerals) != 1 || !strings.Contains(strings.ToLower(e.fp.ephemerals[0].text), "limit") {
+		t.Fatalf("a cap-refused revise must tell the user the limit was reached: %+v", e.fp.ephemerals)
+	}
+}
+
+// Legacy replies compete with the Reject-without-reason button on a reject_pending card: at most
+// ONE reject is submitted, whichever order the two arrive in (R4). Both handlers are past their
+// initial reads when the first one's write is in flight.
+func TestReplierAndNoReasonPressAtMostOneReject(t *testing.T) {
+	reasonFirst := func(t *testing.T) {
+		e := newReplierEnv(t, pendingAnchor(gateStateRejectPending))
+		gs := &fakeGateStore{user: e.user, cl: e.cl}
+		g := NewGatekeeper(gs, e.sub, e.fp, nil)
+		e.cl.beforeSubmit = func(*fakeClaimer, GateSubmitRequest) {
+			e.cl.beforeSubmit = nil
+			g.HandleBlockAction(context.Background(), pressOn("gate1", ActionGateRejectNoReason, e.runID))
+		}
+		e.say("because of the schema")
+		if len(e.cl.submits) != 1 || e.cl.submits[0].Body != "because of the schema" {
+			t.Fatalf("exactly the reason reply must be submitted: %+v", e.cl.submits)
+		}
+		if len(e.fp.ephemerals) != 1 || e.fp.ephemerals[0].text != gateSendingText {
+			t.Fatalf("the button loser must be told a decision is being sent: %+v", e.fp.ephemerals)
+		}
+	}
+	pressFirst := func(t *testing.T) {
+		e := newReplierEnv(t, pendingAnchor(gateStateRejectPending))
+		gs := &fakeGateStore{user: e.user, cl: e.cl}
+		g := NewGatekeeper(gs, e.sub, e.fp, nil)
+		pre := e.cl.Anchor()
+		e.cl.beforeSubmit = func(*fakeClaimer, GateSubmitRequest) {
+			e.cl.beforeSubmit = nil
+			e.fs.staleByRoot = &pre // the reply read the anchor before the button claimed it
+			defer func() { e.fs.staleByRoot = nil }()
+			e.say("because of the schema")
+		}
+		g.HandleBlockAction(context.Background(), pressOn("gate1", ActionGateRejectNoReason, e.runID))
+		if len(e.cl.submits) != 1 || e.cl.submits[0].Body != "" {
+			t.Fatalf("exactly the button's reject must be submitted: %+v", e.cl.submits)
+		}
+		if len(e.fp.reactions) != 0 || len(e.fp.ephemerals) != 1 || e.fp.ephemerals[0].text != gateSendingText {
+			t.Fatalf("the reply loser gets the loser text and no ack: acks=%v eph=%v", e.fp.reactions, e.fp.ephemerals)
+		}
+	}
+	t.Run("reply claims first", reasonFirst)
+	t.Run("button claims first", pressFirst)
+}
+
+// pressOn is a gate button press on the card at ts.
+func pressOn(ts, actionID string, runID uuid.UUID) BlockAction {
+	a := gateAction(actionID, runID)
+	a.MessageTS = ts
+	return a
+}
+
+// A legacy reply whose claimed write lost the race with a settle by a stale claimant makes no
+// edit: the claimant whose restore does not write edits nothing.
+func TestReplierStaleClaimantRestoreMakesNoEdit(t *testing.T) {
+	e := newReplierEnv(t, pendingAnchor(gateStateRevisePending))
+	e.cl.submitErr = notWritten(ErrReviseCapReached)
+	e.cl.afterSubmit = func(c *fakeClaimer, _ GateSubmitRequest) {
+		// The write was refused for the cap; before this writer got to its own restore,
+		// reconciliation restored the claim and a newer claim replaced it.
+		c.mutate(func(a *store.SlackRunMessage) {
+			a.GateClaimID = pgtype.UUID{Bytes: uuid.New(), Valid: true}
+		})
+	}
+	e.say("one more change please")
+	if e.cl.restored != 0 || len(e.fp.updateBlocks) != 0 {
+		t.Fatalf("a restore that did not write must edit nothing: restored=%d edits=%v", e.cl.restored, e.fp.updateBlocks)
 	}
 }
 
@@ -651,7 +754,7 @@ func parkedRun(runID, userID uuid.UUID) store.Run {
 }
 
 // A reply that FOLLOWS the question card is the answer to that question: it submits
-// through SubmitAnswer naming the id the user was actually shown, and is acked.
+// through SubmitAnswers naming the id the user was actually shown, and is acked.
 //
 // The kind is the discriminating half — the default arm would have made this a
 // follow_up, which the worker queues for an implement turn that never arrives, because
@@ -879,8 +982,9 @@ func revisionAnchorRow(runID uuid.UUID, gateState string, rev int64) store.Slack
 	return m
 }
 
-// The revise and reasoned-reject replies carry the revision of the card they answer (PRD
-// #1795 M5); a legacy card (NULL revision) sends none.
+// The revise and reasoned-reject replies carry the revision of the card they answer (PRD #1795
+// M5), as the claim fence and the expected revision (fixture 5); a legacy card (NULL revision)
+// sends a nil expected revision and claims at revision 0.
 func TestReplierVerdictRepliesCarryCardRevision(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -888,106 +992,86 @@ func TestReplierVerdictRepliesCarryCardRevision(t *testing.T) {
 		kind  string
 		rev   int64 // 0 = legacy card (NULL)
 	}{
-		{"revise bound", gateStateRevisePending, "revise_plan", 5},
-		{"reject bound", gateStateRejectPending, "reject_plan", 5},
-		{"revise legacy", gateStateRevisePending, "revise_plan", 0},
-		{"reject legacy", gateStateRejectPending, "reject_plan", 0},
+		{"revise bound", gateStateRevisePending, GateClaimRevise, 5},
+		{"reject bound", gateStateRejectPending, GateClaimReject, 5},
+		{"revise legacy", gateStateRevisePending, GateClaimRevise, 0},
+		{"reject legacy", gateStateRejectPending, GateClaimReject, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			runID, user := uuid.New(), store.User{ID: uuid.New()}
-			anchor := anchorRow(runID, tc.state)
-			if tc.rev > 0 {
-				anchor = revisionAnchorRow(runID, tc.state, tc.rev)
-			}
-			fs := &fakeReplierStore{user: user, anchor: anchor}
-			sub := &fakeSubmitter{run: awaitingRun(runID, user.ID), currentGateRevision: 5}
-			fp := &fakePoster{}
-			r := NewReplier(fs, sub, fp, nil)
+			e := newReplierEnv(t, func(id uuid.UUID) store.SlackRunMessage {
+				if tc.rev > 0 {
+					return revisionAnchorRow(id, tc.state, tc.rev)
+				}
+				return anchorRow(id, tc.state)
+			})
+			e.sub.currentGateRevision = 5
+			e.say("change it")
 
-			r.HandleMessage(context.Background(), reply("change it"))
-
-			if len(sub.submitted) != 1 || sub.submitted[0].kind != tc.kind {
-				t.Fatalf("want one %s: %+v", tc.kind, sub.submitted)
+			if len(e.cl.submits) != 1 || e.cl.submits[0].Kind != tc.kind {
+				t.Fatalf("want one %s: %+v", tc.kind, e.cl.submits)
 			}
-			got := sub.submitted[0].expected
+			got := e.cl.submits[0].ExpectedGateRevision
 			switch {
 			case tc.rev == 0 && got != nil:
 				t.Fatalf("a legacy card must send no expected revision, got %d", *got)
 			case tc.rev > 0 && (got == nil || *got != tc.rev):
 				t.Fatalf("the reply must carry the card's revision %d, got %v", tc.rev, got)
 			}
-			if len(fp.reactions) != 1 {
-				t.Fatalf("an accepted verdict reply is acked: %+v", fp.reactions)
+			if e.cl.claims[0].GateRevision != tc.rev || e.cl.submits[0].GateRevision != tc.rev {
+				t.Fatalf("the claim and the write are fenced on revision %d: %+v %+v", tc.rev, e.cl.claims, e.cl.submits)
+			}
+			if len(e.fp.reactions) != 1 {
+				t.Fatalf("an accepted verdict reply is acked: %+v", e.fp.reactions)
 			}
 		})
 	}
 }
 
-// A verdict reply the server refuses for a changed revision answers the superseded notice,
-// is not acked, and (reject) does not resolve the gate; the refused call is the only submit.
+// A verdict reply the server refuses for a changed revision answers the superseded notice, is not
+// acked and does not resolve the gate; the refused call is the only submit and the claim is kept.
 func TestReplierVerdictReplyRevisionMismatchAnswersSuperseded(t *testing.T) {
 	for _, state := range []string{gateStateRevisePending, gateStateRejectPending} {
 		t.Run(state, func(t *testing.T) {
-			runID, user := uuid.New(), store.User{ID: uuid.New()}
-			fs := &fakeReplierStore{user: user, anchor: revisionAnchorRow(runID, state, 2)}
-			// The server is already at revision 3; the card shows revision 2.
-			sub := &fakeSubmitter{run: awaitingRun(runID, user.ID), currentGateRevision: 3}
-			fp := &fakePoster{}
-			r := NewReplier(fs, sub, fp, nil)
+			e := newReplierEnv(t, func(id uuid.UUID) store.SlackRunMessage { return revisionAnchorRow(id, state, 2) })
+			e.sub.currentGateRevision = 3 // the server is at revision 3; the card shows revision 2
+			e.say("stale verdict")
 
-			r.HandleMessage(context.Background(), reply("stale verdict"))
-
-			if len(sub.submitted) != 1 {
-				t.Fatalf("only the refused call may be submitted: %+v", sub.submitted)
+			if len(e.cl.submits) != 1 {
+				t.Fatalf("only the refused call may be submitted: %+v", e.cl.submits)
 			}
-			if len(fp.reactions) != 0 {
-				t.Fatalf("a refused verdict must NOT be acked: %+v", fp.reactions)
+			if len(e.fp.reactions) != 0 {
+				t.Fatalf("a refused verdict must NOT be acked: %+v", e.fp.reactions)
 			}
-			if len(fs.gateSet) != 0 {
-				t.Fatalf("a refused verdict must not resolve the gate: %+v", fs.gateSet)
+			if a := e.cl.Anchor(); a.GateState.String != gateStateSubmitting || e.cl.settled != 0 || e.cl.restored != 0 {
+				t.Fatalf("a superseded gate keeps its claim: %+v", a)
 			}
-			if len(fp.ephemerals) != 1 || fp.ephemerals[0].text != gateSupersededText {
-				t.Fatalf("a refused verdict must answer the superseded notice: %+v", fp.ephemerals)
+			if len(e.fp.ephemerals) != 1 || e.fp.ephemerals[0].text != gateSupersededText {
+				t.Fatalf("a refused verdict must answer the superseded notice: %+v", e.fp.ephemerals)
 			}
-			for _, u := range fp.updateBlocks {
-				if strings.Contains(strings.ToLower(u.sectionText), "revising") || strings.Contains(strings.ToLower(u.sectionText), "rejected") {
-					t.Fatalf("a refused verdict must not show success on the card: %+v", fp.updateBlocks)
-				}
+			if len(e.fp.updateBlocks) != 0 {
+				t.Fatalf("a refused verdict must not edit the card (the claim is kept for reconciliation): %+v", e.fp.updateBlocks)
 			}
 		})
 	}
 }
 
-// A revise reply refused for a changed revision retires its card button-free (PRD #1795 M5
-// review): the CAS already cleared the anchor, so the notifier will never edit that card again,
-// and leaving its buttons live would invite clicks that can only be refused. The copy must be
-// true whether the gate changed or the run left it, and carries no em dash.
-func TestReplierReviseMismatchRetiresCard(t *testing.T) {
-	runID, user := uuid.New(), store.User{ID: uuid.New()}
-	fs := &fakeReplierStore{user: user, anchor: revisionAnchorRow(runID, gateStateRevisePending, 2)}
-	sub := &fakeSubmitter{run: awaitingRun(runID, user.ID), currentGateRevision: 3}
-	fp := &fakePoster{}
-	r := NewReplier(fs, sub, fp, nil)
-
-	r.HandleMessage(context.Background(), reply("stale feedback"))
-
-	if len(fp.updateBlocks) != 1 {
-		t.Fatalf("the refused revise must edit exactly its own card: %+v", fp.updateBlocks)
+// A reply that hit the uncertain path (the commit's outcome is unknown) keeps the claim, posts the
+// uncertain notice and acks nothing; a later reply is told a decision is being sent.
+func TestReplierUncertainOutcomeKeepsClaim(t *testing.T) {
+	e := newReplierEnv(t, pendingAnchor(gateStateRevisePending))
+	e.cl.submitErr = fmt.Errorf("%w: %w", ErrGateCommitUncertain, pgx.ErrTxCommitRollback)
+	e.say("feedback")
+	if a := e.cl.Anchor(); a.GateState.String != gateStateSubmitting || e.cl.restored != 0 || e.cl.settled != 0 || len(e.fp.reactions) != 0 {
+		t.Fatalf("an uncertain outcome keeps the claim and acks nothing: %+v acks=%v", a, e.fp.reactions)
 	}
-	u := fp.updateBlocks[0]
-	if u.ts != "gate1" || u.channel != "D1" || len(u.actionIDs) != 0 {
-		t.Fatalf("the card must be edited in place, button-free: %+v", u)
+	if len(e.fp.ephemerals) != 1 || e.fp.ephemerals[0].text != gateUncertainText {
+		t.Fatalf("want the uncertain notice: %+v", e.fp.ephemerals)
 	}
-	if u.sectionText != gateNoLongerOpenText || u.fallback != gateNoLongerOpenText {
-		t.Fatalf("the retired card must read %q: %+v", gateNoLongerOpenText, u)
-	}
-	lower := strings.ToLower(u.sectionText)
-	if strings.Contains(lower, "changed") && !strings.Contains(lower, "no longer") {
-		t.Fatalf("the copy must not claim the gate changed (the run may have left it): %q", u.sectionText)
-	}
-	if strings.ContainsRune(u.sectionText, '—') {
-		t.Fatalf("user-facing copy must not carry an em dash: %q", u.sectionText)
+	e.fp.ephemerals = nil
+	e.say("again")
+	if len(e.cl.submits) != 1 || len(e.fp.ephemerals) != 1 || e.fp.ephemerals[0].text != gateSendingText {
+		t.Fatalf("a young claim blocks a second reply: submits=%d eph=%v", len(e.cl.submits), e.fp.ephemerals)
 	}
 }
 
@@ -1010,6 +1094,67 @@ func TestReplierFollowUpFinalizingRefusalIsEphemeral(t *testing.T) {
 			}
 			if len(fp.reactions) != 0 {
 				t.Fatalf("a refused follow-up must not be acked: %+v", fp.reactions)
+			}
+		})
+	}
+}
+
+// The answer goes through SubmitAnswers as a one-element slice in RecordOnly mode with the
+// anchor's own coordinates, and an accepted answer tells the card publisher.
+type fakeCardPublisher struct{ runs []uuid.UUID }
+
+func (f *fakeCardPublisher) PublishQuestionCard(id uuid.UUID) { f.runs = append(f.runs, id) }
+
+func TestReplierAnswerSubmitsRecordOnlyWithAnchorCoordinates(t *testing.T) {
+	runID, user := uuid.New(), store.User{ID: uuid.New()}
+	anchor := questionAnchor(runID, "q-9", questionCardTS)
+	fs := &fakeReplierStore{user: user, anchor: anchor}
+	sub := &fakeSubmitter{run: parkedRun(runID, user.ID)}
+	cards := &fakeCardPublisher{}
+	r := NewReplier(fs, sub, &fakePoster{}, nil)
+	r.SetQuestionCardPublisher(cards)
+
+	r.HandleMessage(context.Background(), replyAt("use redis", afterCardTS))
+
+	if len(sub.answers) != 1 {
+		t.Fatalf("want one SubmitAnswers call: %+v", sub.answers)
+	}
+	got := sub.answers[0]
+	want := AnswerOptions{ChannelID: anchor.ChannelID, RootTS: anchor.RootTs, QuestionTS: questionCardTS, QuestionID: "q-9", Mode: AnswerRecordOnly}
+	if len(got.answers) != 1 || got.answers[0] != "use redis" || got.opts != want {
+		t.Fatalf("answers=%q opts=%+v, want one answer and %+v", got.answers, got.opts, want)
+	}
+	if len(cards.runs) != 1 || cards.runs[0] != runID {
+		t.Fatalf("an accepted answer must publish the question card once: %+v", cards.runs)
+	}
+}
+
+func TestReplierAnswerFailureTextsAndNoCardRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"card replaced", ErrAnswerCardReplaced, "This card was replaced, answer in the newer thread."},
+		{"commit uncertain", ErrAnswerUncertain, "This may not have been recorded. Check the thread before trying again."},
+		{"invalid or oversize", ErrAnswerInvalid, "That answer is too long or invalid — shorten it and reply again."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runID, user := uuid.New(), store.User{ID: uuid.New()}
+			fs := &fakeReplierStore{user: user, anchor: questionAnchor(runID, "q-9", questionCardTS)}
+			sub := &fakeSubmitter{run: parkedRun(runID, user.ID), answerErr: tc.err}
+			fp := &fakePoster{}
+			cards := &fakeCardPublisher{}
+			r := NewReplier(fs, sub, fp, nil)
+			r.SetQuestionCardPublisher(cards)
+
+			r.HandleMessage(context.Background(), replyAt("use redis", afterCardTS))
+
+			if len(fp.ephemerals) != 1 || fp.ephemerals[0].text != tc.want {
+				t.Fatalf("ephemerals = %+v, want %q", fp.ephemerals, tc.want)
+			}
+			if len(fp.reactions) != 0 || len(cards.runs) != 0 {
+				t.Fatalf("a failed answer must not ack or refresh the card: acks=%+v cards=%+v", fp.reactions, cards.runs)
 			}
 		})
 	}
