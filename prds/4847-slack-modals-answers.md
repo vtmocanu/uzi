@@ -125,17 +125,17 @@ Acceptance examples:
 - **One claim for every gate decision.** Approve (`slack_gate_approve`, `_approve_repo`, `_approve_own`), direct Reject without reason, the Request-changes and Reject modals, and the legacy reply path all compete for the same claim. The claim is one atomic, anchor-local UPDATE: `gate_state` goes to `submitting`, fenced on `gate_ts` and the gate revision. It records `gate_claim_kind`, `gate_claim_prior_state` and `gate_claimed_at`.
   - Allowed source states: `{open}` for approve and both modals; `{open, reject_pending}` for `slack_gate_reject_noreason`; `{revise_pending}` / `{reject_pending}` for the legacy replies.
   - The revision fence is a decided-revision check: `gate_decided_revision IS NULL OR COALESCE(gate_revision,0) > gate_decided_revision`. Legacy NULL revisions read as 0.
-  - Only the winner calls the service: `SubmitApproval(..., expectedGateRevision)` or `SubmitInput("revise_plan" | "reject_plan", text, expectedGateRevision)`.
+  - Only the winner calls the service, through `GateClaimer.SubmitClaimedGate` (approve, revise or reject, with the card's expected revision and the claim id). No Slack gate verdict goes through `SubmitInput` or `SubmitApproval`.
   - A loser gets "Already handled" (or "A decision is being sent"), and its handler has done nothing.
   - The current Approve path (`gatekeeper.go`) reads `open` and then submits. It moves to claim-then-submit, so an interleaving where both handlers are past their initial reads cannot produce two inputs.
-- **`submitGateDecision(ctx, user, anchor, kind, text)`** replaces the replier's revise/reject accept logic (`replier.go`) and the gatekeeper's approve submit. After the claim:
+- **The shared decision flow (`gateDecider.decide` in `gate_decision.go`)** replaces the replier's revise/reject accept logic (`replier.go`) and the gatekeeper's approve submit. After the claim:
   1. on success, it sets the end state for its kind, matching today:
      - **revise:** clear `gate_ts` and `gate_state` (the claim included) without resolving the gate, and edit the card to "Revising the plan…". The next plan generation re-gates normally.
      - **reject:** resolve the gate and close the card as today.
      - **approve:** resolve the gate and close the card as today.
   2. on `ErrGateRevisionMismatch`, the modal shows the field error "This plan was replaced. Open the newer one in the thread", and the claim stays, since the gate is superseded;
   3. on the revision cap, it edits the card exactly as today ("Revision limit reached…");
-  4. on a definite failure (a typed failure raised before COMMIT was issued; see "Commit boundary"), it restores `gate_claim_prior_state`, fenced on `gate_ts`. A legacy reply returns to its pending state, so the thread's "reply with your feedback" instruction stays true; a modal returns to `open` and shows the field error;
+  4. on a definite failure (a typed failure raised before COMMIT was issued; see "Commit boundary"), it restores `gate_claim_prior_state`, fenced on its own `gate_claim_id`. A legacy reply returns to its pending state, so the thread's "reply with your feedback" instruction stays true; a modal returns to `open` and shows the field error;
   5. on an uncertain outcome (deadline, transport error, crash, or any error returned from COMMIT), it leaves the claim. Reconciliation then decides.
   - **Commit boundary.** Every error returned from COMMIT is uncertain, `pgx.ErrTxCommitRollback` and `*pgconn.PgError` included. The claim is kept, and reconciliation decides by `client_ref` under the anchor lock, restoring after 30 s only if no input exists. An immediate restore happens only on typed failures raised before COMMIT was issued. The server-side reject fan-out runs on the outer service only after COMMIT.
 - **Claim correlation.** The claim also records a fresh `gate_claim_id` (uuid). The winner passes it to the service write as the input's `client_ref`: a new nullable column on the run inputs table with a partial unique index, set through a new optional service parameter that web and CLI never set. The claim is therefore tied to exactly one input row, never to "some input at this revision".
@@ -143,7 +143,7 @@ Acceptance examples:
 - **Claim reconciliation.** A claim is reconciled on the next gate event, the next press on that gate, or #4845's sweep once it has landed (before that, on the next notifier state event for the run), once it is older than 30 s, so it never competes with a live request. Reconciliation takes the same row lock first, then looks up the input whose `client_ref` equals `gate_claim_id`. The lock serializes it against the writer: either the write committed first and is found, or recovery restores first and the late writer's hook refuses it. Under the lock:
   - **found:** settle the claim by that input's actual kind, using the end states in step 1 (a revise clears `gate_ts` and `gate_state` without resolving; an approve or reject resolves), and record the decided revision;
   - **not found, and the run is still `awaiting_approval` at the claimed revision:** restore `gate_claim_prior_state` (claim at least 30 s old), using a compare-and-set on `gate_claim_id` so a concurrent settle wins;
-  - **not found, and the run left the gate or the revision moved:** clear the claim.
+  - **not found, and the run left the gate or the revision moved:** clear the claim. Exception: a reject claim younger than 30 s on a run that went terminal at the claimed revision is left pending, because a server-side reject writes no input row and its own writer settles it right after COMMIT.
 
   Inputs from other surfaces, and earlier inputs at the same revision, never settle a claim.
 - **Reconciliation tests:**
@@ -151,7 +151,7 @@ Acceptance examples:
   - a write and a recovery racing on the row lock end in exactly one of two outcomes: the write commits and is found (settled), or recovery restores and the old writer is refused with no input;
   - a crash after the claim with no write is restored.
 - **Races, tested with both handlers past their initial reads:** modal versus Approve, Approve versus direct Reject, and legacy reply versus modal.
-- **Legacy anchors.** Anchors in `revise_pending` or `reject_pending` at deploy keep accepting the thread reply through `submitGateFeedback`. For gates opened after deploy, a thread reply never becomes feedback and is not a verdict. On an open gate it keeps the nudge, with new copy: "The plan gate takes Approve, Request changes, or Reject — a bare reply isn't a verdict. Press Request changes or Reject to open a form, or open the run in uzi."
+- **Legacy anchors.** Anchors in `revise_pending` or `reject_pending` at deploy keep accepting the thread reply through `Replier.legacyGateReply`, which takes the claim before it submits. For gates opened after deploy, a thread reply never becomes feedback and is not a verdict. On an open gate it keeps the nudge, with new copy: "The plan gate takes Approve, Request changes, or Reject — a bare reply isn't a verdict. Press Request changes or Reject to open a form, or open the run in uzi."
 - **Spec sync.** Change `specs/human.md` "Approve/reject the plan-approval gate from Slack: buttons + threaded reject reason" to "buttons; feedback and reject reasons in a modal (AI-synced 2026-11-29)".
 
 ### Resource bounds (untrusted input: Slack payloads)

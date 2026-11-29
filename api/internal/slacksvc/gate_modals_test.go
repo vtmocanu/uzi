@@ -197,8 +197,8 @@ func TestGateModalRuneLimitsBeforeClaim(t *testing.T) {
 	e := newModalEnv(t, openGateAnchor)
 	// 4001 two-byte runes: far past 4000 bytes' worth and one rune over the limit.
 	over := strings.Repeat("é", maxReviseRunes+1)
-	wantFieldError(t, e.submit(CallbackRevise, e.open(t), reviseValues(over, "")), "feedback", "Keep this under 4000 characters.")
-	wantFieldError(t, e.submit(CallbackReject, e.open(t), rejectValues(strings.Repeat("é", maxRejectRunes+1))), "reason", "Keep this under 2000 characters.")
+	wantFieldError(t, e.submit(CallbackRevise, e.open(t), reviseValues(over, "")), "feedback", "Keep this to 4000 characters or fewer.")
+	wantFieldError(t, e.submit(CallbackReject, e.open(t), rejectValues(strings.Repeat("é", maxRejectRunes+1))), "reason", "Keep this to 2000 characters or fewer.")
 	wantFieldError(t, e.submit(CallbackRevise, e.open(t), reviseValues("  \n ", "")), "feedback", "Write what should change.")
 	if len(e.cl.claims) != 0 || len(e.cl.submits) != 0 {
 		t.Fatalf("a refused field must not claim: %+v", e.cl.claims)

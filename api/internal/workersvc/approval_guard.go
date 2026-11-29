@@ -111,7 +111,7 @@ func (s *Service) admitApproval(ctx context.Context, owner, runID uuid.UUID, bod
 			if err != nil {
 				return SubmitInputResult{}, err
 			}
-			if err = tx.Commit(ctx); err != nil {
+			if err = commitGateTx(ctx, tx, claimed); err != nil {
 				return SubmitInputResult{}, err
 			}
 			return result, nil

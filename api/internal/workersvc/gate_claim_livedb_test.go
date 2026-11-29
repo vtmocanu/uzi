@@ -464,6 +464,30 @@ func TestReconcileSlackGateClaimLiveDB(t *testing.T) {
 		}
 	})
 
+	t.Run("a young reject claim on a server-side-rejected run waits for its writer", func(t *testing.T) {
+		// A server-side reject writes no input: the run goes terminal at the claimed revision.
+		// The writer settles right after COMMIT; a notifier reconcile in between must not clear
+		// the claim under it (the card would read "no longer open", not "Plan rejected").
+		run, claim := setup(t, "reject", "open")
+		f.exec(`UPDATE runs SET status = 'failed' WHERE id = $1`, run)
+		if r := reconcile(t, run, claim); r.Outcome != GateReconcilePending {
+			t.Fatalf("young reject claim on a failed run = %+v, want pending", r)
+		}
+		if m := f.gcAnchorRow(run); m.GateState.String != "submitting" || uuid.UUID(m.GateClaimID.Bytes) != claim {
+			t.Fatalf("anchor = %+v", m)
+		}
+		f.gcBackdate(run)
+		if r := reconcile(t, run, claim); r.Outcome != GateReconcileCleared {
+			t.Fatalf("old reject claim on a failed run = %+v, want cleared", r)
+		}
+		// Only a reject claim waits: a young approve claim on a terminal run clears at once.
+		run, claim = setup(t, "approve", "open")
+		f.exec(`UPDATE runs SET status = 'failed' WHERE id = $1`, run)
+		if r := reconcile(t, run, claim); r.Outcome != GateReconcileCleared {
+			t.Fatalf("young approve claim on a failed run = %+v, want cleared", r)
+		}
+	})
+
 	t.Run("a stale claimant matches nothing", func(t *testing.T) {
 		run, claim := setup(t, "reject", "open")
 		if r := reconcile(t, run, uuid.New()); r.Outcome != GateReconcileNoClaim {

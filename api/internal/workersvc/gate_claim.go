@@ -313,8 +313,8 @@ func (s *Service) reconcileUnlanded(ctx context.Context, tx pgx.Tx, q *store.Que
 		claimRev = anchor.GateRevision.Int64
 	}
 	if err == nil && run.Status == "awaiting_approval" && run.GateRevision == claimRev {
-		var old bool
-		if err := tx.QueryRow(ctx, "SELECT now() - $1::timestamptz >= make_interval(secs => $2::double precision)", anchor.GateClaimedAt, gateClaimStaleAfter.Seconds()).Scan(&old); err != nil {
+		old, err := claimIsStale(ctx, tx, anchor)
+		if err != nil {
 			return res, err
 		}
 		if !old {
@@ -325,7 +325,29 @@ func (s *Service) reconcileUnlanded(ctx context.Context, tx pgx.Tx, q *store.Que
 		res.Row, err = q.RestoreSlackRunGateClaim(ctx, store.RestoreSlackRunGateClaimParams{RunID: runID, ClaimID: claimID})
 		return res, err
 	}
+	// A server-side reject (no live poller) writes no input row: it moves the run straight to a
+	// terminal status at the claimed revision. Its own writer settles the claim right after COMMIT,
+	// so a young reject claim on such a run is left to that writer (Pending) instead of being
+	// cleared under it, which would show "no longer open" instead of "Plan rejected". Once the
+	// claim is 30 s old it is cleared as any moved-on gate.
+	if err == nil && anchor.GateClaimKind.String == "reject" && terminalStatuses[run.Status] && run.GateRevision == claimRev {
+		old, err := claimIsStale(ctx, tx, anchor)
+		if err != nil {
+			return res, err
+		}
+		if !old {
+			res.Outcome = GateReconcilePending
+			return res, nil
+		}
+	}
 	res.Outcome = GateReconcileCleared
 	res.Row, err = q.ClearSlackRunGateClaim(ctx, store.ClearSlackRunGateClaimParams{RunID: runID, ClaimID: claimID})
 	return res, err
+}
+
+// claimIsStale reports whether the claim is at least gateClaimStaleAfter old by the database clock.
+func claimIsStale(ctx context.Context, tx pgx.Tx, anchor store.SlackRunMessage) (bool, error) {
+	var old bool
+	err := tx.QueryRow(ctx, "SELECT now() - $1::timestamptz >= make_interval(secs => $2::double precision)", anchor.GateClaimedAt, gateClaimStaleAfter.Seconds()).Scan(&old)
+	return old, err
 }
