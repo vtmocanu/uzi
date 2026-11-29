@@ -635,7 +635,9 @@ func (h *Handler) DeleteConnection(w http.ResponseWriter, r *http.Request) {
 		writePrerequisiteConflict(w, prerequisites)
 		return
 	}
-	rows, err := h.q.DeleteForgeConnectionForUser(r.Context(), store.DeleteForgeConnectionForUserParams{ID: id, UserID: user.ID})
+	rows, err := h.withEvalRemovalFence(r.Context(), user.ID, func(q *store.Queries) (int64, error) {
+		return q.DeleteForgeConnectionForUser(r.Context(), store.DeleteForgeConnectionForUserParams{ID: id, UserID: user.ID})
+	})
 	if err != nil {
 		// A sweep recorded a salvage row between the count above and this delete: the
 		// RESTRICT FK refused the cascade. Same 409 as the guard, never a 500.
@@ -1097,7 +1099,10 @@ func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
 	// The :execrows return may be 0 if a concurrent enable slipped in between the
 	// fetch above and this delete — that is the D6 `enabled = false` guard working, so
 	// treat 0 rows as an already-gone no-op and still return 204, never 500.
-	if _, err := h.q.DeleteRepoForUser(r.Context(), store.DeleteRepoForUserParams{ID: id, UserID: user.ID}); err != nil {
+	_, err = h.withEvalRemovalFence(r.Context(), user.ID, func(q *store.Queries) (int64, error) {
+		return q.DeleteRepoForUser(r.Context(), store.DeleteRepoForUserParams{ID: id, UserID: user.ID})
+	})
+	if err != nil {
 		// A sweep recorded a salvage row between the salvage count above and this delete:
 		// the RESTRICT FK refused the cascade. Same 409 as the guard, never a 500.
 		if isSalvageRestrict(err) {
@@ -1701,6 +1706,24 @@ func writeEnableGuardBlocked(w http.ResponseWriter, res privcheck.GuardResult) {
 		"findings": blockFindingDTOs(res.Findings),
 		"waivable": privcheck.AllBlocksWaivable(res.Findings),
 	})
+}
+
+// Serialize with eval settlement before the delete query locks cross-check lead rows.
+func (h *Handler) withEvalRemovalFence(ctx context.Context, owner uuid.UUID, remove func(*store.Queries) (int64, error)) (int64, error) {
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := h.q.WithTx(tx)
+	if err := q.LockEvalOwner(ctx, owner); err != nil {
+		return 0, err
+	}
+	count, err := remove(q)
+	if err != nil {
+		return 0, err
+	}
+	return count, tx.Commit(ctx)
 }
 
 // evalPublicationCredential is called only with the locked owner connection.
