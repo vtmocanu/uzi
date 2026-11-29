@@ -341,6 +341,23 @@ describe("eval worker delivery", () => {
     });
   }
 
+  test("eval trial refuses a base holding a submodule gitlink before the executor starts", async t => {
+    const blob = inspectGit(fx.originPath, "rev-parse", "HEAD:README.md");
+    const gitlink = inspectGit(fx.originPath, "rev-parse", "HEAD");
+    const tree = execFileSync("git", ["-C", fx.originPath, "mktree"], {
+      env: gitEnv(), encoding: "utf8", input: `100644 blob ${blob}\tREADME.md\n160000 commit ${gitlink}\tsub\n`,
+    }).trim();
+    const base = inspectGit(fx.originPath, "commit-tree", tree, "-p", gitlink, "-m", "Base with a gitlink");
+    inspectGit(fx.originPath, "update-ref", "refs/heads/main", base);
+    const execute = t.mock.fn(async (ctx: { branch: string }) => ({ branch: ctx.branch }));
+    const claim = trialClaim(base);
+    await runner({ run: execute }, fakeGitlab().gitlab).execute(claim);
+    assert.equal(execute.mock.callCount(), 0);
+    const states = api.states.filter(state => state.runId === claim.run_id);
+    assert.equal(states.at(-1)?.body.failure_reason, "unsupported_base");
+    assert.equal(await git.evalBaseSupported(fx.originPath, gitlink), true);
+  });
+
   test("eval wall deadline expires while waiting for the bare cache lock", async t => {
     const bare = git.barePathFor(fx.originPath);
     const base = inspectGit(fx.originPath, "rev-parse", "HEAD");

@@ -8,7 +8,7 @@ export type EvalArtifact =
 
 export class EvalTrialError extends Error {
   constructor(reason: "wall_exceeded" | "needs_human: question" | "needs_human: approval_blocked" |
-    "artifact_capture" | "infra_failure: worker_lost" | "eval_usage_unacknowledged" | "eval_trial_failed") {
+    "artifact_capture" | "unsupported_base" | "infra_failure: worker_lost" | "eval_usage_unacknowledged" | "eval_trial_failed") {
     super(reason);
   }
 }

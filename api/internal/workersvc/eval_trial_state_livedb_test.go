@@ -24,6 +24,7 @@ func TestEvalTrialWorkerStateLiveDB(t *testing.T) {
 		{name: "blocked autopilot", state: "running", blocked: true, status: "failed", reason: "needs_human: approval_blocked"},
 		{name: "runner question", state: "failed", failure: "needs_human: question", status: "failed", reason: "needs_human: question"},
 		{name: "runner failure", state: "failed", failure: "artifact_capture", status: "failed", reason: "artifact_capture"},
+		{name: "unsupported base", state: "failed", failure: "unsupported_base", status: "failed", reason: "unsupported_base"},
 		{name: "unacknowledged usage", state: "failed", failure: "eval_usage_unacknowledged", status: "failed", reason: "eval_usage_unacknowledged"},
 		{name: "worker shutdown", state: "failed", failure: "infra_failure: worker_lost", status: "infra_failure", reason: "worker_lost"},
 	} {

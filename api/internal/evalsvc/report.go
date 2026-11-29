@@ -67,7 +67,7 @@ func publicTrialFailureReason(reason string) string {
 	switch reason {
 	case "configuration_invalidated", "spend_threshold", "cancelled", ArtifactDiffTooLarge,
 		"wall_exceeded", "worker_lost", "needs_human: question", "needs_human: approval_blocked",
-		"artifact_capture", "eval_usage_unacknowledged", "eval_trial_failed":
+		"artifact_capture", "unsupported_base", "eval_usage_unacknowledged", "eval_trial_failed":
 		return reason
 	default:
 		return "eval_trial_failed"

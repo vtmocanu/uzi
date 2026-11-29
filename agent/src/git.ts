@@ -4770,6 +4770,10 @@ interface GatheredBare {
   ledger: Map<string, AttemptLedgerEntry & { branch: string }>;
 }
 
+// Eval capture bounds, shared by the pre-model base preflight and the artifact capture.
+const EVAL_PATH_LIMIT = 8192;
+const EVAL_METADATA_LIMIT = 2 * 1024 * 1024;
+
 export class GitCache {
   // Credentialed preparation proof, scoped to an exact authorized task destination.
   private readonly taskCheckpointFreshness = new Map<string, string | null>();
@@ -10025,6 +10029,28 @@ export class GitCache {
   }
 
   /** Snapshot the run's worktree and verify the binary patch in a separate index. */
+  /**
+   * Preflight for an eval trial, before any model call: reports whether the base tree is one
+   * captureEvalArtifact can ever stage. A base holding a gitlink (submodule) or another
+   * unsupported entry, or over the path or listing budget, makes every capture fail, so the
+   * trial is refused before it spends model budget. The capture keeps its own checks.
+   */
+  async evalBaseSupported(clonePath: string, base: string): Promise<boolean> {
+    if (!SHA40_RE.test(base)) throw new Error("invalid eval base");
+    const result = await this.runGitAsRunnerBytes(clonePath, [
+      "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "ls-tree", "-r", "-t", "-z", base,
+    ], { maxBuffer: EVAL_METADATA_LIMIT });
+    if (result.exceeded) return false;
+    if (result.code !== 0) throw new Error("eval base listing failed");
+    let leaves = 0;
+    for (const row of result.stdout.toString().split("\0")) {
+      if (!row || /^040000 tree [0-9a-f]{40}\t/.test(row)) continue;
+      if (!/^(100644|100755|120000) blob [0-9a-f]{40}\t/.test(row)) return false;
+      if (++leaves > EVAL_PATH_LIMIT) return false;
+    }
+    return true;
+  }
+
   async captureEvalArtifact(clonePath: string, base: string, credentials: readonly string[]): Promise<EvalArtifact> {
     if (!SHA40_RE.test(base)) throw new Error("invalid eval base");
     const index = path.join(clonePath, ".git", `uzi-eval-index-${randomUUID()}`);
@@ -10039,8 +10065,8 @@ export class GitCache {
     };
     // These bounds apply before staging any candidate bytes and before diff/pack decode.
     const sourceLimit = 64 * 1024 * 1024;
-    const pathLimit = 8192;
-    const metadataLimit = 2 * 1024 * 1024;
+    const pathLimit = EVAL_PATH_LIMIT;
+    const metadataLimit = EVAL_METADATA_LIMIT;
     const env = { GIT_INDEX_FILE: index, GIT_NO_REPLACE_OBJECTS: "1", GIT_ALLOW_PROTOCOL: "" };
     const git = (args: string[], input?: Buffer, extraEnv?: NodeJS.ProcessEnv) => this.runGitAsRunner(
       clonePath, ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false", ...args],

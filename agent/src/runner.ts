@@ -7788,6 +7788,11 @@ export class RunRunner {
       const publicationOnly = claim.publication_resume !== undefined;
       if (evalTrial) {
         cancel.signal.throwIfAborted();
+        // A base the artifact capture can never stage (a submodule gitlink, an over-budget
+        // tree) is refused here, before the executor starts and spends model budget.
+        if (!flight.worktreePath || !await this.git.evalBaseSupported(flight.worktreePath, evalTrial.base_sha)) {
+          throw new EvalTrialError("unsupported_base");
+        }
         await this.phasePreflightHandoff(claim, flight, undefined, executionRejection);
         cancel.signal.throwIfAborted();
         await this.finishEvalTrial(flight, evalTrial.base_sha, evalDeadline!, [...fetchSecrets, ...runScopedSecrets, this.joinToken ?? ""]);
