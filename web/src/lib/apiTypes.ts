@@ -1552,7 +1552,8 @@ export interface LatestRun {
   // 'base_attestation_missing' (issue #3194) reads "base unverified: owner hold" likewise.
   // 'iteration_budget_exhausted' is a nonterminal owner hold: "Iteration limit reached".
   // Resume grants a fresh finite allowance; Extend adds wall time without resuming; Cancel ends it.
-  // 'run_override_unavailable' (issue #3250) reads "model choice unavailable: owner hold". The set of
+  // 'run_override_unavailable' (issue #3250) reads "model choice unavailable: owner hold".
+  // 'provider_not_granted' (PRD #4540) reads "provider access revoked: owner hold" (owner Resume after an admin restores access). The set of
   // 'phase_switch_unavailable' (issue #3252) reads "planning switch unavailable: owner hold". The set of
   // these non-completion holds is NON_COMPLETION_HOLDS in lib/runBadge.ts.
   // Optional for api/web rollout skew: an absent key reads as no hold.
@@ -5046,9 +5047,12 @@ export interface Run {
    *  Issue #3250: 'run_override_unavailable' is a nonterminal owner hold: the run's chosen model
    *  or effort cannot run on its harness; owner Resume retries only if the choice has become available
    *  on that harness, otherwise Cancel and start a new run with a different choice.
+   *  PRD #4540 M2: 'provider_not_granted' is a nonterminal owner hold: the organization-funded provider key
+   *  the run is bound to is no longer granted to its owner; it is never auto-promoted, owner Resume re-queues
+   *  it once an admin restores access (the next claim decides again), otherwise Cancel.
    *  The non-completion holds (credential_disabled, credentials_reset, provider_unavailable,
    *  codex_policy_hold, base_attestation_missing, repo_agent_source_unavailable, the two token-switch
-   *  holds, iteration_budget_exhausted, run_override_unavailable and phase_switch_unavailable
+   *  holds, iteration_budget_exhausted, run_override_unavailable, provider_not_granted and phase_switch_unavailable
    *  (issue #3252: the runtime did not switch planning to implementation model or effort; owner
    *  Resume retries on a new claim, otherwise Cancel); NOT completion_blocked,
    *  budget_exhausted or weekly_reserve) form one set, NON_COMPLETION_HOLDS in lib/runBadge.ts, which owns their
