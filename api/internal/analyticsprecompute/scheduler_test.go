@@ -43,6 +43,7 @@ type fakeSession struct {
 	env           *env
 	statusErr     error
 	recheck       *store.AnalyticsPrecomputeState // what the session's own status read sees, when set
+	recheckRev    *int64                          // overrides PublishRevision in the session's status read, when set
 	buildErr      error                           // RunBuildObserved refuses with this: no observer call, the builder never runs
 	beginErr      error                           // observed in phase begin
 	counterErr    error                           // observed in phase counter; the builder never runs
@@ -119,7 +120,11 @@ func (s *fakeSession) Status(context.Context, string, []string) (store.Analytics
 	if s.recheck != nil {
 		return *s.recheck, nil
 	}
-	return s.env.dbState(s.env.cur), nil
+	st := s.env.dbState(s.env.cur)
+	if s.recheckRev != nil {
+		st.PublishRevision = *s.recheckRev
+	}
+	return st, nil
 }
 
 func (s *fakeSession) Close(ctx context.Context) (bool, error) {
@@ -151,6 +156,8 @@ type env struct {
 	recorded []time.Time
 	recordBy []string
 	recErr   error
+	recRev   []*int64     // the expectedRevision of every recordFailure call
+	recSkip  bool         // recordFailure reports (false, nil) and changes nothing, as the store does when the section was published since
 	statuses atomic.Int64 // calls of the pool status read
 	recCtx   error        // ctx.Err() recordFailure saw on entry
 	recDl    time.Time    // the deadline recordFailure's ctx carried
@@ -181,7 +188,8 @@ func (e *env) applyPublish(section string, generatedAt time.Time, docs int) {
 	if e.states == nil {
 		return
 	}
-	*e.states[section] = store.AnalyticsPrecomputeState{Present: int64(docs), OldestGeneratedAt: generatedAt}
+	rev := e.states[section].PublishRevision + 1
+	*e.states[section] = store.AnalyticsPrecomputeState{Present: int64(docs), OldestGeneratedAt: generatedAt, PublishRevision: rev}
 }
 
 var keys = []string{"a", "b"}
@@ -262,18 +270,22 @@ func newEnvSections(t *testing.T, perSection bool, names ...string) (*env, *Sche
 			}
 			return e.dbState(section), e.statusEr
 		},
-		recordFailure: func(ctx context.Context, section string, at time.Time) error {
+		recordFailure: func(ctx context.Context, section string, at time.Time, expectedRevision *int64) (bool, error) {
 			e.recCtx = ctx.Err()
 			e.recDl, _ = ctx.Deadline()
 			e.recorded = append(e.recorded, at)
 			e.recordBy = append(e.recordBy, section)
 			e.addLog("record:" + section)
+			e.recRev = append(e.recRev, expectedRevision)
+			if e.recSkip {
+				return false, nil
+			}
 			if e.states != nil {
 				st := e.states[section]
 				st.FailureCount++
 				st.LastFailureAt = at
 			}
-			return e.recErr
+			return e.recErr == nil, e.recErr
 		},
 		clock: e.clock.now,
 	})
@@ -1909,5 +1921,124 @@ func TestSuccessResetsOnlyThatSectionsBackoff(t *testing.T) {
 	cycle(t, s, e)
 	if e.count("status:B") != 1 {
 		t.Fatalf("B not looked at at its doubled deadline: %v", e.log)
+	}
+}
+
+// revOf is the revision a recordFailure call carried, or -1 for an unfenced (nil) call.
+func revOf(r *int64) int64 {
+	if r == nil {
+		return -1
+	}
+	return *r
+}
+
+// oneRev asserts exactly one recordFailure call and returns its revision (-1 when unfenced).
+func oneRev(t *testing.T, e *env) int64 {
+	t.Helper()
+	if len(e.recRev) != 1 {
+		t.Fatalf("recordFailure calls = %d, want 1 (log %v)", len(e.recRev), e.log)
+	}
+	return revOf(e.recRev[0])
+}
+
+// (a) A failure after the locked recheck is fenced by the recheck's revision, not the pool read's.
+func TestFailureFenceUsesRecheckRevision(t *testing.T) {
+	const pool, recheck = 3, 9
+	boom := errors.New("boom")
+	for _, tc := range []struct {
+		name string
+		fail func(e *env)
+	}{
+		{"build", func(e *env) { e.build = func(context.Context) error { return boom } }},
+		{"publish", func(e *env) { e.sess.publish = boom }},
+		{"build panic", func(e *env) { e.sess.panicIn = true }},
+		{"publish panic", func(e *env) {
+			e.sess.publishFor = map[string]func(context.Context, observeFn) error{
+				"spend": func(context.Context, observeFn) error { panic("boom") },
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, s := newEnv(t)
+			e.state.PublishRevision = pool
+			rev := int64(recheck)
+			e.sess.recheckRev = &rev
+			tc.fail(e)
+			cycle(t, s, e)
+			if got := oneRev(t, e); got != recheck {
+				t.Fatalf("fence = %d, want the recheck revision %d (pool read %d)", got, recheck, pool)
+			}
+		})
+	}
+}
+
+// (b) A failed recheck holds the lock but has no recheck revision: it uses the pre-open one.
+func TestFailureFenceOfFailedRecheckIsPreOpenRevision(t *testing.T) {
+	e, s := newEnv(t)
+	e.state.PublishRevision = 4
+	rev := int64(11)
+	e.sess.recheckRev = &rev
+	e.sess.statusErr = errors.New("x")
+	cycle(t, s, e)
+	if got := oneRev(t, e); got != 4 {
+		t.Fatalf("fence = %d, want the pre-open revision 4", got)
+	}
+}
+
+// (c) No lock is held at a status read or open, so those failures are unfenced even when the status
+// carries a revision.
+func TestFailureBeforeLockIsUnfenced(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(e *env)
+	}{
+		{"status error", func(e *env) { e.statusEr = errors.New("x") }},
+		{"open error", func(e *env) { e.openErr = errors.New("x") }},
+		{"open panic", func(e *env) {
+			e.openFn = func(context.Context, string) (bool, error) { panic("boom") }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, s := newEnv(t)
+			e.state.PublishRevision = 6
+			tc.set(e)
+			cycle(t, s, e)
+			if got := oneRev(t, e); got != -1 {
+				t.Fatalf("fence = %d, want unfenced (nil)", got)
+			}
+		})
+	}
+}
+
+// (d) A write the store skipped (published since) is not a failure: it is logged at Info, leaves no
+// local backoff, and the section is attempted again on the next tick without the clock moving.
+func TestSkippedFailureWriteLeavesSectionUnthrottled(t *testing.T) {
+	e, s := newEnv(t)
+	logs := captureLogs(t)
+	e.recSkip = true
+	e.build = func(context.Context) error { return errors.New("boom") }
+	if !cycle(t, s, e) {
+		t.Fatal("first pass did not start")
+	}
+	if !cycle(t, s, e) {
+		t.Fatal("a skipped failure write throttled the section: no second attempt without a clock advance")
+	}
+	if len(e.recRev) != 2 {
+		t.Fatalf("recordFailure calls = %d, want 2", len(e.recRev))
+	}
+	var skipLine bool
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(line, "failure not recorded: section published since the attempt read its status") {
+			skipLine = true
+			if !strings.Contains(line, "level=INFO") {
+				t.Fatalf("skip line not at INFO: %s", line)
+			}
+		}
+		if strings.Contains(line, "record failure") {
+			t.Fatalf("a skip logged a record-failure error: %s", line)
+		}
+	}
+	if !skipLine {
+		t.Fatalf("no skip line logged: %s", logs)
 	}
 }
