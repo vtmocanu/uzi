@@ -510,6 +510,14 @@ type ListWorkflowRunsOptions struct {
 // pipelines and checks, artifacts and refs. It holds every Forge method that is
 // not on IssueTracker.
 type CodeHost interface {
+	// Draft publication uses fresh repository routing and complete evidence.
+	ResolveDraftRepository(ctx context.Context, projectID int64) (DraftRepository, error)
+	CreateDraftMergeRequest(ctx context.Context, repo DraftRepository, req DraftMergeRequestInput) (DraftMergeRequest, error)
+	GetDraftMergeRequest(ctx context.Context, repo DraftRepository, iid int64) (DraftMergeRequest, error)
+	ListMergeRequestsBySourceHead(ctx context.Context, repo DraftRepository, sourceRef string) ([]DraftMergeRequest, error)
+	CloseMergeRequest(ctx context.Context, repo DraftRepository, expected DraftMergeRequest) (DraftMergeRequest, error)
+	AddEvaluationLabel(ctx context.Context, repo DraftRepository, pr DraftMergeRequest) error
+
 	// RepositoryAuthorEligibility assesses a stable user ID independently of the
 	// authenticated bot's ProjectRole. Missing/deleted identities and incomplete
 	// evidence return AuthorUnknown with an error.

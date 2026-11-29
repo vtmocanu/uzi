@@ -132,3 +132,37 @@ func (g *github) graphqlDo(ctx context.Context, query string, vars map[string]an
 	}
 	return nil
 }
+
+func (g *github) addDraftLabelByID(ctx context.Context, prID, labelID string) error {
+	const mutation = `mutation($pr: ID!, $label: ID!) {
+		addLabelsToLabelable(input: {labelableId: $pr, labelIds: [$label]}) {
+			labelable { id }
+		}
+	}`
+	payload, err := json.Marshal(map[string]any{
+		"query": mutation, "variables": map[string]string{"pr": prID, "label": labelID},
+	})
+	if err != nil {
+		return g.wrapErr("encode evaluation label mutation", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.graphqlURL(), bytes.NewReader(payload))
+	if err != nil {
+		return g.wrapErr("build evaluation label mutation", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	var envelope graphqlResponse
+	if _, err := g.draftHTTP(req, http.StatusOK, objectResponseBytes, &envelope); err != nil {
+		return err
+	}
+	var result struct {
+		AddLabelsToLabelable struct {
+			Labelable struct{ ID string }
+		}
+	}
+	if len(envelope.Errors) != 0 || json.Unmarshal(envelope.Data, &result) != nil ||
+		result.AddLabelsToLabelable.Labelable.ID != prID {
+		return ErrDraftEvidence
+	}
+	return nil
+}

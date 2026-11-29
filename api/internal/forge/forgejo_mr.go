@@ -222,3 +222,27 @@ func (f *forgejo) ReplyMergeRequestComment(ctx context.Context, projectID, mrIID
 func (f *forgejo) ResolveMergeRequestThread(context.Context, int64, int64, string) error {
 	return ErrResolveUnsupported
 }
+
+func (*forgejo) ResolveDraftRepository(context.Context, int64) (DraftRepository, error) {
+	return DraftRepository{}, ErrUnsupported
+}
+
+func (*forgejo) CreateDraftMergeRequest(context.Context, DraftRepository, DraftMergeRequestInput) (DraftMergeRequest, error) {
+	return DraftMergeRequest{}, ErrUnsupported
+}
+
+func (*forgejo) GetDraftMergeRequest(context.Context, DraftRepository, int64) (DraftMergeRequest, error) {
+	return DraftMergeRequest{}, ErrUnsupported
+}
+
+func (*forgejo) ListMergeRequestsBySourceHead(context.Context, DraftRepository, string) ([]DraftMergeRequest, error) {
+	return nil, ErrUnsupported
+}
+
+func (*forgejo) CloseMergeRequest(context.Context, DraftRepository, DraftMergeRequest) (DraftMergeRequest, error) {
+	return DraftMergeRequest{}, ErrUnsupported
+}
+
+func (*forgejo) AddEvaluationLabel(context.Context, DraftRepository, DraftMergeRequest) error {
+	return ErrUnsupported
+}
