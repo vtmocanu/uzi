@@ -97,6 +97,14 @@ func TestGatekeeperPressStaleClaimStillAwaitingRestores(t *testing.T) {
 	if len(e.cl.reconciled) != 1 || e.cl.restored != 1 || e.cl.cleared != 0 {
 		t.Fatalf("a stale claim on a run at the gate must be restored: reconciled=%d restored=%d cleared=%d", len(e.cl.reconciled), e.cl.restored, e.cl.cleared)
 	}
+	// The restore left a usable gate: the same press then claimed it and its verdict landed,
+	// which settles the claim (fields cleared, decided revision stamped).
+	if len(e.cl.submits) != 2 {
+		t.Fatalf("the restored gate must take the new press's verdict: %+v", e.cl.submits)
+	}
+	if a := e.cl.Anchor(); a.GateClaimID.Valid || a.GateState.String == gateStateSubmitting || !a.GateDecidedRevision.Valid {
+		t.Fatalf("the landed verdict must settle the restored gate: %+v", a)
+	}
 }
 
 // A press from a channel other than the anchor's is superseded, even with the right gate ts.

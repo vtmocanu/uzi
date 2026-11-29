@@ -421,14 +421,44 @@ func (o *ackOnce) send(resp ViewResponse) bool {
 type laneSet struct {
 	ctx    context.Context
 	cancel context.CancelFunc
+	// inflight counts this set's running lane goroutines. It is interactiveInflight in
+	// production, so a lane outlives its connection's stop but not the process: Manager.Run
+	// drains it before returning, and the server joins Manager.Run before closing the pool.
+	inflight *sync.WaitGroup
 
 	mu    sync.Mutex
 	lanes map[string][]func()
 }
 
+// interactiveInflight counts every started lane goroutine in the process. A reconnect does
+// not wait on it (queued items are dropped and running ones finish on their own); only the
+// process-exit drain in Manager.Run does.
+var interactiveInflight sync.WaitGroup
+
+// interactiveDrainBudget bounds the process-exit wait for started lane handlers: each write
+// a handler makes is bounded by writeTimeout.
+const interactiveDrainBudget = writeTimeout
+
 func newLaneSet(parent context.Context) *laneSet {
 	ctx, cancel := context.WithCancel(parent)
-	return &laneSet{ctx: ctx, cancel: cancel, lanes: make(map[string][]func())}
+	return &laneSet{ctx: ctx, cancel: cancel, inflight: &interactiveInflight, lanes: make(map[string][]func())}
+}
+
+// drainInflight waits up to budget for wg to reach zero and reports whether it did.
+func drainInflight(wg *sync.WaitGroup, budget time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	t := time.NewTimer(budget)
+	defer t.Stop()
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		return false
+	}
 }
 
 type admission int
@@ -459,6 +489,7 @@ func (s *laneSet) enqueue(user string, item func()) admission {
 		return lanesBusy
 	}
 	s.lanes[user] = nil
+	s.inflight.Add(1)
 	go s.work(user, item)
 	return admitted
 }
@@ -478,6 +509,7 @@ func (s *laneSet) enqueueIdle(user string, item func()) admission {
 		return lanesBusy
 	}
 	s.lanes[user] = nil
+	s.inflight.Add(1)
 	go s.work(user, item)
 	return admitted
 }
@@ -486,6 +518,7 @@ func (s *laneSet) enqueueIdle(user string, item func()) admission {
 // the lane. After stop it drops whatever is still queued; the item already running
 // finishes.
 func (s *laneSet) work(user string, item func()) {
+	defer s.inflight.Done()
 	for {
 		runLaneItem(item)
 		s.mu.Lock()
@@ -510,7 +543,8 @@ func runLaneItem(item func()) {
 	item()
 }
 
-// stop ends admission and drops queued, unstarted items; running items finish.
+// stop ends admission and drops queued, unstarted items; running items finish (and the
+// process-exit drain in Manager.Run waits for them, bounded).
 func (s *laneSet) stop() { s.cancel() }
 
 // notice is one ephemeral to post.

@@ -454,7 +454,7 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 	// A different question: the previous card (if any) is closed first.
 	n.syncQuestionCard(ctx, rc.ID, anchor, rc.Status, q.QuestionID)
 
-	blocks, fallback, state := questionThreadBlocks(rc.ID, q, base), "The run needs your answer", "open"
+	blocks, fallback, state := questionThreadBlocks(rc.ID, q, base), "The run needs your answer", openState(q)
 	switch receipt, rerr := n.store.GetAnswerSubmissionReceipt(ctx, store.GetAnswerSubmissionReceiptParams{RunID: rc.ID, QuestionID: q.QuestionID}); {
 	case rerr == nil:
 		blocks, fallback = questionStateBlocks(false, receipt.AnswerLabel.String)
@@ -1513,8 +1513,16 @@ func iterationStateDetail(rc store.GetSlackRunContextRow) string {
 	return detail
 }
 
-// qcardMemo is the last state a question card was edited to (or posted in).
+// qcardMemo is the last state a question card was edited to (or posted in). An open card's
+// state carries the digest of the payload it renders (openState), so a same-id re-park whose
+// questions or options changed re-renders the card instead of leaving stale buttons that
+// verify() would refuse.
 type qcardMemo struct{ ts, state string }
+
+// openState is the memo state of an open card rendering q.
+func openState(q runquestion.Payload) string {
+	return "open:" + runquestion.Digest(q)
+}
 
 func (n *Notifier) rememberQuestionCard(runID uuid.UUID, ts, state string) {
 	if n.qcards == nil {
@@ -1554,17 +1562,15 @@ func (n *Notifier) syncQuestionCard(ctx context.Context, runID uuid.UUID, anchor
 			blocks, fallback = questionStateBlocks(false, receipt.AnswerLabel.String)
 			state = submittedState(receipt)
 		case errors.Is(err, pgx.ErrNoRows):
-			// Open and unanswered. A card this process last edited to open is already right.
-			// Anything else (a requeue closed it, or a restart emptied the memo and a previous
-			// process may have closed it) is rendered open again: one idempotent chat.update.
-			if known && memo.state == "open" {
-				return
-			}
+			// Open and unanswered. A card this process last edited to open for the same payload
+			// is already right (the memo check below). Anything else (a requeue closed it, a
+			// restart emptied the memo, or a same-id re-park changed the payload) is rendered
+			// open again: one idempotent chat.update.
 			var ok bool
-			if blocks, ok = n.openQuestionBlocks(ctx, runID, anchor.QuestionID.String); !ok {
+			if blocks, state, ok = n.openQuestionBlocks(ctx, runID, anchor.QuestionID.String); !ok {
 				return
 			}
-			fallback, state = "The run needs your answer", "open"
+			fallback = "The run needs your answer"
 		default:
 			n.logf("question card receipt", err)
 			return
@@ -1580,21 +1586,22 @@ func (n *Notifier) syncQuestionCard(ctx context.Context, runID uuid.UUID, anchor
 	n.rememberQuestionCard(runID, ts, state)
 }
 
-// openQuestionBlocks re-renders the open card for questionID from the stored payload.
-func (n *Notifier) openQuestionBlocks(ctx context.Context, runID uuid.UUID, questionID string) ([]slack.Block, bool) {
+// openQuestionBlocks re-renders the open card for questionID from the stored payload and
+// returns the card's memo state (openState).
+func (n *Notifier) openQuestionBlocks(ctx context.Context, runID uuid.UUID, questionID string) ([]slack.Block, string, bool) {
 	raw, err := n.store.GetLatestRunQuestion(ctx, runID)
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			n.logf("load question", err)
 		}
-		return nil, false
+		return nil, "", false
 	}
 	q, ok := runquestion.Parse(raw)
 	if !ok || q.QuestionID != questionID {
-		return nil, false
+		return nil, "", false
 	}
 	base, _ := n.baseURL(ctx)
-	return questionThreadBlocks(runID, q, base), true
+	return questionThreadBlocks(runID, q, base), openState(q), true
 }
 
 // handleQuestionCardUpdate is PublishQuestionCard's drain-side handler: an answer was just

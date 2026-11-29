@@ -304,7 +304,9 @@ type ephemeralCall struct{ channel, user, text string }
 type reactionCall struct{ channel, ts, emoji string }
 
 type fakePoster struct {
-	dmChannel    string
+	dmChannel string
+	// updateRaw holds each UpdateBlocks call's blocks, for tests that read button values.
+	updateRaw    [][]slack.Block
 	posts        []postCall
 	updates      []updateCall
 	blocks       []blockCall
@@ -381,6 +383,7 @@ func (p *fakePoster) PostBlocks(_ context.Context, ch, thread, fallback string, 
 func (p *fakePoster) UpdateBlocks(_ context.Context, ch, ts, fallback string, blks []slack.Block) error {
 	ids, sectionText := blockSummary(blks)
 	p.updateBlocks = append(p.updateBlocks, updateBlockCall{channel: ch, ts: ts, fallback: fallback, sectionText: sectionText, contextText: contextText(blks), actionIDs: ids})
+	p.updateRaw = append(p.updateRaw, blks)
 	return p.postErr
 }
 func (p *fakePoster) PostEphemeral(_ context.Context, ch, user, text string) error {

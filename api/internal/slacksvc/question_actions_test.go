@@ -143,8 +143,12 @@ func TestQuestionCardButtonShapes(t *testing.T) {
 	}
 	// Five labels is still one-click; the sixth is not.
 	five := runquestion.Payload{QuestionID: "q", Questions: []runquestion.Item{{Question: "x", Options: numberedOptions(5)}}}
-	if n := len(actionButtons(questionThreadBlocks(uuid.New(), five, ""))); n != 6 {
-		t.Errorf("five options: %d buttons, want 5 plus Answer…", n)
+	var fiveIDs []string
+	for _, b := range actionButtons(questionThreadBlocks(uuid.New(), five, "")) {
+		fiveIDs = append(fiveIDs, b.ActionID)
+	}
+	if got, want := strings.Join(fiveIDs, ","), "slack_q_option_0,slack_q_option_1,slack_q_option_2,slack_q_option_3,slack_q_option_4,slack_q_answer"; got != want {
+		t.Errorf("five options: buttons = %s, want %s", got, want)
 	}
 	// An empty label never becomes a button.
 	withEmpty := runquestion.Payload{QuestionID: "q", Questions: []runquestion.Item{{Question: "x", Options: opts("a", "  ", "b")}}}
@@ -401,7 +405,8 @@ func TestQuestionPressForgedValueIsAnsweredWithStoredLabel(t *testing.T) {
 func TestQuestionPressIndexMismatchOrOutOfRangeIsRefused(t *testing.T) {
 	for name, mutate := range map[string]func(*BlockAction){
 		"value index differs from the action id": func(a *BlockAction) {
-			a.Value = `{"run_id":"` + a.runIDFromValue() + `","question_id":"q-1","index":0}`
+			// Only the index changes; the digest stays valid so the index comparison is reached.
+			a.Value = strings.Replace(a.Value, `"index":1`, `"index":0`, 1)
 		},
 		"index past the labels": func(a *BlockAction) {
 			a.ActionID = "slack_q_option_4"

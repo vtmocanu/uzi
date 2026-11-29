@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/slack-go/slack"
 
 	"github.com/vtmocanu/uzi/api/internal/runquestion"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -273,3 +274,69 @@ func TestQuestionCardPostedCardHasNoCredential(t *testing.T) {
 }
 
 func pgNullText() pgtype.Text { return pgtype.Text{} }
+
+// buttonDigests returns the payload digest carried by every question button in blks.
+func buttonDigests(t *testing.T, blks []slack.Block) []string {
+	t.Helper()
+	var out []string
+	for _, b := range blks {
+		ab, ok := b.(*slack.ActionBlock)
+		if !ok {
+			continue
+		}
+		for _, el := range ab.Elements.ElementSet {
+			btn, ok := el.(*slack.ButtonBlockElement)
+			if !ok || !strings.HasPrefix(btn.ActionID, "slack_q_") {
+				continue
+			}
+			var v questionButtonValue
+			if err := json.Unmarshal([]byte(btn.Value), &v); err != nil {
+				t.Fatalf("button %s value: %v", btn.ActionID, err)
+			}
+			out = append(out, v.Digest)
+		}
+	}
+	return out
+}
+
+// A same-id re-park whose options changed re-renders the open card, so its buttons carry the
+// new payload's digest instead of the old one verify() would refuse. An unchanged re-park edits
+// nothing.
+func TestQuestionCardRefreshesOnSameIDReparkWithChangedPayload(t *testing.T) {
+	e := newCardEnv(t, qShapes()["single"])
+	e.n.handle(context.Background(), stateEvent{runID: e.rc.ID, status: "awaiting_input"})
+	e.n.handle(context.Background(), stateEvent{runID: e.rc.ID, status: "awaiting_input"})
+	if n := len(e.cardEdits()); n != 1 {
+		t.Fatalf("setup: one open render, then a no-op for the same payload: %d edits", n)
+	}
+
+	reordered := qShapes()["single"]
+	opts := reordered.Questions[0].Options
+	reordered.Questions[0].Options = []runquestion.Option{opts[1], opts[0]}
+	raw, err := json.Marshal(reordered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.fs.question = raw
+	e.n.handle(context.Background(), stateEvent{runID: e.rc.ID, status: "awaiting_input"})
+
+	edits := e.cardEdits()
+	if len(edits) != 2 || len(edits[1].actionIDs) == 0 {
+		t.Fatalf("a changed payload must re-render the open card with buttons: %+v", edits)
+	}
+	want := runquestion.Digest(reordered)
+	got := buttonDigests(t, e.fp.updateRaw[len(e.fp.updateRaw)-1])
+	if len(got) == 0 {
+		t.Fatal("the refreshed card has no question buttons")
+	}
+	for _, d := range got {
+		if d != want {
+			t.Fatalf("refreshed buttons carry digest %q, want the new payload's %q", d, want)
+		}
+	}
+
+	e.n.handle(context.Background(), stateEvent{runID: e.rc.ID, status: "awaiting_input"})
+	if n := len(e.cardEdits()); n != 2 {
+		t.Fatalf("an unchanged payload edits nothing more: %d edits", n)
+	}
+}

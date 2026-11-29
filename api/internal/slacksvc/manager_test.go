@@ -333,3 +333,45 @@ func TestNextBackoff(t *testing.T) {
 		t.Errorf("nextBackoff capped to %v, want 1m", got)
 	}
 }
+
+// A laned handler started before shutdown is joined by Manager.Run before it returns, so the
+// server's pool.Close (after bgWG joins Run) cannot race a handler mid-write (PRD #4847).
+func TestManagerRunJoinsStartedInteractiveHandlers(t *testing.T) {
+	lanes := newLaneSet(context.Background())
+	started, release := make(chan struct{}), make(chan struct{})
+	if a := lanes.enqueue("U1", func() { close(started); <-release }); a != admitted {
+		t.Fatalf("enqueue = %v", a)
+	}
+	<-started
+	lanes.stop() // the connection's exit: stops admission, does not wait
+
+	m := fastManager(&fakeSettings{enabled: false}, newFakeDialer())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	returned := make(chan struct{})
+	go func() { m.Run(ctx); close(returned) }()
+	select {
+	case <-returned:
+		t.Fatal("Run returned while a started handler was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after the handler finished")
+	}
+}
+
+// The drain is bounded: a handler that never finishes cannot hold shutdown forever.
+func TestDrainInflightIsBounded(t *testing.T) {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	if drainInflight(&wg, 20*time.Millisecond) {
+		t.Fatal("drain reported done with a handler still running")
+	}
+	wg.Done()
+	if !drainInflight(&wg, time.Second) {
+		t.Fatal("drain did not report done once the handler finished")
+	}
+}
