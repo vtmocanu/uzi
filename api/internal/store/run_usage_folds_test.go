@@ -61,13 +61,16 @@ const (
 var (
 	// DML writers of run_usage itself, never run_usage_legs / _messages / _tail_state /
 	// _model_totals / _fold_state: the table name (after an optional closing quote) must be
-	// followed by a non-identifier byte (not "." or "$") or the end of the text. The target may be
+	// followed by a non-identifier byte (not "." or "$") or the end of the text; after the quoted
+	// form a further '"' continues the identifier ("run_usage""archive" is one name), while after
+	// the bare form it starts a quoted alias (run_usage"u"). runUsageWrites also drops a match whose
+	// name is followed, past whitespace, by "." (run_usage . archive). The target may be
 	// quoted and/or schema-qualified ("run_usage", public.run_usage, public."run_usage") and may
 	// follow ONLY, with or without a parenthesis. Group 1 is the statement keyword, group 2 the
 	// byte after the name (empty at the end of the text).
 	// It runs on the comment-stripped text WITH quoted identifiers intact (norm), and a match only
 	// counts when its keyword is also visible in the mask, i.e. is not inside a string.
-	runUsageDMLRE = regexp.MustCompile(`(?is)\b(INSERT\s+INTO|MERGE\s+INTO|UPDATE|DELETE\s+FROM)\s*(?:ONLY\b\s*\(?\s*)?` + usageQual + usageRel + `([^A-Za-z0-9_$."\x{80}-\x{10FFFF}]|$)`)
+	runUsageDMLRE = regexp.MustCompile(`(?is)\b(INSERT\s+INTO|MERGE\s+INTO|UPDATE|DELETE\s+FROM)\s*(?:ONLY\b\s*\(?\s*)?` + usageQual + usageRel + `([^A-Za-z0-9_$.\x{80}-\x{10FFFF}]|$)`)
 	// TRUNCATE [TABLE] [ONLY] t1 [*] [, ...]: run_usage may be anywhere in the target list, which
 	// stops at ON (GRANT / CREATE TRIGGER ... TRUNCATE ON), CASCADE, RESTRICT, RESTART, CONTINUE,
 	// ";" or the end of the statement.
@@ -114,6 +117,11 @@ func runUsageWrites(norm, mask string) []usageWrite {
 		// run_usage . archive names the table archive in schema run_usage: a dot after the name,
 		// even past whitespace, means the name was a qualifier.
 		if strings.HasPrefix(strings.TrimLeftFunc(norm[m[4]:], unicode.IsSpace), ".") {
+			continue
+		}
+		// "run_usage""archive" is the single quoted identifier run_usage"archive; after the bare
+		// form (run_usage"u") the quote starts an alias, so that stays a writer.
+		if norm[m[4]-1] == '"' && norm[m[4]:m[5]] == `"` {
 			continue
 		}
 		out = append(out, usageWrite{start: m[0], end: m[4], kind: strings.ToUpper(strings.Fields(norm[m[2]:m[3]])[0])})
@@ -539,6 +547,9 @@ func TestRunUsageWriterClassifier(t *testing.T) {
 		"UPDATE run_usage SET a = 1",
 		"DELETE FROM run_usage WHERE run_id = $1",
 		"DELETE FROM public.\"run_usage\" AS u WHERE u.run_id = $1",
+		"DELETE FROM run_usage\"u\" WHERE \"u\".run_id = $1",
+		"UPDATE public.run_usage\"u\" SET a = 1",
+		"MERGE INTO run_usage\"u\" USING src ON true WHEN MATCHED THEN DELETE",
 		"DELETE FROM run_usage",
 		"WITH lk AS (SELECT fn_run_usage_fold_lock($1) AS ok) DELETE FROM run_usage WHERE run_id = $1", // CTE never read
 		"DELETE FROM run_usage WHERE run_id = $1 -- fn_run_usage_fold_lock( FROM lk",                   // lock only in a comment

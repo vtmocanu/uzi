@@ -1955,7 +1955,7 @@ func TestUsageFolderJoinedLaneErrorKeepsQueryFailureLiveDB(t *testing.T) {
 		if phase.Load() == 2 && len(ids) == 1 && ids[0] == k.r {
 			reached.Store(true)
 			<-ctx.Done()
-			sawDeadline.Store(ctx.Err() != nil)
+			sawDeadline.Store(errors.Is(ctx.Err(), context.DeadlineExceeded))
 			return 0, ctx.Err()
 		}
 		return e.realMaterialize(ctx, ids)
