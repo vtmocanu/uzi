@@ -143,19 +143,43 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   **Request changes** / **Reject** / **Open in uzi**, and the plan body
   itself is posted into the run thread so you can read it without leaving
   Slack (see the privacy note below). Approve resumes the run immediately.
-  Reject swaps in a **Reject without reason** button and asks you to reply
-  in the thread with a reason instead — a threaded reply there *is* the
-  rejection.
-- **Requesting changes from Slack**: press **Request changes**, then reply
-  in the thread with your feedback — that reply *is* the feedback, sent to
+  **Request changes** and **Reject** each open a form instead of waiting for a
+  threaded reply:
+  - **Reject** opens a form with an optional reason (up to 2,000 characters).
+    Submitting it, with or without a reason, rejects the plan.
+  - **Request changes** opens a form with required feedback (up to 4,000
+    characters) and an optional milestone picker. A chosen milestone is
+    prepended to your feedback as `Milestone <id>: …`.
+- **Requesting changes from Slack**: press **Request changes**, type your
+  feedback in the form and submit — the feedback goes to
   the same planning session that produced the plan. The agent revises on
   the same run, and the updated plan (v2, v3, ...) posts as a fresh gate
   message in the thread with the previous one marked "superseded"; a click
   on a superseded message is refused rather than silently ignored, so you
   can never approve a plan you didn't actually see. Rounds are bounded, and
-  a full round — see plan, request changes, reply with feedback, see the
+  a full round — see plan, request changes, submit feedback, see the
   new plan, approve — works from Slack alone. See [Plan approval
   gate](./run-activity.md#plan-approval-gate) for the web-side equivalent.
+- **One decision per plan**: only one decision per plan revision is accepted,
+  whichever button or form it comes from. A second press while the first is
+  still being sent is told **A decision is being sent**; after it was sent,
+  **A decision was already sent for this plan. Wait for the revised plan.** A
+  form submitted after a newer plan replaced the one you were looking at shows
+  **This plan was replaced. Open the newer one in the thread** on the form and
+  sends nothing. If the form can't open, you get **Couldn't open the form —
+  press the button again, or open the run in uzi.** If uzi can't tell whether a
+  decision was recorded (a timeout or a lost connection), it says **This may
+  not have been recorded. Check the thread before trying again.** and holds the
+  gate, so check the thread (or the run in uzi) before pressing again. If
+  nothing was recorded, the next press or run update at least 30 seconds later
+  releases it.
+- **Replying in the thread on a plan gate**: a bare thread reply on an open
+  gate is not a verdict. It gets a nudge — **The plan gate takes Approve,
+  Request changes, or Reject — a bare reply isn't a verdict. Press Request
+  changes or Reject to open a form, or open the run in uzi.** Cards posted
+  before this upgrade that were already waiting for a threaded reason or
+  feedback (with a **Reject without reason** button for the reject case) still
+  accept that reply.
 - **Choosing agents from Slack**: when the worker detects a repo roster in
   `.claude/agents/` or `.codex/agents/`, the gate shows **two** approve buttons —
   **Approve · repo agents (N)** and **Approve · my templates** — and lists the
@@ -239,6 +263,13 @@ with the bot, so the sender is already `uzi`. Glyph legend:
     run you answered doesn't move, open it in uzi and answer there.
 - **Steering a live run**: reply in the thread outside a gate and it's
   submitted as a follow-up instruction, with a ✅ reaction as the ack.
+- **Interactive rate limit**: thread replies, question buttons and the
+  question, feedback and reject forms (opening and submitting them) share one
+  limit of 20 per minute per Slack user. Only presses that open a form,
+  question buttons and form submissions count; **Approve** and the legacy **Reject without reason**
+  button do not. Over the limit, a press or a thread reply is ignored without a
+  reply, and a form submission shows **Too many requests, try again in a
+  minute** on the form; nothing is sent.
 - **Usage-limit pause & resume**: when a run parks on an Anthropic usage
   limit, its root status line edits to `⏸️ Paused · usage limit` and a
   matching reply is threaded under it; the first time the run is working
