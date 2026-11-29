@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/vtmocanu/uzi/api/internal/codexprice"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -250,5 +251,94 @@ func TestRecentUnpricedCodexModelsSummaryPassLiveDB(t *testing.T) {
 	}
 	if got := query([]string{"gpt-6-luna"}); !reflect.DeepEqual(got, want) {
 		t.Fatalf("rows=%+v want=%+v", got, want)
+	}
+}
+
+// Issue #4856: a run bound to a custom model provider folds its cost as unreported whatever the
+// price table says (workersvc usageCostLane), so the health query must not name its models,
+// plain or under either usage prefix. Ordinary Codex usage of the same model still counts once;
+// native unpriced, "unknown" and expired-promotion usage stay visible; usage rows are kept.
+func TestRecentUnpricedCodexModelsCustomProviderLiveDB(t *testing.T) {
+	e := setupHarnessEnv(t)
+	tx, err := e.pool.Begin(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := tx.Rollback(context.Background()); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+			t.Error(err)
+		}
+	}()
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := tx.Exec(e.ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("DELETE FROM run_usage")
+	q := store.New(tx)
+	cutoff := time.Date(2041, 2, 3, 4, 5, 6, 0, time.UTC)
+	ordinaryRun := func() uuid.UUID {
+		t.Helper()
+		id := uuid.New()
+		exec(`INSERT INTO runs(id,user_id,repo_id,issue_iid,issue_title,issue_description,status,harness)
+   VALUES($1,$2,$3,1,'pricing fixture','fixture','completed','codex')`, id, e.userID, e.repoID)
+		return id
+	}
+	providerRun := func() uuid.UUID {
+		t.Helper()
+		id := uuid.New()
+		exec(`INSERT INTO runs(id,user_id,repo_id,issue_iid,issue_title,issue_description,status,harness,
+   model_provider_id,model_provider_revision,model_provider_key_mode,model_provider_key_secret_id,model_provider_key_rev)
+   VALUES($1,$2,$3,1,'pricing fixture','fixture','completed','codex',$4,1,'user_key',$5,1)`,
+			id, e.userID, e.repoID, uuid.New(), uuid.New())
+		return id
+	}
+	usage := func(id uuid.UUID, model string) {
+		t.Helper()
+		exec(`INSERT INTO run_usage(run_id,model,harness,session_id,lineage_epoch,updated_at)
+   VALUES($1,$2,'codex','s',0,$3)`, id, model, cutoff)
+	}
+
+	// gpt-5.6-sol carries a promotional price whose review date has passed at promoNow.
+	const promo = "gpt-5.6-sol"
+	promoNow := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	if got := codexprice.Coverage(promo, promoNow); got != codexprice.PromoExpired {
+		t.Fatalf("fixture premise: Coverage(%q)=%q want %q", promo, got, codexprice.PromoExpired)
+	}
+	priced := codexprice.PricedModels(promoNow)
+
+	p1 := providerRun()
+	usage(p1, "custom-model")
+	usage(p1, "progress_note:provider-note-model")
+	usage(p1, "summary_pass:provider-pass-model")
+	p2 := providerRun()
+	usage(p2, "provider-only-model")
+	usage(ordinaryRun(), "custom-model")
+	usage(ordinaryRun(), "native-unpriced")
+	usage(ordinaryRun(), "unknown")
+	usage(ordinaryRun(), promo)
+
+	got, err := q.ListRecentUnpricedCodexModels(e.ctx, store.ListRecentUnpricedCodexModelsParams{Cutoff: pgconv.Time(cutoff), Priced: priced})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []store.ListRecentUnpricedCodexModelsRow{
+		{Model: "custom-model", Runs: 1},
+		{Model: promo, Runs: 1},
+		{Model: "native-unpriced", Runs: 1},
+		{Model: "unknown", Runs: 1},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("rows=%+v want=%+v", got, want)
+	}
+
+	// The exclusion is read-side only: every provider usage row is still stored.
+	var kept int
+	if err := tx.QueryRow(e.ctx, `SELECT count(*) FROM run_usage WHERE run_id = ANY($1)`, []uuid.UUID{p1, p2}).Scan(&kept); err != nil {
+		t.Fatal(err)
+	}
+	if kept != 4 {
+		t.Fatalf("provider usage rows=%d want 4", kept)
 	}
 }

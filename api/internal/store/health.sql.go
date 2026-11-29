@@ -190,13 +190,19 @@ func (q *Queries) ListAdmins(ctx context.Context) ([]uuid.UUID, error) {
 const listRecentUnpricedCodexModels = `-- name: ListRecentUnpricedCodexModels :many
 SELECT base AS model, COUNT(DISTINCT run_id) AS runs
 FROM (
-  SELECT run_id,
-         CASE WHEN model LIKE 'progress\_note:%' THEN substr(model, 15)
-              WHEN model LIKE 'summary\_pass:%' THEN substr(model, 14)
-              ELSE model END::text AS base
-  FROM run_usage
-  WHERE harness = 'codex'
-    AND updated_at >= $1
+  SELECT ru.run_id,
+         CASE WHEN ru.model LIKE 'progress\_note:%' THEN substr(ru.model, 15)
+              WHEN ru.model LIKE 'summary\_pass:%' THEN substr(ru.model, 14)
+              ELSE ru.model END::text AS base
+  FROM run_usage ru
+  WHERE ru.harness = 'codex'
+    AND ru.updated_at >= $1
+    AND NOT EXISTS (
+      SELECT 1 FROM runs r
+      WHERE r.id = ru.run_id
+        AND r.model_provider_id IS NOT NULL
+        AND r.model_provider_key_mode IS NOT NULL
+    )
 ) u
 WHERE base <> ALL($2::text[])
 GROUP BY base
@@ -218,6 +224,12 @@ type ListRecentUnpricedCodexModelsRow struct {
 // as "<model>": strip the prefix first so a note-only model is named, and counted with its
 // plain rows, under its real id. A "summary_pass:<model>" row (issue #2686, a summary pass's
 // usage key) is stripped the same way. The LIMIT applies after this grouping.
+// Issue #4856: a run bound to a custom model provider (model_provider_key_mode set at create) is
+// excluded, matching workersvc usageCostLane, which always folds its cost as unreported: no
+// built-in price ever applies to it, so its model must not prompt an operator to add one. The
+// validated runs_model_provider_binding_check sets all five binding columns together, so the
+// model_provider_id predicate selects the same runs and lets the partial idx_runs_model_provider
+// serve the probe. Usage rows themselves are untouched.
 func (q *Queries) ListRecentUnpricedCodexModels(ctx context.Context, arg ListRecentUnpricedCodexModelsParams) ([]ListRecentUnpricedCodexModelsRow, error) {
 	rows, err := q.db.Query(ctx, listRecentUnpricedCodexModels, arg.Cutoff, arg.Priced)
 	if err != nil {

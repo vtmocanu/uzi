@@ -706,6 +706,11 @@ model is named and counted under its real ID together with the run's own usage
 of it. Usage from the intent, plan and PR-description summary passes is stored
 under `summary_pass:<model>`, and the check strips that prefix the same way.
 
+Runs bound to a custom model provider are left out. Their cost is always
+reported as unknown, whatever this table holds, so a price added here would
+never apply to them; their tokens and usage rows are kept and still count in
+Spend.
+
 Any finding is `warn`; this check has no `danger` band. With no findings it
 is `ok`, with the summary **"no recent Codex usage on unpriced models"**.
 A failed query, including its five-second deadline, reads `unknown`.
