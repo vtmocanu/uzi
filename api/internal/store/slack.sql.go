@@ -50,13 +50,15 @@ WITH picked AS MATERIALIZED (
                     AND lq.id IS DISTINCT FROM m2.question_id)) AS needs_thread,
                (m2.card_rendered_status IS DISTINCT FROM (r.status || '|' || r.health)) AS status_changed
     ) f
-    WHERE (m2.run_id = ANY (ARRAY(SELECT r0.id FROM runs r0
-                                  WHERE r0.status NOT IN ('completed', 'failed', 'cancelled')))
-           OR m2.delivery_invalidated_at IS NOT NULL
-           OR (m2.card_fingerprint IS NOT NULL
-               AND (m2.gate_close_pending
-                    OR (m2.gate_ts IS NOT NULL AND m2.gate_ts <> '')
-                    OR m2.card_final_at IS NULL)))
+    WHERE m2.run_id = ANY (ARRAY(SELECT r0.id FROM runs r0
+                                 WHERE r0.status NOT IN ('completed', 'failed', 'cancelled')
+                                 UNION
+                                 SELECT m0.run_id FROM slack_run_messages m0
+                                 WHERE m0.delivery_invalidated_at IS NOT NULL
+                                    OR (m0.card_fingerprint IS NOT NULL
+                                        AND (m0.gate_close_pending
+                                             OR (m0.gate_ts IS NOT NULL AND m0.gate_ts <> '')
+                                             OR m0.card_final_at IS NULL))))
       AND r.repo_id IS NOT NULL
       AND r.kind <> ALL($1::text[])
       AND NOT (r.status IN ('completed', 'failed', 'cancelled')
@@ -91,11 +93,13 @@ type ClaimSlackCardSweepRow struct {
 // sweepers (or a restart overlap) never claim the same row (FOR UPDATE SKIP LOCKED).
 //
 // The claim drives from slack_run_messages (m2, one row per anchored run), never from a scan of
-// runs: the work predicate in WHERE is the live runs (an ARRAY(...) over runs_user_nonterminal_idx;
-// the terminal set is apitypes.IsTerminalRunStatus) OR the anchors that can need work while their
+// runs: the work set is ONE array, the live runs (over runs_user_nonterminal_idx; the terminal set
+// is apitypes.IsTerminalRunStatus) UNION the run ids of the anchors that can need work while their
 // run is terminal (an invalidated delivery, a pending gate close, an open gate, a carded card not
-// yet final). The three anchor-side terms mirror the partial index
-// slack_run_messages_sweep_work_idx (migration 00561), so a terminal-heavy table is never scanned.
+// yet final), and m2 is filtered by a single = ANY against it. The anchor-side terms (m0) mirror
+// the partial index slack_run_messages_sweep_work_idx (migration 00561). Do not split this into
+// "run_id = ANY(live) OR <predicate on m2>": that form lets the planner Seq Scan the anchors and
+// then search the live-run array linearly per row (anchors x live runs).
 // The run row is fetched per anchor by primary key through the lateral subquery r. OFFSET 0 IS
 // LOAD-BEARING: it keeps the planner from flattening r into the join, where the generic plan
 // (plan_cache_mode=auto after five executions) drives from a Seq Scan of runs estimated at one

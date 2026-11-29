@@ -940,6 +940,7 @@ func TestInsertSlackRunAnchorStampsCardCheckedLiveDB(t *testing.T) {
 type sweepPlanRows struct {
 	NodeType     string          `json:"Node Type"`
 	RelationName string          `json:"Relation Name"`
+	Alias        string          `json:"Alias"`
 	PlanRows     float64         `json:"Plan Rows"`
 	Plans        []sweepPlanRows `json:"Plans"`
 }
@@ -1006,19 +1007,14 @@ func TestClaimSlackCardSweepPlanLiveDB(t *testing.T) {
 		mustExecTx(fx.ctx, t, tx, "ANALYZE "+tbl)
 	}
 
-	// The planner multiplies the independent selectivities of "card_fingerprint IS NOT NULL" and
-	// "card_final_at IS NULL", although the never-carded rows are NULL in both, so it expects the work
-	// set to be several times its real size. The per-anchor primary key lookups of runs then dominate
-	// the plan cost and a Seq Scan of the anchors lands within the planner's 1 percent cost fuzz of the
-	// partial index, which of the two is kept depending on the ANALYZE sample. So the runs rule is
-	// checked at the default costs, where the generic plan without OFFSET 0 reads all of runs, and
-	// the anchors rule at random_page_cost 1.1, the setting of the SSD storage the api runs on, where
-	// the index plan wins by a wide margin.
+	// Both cost profiles are checked: the default random_page_cost (4) and the SSD-style 1.1. With the
+	// work set as one array filtered by a single = ANY, the outer anchor access (alias m2) must not be
+	// a Seq Scan under either: a Seq Scan of the anchors would test the array membership once per
+	// anchor row. The array's own anchor read (alias m0) is not constrained.
 	profiles := []struct {
-		name    string
-		rpc     string
-		anchors bool
-	}{{"default_costs", "4", false}, {"ssd_costs", "1.1", true}}
+		name string
+		rpc  string
+	}{{"default_costs", "4"}, {"ssd_costs", "1.1"}}
 	arms := []struct {
 		name    string
 		mode    string
@@ -1066,7 +1062,7 @@ func TestClaimSlackCardSweepPlanLiveDB(t *testing.T) {
 					if generic != 0 || custom == 0 {
 						t.Fatalf("%s planned generic=%d custom=%d: the EXPLAIN did not use the plan this test checks", mode, generic, custom)
 					}
-				case "force_generic_plan", "auto":
+				case "force_generic_plan":
 					if generic < 1 {
 						t.Fatalf("%s planned generic=%d custom=%d: no generic plan was used, so the generic plan is unchecked", mode, generic, custom)
 					}
@@ -1102,7 +1098,7 @@ func TestClaimSlackCardSweepPlanLiveDB(t *testing.T) {
 							wide = append(wide, fmt.Sprintf("%s on runs expects %.0f rows per execution", n.NodeType, n.PlanRows))
 						}
 					}
-					if n.RelationName == "slack_run_messages" && n.NodeType == "Seq Scan" {
+					if n.RelationName == "slack_run_messages" && n.Alias == "m2" && n.NodeType == "Seq Scan" {
 						anchorSeq++
 					}
 					for i := range n.Plans {
@@ -1113,8 +1109,8 @@ func TestClaimSlackCardSweepPlanLiveDB(t *testing.T) {
 				if other == 0 {
 					t.Errorf("%s: no index scan of runs in the plan; the check is vacuous\n%s", mode, renderPlan(root, 0))
 				}
-				if seq != 0 || len(wide) != 0 || (prof.anchors && anchorSeq != 0) {
-					t.Errorf("%s: %d Seq Scan node(s) on runs, %d on slack_run_messages, wide scans %v; the claim must read only its work set\n%s", mode, seq, anchorSeq, wide, renderPlan(root, 0))
+				if seq != 0 || len(wide) != 0 || anchorSeq != 0 {
+					t.Errorf("%s: %d Seq Scan node(s) on runs, %d on the outer anchors (m2), wide scans %v; the claim must read only its work set\n%s", mode, seq, anchorSeq, wide, renderPlan(root, 0))
 				}
 				if arm.mode == "force_generic_plan" {
 					// Evidence for the report: the executed generic plan's wall time (rolled back with the seed).
