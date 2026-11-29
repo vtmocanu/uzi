@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -200,10 +201,6 @@ func TestAllTimeStoredBytesMatchLiveRouteLiveDB(t *testing.T) {
 			t.Fatalf("%s %s: %d %v %.300s", a.section, a.v.key, rec.Code, rec.Result().Header, rec.Body.String())
 		}
 		got := rec.Body.Bytes()
-		snapIdx := bytes.LastIndex(got, []byte(`,"snapshot":`))
-		if snapIdx < 0 || !bytes.HasSuffix(got, []byte("}\n")) || !bytes.HasSuffix(a.live, []byte("}\n")) {
-			t.Fatalf("%s %s: no snapshot member or newline terminator in %.200s", a.section, a.v.key, got)
-		}
 		var meta struct {
 			Snapshot apitypes.AnalyticsSnapshotMetaDTO `json:"snapshot"`
 		}
@@ -212,13 +209,10 @@ func TestAllTimeStoredBytesMatchLiveRouteLiveDB(t *testing.T) {
 		}
 		var served, live []byte
 		if a.section == analytics.SectionCapacity {
-			gi, li := bytes.LastIndex(got, []byte(`,"gauges":`)), bytes.LastIndex(a.live, []byte(`,"gauges":`))
-			if gi < 0 || li < 0 || gi > snapIdx {
-				t.Fatalf("capacity: gauges member missing or after snapshot (served %d live %d)", gi, li)
-			}
-			served, live = got[:gi], a.live[:li]
+			served = scWithoutMembers(t, got, "gauges", "snapshot")
+			live = scWithoutMembers(t, a.live, "gauges")
 		} else {
-			served, live = append(append([]byte{}, got[:snapIdx]...), "}\n"...), a.live
+			served, live = scWithoutMembers(t, got, "snapshot"), a.live
 		}
 		if !bytes.Equal(served, live) {
 			n := 0
@@ -229,6 +223,61 @@ func TestAllTimeStoredBytesMatchLiveRouteLiveDB(t *testing.T) {
 				a.section, a.v.key, n, len(served), len(live), served[max(0, n-40):], live[max(0, n-40):])
 		}
 	}
+}
+
+// scWithoutMembers removes exactly one top-level member per name without re-encoding the
+// retained bytes. The decoder finds value boundaries even inside nested objects and strings.
+func scWithoutMembers(t *testing.T, body []byte, names ...string) []byte {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		t.Fatalf("expected a JSON object: token %v, error %v", tok, err)
+	}
+	offset := int(dec.InputOffset())
+	kept := append([]byte(nil), body[:offset]...)
+	seen := make(map[string]bool, len(names))
+	first, firstKept := true, true
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			t.Fatalf("read object member: %v", err)
+		}
+		name, ok := key.(string)
+		if !ok {
+			t.Fatalf("object member name = %v, want a string", key)
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			t.Fatalf("read %q member: %v", name, err)
+		}
+		end := int(dec.InputOffset())
+		span := body[offset:end]
+		offset = end
+		if slices.Contains(names, name) {
+			if seen[name] {
+				t.Fatalf("duplicate top-level %q member", name)
+			}
+			seen[name] = true
+		} else {
+			if firstKept && !first {
+				comma := bytes.IndexByte(span, ',')
+				kept = append(kept, span[:comma]...)
+				span = span[comma+1:]
+			}
+			kept = append(kept, span...)
+			firstKept = false
+		}
+		first = false
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		t.Fatalf("expected end of JSON object: token %v, error %v", tok, err)
+	}
+	for _, name := range names {
+		if !seen[name] {
+			t.Fatalf("missing top-level %q member", name)
+		}
+	}
+	return append(kept, body[offset:]...)
 }
 
 func scDecodeCapacity(t *testing.T, rec *httptest.ResponseRecorder) (apitypes.AnalyticsCapacityDTO, apitypes.AnalyticsSnapshotMetaDTO) {
@@ -357,25 +406,31 @@ func TestAllTimeCapacityLiveGaugesLiveDB(t *testing.T) {
 
 	t.Run("vault boundary held by another operation is vault_status_unavailable without waiting", func(t *testing.T) {
 		origVault := f.h.vault
-		defer func() { f.h.vault = origVault }()
 		var waits atomic.Int32
 		var armed atomic.Bool
 		var calls atomic.Int32
 		barrier := &vaultPolicyBarrier{Queries: f.h.q, armed: &armed, calls: &calls, entered: make(chan struct{}), release: make(chan struct{})}
 		var releaseOnce sync.Once
 		release := func() { releaseOnce.Do(func() { close(barrier.release) }) }
-		defer release()
 		f.h.vault = newWrappedPostgresVault(f.h.box, f.pool, barrier, func(q *store.Queries) vault.Store { return q },
 			vault.WithLifecycleWaitObserverForTest(func(uuid.UUID) { waits.Add(1) }))
 
 		armed.Store(true)
-		sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
+		sctx, cancelStatus := context.WithTimeout(context.Background(), 30*time.Second)
+		rctx, cancelRequest := context.WithCancel(context.Background())
+		var workers sync.WaitGroup
+		defer func() {
+			cancelRequest()
+			cancelStatus()
+			release()
+			workers.Wait()
+			f.h.vault = origVault
+		}()
 		statusDone := make(chan error, 1)
-		go func() {
+		workers.Go(func() {
 			_, err := f.h.vault.Status(sctx, u)
 			statusDone <- err
-		}()
+		})
 		select {
 		case <-barrier.entered:
 		case <-time.After(10 * time.Second):
@@ -383,9 +438,12 @@ func TestAllTimeCapacityLiveGaugesLiveDB(t *testing.T) {
 		}
 
 		adminJWT := cliMintJWT(t, f.pool, admin)
-		serve := cookieReqPrepared(t, f.router, http.MethodGet, path, adminJWT, "")
+		router := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			f.router.ServeHTTP(w, r.WithContext(rctx))
+		})
+		serve := cookieReqPrepared(t, router, http.MethodGet, path, adminJWT, "")
 		done := make(chan *httptest.ResponseRecorder, 1)
-		go func() { done <- serve() }()
+		workers.Go(func() { done <- serve() })
 		var rec *httptest.ResponseRecorder
 		select {
 		case rec = <-done:
@@ -761,6 +819,7 @@ func TestAllTimeDeletionOrdersPerSectionLiveDB(t *testing.T) {
 					}
 					var n int
 					if err := tx.QueryRow(ctx, `SELECT count(*) FROM analytics_precomputed_state`).Scan(&n); err != nil { // takes the snapshot
+						_ = tx.Rollback(ctx)
 						t.Fatal(err)
 					}
 					return tx

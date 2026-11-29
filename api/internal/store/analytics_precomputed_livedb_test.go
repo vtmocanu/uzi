@@ -1495,6 +1495,45 @@ func TestAnalyticsPrecomputeSectionFailureIsolationLiveDB(t *testing.T) {
 	}
 }
 
+func TestAnalyticsPrecomputeLegacySpendBackoffLiveDB(t *testing.T) {
+	e := apOpenEnv(t)
+	var oldFailures int32
+	var oldLastFailure pgtype.Timestamptz
+	if err := e.pool.QueryRow(e.ctx, `SELECT failure_count, last_failure_at FROM analytics_precomputed_state WHERE id`).Scan(&oldFailures, &oldLastFailure); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := e.pool.Exec(ctx, `UPDATE analytics_precomputed_state SET failure_count = $1, last_failure_at = $2 WHERE id`, oldFailures, oldLastFailure); err != nil {
+			t.Errorf("restore legacy backoff: %v", err)
+		}
+	})
+
+	at := apNow().Add(-time.Minute)
+	raExec(e.ctx, t, e.pool, `UPDATE analytics_precomputed_state SET failure_count = 2, last_failure_at = $1 WHERE id`, at)
+	publications, invalidation := e.publications(t), e.counter(t)
+	assertState := func(section string, publications int64, failures int32, last time.Time) {
+		t.Helper()
+		var gotPublications, gotInvalidation int64
+		var gotFailures int32
+		var gotLast pgtype.Timestamptz
+		if err := e.pool.QueryRow(e.ctx, `SELECT publications, invalidation, failure_count, last_failure_at FROM analytics_precomputed_state WHERE id`).Scan(&gotPublications, &gotInvalidation, &gotFailures, &gotLast); err != nil {
+			t.Fatal(err)
+		}
+		if gotPublications != publications || gotInvalidation != invalidation ||
+			gotFailures != failures || gotLast.Valid != !last.IsZero() || !gotLast.Time.Equal(last) {
+			t.Fatalf("after publishing %s: publications=%d invalidation=%d legacy failures=(%d, %v), want (%d, %d, %d, %v)",
+				section, gotPublications, gotInvalidation, gotFailures, gotLast, publications, invalidation, failures, last)
+		}
+	}
+
+	e.publishSection(t, "flow", apNow(), apDocs("Flow", "k"))
+	assertState("flow", publications+1, 2, at)
+	e.publishSection(t, "spend", apNow(), apDocs("Spend", "k"))
+	assertState("spend", publications+2, 0, time.Time{})
+}
+
 // Mutation it must catch: a publish whose failure reset is a separate transaction (before or after
 // the set swap). It does not test the status read's own atomicity (nothing commits during the read). While the publisher is paused
 // after its last statement, a single-statement reader sees the old generation with the old count; after

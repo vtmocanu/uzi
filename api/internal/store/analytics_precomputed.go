@@ -412,7 +412,7 @@ func (s *AnalyticsPrecomputeSession) publishTx(ctx context.Context, tx pgx.Tx, s
 	} else if err != nil {
 		return fmt.Errorf("analytics precompute: read counter: %w", err)
 	}
-	n, err := q.GuardAnalyticsPrecomputePublish(ctx, counter)
+	n, err := q.GuardAnalyticsPrecomputePublish(ctx, GuardAnalyticsPrecomputePublishParams{Section: section, Invalidation: counter})
 	if err != nil {
 		return fmt.Errorf("analytics precompute: guard: %w", err)
 	}

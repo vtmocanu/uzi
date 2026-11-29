@@ -23,9 +23,10 @@ SET LOCAL lock_timeout = '5s';
 -- new replicas no longer increment, so old replicas do not back off on a new replica's failures:
 -- extra build attempts during the roll, never wrong data.
 --
--- MIXED-VERSION ROLL, Spend only. Old replicas never read or write this table and their publish
--- resets only the shared state-row columns, so a new replica's spend row can survive an old
--- replica's publish. An old replica's successful Spend publish still restores a pending response or
+-- MIXED-VERSION ROLL, Spend only. New replicas clear the old shared backoff columns only on a
+-- Spend publish, since old replicas publish only Spend. Old replicas never read or write this
+-- table and their publish resets only the shared state-row columns, so a new replica's spend row
+-- can survive an old replica's publish. An old replica's successful Spend publish still restores a pending response or
 -- replaces a stale document (serving reads the document, and the scheduler checks freshness before
 -- any backoff). Clearing the leftover row needs a successful publish by a NEW replica, which may
 -- come after the last old replica is gone. Until then the row only delays new replicas' own

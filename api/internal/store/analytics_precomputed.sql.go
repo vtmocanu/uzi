@@ -88,14 +88,22 @@ func (q *Queries) GetAnalyticsPrecomputedDoc(ctx context.Context, arg GetAnalyti
 
 const guardAnalyticsPrecomputePublish = `-- name: GuardAnalyticsPrecomputePublish :execrows
 UPDATE analytics_precomputed_state
-SET publications = publications + 1, failure_count = 0, last_failure_at = NULL
-WHERE id AND invalidation = $1
+SET publications = publications + 1,
+    failure_count = CASE WHEN $1::text = 'spend' THEN 0 ELSE failure_count END,
+    last_failure_at = CASE WHEN $1::text = 'spend' THEN NULL ELSE last_failure_at END
+WHERE id AND invalidation = $2
 `
+
+type GuardAnalyticsPrecomputePublishParams struct {
+	Section      string `json:"section"`
+	Invalidation int64  `json:"invalidation"`
+}
 
 // The publish guard: succeeds only while no users or repos delete committed since the counter
 // was read. The UPDATE takes the state row lock a deleting commit also needs.
-func (q *Queries) GuardAnalyticsPrecomputePublish(ctx context.Context, invalidation int64) (int64, error) {
-	result, err := q.db.Exec(ctx, guardAnalyticsPrecomputePublish, invalidation)
+// The legacy failure columns are Spend-only during a mixed-version roll.
+func (q *Queries) GuardAnalyticsPrecomputePublish(ctx context.Context, arg GuardAnalyticsPrecomputePublishParams) (int64, error) {
+	result, err := q.db.Exec(ctx, guardAnalyticsPrecomputePublish, arg.Section, arg.Invalidation)
 	if err != nil {
 		return 0, err
 	}

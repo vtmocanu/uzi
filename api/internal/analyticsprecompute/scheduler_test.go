@@ -888,8 +888,10 @@ func TestABusySectionDoesNotStopALaterSectionInTheSamePass(t *testing.T) {
 	if !cycle(t, s, e) {
 		t.Fatal("no build started")
 	}
-	if len(e.recorded) != 0 || e.count("publish:B") != 1 || e.count("publish:A") != 0 {
-		t.Fatalf("recorded %v log %v, want B published and nothing recorded", e.recorded, e.log)
+	openA, publishB := slices.Index(e.log, "open:A"), slices.Index(e.log, "publish:B")
+	if e.count("open:A") != 1 || openA >= publishB || e.count("publish:B") != 1 ||
+		e.count("publish:A") != 0 || len(e.recorded) != 0 {
+		t.Fatalf("recorded %v log %v, want one busy A open before B publishes, with no failures recorded", e.recorded, e.log)
 	}
 }
 
