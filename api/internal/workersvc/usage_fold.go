@@ -310,13 +310,22 @@ func (s *Service) appendMessages(ctx context.Context, wkr store.Worker, runID uu
 	if err != nil {
 		return obs, err
 	}
+	if run.Kind == runkind.EvalTrial && run.Harness != harnessCodex {
+		if stamps := collectUsageStamps(inserted); len(stamps) > 0 {
+			if err := applyUsageStampsLocked(ctx, store.New(tx), runID, stamps); err != nil {
+				return obs, err
+			}
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return obs, err
 	}
 	// Usage-tail stamps derive from the committed frames and own their transaction.
 	// The child has no transaction beginner, so they cannot nest under the run lock.
-	if err := s.foldUsageTailStamps(ctx, run, msgs); err != nil {
-		return obs, err
+	if run.Kind != runkind.EvalTrial {
+		if err := s.foldUsageTailStamps(ctx, run, msgs); err != nil {
+			return obs, err
+		}
 	}
 	if s.bcast != nil {
 		now := s.now()

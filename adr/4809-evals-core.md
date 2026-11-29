@@ -147,14 +147,15 @@ eval row remains, including a draft with no runs. Reserve Down for pre-use
 schema reversal.
 
 Deploy the eval-aware API before trial admission. The protocol gate applies at
-claim and will be mirrored in placement, health, hibernation wake, and
+claim, placement, health, hibernation wake, and
 ephemeral provisioning. Old workers can coexist behind that gate. Before
 admitting trials, confirm the configured ephemeral worker image advertises
 `eval_trial_v1` on registration. The reaper replaces a registered
 incompatible worker bound to a never-claimed trial. An old image pin can
 keep producing incompatible replacements at the existing provision and reap rates. Before trial
-rows can exist, bring every API replica to at least the first version that
-understands the kind and enforces the claim and route boundaries. An older
+rows can exist, bring every API replica to a version that enforces both the
+claim and route boundaries and the repeated-trial settings snapshot. Keep
+eval ingress closed during the API rollout. An older
 binary can run older claim and lifecycle queries against the widened schema.
 After activation, recover by rolling forward with an eval-aware API, even if
 admission has stopped and eval records have been deleted.
@@ -189,4 +190,8 @@ Keep the pinned-fetch and forge-silence regression coverage. A regression that
 exercises a dedicated disk guard applies if that guard is added. The accepted
 plain-fetch path has no dedicated disk guard to exercise, and its tests provide
 no proof of a disk ceiling. This decision resolves the storage-risk question.
-Implementation and rollout verification remain pending.
+The PostgreSQL 18 integration tests cover creation, one-at-a-time claims,
+frozen artifact download and a spend stop after two metered trials. A
+registered legacy ephemeral worker cannot claim. Reaping it releases the
+bound-worker slot and a capable replacement can claim. The deployment
+image and strict packaged Codex run require exact-head verification.

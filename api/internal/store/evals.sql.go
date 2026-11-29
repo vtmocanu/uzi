@@ -53,7 +53,7 @@ WITH next_trial AS (
         model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev
     )
     SELECT owner_user_id, repo_id, 'eval_trial', issue_title, issue_body, true, true, true,
-           harness, model, effort, trial_wall_seconds, $3::int, provider_id, provider_revision,
+           harness, COALESCE($3::text,model), effort, trial_wall_seconds, $4::int, provider_id, provider_revision,
            provider_key_mode, provider_key_secret_id, provider_key_rev
     FROM next_trial
     RETURNING id
@@ -66,6 +66,7 @@ RETURNING eval_trials.id, eval_trials.eval_id, eval_trials.candidate_id, eval_tr
 type AdmitEvalTrialParams struct {
 	TrialID             uuid.UUID   `json:"trial_id"`
 	OwnerUserID         uuid.UUID   `json:"owner_user_id"`
+	EffectiveModel      pgtype.Text `json:"effective_model"`
 	BudgetMaxIterations pgtype.Int4 `json:"budget_max_iterations"`
 }
 
@@ -73,7 +74,12 @@ type AdmitEvalTrialParams struct {
 // share lock in the caller's admission transaction. For a vendor candidate,
 // bind its frozen alias to the new run before committing. Check spend there too.
 func (q *Queries) AdmitEvalTrial(ctx context.Context, arg AdmitEvalTrialParams) (EvalTrial, error) {
-	row := q.db.QueryRow(ctx, admitEvalTrial, arg.TrialID, arg.OwnerUserID, arg.BudgetMaxIterations)
+	row := q.db.QueryRow(ctx, admitEvalTrial,
+		arg.TrialID,
+		arg.OwnerUserID,
+		arg.EffectiveModel,
+		arg.BudgetMaxIterations,
+	)
 	var i EvalTrial
 	err := row.Scan(
 		&i.ID,

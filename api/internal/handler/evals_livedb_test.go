@@ -107,4 +107,25 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 	if got := rec.Header().Get("Content-Disposition"); got != `attachment; filename="trial.patch"` {
 		t.Errorf("Content-Disposition = %q", got)
 	}
+	assertStatus(t, bearerReq(router, http.MethodGet, evalPath+"/report", foreignToken), http.StatusNotFound)
+	assertStatus(t, bearerReq(router, http.MethodGet, evalPath+"/report", ownerToken), http.StatusOK)
+	list := bearerReq(router, http.MethodGet, "/api/evals", foreignToken)
+	assertStatus(t, list, http.StatusOK)
+	if strings.Contains(list.Body.String(), evalID.String()) {
+		t.Fatal("foreign list includes owner eval")
+	}
+	cliMustExec(t, pool, `UPDATE evals SET finished_at=now()-interval '31 days' WHERE id=$1`, evalID)
+	assertStatus(t, bearerReq(router, http.MethodGet, patchPath, ownerToken), http.StatusNotFound)
+	if err := h.evalSvc.Maintain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var purged bool
+	if err := pool.QueryRow(t.Context(), `SELECT patch IS NULL AND patch_size=$2 AND artifacts_purged_at IS NOT NULL
+		FROM eval_trials WHERE id=$1`, trialID, len(patch)).Scan(&purged); err != nil || !purged {
+		t.Fatalf("expiry did not preserve metadata: purged=%t err=%v", purged, err)
+	}
+	assertStatus(t, bearerReq(router, http.MethodDelete, evalPath, foreignToken), http.StatusNotFound)
+	assertStatus(t, bearerReq(router, http.MethodDelete, evalPath, ownerToken), http.StatusNoContent)
+	assertStatus(t, bearerReq(router, http.MethodGet, evalPath, ownerToken), http.StatusNotFound)
+
 }

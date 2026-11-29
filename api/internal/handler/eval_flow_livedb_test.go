@@ -10,10 +10,12 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	"github.com/vtmocanu/uzi/api/internal/forge"
@@ -43,6 +45,8 @@ func TestEvalWorkerFlowLiveDB(t *testing.T) {
 	}{
 		{name: "neutral_artifact", status: "completed"},
 		{name: "question", status: "failed", reason: "needs_human: question"},
+		{name: "invalidated", status: "failed", reason: "configuration_invalidated"},
+		{name: "usage_races_cancel", status: "cancelled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testEvalWorkerFlow(t, tc.status, tc.reason)
@@ -138,6 +142,22 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 	register("[]")
 	workerPost("/runs/claim", "", http.StatusNoContent)
 	register(`["eval_trial_v1"]`)
+	if failureReason == "configuration_invalidated" {
+		cliMustExec(t, pool, `UPDATE evals SET trial_settings='{"version":1}' WHERE id=$1`, draft.ID)
+		workerPost("/runs/claim", "", http.StatusNoContent)
+		restarted := evalsvc.New(pool, forges, fixture.wsvc)
+		after, err := restarted.Get(ctx, owner, draft.ID)
+		if err != nil || after.Status != "failed" || after.FailureReason != failureReason || len(after.Trials) != 3 ||
+			after.Trials[0].Status != "failed" || after.Trials[1].Status != "not_started" ||
+			after.Trials[1].RunID != nil {
+			t.Fatalf("invalidated after restart = %+v, %v", after, err)
+		}
+		if err := restarted.Maintain(ctx); err != nil {
+			t.Fatal(err)
+		}
+		workerPost("/runs/claim", "", http.StatusNoContent)
+		return
+	}
 	rec := workerPost("/runs/claim", "", http.StatusOK)
 	var claim workersvc.ClaimPayload
 	if err := json.Unmarshal(rec.Body.Bytes(), &claim); err != nil {
@@ -161,6 +181,10 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 		workerPost(runPath+"/state", fmt.Sprintf(`{"status":%q,"claim_generation":%d}`, state, claim.ClaimGeneration), want)
 	}
 	state("running", http.StatusOK)
+	if terminalStatus == "cancelled" {
+		proveEvalUsageBeforeCancel(t, pool, router, evalPath, runPath, token, ownerToken)
+		return
+	}
 	refused := workerPost(runPath+"/publish", "{}", http.StatusForbidden)
 	var refusal struct {
 		Reason string `json:"reason"`
@@ -173,9 +197,15 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 	if err != nil || run.Status != "running" || run.ClaimReleasedAt.Valid {
 		t.Fatalf("ordinary completion did not preserve the active claim: status=%s released=%v err=%v", run.Status, run.ClaimReleasedAt, err)
 	}
-	workerPost(runPath+"/messages", fmt.Sprintf(`{"claim_generation":%d,"messages":[
-		{"seq":1,"kind":"status","agent":"lead","payload":{"event":"result",
-		"modelUsage":{"sonnet":{"inputTokens":123,"outputTokens":17,"costUSD":3}}}}]}`, claim.ClaimGeneration), http.StatusNoContent)
+	const result = `{"claim_generation":1,"messages":[{"seq":1,"kind":"status","agent":"lead","payload":{"event":"result",
+		"leg_id":"31ae8e87-5f47-4b7b-a645-7c275c976f23","usage_through":1,
+		"modelUsage":{"sonnet":{"inputTokens":123,"outputTokens":17,"costUSD":3}}}}]}`
+	workerPost(runPath+"/messages", result, http.StatusNoContent)
+	workerPost(runPath+"/messages", strings.Replace(result, `"usage_through":1`, `"usage_through":100`, 1), http.StatusNoContent)
+	var covered int64
+	if err := pool.QueryRow(ctx, `SELECT covered_through FROM run_usage_legs WHERE run_id=$1`, runID).Scan(&covered); err != nil || covered != 1 {
+		t.Fatalf("duplicate usage frame changed coverage: %d, %v", covered, err)
+	}
 
 	patchPath := evalPath + "/trials/" + confirmed.Trials[0].ID.String() + "/patch"
 	assertStatus(bearerReq(router, http.MethodGet, patchPath, ownerToken), http.StatusNotFound)
@@ -232,13 +262,14 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 		workerPost("/runs/claim", "", http.StatusNoContent)
 		return
 	}
+	cliMustExec(t, pool, `UPDATE repos SET repo_devbox_opt_in=NOT repo_devbox_opt_in WHERE id=$1`, repo)
 	var next workersvc.ClaimPayload
 	rec = workerPost("/runs/claim", "", http.StatusOK)
 	if err := json.Unmarshal(rec.Body.Bytes(), &next); err != nil {
 		t.Fatal(err)
 	}
 	nextID, err := uuid.Parse(next.RunID)
-	if err != nil || nextID == runID || next.ClaimGeneration != 1 {
+	if err != nil || nextID == runID || next.ClaimGeneration != 1 || next.Config.RepoDevboxOptIn != claim.Config.RepoDevboxOptIn {
 		t.Fatalf("second claim = %s generation %d, %v", next.RunID, next.ClaimGeneration, err)
 	}
 	nextPath := "/runs/" + next.RunID
@@ -260,6 +291,80 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 		report.Counts[1].Passes != 1 || len(report.Trials) != 3 || report.Trials[2].FailureReason == nil ||
 		*report.Trials[2].FailureReason != "spend_threshold" || report.Trials[2].RunID != nil {
 		t.Fatalf("spend-controlled report = %+v", report)
+	}
+}
+
+func proveEvalUsageBeforeCancel(t *testing.T, pool *pgxpool.Pool, router http.Handler, evalPath, runPath, workerToken, ownerToken string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cliMustExec(t, pool, `CREATE FUNCTION eval_test_pause_usage() RETURNS trigger LANGUAGE plpgsql AS $$
+	BEGIN
+		PERFORM pg_advisory_xact_lock(48090001);
+		RETURN NEW;
+	END $$`)
+	cliMustExec(t, pool, `CREATE TRIGGER eval_test_pause_usage BEFORE INSERT ON run_usage
+		FOR EACH ROW EXECUTE FUNCTION eval_test_pause_usage()`)
+	defer func() {
+		cliMustExec(t, pool, `DROP TRIGGER eval_test_pause_usage ON run_usage`)
+		cliMustExec(t, pool, `DROP FUNCTION eval_test_pause_usage()`)
+	}()
+	blocker, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blocker.Rollback(ctx) }()
+	if _, err := blocker.Exec(ctx, "SELECT pg_advisory_xact_lock(48090001)"); err != nil {
+		t.Fatal(err)
+	}
+
+	const result = `{"claim_generation":1,"messages":[{"seq":1,"kind":"status","agent":"lead","payload":{"event":"result",
+		"modelUsage":{"sonnet":{"inputTokens":123,"outputTokens":17,"costUSD":3}}}}]}`
+	appendPath := "/api/worker" + runPath + "/messages"
+	messages := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		messages <- bearerReqBody(router, http.MethodPost, appendPath, workerToken, result)
+	}()
+	for {
+		var blocked bool
+		err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks
+			WHERE locktype='advisory' AND objid=48090001 AND NOT granted)`).Scan(&blocked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancelled := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		cancelled <- bearerReqBody(router, http.MethodPost, evalPath+"/cancel", ownerToken, "")
+	}()
+	if err := blocker.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var view evalsvc.View
+	select {
+	case rec := <-messages:
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("message acknowledgement = %d, %s", rec.Code, rec.Body.String())
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case rec := <-cancelled:
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &view) != nil || view.Status != "cancelled" ||
+			view.Trials[0].CostUSD == nil || view.Trials[0].CostUSD.String() != "3" {
+			t.Fatalf("cancellation omitted committed fold: %d, %s", rec.Code, rec.Body.String())
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if rec := bearerReqBody(router, http.MethodPost, appendPath, workerToken, result); rec.Code/100 == 2 {
+		t.Fatalf("settled claim acknowledged late usage: %d", rec.Code)
 	}
 }
 

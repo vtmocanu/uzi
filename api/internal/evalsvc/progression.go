@@ -117,6 +117,7 @@ func (s *Service) advanceLocked(ctx context.Context, q *store.Queries, row store
 		return err
 	}
 	for _, candidate := range candidates {
+		var model pgtype.Text
 		if candidate.ID != trial.CandidateID {
 			continue
 		}
@@ -128,7 +129,7 @@ func (s *Service) advanceLocked(ctx context.Context, q *store.Queries, row store
 				return err
 			}
 		}
-		_, err := s.admitTrial(ctx, q, row.OwnerUserID, trial.ID, candidate, iterations)
+		_, err := s.admitTrial(ctx, q, row.OwnerUserID, trial.ID, candidate, iterations, model)
 		return err
 	}
 	return workersvc.ErrEvalConfigurationInvalidated

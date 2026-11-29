@@ -108,7 +108,7 @@ func (s *Service) FreezeEvalTrialSettings(ctx context.Context, q *store.Queries,
 		}
 		effort, _, bad := leadEffortFor(harness, pgconv.TextOrNull(c.Effort),
 			pgconv.Text(string(leadcfg.EffortSourceRunOverride)), ownerEffort)
-		if bad {
+		if bad || !model.Valid || model.String == "" || model.String == "inherit" {
 			return out, ErrEvalConfigurationInvalidated
 		}
 		out.Candidates[c.Label] = EvalCandidateSettings{
@@ -148,7 +148,7 @@ func DecodeEvalTrialSettings(raw []byte, maxTrials, wallSeconds int32) (*EvalTri
 			(c.Effort != nil && !slices.Contains(agenttmpl.EffortLevels, *c.Effort)) {
 			return nil, ErrEvalConfigurationInvalidated
 		}
-		if c.PinnedModel != "inherit" && (c.Model == nil || *c.Model != c.PinnedModel) {
+		if c.Model == nil || *c.Model == "" || *c.Model == "inherit" || (c.PinnedModel != "inherit" && *c.Model != c.PinnedModel) {
 			return nil, ErrEvalConfigurationInvalidated
 		}
 		if c.PinnedEffort != "" && (c.Effort == nil || *c.Effort != c.PinnedEffort) {
@@ -187,7 +187,7 @@ func evalSettingsForClaim(ctx context.Context, q evalSettingsClaimReader, run st
 		return nil, EvalCandidateSettings{}, err
 	}
 	candidate, ok := settings.Candidates[row.Label]
-	if !ok || candidate.Harness != run.Harness || !run.Model.Valid || candidate.PinnedModel != run.Model.String ||
+	if !ok || candidate.Harness != run.Harness || !run.Model.Valid || candidate.Model == nil || *candidate.Model != run.Model.String ||
 		candidate.PinnedEffort != run.Effort.String || !run.BudgetWallSeconds.Valid ||
 		run.BudgetWallSeconds.Int32 != settings.WallSeconds || run.BudgetMaxIterations.Valid != (settings.MaxIterations > 0) ||
 		run.BudgetMaxIterations.Int32 != settings.MaxIterations {

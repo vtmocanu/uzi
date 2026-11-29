@@ -100,7 +100,7 @@ WITH next_trial AS (
         model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev
     )
     SELECT owner_user_id, repo_id, 'eval_trial', issue_title, issue_body, true, true, true,
-           harness, model, effort, trial_wall_seconds, sqlc.narg(budget_max_iterations)::int, provider_id, provider_revision,
+           harness, COALESCE(sqlc.narg(effective_model)::text,model), effort, trial_wall_seconds, sqlc.narg(budget_max_iterations)::int, provider_id, provider_revision,
            provider_key_mode, provider_key_secret_id, provider_key_rev
     FROM next_trial
     RETURNING id

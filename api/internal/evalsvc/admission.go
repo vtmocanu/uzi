@@ -306,8 +306,8 @@ func validTrialPlan(maxTrials int32, candidates []store.EvalCandidate) bool {
 }
 
 // admitTrial attaches the run and its candidate binding in the same transaction.
-func (s *Service) admitTrial(ctx context.Context, q *store.Queries, ownerID, trialID uuid.UUID, candidate store.EvalCandidate, iterations pgtype.Int4) (store.EvalTrial, error) {
-	trial, err := q.AdmitEvalTrial(ctx, store.AdmitEvalTrialParams{TrialID: trialID, OwnerUserID: ownerID, BudgetMaxIterations: iterations})
+func (s *Service) admitTrial(ctx context.Context, q *store.Queries, ownerID, trialID uuid.UUID, candidate store.EvalCandidate, iterations pgtype.Int4, model pgtype.Text) (store.EvalTrial, error) {
+	trial, err := q.AdmitEvalTrial(ctx, store.AdmitEvalTrialParams{TrialID: trialID, OwnerUserID: ownerID, BudgetMaxIterations: iterations, EffectiveModel: model})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return store.EvalTrial{}, ErrAdmissionChanged
 	}
@@ -332,7 +332,15 @@ func (s *Service) admitTrial(ctx context.Context, q *store.Queries, ownerID, tri
 }
 
 func (s *Service) Get(ctx context.Context, ownerID, id uuid.UUID) (View, error) {
-	return s.getView(ctx, s.db, s.q, ownerID, id)
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return View{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"); err != nil {
+		return View{}, err
+	}
+	return s.getView(ctx, tx, s.q.WithTx(tx), ownerID, id)
 }
 
 func (s *Service) getView(ctx context.Context, db store.DBTX, q *store.Queries, ownerID, id uuid.UUID) (View, error) {
