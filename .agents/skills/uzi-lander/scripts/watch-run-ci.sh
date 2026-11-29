@@ -113,6 +113,9 @@ if [ -z "$RUN" ] && [ -z "$BRANCH" ] && [ -z "$SHA" ]; then
   echo "usage: watch-run-ci.sh <run-id> | --branch <name> [--workflow ci.yml] | --sha <sha> [--follow] [--branch main]  [--interval S] [--max-ticks N] [--repo OWNER/REPO]" >&2
   exit 3
 fi
+case "$RUN" in
+  ''|*[!0-9]*) [ -z "$RUN" ] || { echo "watch-run-ci: <run-id> must be a numeric Actions run id (got '$RUN'); pass the repository as --repo OWNER/REPO" >&2; exit 3; } ;;
+esac
 if [ -n "$SHA" ] && [ -n "$RUN" ]; then echo "--sha and <run-id> are exclusive" >&2; exit 3; fi
 if [ "$FOLLOW" -eq 1 ] && [ -z "$SHA" ]; then echo "--follow requires --sha" >&2; exit 3; fi
 # --sha defaults the branch to main; --branch alone keeps its latest-run semantics.

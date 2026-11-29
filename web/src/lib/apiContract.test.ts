@@ -25,6 +25,7 @@ import type {
   AnalyticsBreakdownRowDTO,
   AnalyticsBreakdownDTO,
   AnalyticsSpendDTO,
+  AnalyticsSnapshotMetaDTO,
   AnalyticsSpendSnapshotDTO,
   AnalyticsReliabilityBlockDTO,
   AnalyticsReliabilityTotalsDTO,
@@ -2666,6 +2667,10 @@ describe("analytics spend snapshot contract (issue #4771)", () => {
     const full: AnalyticsSpendSnapshotDTO = analyticsSpendSnapshotFull as unknown as AnalyticsSpendSnapshotDTO;
     expect(full.snapshot.generated_at).toBe("2020-01-02T03:04:05Z");
     expect(full.snapshot.stale).toBe(true);
+    // No cast: the recorded snapshot member must be assignable to the generated meta type itself.
+    const snap: AnalyticsSnapshotMetaDTO = analyticsSpendSnapshotFull.snapshot;
+    expect(snap.generated_at).toBe("2020-01-02T03:04:05Z");
+    expect(snap.stale).toBe(true);
   });
 
   it("carries a zero snapshot member on the zero fixture", () => {

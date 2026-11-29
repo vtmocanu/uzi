@@ -64,6 +64,15 @@ type deps struct {
 	status        func(ctx context.Context, section string, keys []string) (store.AnalyticsPrecomputeState, error)
 	recordFailure func(ctx context.Context, at time.Time) error
 	clock         func() time.Time
+
+	// Test-only hooks, nil in production. waitSelected runs in Wait after it picked the build to
+	// wait for, before it blocks. inCompletion runs inside run's completion critical section (done
+	// closed, s.mu held) and must not take s.mu. afterBuildExit runs after the completion section,
+	// outside s.mu. stopCalled runs at the very top of Stop, before it takes s.mu.
+	waitSelected   func()
+	inCompletion   func()
+	afterBuildExit func()
+	stopCalled     func()
 }
 
 // Scheduler decides when to build. Construct it with New, call Start with the process context,
@@ -82,7 +91,7 @@ type Scheduler struct {
 	invalidations int
 	checks        int64
 	stopped       bool
-	wg            sync.WaitGroup
+	done          chan struct{} // closed when the build started by the latest Pass that launched one has finished; nil before the first
 }
 
 // Checks returns how many background checks Pass has started. It is an observability counter:
@@ -132,18 +141,35 @@ func (s *Scheduler) Start(ctx context.Context) {
 	s.mu.Unlock()
 }
 
-// Wait blocks until the build goroutine, if any, has exited. It does not stop later Pass calls
-// from launching a build.
-func (s *Scheduler) Wait() { s.wg.Wait() }
+// Wait returns when the build that was active at the call has finished (at once when none was).
+// It does not stop later Pass calls from launching another build.
+func (s *Scheduler) Wait() {
+	s.mu.Lock()
+	ch := s.done
+	s.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	if h := s.d.waitSelected; h != nil {
+		h()
+	}
+	<-ch
+}
 
 // Stop is for shutdown: it makes every later Pass launch nothing, then blocks until the build
-// goroutine, if any, has exited. Because the flag is set under the same mutex Pass holds when it
-// adds to the wait group, no build can start once Stop has returned. It is idempotent.
+// that was active at the call has finished. Because the flag is set under the same mutex Pass
+// holds when it starts a build, no build can start once Stop has returned. It is idempotent.
 func (s *Scheduler) Stop() {
+	if h := s.d.stopCalled; h != nil {
+		h()
+	}
 	s.mu.Lock()
 	s.stopped = true
+	ch := s.done
 	s.mu.Unlock()
-	s.wg.Wait()
+	if ch != nil {
+		<-ch
+	}
 }
 
 // Pass is the sweeper pass. It does no I/O: when no build is running, the process context is live
@@ -157,8 +183,9 @@ func (s *Scheduler) Pass(_ context.Context) (int64, error) {
 	}
 	s.running = true
 	s.checks++
-	s.wg.Add(1)
-	go s.run(s.base)
+	done := make(chan struct{})
+	s.done = done
+	go s.run(s.base, done)
 	return 0, nil
 }
 
@@ -171,12 +198,23 @@ type sectionOutcome struct {
 	at          time.Time // when the outcome was observed
 }
 
-func (s *Scheduler) run(base context.Context) {
+func (s *Scheduler) run(base context.Context, done chan struct{}) {
+	// Ordering invariant: this completion defer must stay the FIRST one registered in run, so it
+	// runs LAST. The outcome section below holds s.mu through its own defer, and cancel must run
+	// before the build is reported finished; registering this later would take s.mu while it is
+	// still held and deadlock. Closing done and clearing running happen in one critical section, so
+	// a caller released by done always sees running == false.
 	defer func() {
 		s.mu.Lock()
 		s.running = false
+		close(done)
+		if h := s.d.inCompletion; h != nil {
+			h()
+		}
 		s.mu.Unlock()
-		s.wg.Done()
+		if h := s.d.afterBuildExit; h != nil {
+			h()
+		}
 	}()
 	ctx, cancel := context.WithTimeout(base, s.buildBound)
 	defer cancel()
@@ -185,13 +223,16 @@ func (s *Scheduler) run(base context.Context) {
 	var failedAt, invalidatedAt, busyAt, until time.Time
 	for _, sec := range s.sections {
 		o := s.runSection(ctx, base, sec)
-		switch {
-		case o.failed || o.unresolved:
-			failed, failedAt = true, o.at
-		case o.invalidated:
-			invalidated, invalidatedAt = true, o.at
-		case o.busy:
-			busy, busyAt = true, o.at
+		// Keep the latest observation per kind across sections, so the next attempt waits for the
+		// longest delay any section asked for.
+		if o.failed || o.unresolved {
+			failed, failedAt = true, laterOf(failedAt, o.at)
+		}
+		if o.invalidated {
+			invalidated, invalidatedAt = true, laterOf(invalidatedAt, o.at)
+		}
+		if o.busy {
+			busy, busyAt = true, laterOf(busyAt, o.at)
 		}
 		if o.deferUntil.After(until) {
 			until = o.deferUntil
@@ -201,25 +242,28 @@ func (s *Scheduler) run(base context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := until
-	switch {
-	case failed:
+	if failed {
 		s.failures++
-		if t := failedAt.Add(backoff(failureBackoffBase, s.failures)); t.After(next) {
-			next = t
-		}
-	case invalidated:
+		next = laterOf(next, failedAt.Add(backoff(failureBackoffBase, s.failures)))
+	}
+	if invalidated {
 		s.invalidations++
-		if t := invalidatedAt.Add(backoff(invalidationBackoffBase, s.invalidations)); t.After(next) {
-			next = t
-		}
-	case busy:
-		if t := busyAt.Add(lockBusyRetry); t.After(next) {
-			next = t
-		}
-	default:
+		next = laterOf(next, invalidatedAt.Add(backoff(invalidationBackoffBase, s.invalidations)))
+	}
+	if busy {
+		next = laterOf(next, busyAt.Add(lockBusyRetry))
+	}
+	if !failed && !invalidated && !busy {
 		s.failures, s.invalidations = 0, 0
 	}
 	s.nextAttempt = next
+}
+
+func laterOf(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }
 
 // backoff is base doubled n-1 times, capped; it never overflows.
