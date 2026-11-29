@@ -118,6 +118,9 @@ func projectCard(dto apitypes.RunDTO, rc store.GetSlackRunContextRow, pp *public
 	if v.Progress != nil {
 		progressState = v.Progress.State
 	}
+	// The DTO marks a revise re-plan as progress state planning while the status stays
+	// awaiting_approval (runprogress.Derive).
+	revising := rc.Status == "awaiting_approval" && progressState == "planning"
 
 	v.Emoji, v.Label = statusGlyph(rc)
 	switch {
@@ -127,6 +130,10 @@ func projectCard(dto apitypes.RunDTO, rc store.GetSlackRunContextRow, pp *public
 		v.Emoji, v.Label = "⏸️", "Paused"
 	case running && progressState == "planning":
 		v.Emoji, v.Label = "🧭", "Planning"
+	case revising:
+		// A revise leaves the run at awaiting_approval while the lead re-plans: it is not waiting on
+		// the owner, so the card says so (the thread's old gate no longer calls for a decision).
+		v.Emoji, v.Label = "🧭", "Revising the plan"
 	case running && progressState == "stalled":
 		v.Emoji, v.Label = "💤", "Running · stalled"
 	case running && rc.Health == healthSlow:
@@ -167,6 +174,10 @@ func projectCard(dto apitypes.RunDTO, rc store.GetSlackRunContextRow, pp *public
 		}
 		v.QueueWhy = queueReasonWords(v.QueueReason)
 	case "awaiting_approval":
+		if revising {
+			v.Lines = append(v.Lines, "Re-planning after your feedback")
+			break
+		}
 		line := "Plan waiting"
 		if rc.GateRevision > 0 {
 			line = fmt.Sprintf("Revision %d", rc.GateRevision)

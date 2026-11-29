@@ -516,14 +516,18 @@ RETURNING *;
 -- The user's live-card candidates (PRD #4845 M3): their non-terminal, repo-backed runs whose kind
 -- gets a card (@excluded_kinds is chat, cross_check, judge, self_improve, passed from
 -- internal/runkind). Used when the user (re)links Slack, so a run that was already awaiting a
--- decision gets its card and gate without waiting for the next event. Newest first, bounded.
+-- decision gets its card and gate without waiting for the next event. One page of at most 200,
+-- keyset-paged by run id: the caller passes the last id of the previous page as @after_id (the
+-- nil UUID for the first page) and reads pages until one is empty, so no run is skipped however
+-- many the user has.
 SELECT r.id
 FROM runs r
 WHERE r.user_id = @user_id
   AND r.repo_id IS NOT NULL
   AND r.status NOT IN ('completed', 'failed', 'cancelled')
   AND r.kind <> ALL(@excluded_kinds::text[])
-ORDER BY r.created_at DESC
+  AND r.id > @after_id::uuid
+ORDER BY r.id
 LIMIT 200;
 
 -- name: ClaimSlackCardSweep :many

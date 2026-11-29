@@ -104,6 +104,11 @@ func TestCardGoldens(t *testing.T) {
 		{"gate", func(rc *store.GetSlackRunContextRow) {
 			rc.Status, rc.GateRevision, rc.StatusSince = "awaiting_approval", 2, ts(since)
 		}, func(d *apitypes.RunDTO) { d.Progress = &apitypes.RunProgress{State: "waiting"} }, nil},
+		// A revise leaves the run at awaiting_approval while the lead re-plans: the DTO's progress
+		// state is planning, and the card must not ask for a review.
+		{"revising", func(rc *store.GetSlackRunContextRow) {
+			rc.Status, rc.GateRevision, rc.StatusSince = "awaiting_approval", 2, ts(since)
+		}, func(d *apitypes.RunDTO) { d.Progress = &apitypes.RunProgress{State: "planning"} }, nil},
 		{"question", func(rc *store.GetSlackRunContextRow) {
 			rc.Status, rc.LatestQuestionItems, rc.StatusSince = "awaiting_input", 2, ts(since)
 		}, func(d *apitypes.RunDTO) { d.Progress = &apitypes.RunProgress{State: "waiting"} }, nil},
@@ -770,5 +775,36 @@ func TestCardMRLinkURLIsEscapedAndFallbackRepoIsEscaped(t *testing.T) {
 	v.MRURL, v.MRLabel = "https://github.com/acme/api/pull/1?a=1&b=<2>", "PR #1"
 	if got := mrElem(v); strings.Contains(got, "<2>") || !strings.Contains(got, "&amp;b=&lt;2&gt;") {
 		t.Errorf("mrElem = %q", got)
+	}
+}
+
+// A credential-shaped value in the PR URL's path or query means no link at all: the label alone,
+// never a link to a partly redacted target, and the value appears nowhere in the card JSON.
+func TestCardMRLinkWithCredentialInURLEmitsNoLink(t *testing.T) {
+	secret := "glpat-" + "ABCDEFGHIJKLMNOPQRST"
+	for name, raw := range map[string]string{
+		"path":  "https://github.com/acme/api/pull/1/" + secret,
+		"query": "https://github.com/acme/api/pull/1?private_token=" + secret,
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := projectCard(cardDTO(), cardRCUsage(cardRC()), nil, cardRead)
+			v.Terminal = true
+			v.MRURL, v.MRLabel = raw, "PR #1"
+			blocks, fallback := cardBlocks(v, cardBase, fixedNonce)
+			raw2, err := json.Marshal(struct {
+				F string
+				B []slack.Block
+			}{fallback, blocks})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := string(raw2)
+			if strings.Contains(out, secret) || strings.Contains(out, "pull/1") {
+				t.Fatalf("the credential-bearing PR URL must not be emitted: %s", out)
+			}
+			if !strings.Contains(out, "PR #1") {
+				t.Fatalf("the label alone must remain: %s", out)
+			}
+		})
 	}
 }

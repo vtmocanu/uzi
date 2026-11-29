@@ -81,7 +81,7 @@ func (n *Notifier) sendAnchoredCard(ctx context.Context, rc store.GetSlackRunCon
 			n.markCard(rc.ID, PriorityStatus)
 			return stepStop, nil
 		}
-		moved, ok := n.replaceAnchorCard(ctx, rc, *anchor, render, meta)
+		moved, ok := n.replaceAnchorCard(ctx, rc, *anchor, render, meta, dmRef{res.Channel, res.SlackID})
 		if !ok {
 			return stepStop, nil
 		}
@@ -100,14 +100,16 @@ func (n *Notifier) sendAnchoredCard(ctx context.Context, rc store.GetSlackRunCon
 //  3. swap the anchor to it, a compare-and-swap on the old coordinates;
 //  4. tell the OnAnchorMoved listeners.
 //
-// meta (nil = none) is the card render meta recorded with the swap.
+// meta (nil = none) is the card render meta recorded with the swap. want is the verified DM the
+// caller resolved: the post goes only to that DM, so an owner who relinked since is a Mismatch (no
+// post, the anchor stays invalidated for the next event).
 //
 // A lost swap deletes the new post (another writer owns the anchor now). Any other swap error
 // keeps the post: whether the swap applied is unknown, and a delete could orphan a live root.
 // A failure after step 1 leaves the anchor invalidated, which every later event reads as a
 // Mismatch and retries.
 func (n *Notifier) replaceAnchorCard(ctx context.Context, rc store.GetSlackRunContextRow, old store.SlackRunMessage,
-	render func() (string, []slack.Block), meta *cardMeta) (store.SlackRunMessage, bool) {
+	render func() (string, []slack.Block), meta *cardMeta, want dmRef) (store.SlackRunMessage, bool) {
 	if _, err := n.store.InvalidateSlackRunDelivery(ctx, store.InvalidateSlackRunDeliveryParams{
 		RunID: old.RunID, ChannelID: old.ChannelID, RootTs: old.RootTs,
 	}); err != nil {
@@ -118,12 +120,7 @@ func (n *Notifier) replaceAnchorCard(ctx context.Context, rc store.GetSlackRunCo
 	}
 
 	fallback, blocks := render()
-	var ts string
-	res := n.verifier.sendRun(ctx, rc.UserID, ToVerifiedDM(), func(ch string) error {
-		var err error
-		ts, err = n.postRoot(ctx, ch, &fallback, &blocks, meta)
-		return err
-	})
+	res, ts := n.sendRoot(ctx, rc, want, &fallback, &blocks, meta)
 	if res.Verdict != VerdictMatch {
 		return store.SlackRunMessage{}, false
 	}
@@ -155,23 +152,24 @@ func (n *Notifier) replaceAnchorCard(ctx context.Context, rc store.GetSlackRunCo
 	return swapped, true
 }
 
-// postFirstRoot posts a run's first root to the owner's verified DM and records it. recorded is
+// postFirstRoot posts a run's first root to the owner's verified DM and records it (the legacy,
+// card-less path: it resolves the DM itself, then expects exactly that one). recorded is
 // false when the anchor write failed and saved is a synthetic anchor (today's fallback, so the
 // gate and question steps can still run). A lost insert race (the run already has an anchor)
 // deletes the post and reports stepStop: another writer owns the thread, so nothing more is
 // posted under this orphan. what names the call site in the log line.
 func (n *Notifier) postFirstRoot(ctx context.Context, rc store.GetSlackRunContextRow, fallback string, blocks []slack.Block, what string) (saved store.SlackRunMessage, recorded bool, st step) {
-	return n.postFirstRootCard(ctx, rc, fallback, blocks, what, nil)
+	channel, slackID, verdict := n.verifier.VerifiedDM(ctx, rc.UserID)
+	if verdict != VerdictMatch {
+		return store.SlackRunMessage{}, false, stepStop
+	}
+	return n.postFirstRootCard(ctx, rc, fallback, blocks, what, nil, dmRef{channel, slackID})
 }
 
 // postFirstRootCard is postFirstRoot that records the card render meta (nil = none) with the insert.
-func (n *Notifier) postFirstRootCard(ctx context.Context, rc store.GetSlackRunContextRow, fallback string, blocks []slack.Block, what string, meta *cardMeta) (saved store.SlackRunMessage, recorded bool, st step) {
-	var ts string
-	res := n.verifier.sendRun(ctx, rc.UserID, ToVerifiedDM(), func(ch string) error {
-		var err error
-		ts, err = n.postRoot(ctx, ch, &fallback, &blocks, meta)
-		return err
-	})
+// want is the verified DM the caller resolved; a changed recipient is a Mismatch and posts nothing.
+func (n *Notifier) postFirstRootCard(ctx context.Context, rc store.GetSlackRunContextRow, fallback string, blocks []slack.Block, what string, meta *cardMeta, want dmRef) (saved store.SlackRunMessage, recorded bool, st step) {
+	res, ts := n.sendRoot(ctx, rc, want, &fallback, &blocks, meta)
 	if res.Verdict != VerdictMatch {
 		return store.SlackRunMessage{}, false, stepStop
 	}
@@ -197,15 +195,26 @@ func (n *Notifier) postFirstRootCard(ctx context.Context, rc store.GetSlackRunCo
 	return saved, true, stepOK
 }
 
-// postRoot posts a top-level root. A card post (meta set) that Slack refuses for its plan block
-// is retried once with the plan as a list; *fallback and *blocks then hold what was posted.
-func (n *Notifier) postRoot(ctx context.Context, ch string, fallback *string, blocks *[]slack.Block, meta *cardMeta) (string, error) {
-	ts, err := n.poster.PostBlocks(ctx, ch, "", *fallback, *blocks)
-	if err != nil && meta != nil && meta.replan != nil && isInvalidBlocks(err) && hasPlanBlock(*blocks) {
-		*fallback, *blocks = meta.replan()
+// sendRoot posts a top-level root to the verified DM want, through the verifier. A card post (meta
+// set) that Slack refuses for its plan block (invalid_blocks) is retried once with the plan as a
+// list; *fallback and *blocks then hold what was posted. The retry is its own verified send: the
+// owner can relink, opt out or be deactivated while the first request is in flight, and the retry
+// must not reach a DM that is no longer theirs.
+func (n *Notifier) sendRoot(ctx context.Context, rc store.GetSlackRunContextRow, want dmRef,
+	fallback *string, blocks *[]slack.Block, meta *cardMeta) (SendResult, string) {
+	var ts string
+	post := func(ch string) error {
+		var err error
 		ts, err = n.poster.PostBlocks(ctx, ch, "", *fallback, *blocks)
+		return err
 	}
-	return ts, err
+	res := n.verifier.sendRun(ctx, rc.UserID, ToDM(want.channel, want.slackID), post)
+	if res.Verdict == VerdictMatch && res.Err != nil && meta != nil && meta.replan != nil &&
+		isInvalidBlocks(res.Err) && hasPlanBlock(*blocks) {
+		*fallback, *blocks = meta.replan()
+		res = n.verifier.sendRun(ctx, rc.UserID, ToDM(want.channel, want.slackID), post)
+	}
+	return res, ts
 }
 
 // params is the render metadata as the insert and swap queries take it.

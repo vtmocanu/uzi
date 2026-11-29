@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -82,8 +83,19 @@ func (c *cardLive) SetSlackGateClosePendingIf(_ context.Context, a store.SetSlac
 	return *r, nil
 }
 
-func (c *cardLive) ListSlackCardRunsForUser(context.Context, store.ListSlackCardRunsForUserParams) ([]uuid.UUID, error) {
-	return c.userRuns, nil
+// ListSlackCardRunsForUser pages like the query: ascending run id after AfterID, 200 a page.
+func (c *cardLive) ListSlackCardRunsForUser(_ context.Context, a store.ListSlackCardRunsForUserParams) ([]uuid.UUID, error) {
+	var out []uuid.UUID
+	for _, id := range c.userRuns {
+		if bytes.Compare(id[:], a.AfterID[:]) > 0 {
+			out = append(out, id)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return bytes.Compare(out[i][:], out[j][:]) < 0 })
+	if len(out) > 200 {
+		out = out[:200]
+	}
+	return out, nil
 }
 
 // cardPoster records the blocks of every call and lets a test fail or observe an edit.
@@ -826,17 +838,17 @@ func TestCardOneWriterHandleAndUpdateRootNeverTouchTheRoot(t *testing.T) {
 	}
 }
 
-func TestCardWriterDrainsAfterCreateAndEnqueuesStateEvent(t *testing.T) {
+func TestCardWriterDrainsAfterCreateAndEnqueuesReconcile(t *testing.T) {
 	e := newCardEnv(t, "running")
 	e.n.markCard(e.id, PriorityStatus)
 	e.writer()
 	select {
 	case ev := <-e.n.ch:
-		if ev.runID != e.id || ev.reconcile || ev.status != "running" {
-			t.Fatalf("unexpected synthetic event %+v", ev)
+		if ev.runID != e.id || !ev.reconcile {
+			t.Fatalf("unexpected handoff event %+v", ev)
 		}
 	default:
-		t.Fatal("creating the root must enqueue a state event for the drain")
+		t.Fatal("creating the root must enqueue a thread reconcile for the drain")
 	}
 }
 
@@ -929,7 +941,13 @@ func TestCardMarksPerImmediateSource(t *testing.T) {
 			if len(e.marks()) != 0 {
 				t.Fatal("setup left marks behind")
 			}
+			if _, ok := e.n.store.(CardSweepStore); ok {
+				t.Fatal("the sweep must be off: this test counts what the source alone writes")
+			}
 			base := e.rootEdits()
+			// Every source changes what the card shows (a new note), so a lost or doubled write is
+			// visible: exactly one edit, never none and never two.
+			e.bumpNote("after " + tc.name)
 			tc.do(e)
 			if got := e.marks()[e.id]; got != tc.want {
 				t.Fatalf("the source must mark the run at priority %v, got %v", tc.want, got)
@@ -937,8 +955,8 @@ func TestCardMarksPerImmediateSource(t *testing.T) {
 			if got := e.writer(); got != 1 {
 				t.Fatalf("one mark must produce one card pass, got %d", got)
 			}
-			if e.rootEdits() > base+1 {
-				t.Fatalf("one source produced %d card edits", e.rootEdits()-base)
+			if got := e.rootEdits() - base; got != 1 {
+				t.Fatalf("one source must produce exactly one card edit, got %d", got)
 			}
 		})
 	}

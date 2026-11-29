@@ -364,7 +364,13 @@ func usageElements(v cardView) []slack.MixedElement {
 	return elems
 }
 
+// mrElem is the PR link element. The URL is forge-supplied: one whose path or query carries a
+// credential-shaped value is not linked at all (the label alone), rather than sent with a partly
+// redacted target.
 func mrElem(v cardView) string {
+	if ScrubSecrets(v.MRURL) != v.MRURL {
+		return "🔀 " + ScrubSecrets(v.MRLabel)
+	}
 	return fmt.Sprintf("🔀 <%s|%s>", EscapeMrkdwn(v.MRURL), ScrubSecrets(v.MRLabel))
 }
 

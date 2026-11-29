@@ -30,25 +30,25 @@ import (
 // link, so redelivery could never succeed). Every other failure (resolve, open DM, post,
 // credential fence) leaves it pending for the Redeliverer's next claim.
 func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
-	// Opening the DM is an outbound operation, so the fences below run after it: authority revoked
-	// while it was in flight must still stop the post.
+	// The first resolve (which may open the DM) settles an undeliverable owner before any fence read.
 	if !n.verifiedForNotify(ctx, ev) {
 		return
 	}
 
 	blocks, fallback := notificationBlocks(ev)
-	if !n.notifyCodexCurrent(ctx, ev) || !n.notifyCredentialCurrent(ctx, ev) {
-		return
-	}
-	// The DM is resolved again immediately before the post (PRD #4845): the lookup above and the
-	// fences can be a Slack round trip or a queue dwell old, and an owner who opted out or was
-	// deactivated since must get nothing. No link settles a durable notification, as above; a
-	// transient failure leaves it pending for the Redeliverer.
+	// The DM is resolved again, and that resolve can itself be a Slack round trip (a relinked owner's
+	// DM is opened), so the fences run after it: authority revoked while it was in flight must still
+	// stop the post (PRD #4845). An owner who opted out or was deactivated since the first resolve
+	// gets nothing; no link settles a durable notification, as above, and a transient failure
+	// leaves it pending for the Redeliverer.
 	channel, _, verdict := n.verifier.VerifiedDM(ctx, ev.userID)
 	if verdict != VerdictMatch {
 		if verdict == VerdictUndeliverable {
 			n.markDelivered(ctx, ev)
 		}
+		return
+	}
+	if !n.notifyCodexCurrent(ctx, ev) || !n.notifyCredentialCurrent(ctx, ev) {
 		return
 	}
 	if _, err := n.poster.PostBlocks(ctx, channel, "", fallback, blocks); err != nil {
@@ -58,7 +58,7 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 	n.markDelivered(ctx, ev)
 }
 
-// verifiedForNotify resolves (and opens) the owner's DM before the fences run. No deliverable
+// verifiedForNotify resolves (and opens) the owner's DM before anything else. No deliverable
 // link settles a durable notification; a transient failure leaves it pending.
 func (n *Notifier) verifiedForNotify(ctx context.Context, ev notifyEvent) bool {
 	_, _, verdict := n.verifier.VerifiedDM(ctx, ev.userID)

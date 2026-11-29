@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -419,7 +420,7 @@ func TestSlackAnchorFencesLiveDB(t *testing.T) {
 }
 
 // ListSlackCardRunsForUser backs the link-confirmed hook: the user's own non-terminal repo-backed
-// runs of a kind that gets a card, newest first and bounded.
+// runs of a kind that gets a card, one keyset page (200) at a time.
 func TestListSlackCardRunsForUserLiveDB(t *testing.T) {
 	fx := newWPFixture(t)
 	excluded := []string{"chat", "cross_check", "judge", "self_improve"}
@@ -455,13 +456,42 @@ func TestListSlackCardRunsForUserLiveDB(t *testing.T) {
 		t.Fatalf("a kind the caller does not exclude must be listed: %v err=%v", ids, err)
 	}
 
-	// Bounded.
+	// Paged by run id, 200 per page: every run is returned exactly once across the pages, however
+	// many the user has, in ascending id order.
+	want := map[uuid.UUID]bool{live: true, waiting: true, queued: true}
 	for i := 0; i < 205; i++ {
-		fx.run(wpRun{status: "queued"})
+		want[fx.run(wpRun{status: "queued"})] = true
 	}
-	ids, err = fx.q.ListSlackCardRunsForUser(fx.ctx, store.ListSlackCardRunsForUserParams{UserID: fx.userID, ExcludedKinds: excluded})
-	if err != nil || len(ids) != 200 {
-		t.Fatalf("the list is bounded to 200, got %d err=%v", len(ids), err)
+	seen := map[uuid.UUID]bool{}
+	var after uuid.UUID
+	pages := 0
+	for {
+		ids, err = fx.q.ListSlackCardRunsForUser(fx.ctx, store.ListSlackCardRunsForUserParams{UserID: fx.userID, ExcludedKinds: excluded, AfterID: after})
+		if err != nil {
+			t.Fatalf("page %d: %v", pages, err)
+		}
+		if len(ids) == 0 {
+			break
+		}
+		if len(ids) > 200 {
+			t.Fatalf("a page is bounded to 200, got %d", len(ids))
+		}
+		for _, id := range ids {
+			if seen[id] || bytes.Compare(id[:], after[:]) <= 0 {
+				t.Fatalf("run %s repeated or out of order after %s", id, after)
+			}
+			seen[id] = true
+		}
+		after = ids[len(ids)-1]
+		pages++
+	}
+	if pages != 2 || len(seen) != len(want) {
+		t.Fatalf("208 runs must span two pages with none skipped: pages=%d seen=%d want=%d", pages, len(seen), len(want))
+	}
+	for id := range want {
+		if !seen[id] {
+			t.Fatalf("run %s was skipped by the paging", id)
+		}
 	}
 }
 

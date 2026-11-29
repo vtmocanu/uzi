@@ -515,3 +515,144 @@ func TestBudgetNextAdmit(t *testing.T) {
 		t.Fatal("an unbudgeted method has no admission time")
 	}
 }
+
+// A 429 that lands while another call is still looking up the bot token closes the budget for that
+// call: it is admitted after the lookup, so it sees the window and never reaches Slack. Through the
+// production poster against a stub server.
+func TestPoster429DuringTheTokenLookupDeniesTheFollowingCall(t *testing.T) {
+	b, _ := newTestBudget()
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "20")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(srv.Close)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var lookups atomic.Int64
+	p := NewPoster(func(context.Context) (string, error) {
+		if lookups.Add(1) == 1 {
+			close(entered)
+			<-release // the first call waits inside the token lookup
+		}
+		return "xoxb-test", nil
+	}, srv.Client(), b).(*slackPoster)
+	p.apiURL = srv.URL
+
+	first := make(chan error, 1)
+	go func() { first <- p.UpdateBlocks(context.Background(), "C1", "1.2", "x", nil) }()
+	<-entered
+	var rl *slack.RateLimitedError
+	if err := p.UpdateBlocks(context.Background(), "C1", "1.2", "x", nil); !errors.As(err, &rl) {
+		t.Fatalf("the second call must reach Slack and be rate limited, got %v", err)
+	}
+	close(release)
+	if err := <-first; !errors.Is(err, ErrSlackBudgetDenied) {
+		t.Fatalf("the call that was in the token lookup must be denied by the 429, got %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("only the second call may reach Slack, got %d", calls.Load())
+	}
+}
+
+// The card writer, the drain and the inbound handlers share ONE budget through the one production
+// poster. With a frozen clock and far more attempts than tokens, the outcome is the same however
+// the goroutines interleave: the writer's telemetry and status edits, racing each other, take the
+// bucket down to the status reserve (36 admitted, telemetry at most 31), and the drain's and the
+// inbound handler's decision edits, racing each other, take the 4 that are left, never more.
+func TestPosterSharedBudgetUnderWriterDrainAndInboundContention(t *testing.T) {
+	b, _ := newTestBudget()
+	p, calls := posterAgainst(t, okSlack, b)
+	phase := func(workers ...func(ctx context.Context) error) (admitted []int64) {
+		admitted = make([]int64, len(workers))
+		var wg sync.WaitGroup
+		for w, call := range workers {
+			for g := 0; g < 4; g++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for i := 0; i < 40; i++ {
+						switch err := call(context.Background()); {
+						case err == nil:
+							atomic.AddInt64(&admitted[w], 1)
+						case !errors.Is(err, ErrSlackBudgetDenied):
+							t.Errorf("unexpected error: %v", err)
+							return
+						}
+					}
+				}()
+			}
+		}
+		wg.Wait()
+		return admitted
+	}
+	edit := func(prio Priority) func(context.Context) error {
+		return func(ctx context.Context) error {
+			return p.UpdateBlocks(WithSlackPriority(ctx, prio), "C1", "1.2", "x", nil)
+		}
+	}
+	writer := phase(edit(PriorityTelemetry), edit(PriorityStatus))
+	if writer[0]+writer[1] != 36 || writer[0] > 31 {
+		t.Fatalf("the card writer's edits must stop at the status reserve: telemetry=%d status=%d", writer[0], writer[1])
+	}
+	rest := phase(
+		func(ctx context.Context) error {
+			return p.Update(WithSlackPriority(ctx, PriorityDecision), "C1", "1.2", "x")
+		}, // inbound
+		edit(PriorityDecision), // the drain's gate edit
+	)
+	if rest[0]+rest[1] != 4 {
+		t.Fatalf("decisions must take exactly the 4 tokens left: %v", rest)
+	}
+	if calls.Load() != int64(budgetCapacity) {
+		t.Fatalf("Slack must see exactly the capacity, got %d", calls.Load())
+	}
+}
+
+// The writer's invalid_blocks retry (the plan as a list) is its own admission: a card edit that
+// Slack refuses spends a token, and the retry needs another one.
+func TestCardInvalidBlocksRetryIsAdmittedIndependently(t *testing.T) {
+	run := func(t *testing.T, left int) (calls int64, retried bool) {
+		e := newCardEnv(t, "running")
+		e.steady("running")
+		b, _ := newTestBudget()
+		drainTo(t, b, left)
+		var n atomic.Int64
+		real, count := posterAgainst(t, func(w http.ResponseWriter, r *http.Request) {
+			if n.Add(1) == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":false,"error":"invalid_blocks"}`))
+				return
+			}
+			okSlack(w, r)
+		}, b)
+		e.n.poster = &budgetCardPoster{cardPoster: e.fp, real: real}
+		e.bumpNote("changed")
+		e.n.markCard(e.id, PriorityStatus)
+		e.writer()
+		return count.Load(), n.Load() > 1
+	}
+	t.Run("a token for the retry", func(t *testing.T) {
+		calls, retried := run(t, 10)
+		if calls != 2 || !retried {
+			t.Fatalf("the refused edit and its retry must both be admitted: calls=%d", calls)
+		}
+	})
+	t.Run("no token for the retry", func(t *testing.T) {
+		calls, retried := run(t, 5) // status is admitted at 5 free, not at 4
+		if calls != 1 || retried {
+			t.Fatalf("the retry must be denied by its own admission, not ride the first: calls=%d", calls)
+		}
+	})
+}
+
+// budgetCardPoster sends card edits through the production poster's budget and everything else to
+// the recording card poster.
+type budgetCardPoster struct {
+	*cardPoster
+	real *slackPoster
+}
+
+func (p *budgetCardPoster) UpdateBlocks(ctx context.Context, ch, ts, fb string, b []slack.Block) error {
+	return p.real.UpdateBlocks(ctx, ch, ts, fb, b)
+}

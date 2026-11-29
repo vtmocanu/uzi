@@ -1,6 +1,7 @@
 package slacksvc
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -162,16 +163,27 @@ func (n *Notifier) OnLinkConfirmed(slackID string) {
 		}
 		return
 	}
-	ids, err := n.cardStore.ListSlackCardRunsForUser(ctx, store.ListSlackCardRunsForUserParams{
-		UserID: user.ID, ExcludedKinds: cardExcludedKinds(),
-	})
-	if err != nil {
-		n.logf("list linked user's runs", err)
-		return
-	}
 	n.cards.clearUndeliverable(user.ID)
-	for _, id := range ids {
-		n.cards.markNow(id, PriorityStatus)
+	// The query returns one page at a time (keyset by run id): read pages until one is empty, so an
+	// older run awaiting a decision is never skipped behind a long list. The dirty set has no bound
+	// of its own, so every run is marked. The loop ends on an empty page, on a page that does not
+	// advance, or when the context's deadline fails a read.
+	var after uuid.UUID
+	for {
+		ids, err := n.cardStore.ListSlackCardRunsForUser(ctx, store.ListSlackCardRunsForUserParams{
+			UserID: user.ID, ExcludedKinds: cardExcludedKinds(), AfterID: after,
+		})
+		if err != nil {
+			n.logf("list linked user's runs", err)
+			return
+		}
+		if len(ids) == 0 || bytes.Compare(ids[len(ids)-1][:], after[:]) <= 0 {
+			return
+		}
+		for _, id := range ids {
+			n.cards.markNow(id, PriorityStatus)
+		}
+		after = ids[len(ids)-1]
 	}
 }
 
@@ -750,8 +762,17 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 		}
 		return cardResult{retry: true, at: until}
 	}
+	// A telemetry mark never changes a final card, so one on a finalized anchor is dropped before
+	// anything outbound: VerifiedDM can open a DM (after a restart or a cache eviction), and a card
+	// that is already final must not cost a Slack call.
+	if prio == PriorityTelemetry {
+		if a, err := n.store.GetSlackRunMessage(ctx, runID); err == nil && a.CardFinalAt.Valid {
+			w.forgetLastWrite(runID)
+			return cardResult{}
+		}
+	}
 	gen := w.linkGeneration(rc.UserID)
-	channel, _, verdict := n.verifier.VerifiedDM(ctx, rc.UserID)
+	channel, slackID, verdict := n.verifier.VerifiedDM(ctx, rc.UserID)
 	switch verdict {
 	case VerdictMatch:
 	case VerdictUndeliverable: // unlinked, opted out or deactivated: nothing may be sent
@@ -815,7 +836,7 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 
 	switch {
 	case !hasAnchor:
-		_, recorded, st := n.postFirstRootCard(ctx, rc, fallback, blocks, " (card)", meta)
+		_, recorded, st := n.postFirstRootCard(ctx, rc, fallback, blocks, " (card)", meta, dmRef{channel, slackID})
 		if st != stepOK {
 			return cardFail()
 		}
@@ -826,7 +847,8 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 		return cardResult{}
 
 	case n.verifier.Check(channel, anchor) == VerdictMismatch:
-		if _, ok := n.replaceAnchorCard(ctx, rc, anchor, render, meta); !ok {
+		_, ok := n.replaceAnchorCard(ctx, rc, anchor, render, meta, dmRef{channel, slackID})
+		if !ok {
 			return cardFail()
 		}
 		n.afterRootMoved(rc)
@@ -926,16 +948,12 @@ func (n *Notifier) cardEditFailed(err error, prio Priority) cardResult {
 }
 
 // afterRootMoved is what a root creation or replacement hands the drain: the gate and question
-// bound to the old message are gone, so a state event re-drives them against the new anchor.
+// bound to the old message are gone, so a threadReconcile re-posts them against the new anchor.
+// A reconcile only re-posts the open gate or question and a pending close, so it never replays a
+// terminal, park, milestone, resume or publication reply that the run's own state event posts (a
+// reply dropped because no anchor existed yet is an accepted edge, PRD #4845 O6).
 func (n *Notifier) afterRootMoved(rc store.GetSlackRunContextRow) {
-	select {
-	case n.ch <- stateEvent{runID: rc.ID, status: rc.Status}:
-	default:
-		// A quiet run has no next event: look at it again soon, so the thread check re-drives the
-		// gate or question the event would have.
-		n.logger.Warn("slack notifier: queue full, the card writer's state event was dropped; the run is re-marked", "run", rc.ID.String())
-		n.markCardAfter(rc.ID, cardEventPrio(rc.Status), n.cards.now().Add(cardQueueRetry))
-	}
+	n.enqueueReconcile(rc.ID)
 }
 
 // cardThreadWork enqueues a threadReconcile event when the run's thread has work the card pass

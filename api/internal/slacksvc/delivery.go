@@ -150,16 +150,23 @@ func (v *DeliveryVerifier) Check(channel string, anchor store.SlackRunMessage) V
 	return VerdictMatch
 }
 
+// dmRef is a verified DM as an earlier VerifiedDM returned it.
+type dmRef struct{ channel, slackID string }
+
 // Destination is what a send expects to write to.
-type Destination struct{ anchor *store.SlackRunMessage }
+type Destination struct {
+	anchor *store.SlackRunMessage
+	dm     *dmRef
+}
 
 // ToAnchor expects the run's existing anchor: the verified DM must be its channel and it must
 // not be invalidated.
 func ToAnchor(a store.SlackRunMessage) Destination { return Destination{anchor: &a} }
 
-// ToVerifiedDM expects nothing: a first root or a replacement goes to whatever DM is verified,
-// and the result carries the channel to record.
-func ToVerifiedDM() Destination { return Destination{} }
+// ToDM expects the DM an earlier VerifiedDM returned, for a first root or a replacement: if the
+// owner's verified DM (channel or Slack id) is no longer that one by the time of the call, the
+// send is a Mismatch and makes no call.
+func ToDM(channel, slackID string) Destination { return Destination{dm: &dmRef{channel, slackID}} }
 
 // SendResult is what sendRun observed. Channel and SlackID are set whenever the owner resolved
 // (Match or Mismatch); Err is op's own error and is only ever set with VerdictMatch.
@@ -181,6 +188,9 @@ func (v *DeliveryVerifier) sendRun(ctx context.Context, ownerID uuid.UUID, expec
 		if cv := v.Check(ch, *expected.anchor); cv != VerdictMatch {
 			return SendResult{Channel: ch, SlackID: slackID, Verdict: cv}
 		}
+	}
+	if expected.dm != nil && (expected.dm.channel != ch || expected.dm.slackID != slackID) {
+		return SendResult{Channel: ch, SlackID: slackID, Verdict: VerdictMismatch}
 	}
 	return SendResult{Channel: ch, SlackID: slackID, Verdict: VerdictMatch, Err: op(ch)}
 }
