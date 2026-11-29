@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -260,6 +261,112 @@ func (h *harness) await(ch <-chan struct{}, what string) bool {
 	}
 }
 
+// spawnTracked runs f as a helper goroutine (joined by the cleanup) and returns its goroutine id,
+// read from its own stack header, so awaitParkedAt can find exactly that goroutine.
+func spawnTracked(h *harness, f func()) string {
+	h.t.Helper()
+	idc := make(chan string, 1)
+	h.spawn(func() {
+		buf := make([]byte, 64)
+		buf = buf[:runtime.Stack(buf, false)]
+		line, _, _ := strings.Cut(string(buf), "\n")
+		fields := strings.Fields(line) // "goroutine N [running]:"
+		id := ""
+		if len(fields) >= 2 && fields[0] == "goroutine" {
+			id = fields[1]
+		}
+		idc <- id
+		f()
+	})
+	select {
+	case id := <-idc:
+		if id == "" {
+			h.t.Errorf("could not read the helper goroutine id")
+		}
+		return id
+	case <-time.After(bound):
+		h.t.Errorf("timed out waiting for the helper goroutine to report its id")
+		return ""
+	}
+}
+
+func symbolOf(fn any) string { return runtime.FuncForPC(reflect.ValueOf(fn).Pointer()).Name() }
+
+// awaitParkedAt reports whether goroutine id parks in state (a runtime wait reason such as
+// "sync.Mutex.Lock" or "chan receive") with method ("Stop" or "Pass") as the first frame outside
+// the runtime and sync packages, within the bound.
+func awaitParkedAt(h *harness, id, method, state string) bool {
+	h.t.Helper()
+	var want string
+	switch method {
+	case "Stop":
+		want = symbolOf((*Scheduler).Stop)
+	case "Pass":
+		want = symbolOf((*Scheduler).Pass)
+	default:
+		h.t.Errorf("awaitParkedAt: unknown method %q", method)
+		return false
+	}
+	prefix := "goroutine " + id + " [" + state
+	last := "goroutine not found"
+	deadline := time.Now().Add(bound)
+	for {
+		buf := make([]byte, 1<<16)
+		for {
+			n := runtime.Stack(buf, true)
+			if n < len(buf) {
+				buf = buf[:n]
+				break
+			}
+			buf = make([]byte, 2*len(buf))
+		}
+		for _, block := range strings.Split(string(buf), "\n\n") {
+			block = strings.TrimLeft(block, "\n")
+			header, rest, _ := strings.Cut(block, "\n")
+			if !strings.HasPrefix(header, prefix) {
+				continue
+			}
+			last = "parked in " + header + " but with no frame of " + want
+			for _, ln := range strings.Split(rest, "\n") {
+				if ln == "" || ln[0] == '\t' || strings.HasPrefix(ln, "created by ") {
+					continue
+				}
+				i := strings.LastIndex(ln, "(")
+				if i < 0 {
+					continue
+				}
+				name := ln[:i]
+				if strings.HasPrefix(name, "runtime.") || strings.HasPrefix(name, "sync.") || strings.HasPrefix(name, "internal/sync.") {
+					continue
+				}
+				if name == want {
+					return true
+				}
+				last = "parked in " + header + " first at " + name
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			h.t.Errorf("goroutine %s never parked in %s at %s (%s)", id, state, method, last)
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// sameTimes compares two timestamp lists element-wise with Equal.
+func sameTimes(got, want []time.Time) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if !got[i].Equal(want[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 func closed(ch <-chan struct{}) bool {
 	select {
 	case <-ch:
@@ -326,7 +433,7 @@ func TestStopWaitsForARunningBuild(t *testing.T) {
 		return
 	}
 	stopDone := make(chan struct{})
-	h.spawn(func() { s.Stop(); close(stopDone) })
+	stopID := spawnTracked(h, func() { s.Stop(); close(stopDone) })
 	// Stop sets the flag before it blocks on the build: once it is visible, Stop is waiting.
 	deadline := time.Now().Add(bound)
 	for {
@@ -342,6 +449,10 @@ func TestStopWaitsForARunningBuild(t *testing.T) {
 			t.Fatal("Stop never set the stopped flag")
 		}
 		runtime.Gosched()
+	}
+	// With the build still unreleased, Stop must be parked on the build's done channel.
+	if !awaitParkedAt(h, stopID, "Stop", "chan receive") {
+		return
 	}
 	if closed(stopDone) {
 		t.Fatal("Stop returned while a build was running")
@@ -397,9 +508,11 @@ func TestCompletionClosesDoneInsideCriticalSection(t *testing.T) {
 		return
 	}
 	passDone := make(chan struct{})
-	h.spawn(func() { _, _ = s.Pass(context.Background()); close(passDone) })
-	// The hook holds s.mu, so the spawned Pass cannot have started build B yet.
-	time.Sleep(50 * time.Millisecond)
+	passID := spawnTracked(h, func() { _, _ = s.Pass(context.Background()); close(passDone) })
+	// The hook holds s.mu, so the spawned Pass must be parked on it and cannot have started build B.
+	if !awaitParkedAt(h, passID, "Pass", "sync.Mutex.Lock") {
+		return
+	}
 	if closed(b.started[1]) {
 		t.Error("build B started while the completion section still held s.mu")
 	}
@@ -448,11 +561,13 @@ func TestStopWaitsForTheCompletionSection(t *testing.T) {
 		return
 	}
 	stopDone := make(chan struct{})
-	h.spawn(func() { s.Stop(); close(stopDone) })
+	stopID := spawnTracked(h, func() { s.Stop(); close(stopDone) })
 	if !h.await(stopCalled, "Stop to be called") {
 		return
 	}
-	time.Sleep(50 * time.Millisecond)
+	if !awaitParkedAt(h, stopID, "Stop", "sync.Mutex.Lock") {
+		return
+	}
 	if closed(stopDone) {
 		t.Fatal("Stop returned while build A was still inside its completion section")
 	}
@@ -467,7 +582,8 @@ func TestWaitIgnoresABuildStartedAfterItSelectedTheActiveOne(t *testing.T) {
 	h := newHarness(t, s)
 	b := newNumberedBuilds(h, e, 2)
 	selected, waitDone := make(chan struct{}), make(chan struct{})
-	s.d.waitSelected = func() { close(selected) }
+	waitGate := h.gate()
+	s.d.waitSelected = func() { close(selected); <-waitGate.ch }
 	var exits atomic.Int32
 	s.d.afterBuildExit = func() {
 		if exits.Add(1) != 1 {
@@ -486,14 +602,22 @@ func TestWaitIgnoresABuildStartedAfterItSelectedTheActiveOne(t *testing.T) {
 		return
 	}
 	b.release[0].open()
+	// Build B starts and stays blocked (release[1] unopened) while Wait is still held after its
+	// selection; only then is Wait let go.
 	if !h.await(b.started[1], "build B to start") {
 		return
 	}
+	waitGate.open()
 	if !h.await(waitDone, "Wait to return while build B is still running") {
 		return
 	}
 	if s.Checks() != 2 {
 		t.Fatalf("build B must still be running: checks %d", s.Checks())
+	}
+	select {
+	case <-b.release[1].ch:
+		t.Fatal("release[1] was opened: build B is not held")
+	default:
 	}
 }
 
@@ -534,9 +658,9 @@ func TestNextAttemptWaitsForTheLatestDelayAcrossSections(t *testing.T) {
 	for name, first := range map[string]struct {
 		buildErr error
 		publish  error
-		recorded int
+		recorded []time.Time
 	}{
-		"failed build":       {buildErr: errors.New("boom"), recorded: 1},
+		"failed build":       {buildErr: errors.New("boom"), recorded: []time.Time{t0}},
 		"unresolved publish": {publish: fmt.Errorf("%w: lost ack", store.ErrAnalyticsPrecomputePublishUnresolved)},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -564,8 +688,8 @@ func TestNextAttemptWaitsForTheLatestDelayAcrossSections(t *testing.T) {
 			if !cycle(t, s, e) {
 				t.Fatal("no build started")
 			}
-			if len(e.recorded) != first.recorded {
-				t.Fatalf("recorded %v, want %d", e.recorded, first.recorded)
+			if !sameTimes(e.recorded, first.recorded) {
+				t.Fatalf("recorded %v, want %v", e.recorded, first.recorded)
 			}
 			s.mu.Lock()
 			failures, invalidations := s.failures, s.invalidations
@@ -607,8 +731,8 @@ func TestNextAttemptWaitsForTheFailureDelayWhenItIsTheLaterOne(t *testing.T) {
 	if !cycle(t, s, e) {
 		t.Fatal("no build started")
 	}
-	if len(e.recorded) != 1 {
-		t.Fatalf("recorded %v, want 1", e.recorded)
+	if want := []time.Time{t0.Add(10 * time.Minute)}; !sameTimes(e.recorded, want) {
+		t.Fatalf("recorded %v, want %v", e.recorded, want)
 	}
 	s.mu.Lock()
 	failures, invalidations := s.failures, s.invalidations
@@ -658,8 +782,8 @@ func TestBusyLockInALaterSectionCountsAlongsideAnEarlierFailure(t *testing.T) {
 	if !cycle(t, s, e) {
 		t.Fatal("no build started")
 	}
-	if opens != 2 || len(e.recorded) != 1 {
-		t.Fatalf("opens %d recorded %v, want 2 opens and the one failure of section 1", opens, e.recorded)
+	if want := []time.Time{t0}; opens != 2 || !sameTimes(e.recorded, want) {
+		t.Fatalf("opens %d recorded %v, want 2 opens and the one failure of section 1 at %v", opens, e.recorded, want)
 	}
 	e.clock.set(t0.Add(11*time.Minute - time.Second))
 	if cycle(t, s, e) {
