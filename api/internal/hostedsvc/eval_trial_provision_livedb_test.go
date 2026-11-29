@@ -39,6 +39,12 @@ func TestEvalTrialReplacesLegacyBoundWorkerLiveDB(t *testing.T) {
 	}
 
 	legacy := boundWorker()
+	if _, err := e.prov.ReapPass(e.ctx); err != nil {
+		t.Fatalf("reap before registration: %v", err)
+	}
+	if got := boundWorker(); got != legacy {
+		t.Fatalf("unregistered worker changed: got %s, want %s", got, legacy)
+	}
 	e.exec("UPDATE workers SET status='online', online_since=now(), last_heartbeat_at=now() WHERE id=$1", legacy)
 	if _, err := tryClaim(legacy, []string{}); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("legacy bound worker claim = %v, want no rows", err)

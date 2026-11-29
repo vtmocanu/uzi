@@ -1042,6 +1042,8 @@ export class Worker {
           // clause then lets only a worker advertising 'job_files_v1' claim it, so an api rolled
           // ahead of the fleet never hands a new-protocol job to an image without this.
           "job_files_v1",
+          // This image isolates eval trial delivery and uploads artifacts to the API.
+          "eval_trial_v1",
           // PRD #2149 M1: claims requiring a plan cross-check park at the human gate
           // until the checker arrives in M2. The server only offers them to workers
           // that advertise this fail-closed gate.

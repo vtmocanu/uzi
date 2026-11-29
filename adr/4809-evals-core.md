@@ -120,7 +120,7 @@ bytes together, while preserving summary fields.
 ### Eval settings and failure state
 
 `evals.trial_settings` accepts a JSON object with numeric version 1. SQL NULL
-preserves the legacy `max_trials` configuration and its one-to-six bound.
+is reserved for legacy evals with `max_trials = 1`.
 `evals.failure_reason` is optional and can be set only when the eval is failed.
 
 ## Rollout and rollback
@@ -142,12 +142,17 @@ Down takes exclusive locks on `runs` and the eval tables before checking for
 any `runs.kind = 'eval_trial'` row. It refuses before dropping tables or
 narrowing the checks if a trial run remains. Deleting an eval cascades through
 its candidates, trials, and artifacts while preserving the run history, so it
-does not clear the guard. A Down that proceeds drops the eval tables, including
-drafts. Reserve Down for pre-use schema reversal.
+does not clear the run-history guard. A separate guard refuses Down while any
+eval row remains, including a draft with no runs. Reserve Down for pre-use
+schema reversal.
 
 Deploy the eval-aware API before trial admission. The protocol gate applies at
 claim and will be mirrored in placement, health, hibernation wake, and
-ephemeral provisioning. Old workers can coexist behind that gate. Before trial
+ephemeral provisioning. Old workers can coexist behind that gate. Before
+admitting trials, confirm the configured ephemeral worker image advertises
+`eval_trial_v1` on registration. The reaper replaces a registered
+incompatible worker bound to a never-claimed trial. An old image pin can
+keep producing incompatible replacements at the existing provision and reap rates. Before trial
 rows can exist, bring every API replica to at least the first version that
 understands the kind and enforces the claim and route boundaries. An older
 binary can run older claim and lifecycle queries against the widened schema.

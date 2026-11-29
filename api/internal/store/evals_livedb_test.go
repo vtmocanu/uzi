@@ -299,7 +299,7 @@ func TestEvalsMigrationCatalogAndDownLiveDB(t *testing.T) {
 	}
 	mustExec(ctx, t, pool, `DELETE FROM runs WHERE id = $1`, trial.RunID)
 	draft, err := fx.q.CreateEval(ctx, store.CreateEvalParams{
-		OwnerUserID: fx.userID, RepoID: pgU(fx.repoID), IdempotencyKey: "down-draft",
+		OwnerUserID: fx.userID, RepoID: fx.repoID, IdempotencyKey: "down-draft",
 		IssueIid: 42, IssueDigest: strings.Repeat("a", 64), BaseSha: strings.Repeat("b", 40),
 		MaxTrials: 1, TrialWallSeconds: 7200, AdmissionSummary: []byte("{}"),
 	})
