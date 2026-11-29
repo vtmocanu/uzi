@@ -1,0 +1,406 @@
+package workersvc
+
+import (
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/vtmocanu/uzi/api/internal/capability"
+	"github.com/vtmocanu/uzi/api/internal/forge"
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/privcheck"
+	"github.com/vtmocanu/uzi/api/internal/store"
+)
+
+// Issue #4838: the typed publication_forge_auth_rejected hold against a real Postgres. Skipped
+// unless UZI_TEST_DATABASE_URL points at a throwaway Postgres (./e2e/run-store-it.sh).
+
+const authRejected = "publication_forge_auth_rejected"
+
+func (f *fenceFixture) authReport() StateRequest { return pubHoldReport(1, authRejected) }
+
+func (f *fenceFixture) cooldownCount(t *testing.T) (n, versions int64) {
+	t.Helper()
+	if err := f.env.pool.QueryRow(f.env.ctx, `SELECT count(*), COALESCE(sum(observation_version),0)
+	  FROM forge_origin_cooldowns WHERE worker_id=$1`, f.workerID).Scan(&n, &versions); err != nil {
+		t.Fatal(err)
+	}
+	return n, versions
+}
+
+func TestPublicationAuthHoldAcceptedLiveDB(t *testing.T) {
+	f := newFenceFixture(t)
+	f.env.exec(`UPDATE runs SET forge_park_count=4, health='stalled', health_reason='no output', health_since=now()-interval '7 minutes' WHERE id=$1`, f.runID)
+	before := f.run(t)
+	cdN, cdV := f.cooldownCount(t)
+
+	res, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, f.runID, f.authReport())
+	if err != nil || !res.Applied {
+		t.Fatalf("hold applied=%v err=%v", res.Applied, err)
+	}
+	if res.PublicationHoldReceipt == nil || *res.PublicationHoldReceipt != (PublicationHoldReceipt{Reason: authRejected, ClaimGeneration: 1}) {
+		t.Fatalf("receipt = %+v, want {%s 1}", res.PublicationHoldReceipt, authRejected)
+	}
+	r := f.run(t)
+	if r.Status != "recovery_wait" || r.RecoveryWaitCause.String != "forge_unreachable" || r.RecoveryWaitPhase.String != "publication" ||
+		r.RecoveryRetryNotBefore.Valid || r.ClaimGeneration != 1 || r.ClaimReleasedAt.Valid {
+		t.Fatalf("stored run: %+v", r)
+	}
+	if !r.PublicationAuthHoldGeneration.Valid || r.PublicationAuthHoldGeneration.Int64 != 1 {
+		t.Fatalf("fence column = %+v, want 1", r.PublicationAuthHoldGeneration)
+	}
+	if r.Health != "stalled" || r.HealthReason != before.HealthReason || r.HealthSince != before.HealthSince {
+		t.Fatalf("health not preserved: %q/%v/%v -> %q/%v/%v", before.Health, before.HealthReason, before.HealthSince, r.Health, r.HealthReason, r.HealthSince)
+	}
+	if r.ForgeParkCount != 4 {
+		t.Fatalf("forge_park_count = %d, want 4 unchanged", r.ForgeParkCount)
+	}
+	s := f.side(t)
+	if s.State != "active" || !s.HoldReason.Valid || s.HoldReason.String != authRejected || s.ParkTotal != 1 {
+		t.Fatalf("side: %+v", s)
+	}
+	if st, ev := f.hold(t); st != "open" || ev.Valid {
+		t.Fatalf("custody changed: %s/%v", st, ev)
+	}
+	if n, v := f.cooldownCount(t); n != cdN || v != cdV {
+		t.Fatalf("a worker hold observed a forge origin: %d/%d -> %d/%d", cdN, cdV, n, v)
+	}
+
+	// A duplicate replay is a no-op with no receipt.
+	f.clock = f.clock.Add(time.Minute)
+	dup, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, f.runID, f.authReport())
+	if err != nil || dup.Applied || dup.Run.Status != "recovery_wait" || dup.PublicationHoldReceipt != nil {
+		t.Fatalf("duplicate = applied=%v status=%q receipt=%+v err=%v, want a receipt-less no-op", dup.Applied, dup.Run.Status, dup.PublicationHoldReceipt, err)
+	}
+	if after := f.side(t); after.ParkTotal != 1 || f.run(t).RecoveryWaitCount != 1 {
+		t.Fatalf("duplicate moved state: %+v", after)
+	}
+}
+
+func TestPublicationAuthHoldReceiptOnlyForTheAuthReasonLiveDB(t *testing.T) {
+	f := newFenceFixture(t)
+	f.env.exec(`UPDATE runs SET health='stalled', health_reason='no output', health_since=now() WHERE id=$1`, f.runID)
+	res, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, f.runID, pubHoldReport(1, "publication_model_required"))
+	if err != nil || !res.Applied || res.PublicationHoldReceipt != nil {
+		t.Fatalf("other hold = applied=%v receipt=%+v err=%v, want applied with no receipt", res.Applied, res.PublicationHoldReceipt, err)
+	}
+	r := f.run(t)
+	if r.PublicationAuthHoldGeneration.Valid {
+		t.Fatalf("another hold stamped the fence: %+v", r.PublicationAuthHoldGeneration)
+	}
+	if r.Health != "ok" || r.HealthReason.Valid {
+		t.Fatalf("another hold keeps today's health reset: %q/%v", r.Health, r.HealthReason)
+	}
+}
+
+func TestPublicationAuthHoldRefusalsCarryNoReceiptLiveDB(t *testing.T) {
+	t.Run("stale generation", func(t *testing.T) {
+		f := newFenceFixture(t)
+		res, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, f.runID, pubHoldReport(2, authRejected))
+		if !errors.Is(err, ErrForgeParkStaleClaim) || res.Applied || res.PublicationHoldReceipt != nil {
+			t.Fatalf("stale = applied=%v receipt=%+v err=%v", res.Applied, res.PublicationHoldReceipt, err)
+		}
+		if f.fenceColumn(t).Valid || f.run(t).Status != "running" {
+			t.Fatal("a stale report stamped the fence or moved the run")
+		}
+	})
+	t.Run("no active intent", func(t *testing.T) {
+		f := newFenceFixture(t)
+		plain := f.seedRun("running", 1)
+		f.env.exec(`UPDATE runs SET worker_id=$2, started_at=now() WHERE id=$1`, plain, f.workerID)
+		f.openHold(t, plain, 1)
+		res, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, plain, pubHoldReport(1, authRejected))
+		if !errors.Is(err, ErrPublicationNotEnrolled) || res.Applied || res.PublicationHoldReceipt != nil {
+			t.Fatalf("not enrolled = applied=%v receipt=%+v err=%v", res.Applied, res.PublicationHoldReceipt, err)
+		}
+	})
+	t.Run("worker without the capability", func(t *testing.T) {
+		f := newFenceFixture(t)
+		legacy := f.wkr
+		legacy.ProtocolCapabilities = []string{capability.RecoveryArchiveV1}
+		res, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, legacy, f.runID, f.authReport())
+		if !errors.Is(err, ErrInvalidState) || res.Applied || res.PublicationHoldReceipt != nil {
+			t.Fatalf("legacy worker = applied=%v receipt=%+v err=%v", res.Applied, res.PublicationHoldReceipt, err)
+		}
+	})
+}
+
+// The parked hold is inert to every promoter and to the set-token path, and a forge connection
+// token update does not touch it.
+func TestPublicationAuthHoldInertToPromotersLiveDB(t *testing.T) {
+	f := newFenceFixture(t)
+	ctx := f.env.ctx
+	if res, err := f.svc.SetStateReportWithReconciliation(ctx, f.wkr, f.runID, f.authReport()); err != nil || !res.Applied {
+		t.Fatalf("hold = %v, %v", res.Applied, err)
+	}
+	before := f.rowImage(t)
+	if n, err := f.env.q.PromoteRecoveryWaitRunNow(ctx, store.PromoteRecoveryWaitRunNowParams{ID: f.runID, UserID: f.userID}); err != nil || n != 0 {
+		t.Fatalf("PromoteRecoveryWaitRunNow = %d, %v, want 0", n, err)
+	}
+	rows, err := f.env.q.PromoteRecoveryWaitRuns(ctx, pgtype.Timestamptz{Time: time.Now().Add(1000 * time.Hour), Valid: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.ID == f.runID {
+			t.Fatal("PromoteRecoveryWaitRuns moved the hold")
+		}
+	}
+	vrows, err := f.env.q.PromoteVaultLockedRecoveryWaitRuns(ctx, f.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range vrows {
+		if r.ID == f.runID {
+			t.Fatal("PromoteVaultLockedRecoveryWaitRuns moved the hold")
+		}
+	}
+	f.wantUnchanged(t, "the promoters", before)
+
+	// The set-token path refuses the NULL-stamp forge hold.
+	locked := lockedRowOf(f.run(t))
+	if err := lockedParkRefusal(locked, f.run(t)); !errors.Is(err, ErrForgeUnreachableHeld) {
+		t.Fatalf("lockedParkRefusal = %v, want ErrForgeUnreachableHeld", err)
+	}
+
+	// Updating the forge connection's token leaves the hold alone.
+	f.env.exec(`UPDATE forge_connections SET token_ciphertext = $2 WHERE id = (SELECT connection_id FROM repos WHERE id = $1)`, f.repoID, []byte("rotated"))
+	f.wantUnchanged(t, "a forge connection token update", before)
+	if got := f.fenceColumn(t); !got.Valid || got.Int64 != 1 {
+		t.Fatalf("fence column = %+v, want 1", got)
+	}
+}
+
+// SetRunFailed with the refusal armed matches no row under the fence, on the parked row and the
+// queued row after Resume; a NULL argument (the limit-wait opt-out and the other internal
+// callers) and a stamped stop still end the run.
+func TestPublicationAuthFenceSetRunFailedLiveDB(t *testing.T) {
+	fail := func(f *fenceFixture, refuse pgtype.Bool) int64 {
+		t.Helper()
+		n, err := f.env.q.SetRunFailed(f.env.ctx, store.SetRunFailedParams{
+			FailureReason: pgconv.TextOrNull("boom"), FailOrigin: pgconv.TextOrNull("agent_failure"),
+			ID: f.runID, WorkerID: pgconv.UUID(f.workerID), RefusePublicationAuthHold: refuse,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	armed := pgtype.Bool{Bool: true, Valid: true}
+
+	t.Run("parked row, armed", func(t *testing.T) {
+		f := newFenceFixture(t)
+		f.seedHold(t)
+		before := f.rowImage(t)
+		if n := fail(f, armed); n != 0 {
+			t.Fatalf("armed SetRunFailed = %d rows, want 0", n)
+		}
+		f.wantUnchanged(t, "the armed fail", before)
+	})
+	t.Run("queued row after Resume, armed", func(t *testing.T) {
+		f := newFenceFixture(t)
+		f.seedHold(t)
+		f.resume(t)
+		before := f.rowImage(t)
+		if n := fail(f, armed); n != 0 {
+			t.Fatalf("armed SetRunFailed = %d rows, want 0", n)
+		}
+		f.wantUnchanged(t, "the armed fail", before)
+	})
+	t.Run("a NULL argument still fails the run (limit-wait opt-out and internal callers)", func(t *testing.T) {
+		f := newFenceFixture(t)
+		f.seedHold(t)
+		if n := fail(f, pgtype.Bool{}); n != 1 {
+			t.Fatalf("unarmed SetRunFailed = %d rows, want 1", n)
+		}
+		if r := f.run(t); r.Status != "failed" {
+			t.Fatalf("status = %q, want failed", r.Status)
+		}
+	})
+	t.Run("an explicit false argument still fails the run", func(t *testing.T) {
+		f := newFenceFixture(t)
+		f.seedHold(t)
+		if n := fail(f, pgtype.Bool{Bool: false, Valid: true}); n != 1 {
+			t.Fatalf("SetRunFailed(false) = %d rows, want 1", n)
+		}
+	})
+	t.Run("a stamped stop ends the run even armed", func(t *testing.T) {
+		f := newFenceFixture(t)
+		f.seedHold(t)
+		f.env.exec(`UPDATE runs SET stop_kind='plan_rejected', stop_reason='rejected' WHERE id=$1`, f.runID)
+		if n := fail(f, armed); n != 1 {
+			t.Fatalf("armed SetRunFailed with a stamped stop = %d rows, want 1", n)
+		}
+	})
+	t.Run("a fence from an older generation does not refuse", func(t *testing.T) {
+		f := newFenceFixture(t)
+		f.seedHold(t)
+		f.reclaim(t, 2)
+		if n := fail(f, armed); n != 1 {
+			t.Fatalf("armed SetRunFailed with a lifted fence = %d rows, want 1", n)
+		}
+	})
+}
+
+// Two connections: A parks (holding the run row lock), B starts the armed failure and blocks; once A
+// commits, B re-evaluates the fence against the committed row and matches nothing.
+func TestPublicationAuthFenceParkVersusArmedFailedRaceLiveDB(t *testing.T) {
+	f := newFenceFixture(t)
+	ctx := f.env.ctx
+	tx, err := f.env.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	qa := store.New(tx)
+	if _, err := qa.ParkRunPublicationForgeUnreachable(ctx, store.ParkRunPublicationForgeUnreachableParams{
+		ID: f.runID, WorkerID: pgconv.UUID(f.workerID), ClaimGeneration: 1,
+		AuthHold: pgtype.Bool{Bool: true, Valid: true}, KeepHealth: pgtype.Bool{Bool: true, Valid: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+	var n int64
+	var berr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(done)
+		n, berr = f.env.q.SetRunFailed(ctx, store.SetRunFailedParams{
+			FailureReason: pgconv.TextOrNull("late"), FailOrigin: pgconv.TextOrNull("agent_failure"),
+			ID: f.runID, WorkerID: pgconv.UUID(f.workerID), RefusePublicationAuthHold: pgtype.Bool{Bool: true, Valid: true},
+		})
+	}()
+	select {
+	case <-done:
+		t.Fatal("the armed failure finished while the park held the run row lock")
+	case <-time.After(500 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	if berr != nil || n != 0 {
+		t.Fatalf("raced armed SetRunFailed = %d rows, %v, want 0", n, berr)
+	}
+	if r := f.run(t); r.Status != "recovery_wait" || !r.PublicationAuthHoldGeneration.Valid {
+		t.Fatalf("after the race: %q fence=%+v", r.Status, r.PublicationAuthHoldGeneration)
+	}
+}
+
+// The typed hold also covers a late failed report through the real SetState path after the
+// typed park (not only seeded rows), and the retried typed park answers a receipt-less no-op.
+func TestPublicationAuthHoldTypedParkThenLateReportsLiveDB(t *testing.T) {
+	f := newFenceFixture(t)
+	if res, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, f.runID, f.authReport()); err != nil || !res.Applied {
+		t.Fatalf("hold = %v, %v", res.Applied, err)
+	}
+	before := f.rowImage(t)
+	for _, gen := range []*int64{i64Ptr(1), nil} {
+		run, applied, err := f.lateReport(t, "failed", gen)
+		if err != nil || applied || run.Status != "recovery_wait" {
+			t.Fatalf("late failed = %q applied=%v err=%v", run.Status, applied, err)
+		}
+	}
+	f.wantUnchanged(t, "the late failed reports", before)
+	f.resume(t)
+	queued := f.rowImage(t)
+	res, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, f.runID, f.authReport())
+	if err != nil || res.Applied || res.Run.Status != "queued" || res.PublicationHoldReceipt != nil {
+		t.Fatalf("retried typed park = applied=%v status=%q receipt=%+v err=%v", res.Applied, res.Run.Status, res.PublicationHoldReceipt, err)
+	}
+	f.wantUnchanged(t, "the retried typed park", queued)
+	if s := f.side(t); s.HoldReason.Valid || s.ParkTotal != 1 {
+		t.Fatalf("the retried typed park re-wrote the side row: %+v", s)
+	}
+	// Full Resume interval with the typed hold: the heartbeat listing the run live does not readopt it.
+	f.heartbeat(t, 1, entry(f.runID, 1, "running", false))
+	f.wantUnchanged(t, "the heartbeat snapshot", queued)
+}
+
+// Resume, then a claim whose forge token is rejected by the guardrail's REST check: the run ends
+// guardrail_blocked, and only the fresh claim's own custody hold is released.
+func TestPublicationAuthHoldResumeThenRejectedTokenClaimLiveDB(t *testing.T) {
+	f := newFenceFixture(t)
+	ctx := f.env.ctx
+	caps := []string{capability.RecoveryArchiveV2, capability.PublicationResumeV1}
+	f.wkr.ProtocolCapabilities = caps
+	f.env.exec(`UPDATE workers SET protocol_capabilities=$2 WHERE id=$1`, f.workerID, caps)
+	if res, err := f.svc.SetStateReportWithReconciliation(ctx, f.wkr, f.runID, f.authReport()); err != nil || !res.Applied {
+		t.Fatalf("hold = %v, %v", res.Applied, err)
+	}
+	f.resume(t)
+	f.svc.SetRepoGuard(&fakeGuard{res: privcheck.GuardResult{
+		Blocked: true,
+		Findings: []privcheck.Finding{{
+			Code: privcheck.CodeProtectionUnreadable, Severity: privcheck.SeverityBlock,
+			Message: "the forge rejected the bot token",
+		}},
+		ForgeRetryClass: forge.ErrorClassAuth,
+	}})
+	payload, err := f.svc.Claim(ctx, f.wkr, nil)
+	if err != nil || payload != nil {
+		t.Fatalf("Claim = payload %v, err %v, want an idle claim after the guardrail ended the run", payload != nil, err)
+	}
+	r := f.run(t)
+	if r.Status != "failed" || r.FailOrigin.String != "guardrail_blocked" {
+		t.Fatalf("run after the claim: status=%q origin=%q, want failed/guardrail_blocked", r.Status, r.FailOrigin.String)
+	}
+	var originalState, claimState string
+	var evidence pgtype.Text
+	if err := f.env.pool.QueryRow(ctx, `SELECT state FROM recovery_custody_holds WHERE run_id=$1 AND generation=1`, f.runID).Scan(&originalState); err != nil || originalState != "open" {
+		t.Fatalf("original custody hold = %q %v, want open", originalState, err)
+	}
+	if err := f.env.pool.QueryRow(ctx, `SELECT state, release_evidence FROM recovery_custody_holds WHERE run_id=$1 AND generation=$2`, f.runID, r.ClaimGeneration).Scan(&claimState, &evidence); err != nil || claimState != "released" || evidence.String != "no_adopted_source" {
+		t.Fatalf("fresh claim hold = %q/%v %v, want released/no_adopted_source", claimState, evidence, err)
+	}
+	if r.ClaimGeneration != 2 {
+		t.Fatalf("claim generation = %d, want 2", r.ClaimGeneration)
+	}
+}
+
+// An exhausted queued run whose requeue budget and custody holds are spent still parks through the
+// existing frozen exhaustion path after Resume: the fence blocks readoption only, and the intent
+// stays active.
+func TestPublicationAuthFenceExhaustionStillParksLiveDB(t *testing.T) {
+	const limit = 3
+	env := setupCodexLiveDB(t)
+	c := newClaimantExhaustion(t, env, true, 3)
+	queuedCustodyCache(t, env, c.svc, limit)
+	run := c.seedRun("queued", 3)
+	env.exec(`UPDATE runs SET worker_id=$2, claimed_at=now(), started_at=now(), requeue_count=3, publication_auth_hold_generation=3 WHERE id=$1`, run, c.workerID)
+	u := &unitsFixture{custodyContinuationFixture: c.custodyContinuationFixture, base: time.Now().Add(-time.Hour)}
+	for g := int64(1); g <= 3; g++ {
+		u.groupHold(run, g, c.workerID)
+	}
+	tx, err := env.pool.Begin(env.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(env.ctx, `SELECT set_config('uzi.publication_resume_api','v1',true)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(env.ctx, `INSERT INTO run_publication_resume (run_id, enrollment_seq, claim_generation, worker_id, intent, state)
+	  SELECT $1::uuid, 1, 3, $2::uuid, json_build_object('run_id', $1::uuid::text), 'active'`, run, c.workerID); err != nil {
+		_ = tx.Rollback(env.ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(env.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := runQueuedCustodyFrozen(t, c); got != 1 {
+		t.Fatalf("parked %d, want 1", got)
+	}
+	var status, cause, intentState string
+	if err := env.pool.QueryRow(env.ctx, `SELECT status, recovery_wait_cause FROM runs WHERE id=$1`, run).Scan(&status, &cause); err != nil ||
+		status != "recovery_wait" || cause != "worker_requeue_exhausted" {
+		t.Fatalf("run = %q/%q %v, want recovery_wait/worker_requeue_exhausted", status, cause, err)
+	}
+	if err := env.pool.QueryRow(env.ctx, `SELECT state FROM run_publication_resume WHERE run_id=$1`, run).Scan(&intentState); err != nil || intentState != "active" {
+		t.Fatalf("intent = %q %v, want active", intentState, err)
+	}
+}

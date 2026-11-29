@@ -185,6 +185,12 @@ func isDataVolumeFullHeld(run store.Run) bool {
 	return run.Status == "recovery_wait" && run.RecoveryWaitCause.Valid && run.RecoveryWaitCause.String == recoveryCauseDataVolumeFull && !run.RecoveryRetryNotBefore.Valid
 }
 
+// publicationAuthFenced is the run-row fence of a publication_forge_auth_rejected hold: the column
+// equals the current claim generation. The next claim moves claim_generation past it.
+func publicationAuthFenced(run store.Run) bool {
+	return run.PublicationAuthHoldGeneration.Valid && run.PublicationAuthHoldGeneration.Int64 == run.ClaimGeneration
+}
+
 // A stamped worker cancellation still consumes the owner's stop verdict.
 func ownerHoldRefusesReport(run store.Run, req StateRequest) bool {
 	// Each hold's own typed report retains its required-generation validation and locked
@@ -192,6 +198,22 @@ func ownerHoldRefusesReport(run store.Run, req StateRequest) bool {
 	if req.State == "recovery_wait" && req.RecoveryCause != nil &&
 		(*req.RecoveryCause == recoveryCauseDataVolumeFull || *req.RecoveryCause == recoveryCauseAnthropicSpendLimit) {
 		return false
+	}
+	// Issue #4838: a publication_forge_auth_rejected hold is fenced by its run-row generation, not by
+	// the owner-null predicate (its retry stamp is NULL but isOwnerNullHold stays narrow). While the
+	// fence holds, a failed report without a stamped stop is refused, and so is any gate or terminal
+	// report onto the queued row the owner's Resume left at the same generation. Every other state,
+	// including a retried typed park, is unchanged.
+	if publicationAuthFenced(run) {
+		if req.State == "failed" && (!run.StopKind.Valid || run.StopKind.String == "") {
+			return true
+		}
+		if run.Status == "queued" {
+			switch req.State {
+			case "awaiting_input", "awaiting_followup", "awaiting_approval", "completed", "failed":
+				return true
+			}
+		}
 	}
 	return isOwnerNullHold(run) && req.State != "cancelled" &&
 		(req.State != "failed" || !run.StopKind.Valid || run.StopKind.String == "")

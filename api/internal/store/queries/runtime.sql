@@ -1161,7 +1161,13 @@ SELECT sqlc.embed(runs),
               AND i.applied_at IS NULL AND i.disposition IS DISTINCT FROM 'superseded'
               AND NOT EXISTS (SELECT 1 FROM run_milestone_reconciliations a
                               WHERE a.run_id = i.run_id AND i.id <= a.stop_cutoff)
-        ))::boolean AS cancellation_requested
+        ))::boolean AS cancellation_requested,
+       -- Issue #4838: the active publication hold reason, read in the same statement so the
+       -- worker's ownership JSON is one consistent row. Empty when there is no active intent or
+       -- no hold, as the empty string (sqlc types a scalar subquery as a non-null string; the CHECK on
+       -- hold_reason never allows '').
+       COALESCE((SELECT p.hold_reason FROM run_publication_resume p
+                  WHERE p.run_id = runs.id AND p.state = 'active'), '')::text AS publication_hold_reason
 FROM runs
 WHERE runs.id = @id AND runs.worker_id = @worker_id
   AND (runs.kind <> 'cross_check' OR runs.claim_generation > 0);
@@ -3493,7 +3499,11 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   -- PRD #3252 m4: nor may a late report move a run held at phase_switch_unavailable to the gate. The hold
   -- keeps its claim and ResumePausedRun leaves it queued on the same worker and generation, which the
   -- paused-only exclusion above does not cover.
-  AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE));
+  AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE))
+  -- Issue #4838: a publication_forge_auth_rejected hold keeps its claim and generation through the
+  -- owner's Resume (queued, same worker); a late same-generation report must not move the queued row.
+  -- publication_auth_hold_generation = claim_generation is the fence; the next claim lifts it.
+  AND NOT (status = 'queued' AND publication_auth_hold_generation IS NOT NULL AND publication_auth_hold_generation = claim_generation);
 
 -- PRD #1795 M1: gate revision allocation. Every statement below runs inside SetState's
 -- awaiting_approval transaction, AFTER GetRunOwnedByWorkerForUpdate locked the run row and the
@@ -5614,6 +5624,10 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason IN ('provider_unavailable','codex_policy_hold'), FALSE))
   -- PRD #3252 m4: nor may one leave the phase-switch hold, which keeps this claim through ResumePausedRun's queued interval.
   AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE))
+  -- Issue #4838: a publication_forge_auth_rejected hold keeps its claim and generation through the
+  -- owner's Resume (queued, same worker); a late same-generation report must not move the queued row.
+  -- publication_auth_hold_generation = claim_generation is the fence; the next claim lifts it.
+  AND NOT (status = 'queued' AND publication_auth_hold_generation IS NOT NULL AND publication_auth_hold_generation = claim_generation)
   -- Issue #3181: a credential-switch hold (settling or unsettled) leaves paused only by the owner's
   -- resume/cancel, and a late park report must not rewrite its status_since (the incarnation fence).
   AND NOT (status = 'paused' AND COALESCE(hold_reason IN ('credential_switch_settling', 'credential_switch_unsettled'), FALSE))
@@ -5949,6 +5963,10 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason IN ('provider_unavailable','codex_policy_hold'), FALSE))
   -- PRD #3252 m4: nor may one leave the phase-switch hold, which keeps this claim through ResumePausedRun's queued interval.
   AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE))
+  -- Issue #4838: a publication_forge_auth_rejected hold keeps its claim and generation through the
+  -- owner's Resume (queued, same worker); a late same-generation report must not move the queued row.
+  -- publication_auth_hold_generation = claim_generation is the fence; the next claim lifts it.
+  AND NOT (status = 'queued' AND publication_auth_hold_generation IS NOT NULL AND publication_auth_hold_generation = claim_generation)
   -- Issue #3181: a credential-switch hold (settling or unsettled) leaves paused only by the owner's
   -- resume/cancel, and a late park report must not rewrite its status_since (the incarnation fence).
   AND NOT (status = 'paused' AND COALESCE(hold_reason IN ('credential_switch_settling', 'credential_switch_unsettled'), FALSE))
@@ -6082,6 +6100,10 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   -- claim (claim_released_at stays NULL) and ResumePausedRun leaves it queued with the same worker and
   -- generation, so only this predicate stops the old flight's report reviving it.
   AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE))
+  -- Issue #4838: a publication_forge_auth_rejected hold keeps its claim and generation through the
+  -- owner's Resume (queued, same worker); a late same-generation report must not move the queued row.
+  -- publication_auth_hold_generation = claim_generation is the fence; the next claim lifts it.
+  AND NOT (status = 'queued' AND publication_auth_hold_generation IS NOT NULL AND publication_auth_hold_generation = claim_generation)
   -- PRD #1908: a job is completed only from a live (claimed or running) status. In particular the
   -- issue #329 supersede arm below must never flip a job the wall backstop failed with
   -- fail_origin 'run_timeout' to completed: the runner's result POST is refused as terminal, so
@@ -6175,6 +6197,14 @@ WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id
   AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason IN ('provider_unavailable','codex_policy_hold'), FALSE))
   -- PRD #3252 m4: nor may one leave the phase-switch hold, which keeps this claim through ResumePausedRun's queued interval.
   AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason = 'phase_switch_unavailable', FALSE))
+  -- Issue #4838: the worker-reported failed arm passes refuse_publication_auth_hold = true, so a
+  -- late same-generation failed report cannot end a publication_forge_auth_rejected hold (running
+  -- park row or the queued row after the owner's Resume). A stamped stop (cancel, plan_rejected)
+  -- still ends the run. Other callers pass NULL and are unchanged.
+  AND (sqlc.narg('refuse_publication_auth_hold')::boolean IS NOT TRUE
+       OR NOT (runs.publication_auth_hold_generation IS NOT NULL
+               AND runs.publication_auth_hold_generation = runs.claim_generation
+               AND COALESCE(runs.stop_kind, '') = ''))
   -- PRD #1247 M5a-1 rework (m6): the per-query generation fence, the SAME nil-guarded shape as
   -- UpdateRunLastSeq/InsertRunMessage. limit_wait (non-park + forge-park DEGRADED) callers skip
   -- the outer FOR UPDATE fence, so when a generation is supplied the fail applies ONLY to the
@@ -9115,6 +9145,9 @@ WITH candidates AS MATERIALIZED (
   -- PRD #3252 m4: the phase-switch hold keeps its claim through ResumePausedRun's queued interval; a heartbeat
   -- snapshot listing the run live at the held generation must not revive it to running.
   AND r.hold_reason IS DISTINCT FROM 'phase_switch_unavailable'
+  -- Issue #4838: nor may it revive a publication_forge_auth_rejected hold the owner Resumed (queued,
+  -- same worker and generation): the fence holds until the next claim moves claim_generation.
+  AND NOT (r.publication_auth_hold_generation IS NOT NULL AND r.publication_auth_hold_generation = r.claim_generation)
   AND (r.policy_outcome_id IS NULL OR r.policy_resolved_at IS NOT NULL)
   AND r.worker_id = @worker_id
   AND r.status = 'queued'
@@ -9191,6 +9224,9 @@ WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AN
   -- PRD #3252 m4: the phase-switch hold keeps its claim through ResumePausedRun's queued interval; a heartbeat
   -- snapshot listing the run live at the held generation must not revive it to running.
   AND r.hold_reason IS DISTINCT FROM 'phase_switch_unavailable'
+  -- Issue #4838: nor may it revive a publication_forge_auth_rejected hold the owner Resumed (queued,
+  -- same worker and generation): the fence holds until the next claim moves claim_generation.
+  AND NOT (r.publication_auth_hold_generation IS NOT NULL AND r.publication_auth_hold_generation = r.claim_generation)
   AND (r.policy_outcome_id IS NULL OR r.policy_resolved_at IS NOT NULL)
   AND r.worker_id = @worker_id
   AND r.status = 'queued'

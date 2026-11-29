@@ -258,7 +258,8 @@ func TestPhaseSwitchHoldResumeRaceLiveDB(t *testing.T) {
 	assertUnchanged("the retried hold report")
 
 	// The ownership probe reports the queued marker at the same generation.
-	status, _, gen, hold, released, _, _, err := svc.RunOwnership(env.ctx, wkr, id)
+	own, err := svc.RunOwnership(env.ctx, wkr, id)
+	status, gen, hold, released := own.Status, own.ClaimGeneration, own.HoldReason, own.ClaimReleased
 	if err != nil || status != "queued" || gen != generation || released || hold == nil || *hold != HoldReasonPhaseSwitchUnavailable {
 		t.Fatalf("ownership = (%q, gen %d, hold %v, released %v, %v), want queued/marker at generation %d", status, gen, hold, released, err, generation)
 	}

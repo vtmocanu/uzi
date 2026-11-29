@@ -20,7 +20,13 @@ import (
 
 func envRunDB(t *testing.T) (*pgxpool.Pool, *Queries) {
 	t.Helper()
-	pool, _ := codexJudgeMigrationDB(t, migrationVersionByName(t, "run_env_receipts"))
+	pool, dsn := codexJudgeMigrationDB(t, migrationVersionByName(t, "run_env_receipts"))
+	// The queries under test are generated against the head schema (sqlc expands runs.* into every
+	// column), so finish the migration: a later runs column otherwise fails them with "column does
+	// not exist" even though this test never touches it.
+	if err := Migrate(context.Background(), dsn); err != nil {
+		t.Fatalf("Migrate to head: %v", err)
+	}
 	return pool, New(pool)
 }
 

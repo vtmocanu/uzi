@@ -40,7 +40,28 @@ const (
 	// publicationHoldRetryExhausted is the side-row hold reason of an owner hold entered because
 	// the publication wait reached RUN_PROVIDER_PARK_MAX_DURATION.
 	publicationHoldRetryExhausted = "publication_retry_exhausted"
+	// publicationHoldForgeAuthRejected is the worker-reported owner hold for a forge that rejected
+	// the publication credential (issue #4838). It is the only reason that stamps the run-row
+	// same-generation fence and keeps the run's health fields through the park.
+	publicationHoldForgeAuthRejected = "publication_forge_auth_rejected"
+
+	// PublicationHoldForgeAuthFeature is the protocol feature token the API advertises for the
+	// publication_forge_auth_rejected hold report, its receipt and the extended ownership probe.
+	PublicationHoldForgeAuthFeature = "publication_hold_forge_auth_v1"
 )
+
+// ErrPublicationHoldUnavailable refuses a publication_forge_auth_rejected report when no
+// transaction beginner is wired, so the park cannot run atomically. Nothing is written; the
+// handler answers 503.
+var ErrPublicationHoldUnavailable = errors.New("publication_hold_unavailable")
+
+// PublicationHoldReceipt is the typed ACK of an applied publication_forge_auth_rejected park: the
+// side row's hold reason and the claim generation the fence was stamped at. It is set only after
+// the park transaction commits, and never for a duplicate replay or a refusal.
+type PublicationHoldReceipt struct {
+	Reason          string `json:"reason"`
+	ClaimGeneration int64  `json:"claim_generation"`
+}
 
 var (
 	publicationSurfaces = []string{"git", "api"}
@@ -51,6 +72,7 @@ var (
 	// and publication_retry_exhausted are server-only and refused from a worker.
 	publicationWorkerHoldReasons = []string{
 		"publication_model_required", "publication_source_unavailable", "publication_intent_mismatch",
+		publicationHoldForgeAuthRejected,
 	}
 )
 
@@ -72,7 +94,7 @@ func validatePublicationPark(req StateRequest) error {
 	}
 	if req.PublicationHoldReason != nil {
 		if !slices.Contains(publicationWorkerHoldReasons, *req.PublicationHoldReason) {
-			return bad("publication_hold_reason must be publication_model_required, publication_source_unavailable or publication_intent_mismatch")
+			return bad("publication_hold_reason must be publication_model_required, publication_source_unavailable, publication_intent_mismatch or publication_forge_auth_rejected")
 		}
 		if req.PublicationSurface != nil || req.PublicationStep != nil {
 			return bad("a publication hold report must not carry publication_surface or publication_step")
@@ -126,7 +148,7 @@ func publicationHandoff(run store.Run, req StateRequest) []byte {
 // server-derived API origin for the api surface, with reason transient_publication_exhausted. The
 // retry stamp is the later of the capped backoff and the failing origin's cooldown deadline, read
 // after that observation.
-func (s *Service) parkPublicationForgeUnreachable(ctx context.Context, tx pgx.Tx, qtx *store.Queries, wkr store.Worker, run store.Run, intent store.RunPublicationResume, req StateRequest, sessionID pgtype.Text) (store.Run, int64, error) {
+func (s *Service) parkPublicationForgeUnreachable(ctx context.Context, tx pgx.Tx, qtx *store.Queries, wkr store.Worker, run store.Run, intent store.RunPublicationResume, req StateRequest, sessionID pgtype.Text, holdReceiptOut **PublicationHoldReceipt) (store.Run, int64, error) {
 	now := s.now()
 	start := now
 	if intent.WaitStartedAt.Valid {
@@ -148,9 +170,14 @@ func (s *Service) parkPublicationForgeUnreachable(ctx context.Context, tx pgx.Tx
 		retry = pgconv.Time(stamp)
 	}
 
+	// Issue #4838: the auth rejection stamps the same-generation fence and keeps the run's health
+	// fields; every other hold or timed park is unchanged.
+	authHold := workerHold && *req.PublicationHoldReason == publicationHoldForgeAuthRejected
 	parked, err := qtx.ParkRunPublicationForgeUnreachable(ctx, store.ParkRunPublicationForgeUnreachableParams{
 		RetryNotBefore: retry, SessionID: sessionID, ID: run.ID,
 		WorkerID: pgconv.UUID(wkr.ID), ClaimGeneration: run.ClaimGeneration,
+		AuthHold:   pgtype.Bool{Bool: authHold, Valid: authHold},
+		KeepHealth: pgtype.Bool{Bool: authHold, Valid: authHold},
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -158,9 +185,10 @@ func (s *Service) parkPublicationForgeUnreachable(ctx context.Context, tx pgx.Tx
 		}
 		return store.Run{}, 0, err
 	}
-	if _, err := qtx.MarkPublicationParked(ctx, store.MarkPublicationParkedParams{
+	side, err := qtx.MarkPublicationParked(ctx, store.MarkPublicationParkedParams{
 		Now: pgconv.Time(now), HoldReason: holdReason, Handoff: publicationHandoff(run, req), RunID: run.ID, WorkerID: wkr.ID,
-	}); err != nil {
+	})
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return run, 0, ErrForgeParkCustodyUnsettled
 		}
@@ -193,6 +221,10 @@ func (s *Service) parkPublicationForgeUnreachable(ctx context.Context, tx pgx.Tx
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return store.Run{}, 0, err
+	}
+	// The receipt is built from the committed side row, only after the commit succeeded.
+	if authHold && holdReceiptOut != nil && side.HoldReason.Valid && side.HoldReason.String == publicationHoldForgeAuthRejected {
+		*holdReceiptOut = &PublicationHoldReceipt{Reason: side.HoldReason.String, ClaimGeneration: parked.ClaimGeneration}
 	}
 	return parked, 1, nil
 }

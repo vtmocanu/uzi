@@ -134,6 +134,9 @@ WITH candidates AS MATERIALIZED (
   -- PRD #3252 m4: the phase-switch hold keeps its claim through ResumePausedRun's queued interval; a heartbeat
   -- snapshot listing the run live at the held generation must not revive it to running.
   AND r.hold_reason IS DISTINCT FROM 'phase_switch_unavailable'
+  -- Issue #4838: nor may it revive a publication_forge_auth_rejected hold the owner Resumed (queued,
+  -- same worker and generation): the fence holds until the next claim moves claim_generation.
+  AND NOT (r.publication_auth_hold_generation IS NOT NULL AND r.publication_auth_hold_generation = r.claim_generation)
   AND (r.policy_outcome_id IS NULL OR r.policy_resolved_at IS NOT NULL)
   AND r.worker_id = @worker_id
   AND r.status = 'queued'
@@ -271,6 +274,9 @@ WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AN
   -- PRD #3252 m4: the phase-switch hold keeps its claim through ResumePausedRun's queued interval; a heartbeat
   -- snapshot listing the run live at the held generation must not revive it to running.
   AND r.hold_reason IS DISTINCT FROM 'phase_switch_unavailable'
+  -- Issue #4838: nor may it revive a publication_forge_auth_rejected hold the owner Resumed (queued,
+  -- same worker and generation): the fence holds until the next claim moves claim_generation.
+  AND NOT (r.publication_auth_hold_generation IS NOT NULL AND r.publication_auth_hold_generation = r.claim_generation)
   AND (r.policy_outcome_id IS NULL OR r.policy_resolved_at IS NOT NULL)
   AND r.worker_id = @worker_id
   AND r.status = 'queued'
