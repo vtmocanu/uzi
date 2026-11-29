@@ -61,8 +61,23 @@ EZ_FIRST_FAIL=""
 EZ_EVAL_ID=""
 EZ_ISSUE_IID=""
 EZ_BARES=()
-EZ_HOOKED=()
+EZ_HOOKED=()                   # bookkeeping: bares where this phase wrote its hook and journal
+EZ_BACKED_UP=()                # bookkeeping: bares whose pre-existing hook this phase moved aside
 EZ_AGENT_SRC=/tmp/e2e78-src
+# The phase-scoped hook. Git runs hooks with cwd=GIT_DIR in a bare repository, so the journal
+# path is relative and resolves under $RUNROOT/fakeremote, /fakeremote (agent) and /gitroot
+# (forge-fake) alike. An append failure exits non-zero, which aborts the ref transaction.
+EZ_HOOK_BODY='#!/bin/sh
+# uzi e2e phase 78 (eval-zero-forge-writes): journal every ref update in the `prepared` state.
+if [ "$1" != prepared ]; then
+  cat > /dev/null
+  exit 0
+fi
+while read -r old new ref; do
+  printf "%s %s %s\n" "$old" "$new" "$ref" >> e2e-ref-updates.log || exit 1
+done
+exit 0
+'
 rm -rf "$EZ_DIR"
 mkdir -p "$EZ_DIR"
 
@@ -84,6 +99,9 @@ ez_http() {
     -H "X-CSRF-Token: $(csrf)" ${args[@]+"${args[@]}"}
 }
 
+# ez_is_our_hook FILE - true when FILE is byte-identical to this phase's hook.
+ez_is_our_hook() { printf '%s' "$EZ_HOOK_BODY" | cmp -s - "$1"; }
+
 # ez_git BARE ARGS... - host git inside a bare (-C, so the reference-transaction hook runs with cwd=the bare and its relative journal path resolves), with the harness's neutral config.
 ez_git() { local g="$1"; shift; seed_git -C "$g" "$@"; }
 
@@ -96,10 +114,10 @@ ez_cleanup() {
   set +e
   # 1. the eval: cancel while non-terminal, wait until terminal, delete.
   if [ -n "$EZ_EVAL_ID" ]; then
-    s="$(ez_http GET "/api/evals/$EZ_EVAL_ID" && jq -r '.status' "$EZ_BODY" 2>/dev/null)"
-    case "$s" in
-      *404) EZ_EVAL_ID="" ;;
-      *running*|*grading*)
+    s="$(ez_http GET "/api/evals/$EZ_EVAL_ID")"
+    [ "$s" != 404 ] || EZ_EVAL_ID=""
+    case "$(jq -r '.status' "$EZ_BODY" 2>/dev/null)" in
+      running|grading)
         ez_http POST "/api/evals/$EZ_EVAL_ID/cancel" '{}' >/dev/null
         deadline=$((SECONDS + 120))
         while [ "$SECONDS" -lt "$deadline" ]; do
@@ -133,12 +151,25 @@ ez_cleanup() {
     || errs+=("could not remove $EZ_AGENT_SRC in the agent container")
   # 3. remove the hook and journal; restore any pre-existing hook from its backup.
   for g in "${EZ_HOOKED[@]+"${EZ_HOOKED[@]}"}"; do
-    rm -f "$g/hooks/reference-transaction" "$g/e2e-ref-updates.log" \
-      || errs+=("could not remove the hook or journal in $g")
-    if [ -e "$g/hooks/reference-transaction.e2e78-backup" ]; then
+    # Remove the hook only when it is this phase's own (content match), never a foreign one.
+    if [ -f "$g/hooks/reference-transaction" ]; then
+      if ez_is_our_hook "$g/hooks/reference-transaction"; then
+        rm -f "$g/hooks/reference-transaction" || errs+=("could not remove the phase hook in $g")
+      else
+        errs+=("hooks/reference-transaction in $g is not this phase's hook; left in place")
+      fi
+    fi
+    rm -f "$g/e2e-ref-updates.log" || errs+=("could not remove the journal in $g")
+  done
+  for g in "${EZ_BACKED_UP[@]+"${EZ_BACKED_UP[@]}"}"; do
+    if [ -e "$g/hooks/reference-transaction" ] || [ -L "$g/hooks/reference-transaction" ]; then
+      errs+=("cannot restore the pre-existing hook in $g: a hook is still in place (backup kept at .e2e78-backup)")
+    else
       mv "$g/hooks/reference-transaction.e2e78-backup" "$g/hooks/reference-transaction" \
         || errs+=("could not restore the pre-existing reference-transaction hook in $g")
     fi
+  done
+  for g in "${EZ_HOOKED[@]+"${EZ_HOOKED[@]}"}"; do
     [ ! -e "$g/e2e-ref-updates.log" ] && [ ! -e "$g/e2e-ref-updates.log.e2e78-displaced" ] \
       || errs+=("journal files still present in $g")
   done
@@ -192,12 +223,12 @@ ez_instance() {
 
 # ez_snapshot DIR - legs (c), (b), (a), (e) in that order into DIR.
 ez_snapshot() {
-  local d="$1" g n
-  rm -rf "$d"; mkdir -p "$d/b"
+  local d="$1" g n c
+  rm -rf "$d"; mkdir -p "$d/b" || fail "could not create snapshot dir $d"
   for g in "${EZ_BARES[@]}"; do
     n="$(basename "$g")"
-    printf '%s %s\n' "$n" "$(wc -l < "$g/e2e-ref-updates.log" | tr -d '[:space:]')" >> "$d/c" \
-      || fail "leg (c): could not read the journal of $n"
+    c="$(ez_journal_count "$g")" && [[ "$c" =~ ^[0-9]+$ ]] || fail "leg (c): could not read the journal of $n"
+    printf '%s %s\n' "$n" "$c" >> "$d/c" || fail "leg (c): could not record the journal count of $n"
   done
   for g in "${EZ_BARES[@]}"; do
     n="$(basename "$g")"
@@ -249,11 +280,20 @@ ez_no_writes() {
 ez_nonce() { printf 'e78-%s-%s-%s' "$$" "$RANDOM" "$1"; }
 
 # ez_journal_count BARE - number of journal lines.
-ez_journal_count() { wc -l < "$1/e2e-ref-updates.log" | tr -d '[:space:]'; }
+ez_journal_count() {
+  local n
+  [ -f "$1/e2e-ref-updates.log" ] || return 1
+  n="$(wc -l < "$1/e2e-ref-updates.log")" || return 1
+  printf '%s' "${n//[[:space:]]/}"
+}
 
 # --- step 0: install the phase-scoped journal -------------------------------------------------
-for g in "$RUNROOT"/fakeremote/*.git; do [ -d "$g" ] && EZ_BARES+=("$g"); done
-[ "${#EZ_BARES[@]}" -gt 0 ] || fail "no fakeremote bare repositories under $RUNROOT/fakeremote"
+[ "${#E2E_REPOSITORIES[@]}" -gt 0 ] || fail "E2E_REPOSITORIES is empty (lib.sh seeding)"
+for r in "${E2E_REPOSITORIES[@]}"; do
+  g="$RUNROOT/fakeremote/$r.git"
+  [ -d "$g" ] || fail "fakeremote bare $g is missing (E2E_REPOSITORIES lists $r)"
+  EZ_BARES+=("$g")
+done
 for g in "${EZ_BARES[@]}"; do
   [ ! -e "$g/hooks/reference-transaction.e2e78-backup" ] || fail "stale hook backup in $g (a previous phase 78 run did not clean up)"
   [ ! -e "$g/e2e-ref-updates.log" ] && [ ! -e "$g/e2e-ref-updates.log.e2e78-displaced" ] \
@@ -262,21 +302,9 @@ for g in "${EZ_BARES[@]}"; do
   if [ -e "$g/hooks/reference-transaction" ] || [ -L "$g/hooks/reference-transaction" ]; then
     mv "$g/hooks/reference-transaction" "$g/hooks/reference-transaction.e2e78-backup" \
       || fail "could not back up the existing reference-transaction hook in $g"
+    EZ_BACKED_UP+=("$g")
   fi
-  cat > "$g/hooks/reference-transaction" <<'EOF'
-#!/bin/sh
-# uzi e2e phase 78 (eval-zero-forge-writes): journal every ref update in the `prepared` state.
-# Git runs hooks with cwd=GIT_DIR in a bare repository, so the journal path is relative. An
-# append failure exits non-zero, which aborts the whole ref transaction (fails closed).
-if [ "$1" != prepared ]; then
-  cat > /dev/null
-  exit 0
-fi
-while read -r old new ref; do
-  printf '%s %s %s\n' "$old" "$new" "$ref" >> e2e-ref-updates.log || exit 1
-done
-exit 0
-EOF
+  printf '%s' "$EZ_HOOK_BODY" > "$g/hooks/reference-transaction" || fail "could not write the hook in $g"
   chmod 0755 "$g/hooks/reference-transaction" || fail "could not chmod the hook in $g"
   : > "$g/e2e-ref-updates.log" || fail "could not create the journal in $g"
   chmod 0666 "$g/e2e-ref-updates.log" || fail "could not chmod the journal in $g"
@@ -287,13 +315,23 @@ REPO_BARE="$RUNROOT/fakeremote/repo.git"
 MAINSHA="$(ez_git "$REPO_BARE" rev-parse refs/heads/main)" || fail "could not resolve main in repo.git"
 [[ "$MAINSHA" =~ ^[0-9a-f]{40}$ ]] || fail "main in repo.git is not a full sha: $MAINSHA"
 
-# Precondition (host): the hook is live before the window opens.
-J0="$(ez_journal_count "$REPO_BARE")"
-ez_git "$REPO_BARE" update-ref refs/e2e-canary/install "$MAINSHA" || fail "install precondition: update-ref failed"
-ez_git "$REPO_BARE" update-ref -d refs/e2e-canary/install || fail "install precondition: update-ref -d failed"
-[ "$(ez_journal_count "$REPO_BARE")" -ge "$((J0 + 2))" ] \
-  || fail "install precondition: journal did not record the host create and delete (was $J0, now $(ez_journal_count "$REPO_BARE"))"
-grep -qF "refs/e2e-canary/install" "$REPO_BARE/e2e-ref-updates.log" || fail "install precondition: journal lacks the canary ref"
+# Precondition (host, every bare): hook mode and content, journal mode, and a create/delete of a
+# canary ref at that bare's HEAD commit both journaled.
+for g in "${EZ_BARES[@]}"; do
+  [ "$(stat -c '%a' "$g/hooks/reference-transaction" 2>/dev/null || stat -f '%Lp' "$g/hooks/reference-transaction")" = 755 ] \
+    || fail "install precondition: hook mode in $g is not 0755"
+  ez_is_our_hook "$g/hooks/reference-transaction" || fail "install precondition: hook content in $g differs"
+  [ "$(stat -c '%a' "$g/e2e-ref-updates.log" 2>/dev/null || stat -f '%Lp' "$g/e2e-ref-updates.log")" = 666 ] \
+    || fail "install precondition: journal mode in $g is not 0666"
+  csha="$(ez_git "$g" rev-parse --verify "HEAD^{commit}")" || fail "install precondition: could not resolve HEAD in $g"
+  J0="$(ez_journal_count "$g")" || fail "install precondition: could not read the journal of $g"
+  ez_git "$g" update-ref refs/e2e-canary/install "$csha" || fail "install precondition: update-ref failed in $g"
+  ez_git "$g" update-ref -d refs/e2e-canary/install || fail "install precondition: update-ref -d failed in $g"
+  [ "$(ez_journal_count "$g")" -ge "$((J0 + 2))" ] \
+    || fail "install precondition: journal of $g did not record the host create and delete (was $J0, now $(ez_journal_count "$g"))"
+  [ "$(grep -cF "refs/e2e-canary/install" "$g/e2e-ref-updates.log")" -ge 2 ] \
+    || fail "install precondition: journal of $g lacks the create and delete lines of the canary ref"
+done
 
 # Precondition (containers): both transports write the journal from their own uid.
 B64AUTH="$(printf 'uzi-bot:%s' "$DUMMY_FORGE_PAT" | base64 | tr -d '\r\n')"
