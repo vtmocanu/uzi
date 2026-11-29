@@ -391,6 +391,17 @@ SELECT r.id, r.user_id, r.status, r.issue_iid, r.issue_title,
        -- gate card (SetSlackRunGateGen) so the card's verdicts carry the revision it showed.
        -- Read in this one row with plan_md, so the revision is the one of the plan the card renders.
        r.gate_revision,
+       -- PRD #4845 M3 (live run card): last_seq is the run-message high-water mark the card sweep
+       -- compares with card_seq; usage_updated_at (newest run_usage row) is one of the timestamps
+       -- the card footer's Updated takes the max of, so an unchanged run re-renders byte-identically;
+       -- latest_question_id / latest_question_items are the newest kind='question' message's id and
+       -- question count (what GetLatestRunQuestion reads), '' and 0 when there is none (the outer COALESCE keeps
+       -- the generated Go fields non-nullable), so the card can
+       -- say "<k> question(s)" without parsing the payload in Go.
+       r.last_seq,
+       uu.usage_updated_at,
+       COALESCE(lq.latest_question_id, '')::text AS latest_question_id,
+       COALESCE(lq.latest_question_items, 0)::int AS latest_question_items,
        (r.preserved_patch IS NOT NULL)::boolean AS has_preserved_patch,
        (EXISTS (SELECT 1 FROM recovery_captures c WHERE c.run_id = r.id AND c.user_id = r.user_id AND c.state = 'available'))::boolean AS has_available_capture,
        rp.path_with_namespace, rp.web_url, c.forge_type,
@@ -407,6 +418,17 @@ SELECT r.id, r.user_id, r.status, r.issue_iid, r.issue_title,
 FROM runs r
 JOIN repos rp ON rp.id = r.repo_id
 JOIN forge_connections c ON c.id = rp.connection_id   -- forge_type for the MR/PR noun (PRD #65 D2); repo-ful runs only, same rows the repos join already keeps
+LEFT JOIN LATERAL (
+    SELECT max(u.updated_at)::timestamptz AS usage_updated_at FROM run_usage u WHERE u.run_id = r.id
+) uu ON true
+LEFT JOIN LATERAL (
+    SELECT m.payload->>'question_id' AS latest_question_id,
+           CASE WHEN jsonb_typeof(m.payload->'questions') = 'array'
+                THEN jsonb_array_length(m.payload->'questions') END AS latest_question_items
+    FROM run_messages m
+    WHERE m.run_id = r.id AND m.kind = 'question'
+    ORDER BY m.seq DESC LIMIT 1
+) lq ON true
 WHERE r.id = $1
 `
 
@@ -446,6 +468,10 @@ type GetSlackRunContextRow struct {
 	BudgetFinalizeSeconds       int32              `json:"budget_finalize_seconds"`
 	FailOrigin                  pgtype.Text        `json:"fail_origin"`
 	GateRevision                int64              `json:"gate_revision"`
+	LastSeq                     int32              `json:"last_seq"`
+	UsageUpdatedAt              pgtype.Timestamptz `json:"usage_updated_at"`
+	LatestQuestionID            string             `json:"latest_question_id"`
+	LatestQuestionItems         int32              `json:"latest_question_items"`
 	HasPreservedPatch           bool               `json:"has_preserved_patch"`
 	HasAvailableCapture         bool               `json:"has_available_capture"`
 	PathWithNamespace           string             `json:"path_with_namespace"`
@@ -565,6 +591,10 @@ func (q *Queries) GetSlackRunContext(ctx context.Context, id uuid.UUID) (GetSlac
 		&i.BudgetFinalizeSeconds,
 		&i.FailOrigin,
 		&i.GateRevision,
+		&i.LastSeq,
+		&i.UsageUpdatedAt,
+		&i.LatestQuestionID,
+		&i.LatestQuestionItems,
 		&i.HasPreservedPatch,
 		&i.HasAvailableCapture,
 		&i.PathWithNamespace,
