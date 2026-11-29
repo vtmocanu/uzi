@@ -490,6 +490,10 @@ func run() error {
 	// during an open gate, or a coalesced ephemeral otherwise. Same ownership-checked
 	// submitter as the gatekeeper.
 	slackReplier := slacksvc.NewReplier(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
+	// ONE per-Slack-user flood window shared by thread replies and the interactive path
+	// (question actions, modal opens, view submissions; PRD #4847).
+	slackLimiter := slacksvc.NewLimiter()
+	slackReplier.SetLimiter(slackLimiter)
 
 	// Per-user chat budget (PRD #39): a spend guard on chat create + message posts.
 	// Created here (ahead of the other route limiters) because the Slack chat opener
@@ -532,7 +536,7 @@ func run() error {
 	// the replier.
 	slackManager := slacksvc.NewManager(settingsCache, slacksvc.Config{
 		HTTPTimeout: cfg.SlackHTTPTimeout,
-		Inbound:     slacksvc.InboundMux{slackLinker, slackGate, slackChatActions},
+		Inbound:     newSlackInbound(slacksvc.InboundMux{slackLinker, slackGate, slackChatActions}, slackLimiter, slackPoster),
 		Messages:    slackReplier,
 		OnConnected: slackLinker.AutoMatch,
 	})

@@ -55,6 +55,14 @@ type BlockAction struct {
 	Value       string // the button's value, if any (unused for link confirm/reject)
 	ChannelID   string // callback.Container.ChannelID — to edit the DM
 	MessageTS   string // callback.Container.MessageTs — to edit the DM
+	// TriggerID is callback.TriggerID: the short-lived token views.open needs. It is
+	// valid for 3 s from Slack's send, so a handler that opens a modal must do it
+	// within the interactive budget (see openViewWithin).
+	TriggerID string
+	// ReceivedAt is stamped by the receive loop when the envelope arrives; the
+	// interactive budget (Deadline) counts from it. Zero for an action that did not
+	// come through handleInteractive.
+	ReceivedAt time.Time
 }
 
 // InboundHandler routes a Block Kit action from the Socket Mode receive loop. The
