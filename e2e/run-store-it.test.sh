@@ -278,7 +278,7 @@ assert_case() {
 }
 
 # Explicit expected order, independent of the runner's PKGS array.
-expected_pkgs=(store handler forgesvc evalsvc schedsvc workersvc recovery poller hostedsvc issuetrackersvc runlifecycle weeklywarn)
+expected_pkgs=(store handler forgesvc evalsvc schedsvc workersvc recovery poller hostedsvc issuetrackersvc runlifecycle weeklywarn analyticsprecompute)
 for scenario in success optional retained-missing-run retained-missing-closure-run retained-missing-pass retained-missing-fresh-subtest-run retained-missing-fresh-subtest-pass retained-top-skip retained-sub-skip retained-go-fail go-fail no-tests missing-ok top-skip sub-skip; do
   case_dir="$TMP/$scenario"
   mkdir -p "$case_dir"
@@ -496,9 +496,9 @@ for scenario in group-unset group-workersvc group-rest group-rest-proof group-em
   dsn="$(cut -f1 "$case_dir/go.log" | head -n 1)"
   : > "$case_dir/expected"
   case "$scenario" in
-    group-unset) want=(store:45m handler:30m forgesvc:10m evalsvc:10m schedsvc:10m workersvc:45m recovery:10m poller:10m hostedsvc:10m issuetrackersvc:10m runlifecycle:10m weeklywarn:10m) ;;
+    group-unset) want=(store:45m handler:30m forgesvc:10m evalsvc:10m schedsvc:10m workersvc:45m recovery:10m poller:10m hostedsvc:10m issuetrackersvc:10m runlifecycle:10m weeklywarn:10m analyticsprecompute:10m) ;;
     group-workersvc) want=(workersvc:45m) ;;
-    group-rest|group-rest-proof) want=(store:45m handler:30m forgesvc:10m evalsvc:10m schedsvc:10m recovery:10m poller:10m hostedsvc:10m issuetrackersvc:10m runlifecycle:10m weeklywarn:10m) ;;
+    group-rest|group-rest-proof) want=(store:45m handler:30m forgesvc:10m evalsvc:10m schedsvc:10m recovery:10m poller:10m hostedsvc:10m issuetrackersvc:10m runlifecycle:10m weeklywarn:10m analyticsprecompute:10m) ;;
   esac
   for entry in "${want[@]}"; do group_line "$dsn" "${entry%%:*}" "${entry#*:}" >> "$case_dir/expected"; done
   if [ "$scenario" = group-rest-proof ]; then

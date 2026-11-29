@@ -31,42 +31,85 @@ func (c *fakeClock) now() time.Time      { c.mu.Lock(); defer c.mu.Unlock(); ret
 func (c *fakeClock) set(t time.Time)     { c.mu.Lock(); c.t = t; c.mu.Unlock() }
 func (c *fakeClock) add(d time.Duration) { c.mu.Lock(); c.t = c.t.Add(d); c.mu.Unlock() }
 
-// fakeSession records calls; each method's error and the optional hooks are set per test.
+// observeFn is the phase observer RunBuildObserved and PublishObserved call at the failing point.
+type observeFn = func(phase string, err error)
+
+type runBuildFn = func(ctx context.Context, observe observeFn, fn func(ctx context.Context, s *store.AnalyticsSnapshot, counter int64) error) error
+
+// fakeSession records calls; each method's error and the optional hooks are set per test. A failure
+// is "observed" (reported through the observer the scheduler passes, as the store does at the
+// failing point) unless a field says it is a refusal.
 type fakeSession struct {
-	env       *env
-	statusErr error
-	recheck   *store.AnalyticsPrecomputeState // what the session's own status read sees, when set
-	buildErr  error
-	publish   error
-	publishBy map[string]error // per-section publish error, wins over publish
-	panicIn   bool
-	closes    int
-	publishes int
-	published []store.AnalyticsPrecomputedDoc
-	counter   int64
-	closeErr  error // ctx.Err() the Close call saw on entry
+	env           *env
+	statusErr     error
+	recheck       *store.AnalyticsPrecomputeState // what the session's own status read sees, when set
+	buildErr      error                           // RunBuildObserved refuses with this: no observer call, the builder never runs
+	beginErr      error                           // observed in phase begin
+	counterErr    error                           // observed in phase counter; the builder never runs
+	rollbackErr   error                           // returned joined after the builder ran, never observed
+	publish       error                           // observed in phase publish
+	publishBy     map[string]error                // per-section publish error, wins over publish
+	publishRefuse error                           // PublishObserved refuses with this: no observer call
+	runBuildFor   map[string]runBuildFn           // per-section replacement of the whole RunBuildObserved
+	publishFor    map[string]func(ctx context.Context, observe observeFn) error
+	panicIn       bool
+	closes        int
+	publishes     int
+	published     []store.AnalyticsPrecomputedDoc
+	counter       int64
+	closeErr      error // ctx.Err() the Close call saw on entry
 }
 
-func (s *fakeSession) RunBuild(ctx context.Context, fn func(ctx context.Context, s *store.AnalyticsSnapshot, counter int64) error) error {
-	if s.buildErr != nil {
-		return s.buildErr
+func (s *fakeSession) RunBuildObserved(ctx context.Context, observe observeFn, fn func(ctx context.Context, s *store.AnalyticsSnapshot, counter int64) error) error {
+	if h := s.runBuildFor[s.env.cur]; h != nil {
+		return h(ctx, observe, fn)
 	}
-	return fn(ctx, nil, 7)
+	switch {
+	case s.buildErr != nil:
+		return s.buildErr
+	case s.beginErr != nil:
+		observe(store.AnalyticsBuildPhaseBegin, s.beginErr)
+		return s.beginErr
+	case s.counterErr != nil:
+		observe(store.AnalyticsBuildPhaseCounter, s.counterErr)
+		return s.counterErr
+	}
+	err := fn(ctx, nil, 7)
+	if err != nil {
+		observe(store.AnalyticsBuildPhaseBuild, err)
+	}
+	if s.rollbackErr != nil {
+		return errors.Join(err, s.rollbackErr)
+	}
+	return err
 }
 
-func (s *fakeSession) Publish(_ context.Context, section string, counter int64, _ time.Time, docs []store.AnalyticsPrecomputedDoc) error {
+func (s *fakeSession) PublishObserved(ctx context.Context, observe observeFn, section string, counter int64, generatedAt time.Time, docs []store.AnalyticsPrecomputedDoc) error {
 	s.publishes++
 	s.counter = counter
+	s.env.addLog("publish:" + section)
 	// Deep copy: keys and document bytes, so a later mutation by the builder cannot change what
 	// the test inspects.
 	s.published = make([]store.AnalyticsPrecomputedDoc, len(docs))
 	for i, d := range docs {
 		s.published[i] = store.AnalyticsPrecomputedDoc{Key: d.Key, Document: append([]byte(nil), d.Document...)}
 	}
-	if err, ok := s.publishBy[section]; ok {
+	if h := s.publishFor[section]; h != nil {
+		return h(ctx, observe)
+	}
+	if s.publishRefuse != nil {
+		return s.publishRefuse
+	}
+	err := s.publish
+	if e, ok := s.publishBy[section]; ok {
+		err = e
+	}
+	if err != nil {
+		observe(store.AnalyticsPublishPhase, err)
 		return err
 	}
-	return s.publish
+	s.env.applyPublish(section, generatedAt, len(docs))
+	return nil
 }
 
 func (s *fakeSession) Status(context.Context, string, []string) (store.AnalyticsPrecomputeState, error) {
@@ -76,7 +119,7 @@ func (s *fakeSession) Status(context.Context, string, []string) (store.Analytics
 	if s.recheck != nil {
 		return *s.recheck, nil
 	}
-	return s.env.state, nil
+	return s.env.dbState(s.env.cur), nil
 }
 
 func (s *fakeSession) Close(ctx context.Context) (bool, error) {
@@ -86,60 +129,163 @@ func (s *fakeSession) Close(ctx context.Context) (bool, error) {
 }
 
 type env struct {
-	clock    fakeClock
-	state    store.AnalyticsPrecomputeState
+	clock fakeClock
+	// state is the stored status of every section when states is nil (single-section tests). A
+	// multi-section test sets states, which models the database per section: recordFailure(section)
+	// and a publish update that section's row, and the status read returns it.
+	state  store.AnalyticsPrecomputeState
+	states map[string]*store.AnalyticsPrecomputeState
+	// sharedFailures is the base model, kept only as red evidence: one failure row for every section,
+	// so a section's recorded failure shows up in every other section's status.
+	sharedFailures bool
+	shared         store.AnalyticsPrecomputeState
+
 	statusEr error
 	openErr  error
 	busy     bool
+	openFn   func(ctx context.Context, section string) (acquired bool, err error) // per-section lock result, when set
+	statusFn func(ctx context.Context, section string) error                      // runs inside the pool status read, when set
 	sess     *fakeSession
 	opens    int
 	builds   int
+	buildsBy map[string]int
+	buildBy  map[string]func(ctx context.Context) error
+	cur      string   // the section the pass is working (set by the status read that starts it)
+	log      []string // "status:X", "open:X", "build:X", "publish:X", "record:X" in call order
 	recorded []time.Time
+	recordBy []string
 	recErr   error
-	statuses atomic.Int64 // calls of the pool status read: one per started build goroutine
+	statuses atomic.Int64 // calls of the pool status read
 	recCtx   error        // ctx.Err() recordFailure saw on entry
 	recDl    time.Time    // the deadline recordFailure's ctx carried
 	build    func(ctx context.Context) error
 }
 
+func (e *env) addLog(ev string) { e.log = append(e.log, ev) }
+
+// count reports how many times ev is in the log.
+func (e *env) count(ev string) int {
+	n := 0
+	for _, l := range e.log {
+		if l == ev {
+			n++
+		}
+	}
+	return n
+}
+
+func (e *env) dbState(section string) store.AnalyticsPrecomputeState {
+	if e.states == nil {
+		return e.state
+	}
+	st := *e.states[section]
+	if e.sharedFailures {
+		st.FailureCount, st.LastFailureAt = e.shared.FailureCount, e.shared.LastFailureAt
+	}
+	return st
+}
+
+func (e *env) applyPublish(section string, generatedAt time.Time, docs int) {
+	if e.states == nil {
+		return
+	}
+	*e.states[section] = store.AnalyticsPrecomputeState{Present: int64(docs), OldestGeneratedAt: generatedAt}
+	if e.sharedFailures {
+		e.shared = store.AnalyticsPrecomputeState{}
+	}
+}
+
 var keys = []string{"a", "b"}
 
+// newEnv is a one-section scheduler ("spend") whose stored status is e.state.
 func newEnv(t *testing.T) (*env, *Scheduler) {
 	t.Helper()
-	e := &env{}
+	return newEnvSections(t, false, "spend")
+}
+
+// newMulti is a scheduler over the named sections with a per-section database model: every section
+// starts with nothing stored and no failure.
+func newMulti(t *testing.T, names ...string) (*env, *Scheduler) {
+	t.Helper()
+	return newEnvSections(t, true, names...)
+}
+
+func newEnvSections(t *testing.T, perSection bool, names ...string) (*env, *Scheduler) {
+	t.Helper()
+	e := &env{buildsBy: map[string]int{}, buildBy: map[string]func(context.Context) error{}}
 	e.clock.set(t0)
 	e.sess = &fakeSession{env: e}
-	sec := Section{Name: "spend", Keys: keys, Build: func(ctx context.Context, _ *store.AnalyticsSnapshot, _ time.Time) ([]store.AnalyticsPrecomputedDoc, error) {
-		e.builds++
-		if e.sess.panicIn {
-			panic("boom")
+	if perSection {
+		e.states = map[string]*store.AnalyticsPrecomputeState{}
+		for _, n := range names {
+			e.states[n] = &store.AnalyticsPrecomputeState{}
 		}
-		if e.build != nil {
-			if err := e.build(ctx); err != nil {
-				return nil, err
+	}
+	var secs []Section
+	for _, name := range names {
+		secs = append(secs, Section{Name: name, Keys: keys, Build: func(ctx context.Context, _ *store.AnalyticsSnapshot, _ time.Time) ([]store.AnalyticsPrecomputedDoc, error) {
+			e.builds++
+			e.buildsBy[name]++
+			e.addLog("build:" + name)
+			if e.sess.panicIn {
+				panic("boom")
 			}
-		}
-		return []store.AnalyticsPrecomputedDoc{{Key: "a", Document: []byte(`{"a":1}`)}, {Key: "b", Document: []byte(`{"b":1}`)}}, nil
-	}}
-	s := newScheduler(interval, []Section{sec}, deps{
-		open: func(context.Context) (session, bool, error) {
+			if e.build != nil {
+				if err := e.build(ctx); err != nil {
+					return nil, err
+				}
+			}
+			if h := e.buildBy[name]; h != nil {
+				if err := h(ctx); err != nil {
+					return nil, err
+				}
+			}
+			return []store.AnalyticsPrecomputedDoc{{Key: "a", Document: []byte(`{"a":1}`)}, {Key: "b", Document: []byte(`{"b":1}`)}}, nil
+		}})
+	}
+	s := newScheduler(interval, secs, deps{
+		open: func(ctx context.Context) (session, bool, error) {
 			e.opens++
+			e.addLog("open:" + e.cur)
 			if e.openErr != nil {
 				return nil, false, e.openErr
+			}
+			if e.openFn != nil {
+				ok, err := e.openFn(ctx, e.cur)
+				if err != nil || !ok {
+					return nil, false, err
+				}
+				return e.sess, true, nil
 			}
 			if e.busy {
 				return nil, false, nil
 			}
 			return e.sess, true, nil
 		},
-		status: func(context.Context, string, []string) (store.AnalyticsPrecomputeState, error) {
+		status: func(ctx context.Context, section string, _ []string) (store.AnalyticsPrecomputeState, error) {
 			e.statuses.Add(1)
-			return e.state, e.statusEr
+			e.cur = section
+			e.addLog("status:" + section)
+			if e.statusFn != nil {
+				if err := e.statusFn(ctx, section); err != nil {
+					return store.AnalyticsPrecomputeState{}, err
+				}
+			}
+			return e.dbState(section), e.statusEr
 		},
-		recordFailure: func(ctx context.Context, _ string, at time.Time) error {
+		recordFailure: func(ctx context.Context, section string, at time.Time) error {
 			e.recCtx = ctx.Err()
 			e.recDl, _ = ctx.Deadline()
 			e.recorded = append(e.recorded, at)
+			e.recordBy = append(e.recordBy, section)
+			e.addLog("record:" + section)
+			if e.states != nil {
+				st := e.states[section]
+				st.FailureCount++
+				st.LastFailureAt = at
+				e.shared.FailureCount++
+				e.shared.LastFailureAt = at
+			}
 			return e.recErr
 		},
 		clock: e.clock.now,
@@ -647,147 +793,122 @@ func TestShutdownCancelsRunningBuild(t *testing.T) {
 	}
 }
 
-// With several sections the next attempt waits for the latest delay any outcome asked for. In
-// production the shared failure row would make section 2 defer after section 1 failed; here the
-// fake status ignores it so both sections run and the aggregation is what is under test.
-func TestNextAttemptWaitsForTheLatestDelayAcrossSections(t *testing.T) {
-	for name, first := range map[string]struct {
-		buildErr error
-		publish  error
-		recorded []time.Time
+// untilBudget blocks the caller until the pass context ends and returns its error, as a statement
+// that hangs until the deadline does.
+func untilBudget(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// passBudget is the shared budget the budget tests inject. The blocking tests wait it out in real
+// time; the quick builders finish far inside it.
+const passBudget = 300 * time.Millisecond
+
+func unresolvedErr() error {
+	return fmt.Errorf("%w: lost ack", store.ErrAnalyticsPrecomputePublishUnresolved)
+}
+
+// Every section waits for its own delay, and a pass launches at the earliest of them. The fake
+// models the database per section, so a failure of one section is not another's status.
+func TestEachSectionWaitsForItsOwnDelay(t *testing.T) {
+	fail := func(name string) func(e *env) {
+		return func(e *env) { e.buildBy[name] = func(context.Context) error { return errors.New("boom") } }
+	}
+	invalid := func(name string) func(e *env) {
+		return func(e *env) { e.sess.publishBy[name] = store.ErrAnalyticsPrecomputedInvalidated }
+	}
+	unresolved := func(name string) func(e *env) {
+		return func(e *env) { e.sess.publishBy[name] = unresolvedErr() }
+	}
+	for name, c := range map[string]struct {
+		set1, set2     func(e *env)
+		delay1, delay2 time.Duration // what s1 and s2 asked for, from the one observation at t0
+		wantRecorded   []string
 	}{
-		"failed build":       {buildErr: errors.New("boom"), recorded: []time.Time{t0}},
-		"unresolved publish": {publish: fmt.Errorf("%w: lost ack", store.ErrAnalyticsPrecomputePublishUnresolved)},
+		"invalidated then failed": {set1: invalid("s1"), set2: fail("s2"), delay1: time.Minute, delay2: 5 * time.Minute, wantRecorded: []string{"s2"}},
+		"unresolved then failed":  {set1: unresolved("s1"), set2: fail("s2"), delay1: time.Minute, delay2: 5 * time.Minute, wantRecorded: []string{"s2"}},
+		"failed then invalidated": {set1: fail("s1"), set2: invalid("s2"), delay1: 5 * time.Minute, delay2: time.Minute, wantRecorded: []string{"s1"}},
+		"failed then unresolved":  {set1: fail("s1"), set2: unresolved("s2"), delay1: 5 * time.Minute, delay2: time.Minute, wantRecorded: []string{"s1"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			e, base := newEnv(t)
-			docs := func() ([]store.AnalyticsPrecomputedDoc, error) {
-				return []store.AnalyticsPrecomputedDoc{{Key: "a", Document: []byte(`{}`)}}, nil
-			}
-			s := newScheduler(interval, []Section{
-				{Name: "s1", Keys: []string{"a"}, Build: func(context.Context, *store.AnalyticsSnapshot, time.Time) ([]store.AnalyticsPrecomputedDoc, error) {
-					if first.buildErr != nil {
-						return nil, first.buildErr
-					}
-					return docs()
-				}},
-				{Name: "s2", Keys: []string{"a"}, Build: func(context.Context, *store.AnalyticsSnapshot, time.Time) ([]store.AnalyticsPrecomputedDoc, error) {
-					e.clock.add(10 * time.Minute)
-					return docs()
-				}},
-			}, base.d)
+			e, s := newMulti(t, "s1", "s2")
 			newHarness(t, s)
-			e.sess.publishBy = map[string]error{"s2": store.ErrAnalyticsPrecomputedInvalidated}
-			if first.publish != nil {
-				e.sess.publishBy["s1"] = first.publish
-			}
+			e.sess.publishBy = map[string]error{}
+			c.set1(e)
+			c.set2(e)
 			if !cycle(t, s, e) {
 				t.Fatal("no build started")
 			}
-			if !sameTimes(e.recorded, first.recorded) {
-				t.Fatalf("recorded %v, want %v", e.recorded, first.recorded)
+			if !slices.Equal(e.recordBy, c.wantRecorded) {
+				t.Fatalf("recorded sections %v, want %v", e.recordBy, c.wantRecorded)
 			}
-			s.mu.Lock()
-			failures, invalidations := s.failures, s.invalidations
-			s.mu.Unlock()
-			if failures != 1 || invalidations != 1 {
-				t.Fatalf("failures %d invalidations %d, want 1 and 1", failures, invalidations)
+			// The section that asked for the shorter delay is looked at first; the other is skipped
+			// without any I/O until its own deadline.
+			short, long, shortDelay, longDelay := "s1", "s2", c.delay1, c.delay2
+			if c.delay2 < c.delay1 {
+				short, long, shortDelay, longDelay = "s2", "s1", c.delay2, c.delay1
 			}
-			// s1 asked for t0+5m (failure backoff), s2 for t0+10m+1m (invalidation): the later wins.
-			e.clock.set(t0.Add(11*time.Minute - time.Second))
+			e.log = nil
+			e.clock.set(t0.Add(shortDelay - time.Nanosecond))
 			if cycle(t, s, e) {
-				t.Fatal("Pass before the latest delay started a build")
+				t.Fatalf("a pass launched before the earliest delay: %v", e.log)
 			}
-			e.clock.set(t0.Add(11 * time.Minute))
+			e.clock.set(t0.Add(shortDelay))
 			if !cycle(t, s, e) {
-				t.Fatal("Pass at the latest delay did not start a build")
+				t.Fatal("no pass at the earliest delay")
+			}
+			if e.count("status:"+short) != 1 || e.count("status:"+long) != 0 {
+				t.Fatalf("at %v: want only %s looked at, got %v", shortDelay, short, e.log)
+			}
+			e.log = nil
+			e.clock.set(t0.Add(longDelay))
+			if !cycle(t, s, e) || e.count("status:"+long) != 1 {
+				t.Fatalf("at %v: %s not looked at: %v", longDelay, long, e.log)
 			}
 		})
 	}
 }
 
-// The mirror of the test above: the invalidation is observed first and the failure later, so the
-// failure deadline is the later one and a run that was both failed and invalidated counts both.
-func TestNextAttemptWaitsForTheFailureDelayWhenItIsTheLaterOne(t *testing.T) {
-	e, base := newEnv(t)
-	docs := func() ([]store.AnalyticsPrecomputedDoc, error) {
-		return []store.AnalyticsPrecomputedDoc{{Key: "a", Document: []byte(`{}`)}}, nil
-	}
-	s := newScheduler(interval, []Section{
-		{Name: "s1", Keys: []string{"a"}, Build: func(context.Context, *store.AnalyticsSnapshot, time.Time) ([]store.AnalyticsPrecomputedDoc, error) {
-			return docs()
-		}},
-		{Name: "s2", Keys: []string{"a"}, Build: func(context.Context, *store.AnalyticsSnapshot, time.Time) ([]store.AnalyticsPrecomputedDoc, error) {
-			e.clock.add(10 * time.Minute)
-			return nil, errors.New("boom")
-		}},
-	}, base.d)
+// (i-1) The skip path: a section whose own delay is still ahead gets no status read and no lock
+// attempt strictly before the deadline, and is looked at exactly AT the deadline.
+func TestASectionWithAFutureDelayIsSkippedUntilExactlyItsDeadline(t *testing.T) {
+	e, s := newMulti(t, "A", "B")
 	newHarness(t, s)
-	e.sess.publishBy = map[string]error{"s1": store.ErrAnalyticsPrecomputedInvalidated}
+	e.buildBy["A"] = func(context.Context) error { return errors.New("boom") }
 	if !cycle(t, s, e) {
 		t.Fatal("no build started")
 	}
-	if want := []time.Time{t0.Add(10 * time.Minute)}; !sameTimes(e.recorded, want) {
-		t.Fatalf("recorded %v, want %v", e.recorded, want)
+	if !slices.Equal(e.recordBy, []string{"A"}) || e.states["B"].Present != 2 {
+		t.Fatalf("recorded %v, B stored %d, want A recorded and B published", e.recordBy, e.states["B"].Present)
 	}
-	s.mu.Lock()
-	failures, invalidations := s.failures, s.invalidations
-	s.mu.Unlock()
-	if failures != 1 || invalidations != 1 {
-		t.Fatalf("failures %d invalidations %d, want 1 and 1", failures, invalidations)
+	e.buildBy["A"] = nil
+	e.log = nil
+	e.clock.set(t0.Add(failureBackoffBase - time.Nanosecond))
+	if !cycle(t, s, e) { // B has no delay, so the pass launches; A must be left alone
+		t.Fatal("no pass launched for B")
 	}
-	// s1 asked for t0+1m (invalidation), s2 for t0+10m+5m (failure backoff): the later wins.
-	e.clock.set(t0.Add(15*time.Minute - time.Second))
-	if cycle(t, s, e) {
-		t.Fatal("Pass before the failure delay started a build")
+	if e.count("status:B") != 1 || e.count("status:A") != 0 || e.count("open:A") != 0 {
+		t.Fatalf("A touched before its deadline: %v", e.log)
 	}
-	e.clock.set(t0.Add(15 * time.Minute))
-	if !cycle(t, s, e) {
-		t.Fatal("Pass at the failure delay did not start a build")
+	e.log = nil
+	e.clock.set(t0.Add(failureBackoffBase))
+	cycle(t, s, e)
+	if e.count("status:A") != 1 || e.count("publish:A") != 1 {
+		t.Fatalf("A not worked exactly at its deadline: %v", e.log)
 	}
 }
 
-// A busy lock in a later section counts even when an earlier section failed: section 1 fails at t0
-// (deadline t0+5m); section 2 observes the busy lock at t0+10m (deadline t0+11m), the later one.
-func TestBusyLockInALaterSectionCountsAlongsideAnEarlierFailure(t *testing.T) {
-	e, base := newEnv(t)
-	d := base.d
-	d.status = func(_ context.Context, section string, _ []string) (store.AnalyticsPrecomputeState, error) {
-		e.statuses.Add(1)
-		if section == "s2" {
-			e.clock.add(10 * time.Minute)
-		}
-		return e.state, nil
-	}
-	var opens int
-	d.open = func(context.Context) (session, bool, error) {
-		opens++
-		if opens == 1 {
-			return e.sess, true, nil
-		}
-		return nil, false, nil
-	}
-	build := func(context.Context, *store.AnalyticsSnapshot, time.Time) ([]store.AnalyticsPrecomputedDoc, error) {
-		return nil, errors.New("boom")
-	}
-	s := newScheduler(interval, []Section{
-		{Name: "s1", Keys: []string{"a"}, Build: build},
-		{Name: "s2", Keys: []string{"a"}, Build: build},
-	}, d)
+// (i-3) Preservation coverage (the base loop behaves the same): a busy section does not stop a
+// later eligible section from publishing in the same pass, and nothing is recorded.
+func TestABusySectionDoesNotStopALaterSectionInTheSamePass(t *testing.T) {
+	e, s := newMulti(t, "A", "B")
 	newHarness(t, s)
+	e.openFn = func(_ context.Context, section string) (bool, error) { return section != "A", nil }
 	if !cycle(t, s, e) {
 		t.Fatal("no build started")
 	}
-	if want := []time.Time{t0}; opens != 2 || !sameTimes(e.recorded, want) {
-		t.Fatalf("opens %d recorded %v, want 2 opens and the one failure of section 1 at %v", opens, e.recorded, want)
-	}
-	e.clock.set(t0.Add(11*time.Minute - time.Second))
-	if cycle(t, s, e) {
-		t.Fatal("Pass before the busy deadline (t0+10m+1m) started a build")
-	}
-	e.clock.set(t0.Add(11 * time.Minute))
-	if !cycle(t, s, e) {
-		t.Fatal("Pass at the busy deadline did not start a build")
+	if len(e.recorded) != 0 || e.count("publish:B") != 1 || e.count("publish:A") != 0 {
+		t.Fatalf("recorded %v log %v, want B published and nothing recorded", e.recorded, e.log)
 	}
 }
 
@@ -881,9 +1002,9 @@ func TestUnresolvedPublishIsNotRecordedAndNextTickDecidesFromStatus(t *testing.T
 	if e.sess.closes != 1 {
 		t.Fatalf("closes = %d", e.sess.closes)
 	}
-	e.clock.add(5*time.Minute - time.Nanosecond)
+	e.clock.add(unresolvedBackoffBase - time.Nanosecond)
 	if cycle(t, s, e) {
-		t.Fatal("no local backoff after an unresolved publish")
+		t.Fatal("no local delay after an unresolved publish")
 	}
 	e.clock.add(time.Nanosecond)
 	// The commit had landed: status is fresh, so no build.
@@ -962,6 +1083,8 @@ func TestBuildTriggers(t *testing.T) {
 	}
 }
 
+// (i-2) The busy delay on an eligible section: its lock attempt is the only I/O, nothing is
+// recorded, and the section waits exactly lockBusyRetry from the observation.
 func TestLockBusySkipsWithoutRecording(t *testing.T) {
 	e, s := newEnv(t)
 	e.busy = true
@@ -980,22 +1103,23 @@ func TestLockBusySkipsWithoutRecording(t *testing.T) {
 	}
 }
 
-func TestSharedBackoffSkipsUntilFiveMinutes(t *testing.T) {
+// The section's OWN stored failure status (one failure, 5 minutes) keeps it from being built.
+func TestOwnStoredBackoffSkipsUntilFiveMinutes(t *testing.T) {
 	e, s := newEnv(t)
 	e.state = store.AnalyticsPrecomputeState{FailureCount: 1, LastFailureAt: t0}
 	e.clock.set(t0.Add(5*time.Minute - time.Nanosecond))
 	cycle(t, s, e)
 	if e.opens != 0 || len(e.recorded) != 0 {
-		t.Fatalf("opens %d recorded %v inside the shared backoff", e.opens, e.recorded)
+		t.Fatalf("opens %d recorded %v inside the stored backoff", e.opens, e.recorded)
 	}
-	// The local state now knows the shared deadline: no goroutine until it passes.
+	// The local state now knows the stored deadline: no goroutine until it passes.
 	if cycle(t, s, e) {
-		t.Fatal("Pass inside the shared backoff started a goroutine")
+		t.Fatal("Pass inside the stored backoff started a goroutine")
 	}
 	e.clock.add(time.Nanosecond)
 	cycle(t, s, e)
 	if e.builds != 1 {
-		t.Fatalf("builds = %d after the shared backoff", e.builds)
+		t.Fatalf("builds = %d after the stored backoff", e.builds)
 	}
 }
 
@@ -1137,11 +1261,13 @@ func TestBuildBoundExpiryRecordsOneFailureOnADetachedContext(t *testing.T) {
 	if !strings.Contains(logs.String(), "build failed") || !strings.Contains(logs.String(), "level=ERROR") {
 		t.Fatalf("an expired build bound must log an ERROR build failure, not a shutdown: %s", logs)
 	}
-	s.mu.Lock()
-	next := s.nextAttempt
-	s.mu.Unlock()
-	if want := failAt.Add(failureBackoffBase); !next.Equal(want) {
-		t.Fatalf("nextAttempt %v, want %v", next, want)
+	e.clock.set(failAt.Add(failureBackoffBase - time.Nanosecond))
+	if cycle(t, s, e) {
+		t.Fatal("Pass before failure+5m started a build")
+	}
+	e.clock.set(failAt.Add(failureBackoffBase))
+	if !cycle(t, s, e) {
+		t.Fatal("Pass at failure+5m did not start a build")
 	}
 	if e.recCtx != nil {
 		t.Fatalf("recordFailure got a done context (%v): it must not inherit the build bound", e.recCtx)
@@ -1158,5 +1284,596 @@ func TestSessionCloseIsNotCancelledByAnExpiredBuild(t *testing.T) {
 	}
 	if e.sess.closeErr != nil {
 		t.Fatalf("Close got a done context (%v): it must outlive the build context", e.sess.closeErr)
+	}
+}
+
+// tight bounds the whole pass at passBudget (real time).
+func tight(s *Scheduler) { s.buildBound = passBudget }
+
+// firstLog reports whether the first logged call of the pass is ev.
+func firstLog(e *env) string {
+	if len(e.log) == 0 {
+		return ""
+	}
+	return e.log[0]
+}
+
+// (a) A fails and backs off alone; B publishes in the same pass and is not deferred by A.
+func TestAFailureBacksOffThatSectionAloneAndBPublishesInTheSamePass(t *testing.T) {
+	e, s := newMulti(t, "A", "B")
+	newHarness(t, s)
+	e.buildBy["A"] = func(context.Context) error { return errors.New("boom") }
+	if !cycle(t, s, e) {
+		t.Fatal("no build started")
+	}
+	if !slices.Equal(e.recordBy, []string{"A"}) {
+		t.Fatalf("recorded %v, want A only", e.recordBy)
+	}
+	if e.states["B"].Present != 2 || e.count("publish:B") != 1 || e.states["A"].FailureCount != 1 {
+		t.Fatalf("B stored %d, A failures %d, log %v", e.states["B"].Present, e.states["A"].FailureCount, e.log)
+	}
+	// One minute on: A is still backed off (no I/O on it), B is looked at (fresh) and the pass runs.
+	e.log = nil
+	e.clock.add(time.Minute)
+	if !cycle(t, s, e) {
+		t.Fatal("A's backoff held the whole scheduler back")
+	}
+	if e.count("status:A") != 0 || e.count("status:B") != 1 {
+		t.Fatalf("log %v, want B looked at and A left alone", e.log)
+	}
+}
+
+// (b) The sweep cadence is longer than A's backoff and A uses the whole budget every pass: A is
+// recorded as failed, the next pass starts with B and publishes it, and A's later expiry (an
+// earlier section has built by then) is the budget running out, not another failure.
+func TestASectionUsingTheWholeBudgetDoesNotStarveTheNext(t *testing.T) {
+	e, s := newMulti(t, "A", "B")
+	tight(s)
+	newHarness(t, s)
+	e.buildBy["A"] = untilBudget
+	if !cycle(t, s, e) {
+		t.Fatal("no build started")
+	}
+	if !slices.Equal(e.recordBy, []string{"A"}) || e.count("status:B") != 0 {
+		t.Fatalf("recorded %v log %v, want A recorded and B not reached", e.recordBy, e.log)
+	}
+	e.log = nil
+	e.clock.add(6 * time.Minute) // past A's 5 minute backoff
+	cycle(t, s, e)
+	if firstLog(e) != "status:B" || e.count("publish:B") != 1 {
+		t.Fatalf("the second pass did not start with B and publish it: %v", e.log)
+	}
+	if !slices.Equal(e.recordBy, []string{"A"}) {
+		t.Fatalf("recorded %v: A's expiry after B built must not be a second failure", e.recordBy)
+	}
+}
+
+// (c) A publishes with time left and B's build expires: the budget ran out, so nothing is recorded
+// and the next pass starts with B.
+func TestAnExpiredBuildAfterAnEarlierSectionBuiltIsBudgetSpent(t *testing.T) {
+	e, s := newMulti(t, "A", "B")
+	tight(s)
+	newHarness(t, s)
+	logs := captureLogs(t)
+	e.buildBy["B"] = func(ctx context.Context) error {
+		if e.buildsBy["B"] == 1 {
+			return untilBudget(ctx)
+		}
+		return nil
+	}
+	cycle(t, s, e)
+	if len(e.recorded) != 0 || e.count("publish:A") != 1 || e.count("publish:B") != 0 {
+		t.Fatalf("recorded %v log %v", e.recorded, e.log)
+	}
+	if !strings.Contains(logs.String(), "pass budget spent") || strings.Contains(logs.String(), "level=ERROR") {
+		t.Fatalf("budget spent must log at info: %s", logs)
+	}
+	e.log = nil
+	if !cycle(t, s, e) || firstLog(e) != "status:B" || e.count("publish:B") != 1 {
+		t.Fatalf("the next pass did not start with B and publish: %v", e.log)
+	}
+	if len(e.recorded) != 0 {
+		t.Fatalf("recorded %v", e.recorded)
+	}
+}
+
+// (c2) A builds, then B's status read or lock acquisition hits the pass deadline: budget spent, B
+// stays eligible and the next pass starts with it.
+func TestBStatusOrLockAtTheDeadlineAfterABuiltIsBudgetSpent(t *testing.T) {
+	for name, set := range map[string]func(e *env){
+		"status read": func(e *env) {
+			calls := 0
+			e.statusFn = func(ctx context.Context, section string) error {
+				if section != "B" {
+					return nil
+				}
+				if calls++; calls == 1 {
+					return fmt.Errorf("analytics precompute: read status: %w", untilBudget(ctx))
+				}
+				return nil
+			}
+		},
+		"lock acquisition": func(e *env) {
+			calls := 0
+			e.openFn = func(ctx context.Context, section string) (bool, error) {
+				if section != "B" {
+					return true, nil
+				}
+				if calls++; calls == 1 {
+					return false, fmt.Errorf("analytics precompute: acquire connection: %w", untilBudget(ctx))
+				}
+				return true, nil
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, s := newMulti(t, "A", "B")
+			tight(s)
+			newHarness(t, s)
+			set(e)
+			cycle(t, s, e)
+			if len(e.recorded) != 0 || e.count("publish:A") != 1 || e.count("publish:B") != 0 {
+				t.Fatalf("recorded %v log %v", e.recorded, e.log)
+			}
+			e.log = nil
+			if !cycle(t, s, e) || firstLog(e) != "status:B" || e.count("publish:B") != 1 || len(e.recorded) != 0 {
+				t.Fatalf("B did not stay eligible and go first: recorded %v log %v", e.recorded, e.log)
+			}
+		})
+	}
+}
+
+// (c3) With no earlier build in the pass the same hang is a real failure, recorded once.
+func TestBStatusHangWithNoEarlierBuildIsOneRecordedFailure(t *testing.T) {
+	e, s := newMulti(t, "A", "B")
+	tight(s)
+	newHarness(t, s)
+	*e.states["A"] = *freshPtr(t0)
+	e.statusFn = func(ctx context.Context, section string) error {
+		if section == "B" {
+			return fmt.Errorf("analytics precompute: read status: %w", untilBudget(ctx))
+		}
+		return nil
+	}
+	cycle(t, s, e)
+	if !slices.Equal(e.recordBy, []string{"B"}) {
+		t.Fatalf("recorded %v, want exactly one failure for B", e.recordBy)
+	}
+}
+
+func freshPtr(at time.Time) *store.AnalyticsPrecomputeState {
+	st := fresh(at)
+	return &st
+}
+
+// (c4) The counter read times out before the builder runs: with an earlier build in the pass it is
+// the budget running out (nothing recorded, the builder never ran); as the first section it is a
+// failure.
+func TestCounterReadTimeoutBeforeTheBuilder(t *testing.T) {
+	counterTimeout := func(ctx context.Context, observe observeFn, _ func(context.Context, *store.AnalyticsSnapshot, int64) error) error {
+		err := fmt.Errorf("analytics precompute: read counter: %w", untilBudget(ctx))
+		observe(store.AnalyticsBuildPhaseCounter, err)
+		return err
+	}
+	t.Run("with an earlier build", func(t *testing.T) {
+		e, s := newMulti(t, "A", "B")
+		tight(s)
+		newHarness(t, s)
+		e.sess.runBuildFor = map[string]runBuildFn{"B": counterTimeout}
+		cycle(t, s, e)
+		if len(e.recorded) != 0 || e.buildsBy["B"] != 0 || e.count("publish:A") != 1 {
+			t.Fatalf("recorded %v B builds %d log %v", e.recorded, e.buildsBy["B"], e.log)
+		}
+	})
+	t.Run("as the first section", func(t *testing.T) {
+		e, s := newMulti(t, "A", "B")
+		tight(s)
+		newHarness(t, s)
+		*e.states["A"] = *freshPtr(t0)
+		e.sess.runBuildFor = map[string]runBuildFn{"B": counterTimeout}
+		cycle(t, s, e)
+		if !slices.Equal(e.recordBy, []string{"B"}) || e.buildsBy["B"] != 0 {
+			t.Fatalf("recorded %v B builds %d, want one failure for B and no builder call", e.recordBy, e.buildsBy["B"])
+		}
+	})
+}
+
+// (c5) B's publish begin hits the deadline after an earlier section built: publish is never
+// budget-spent, so it is a recorded failure (intended).
+func TestAPublishDeadlineAfterTheBudgetWasSpentIsARecordedFailure(t *testing.T) {
+	e, s := newMulti(t, "A", "B")
+	tight(s)
+	newHarness(t, s)
+	e.sess.publishFor = map[string]func(context.Context, observeFn) error{"B": func(ctx context.Context, observe observeFn) error {
+		err := fmt.Errorf("analytics precompute: begin publish: %w", untilBudget(ctx))
+		observe(store.AnalyticsPublishPhase, err)
+		return err
+	}}
+	cycle(t, s, e)
+	if !slices.Equal(e.recordBy, []string{"B"}) || e.count("publish:A") != 1 {
+		t.Fatalf("recorded %v log %v", e.recordBy, e.log)
+	}
+}
+
+// (d) Real errors stay failures (or invalidations) even at or around the pass deadline. Every case
+// has A building first, so only the classification of B's own error decides.
+func TestRealErrorsNearTheDeadlineStayFailures(t *testing.T) {
+	timeoutErr := fmt.Errorf("slow query: %w", context.DeadlineExceeded)
+	// The observed builder error, then a rollback that crosses the deadline.
+	observedThenRollbackTimeout := func(ctx context.Context, observe observeFn, fn func(context.Context, *store.AnalyticsSnapshot, int64) error) error {
+		err := fn(ctx, nil, 7)
+		observe(store.AnalyticsBuildPhaseBuild, err)
+		<-ctx.Done()
+		return errors.Join(err, ctx.Err())
+	}
+	for name, c := range map[string]struct {
+		set          func(e *env)
+		wantRecorded []string
+	}{
+		"non-timeout error at expiry": {
+			set: func(e *env) {
+				e.buildBy["B"] = func(ctx context.Context) error { <-ctx.Done(); return errors.New("real failure") }
+			},
+			wantRecorded: []string{"B"},
+		},
+		"independent timeout while the pass is live": {
+			set:          func(e *env) { e.buildBy["B"] = func(context.Context) error { return timeoutErr } },
+			wantRecorded: []string{"B"},
+		},
+		"timeout captured before expiry then a rollback crossing the deadline": {
+			set: func(e *env) {
+				e.buildBy["B"] = func(context.Context) error { return timeoutErr }
+				e.sess.runBuildFor = map[string]runBuildFn{"B": observedThenRollbackTimeout}
+			},
+			wantRecorded: []string{"B"},
+		},
+		"real fn error then an unrelated rollback timeout": {
+			set: func(e *env) {
+				e.buildBy["B"] = func(context.Context) error { return errors.New("real failure") }
+				e.sess.runBuildFor = map[string]runBuildFn{"B": observedThenRollbackTimeout}
+			},
+			wantRecorded: []string{"B"},
+		},
+		"invalidated publish at the deadline": {
+			set: func(e *env) {
+				e.sess.publishFor = map[string]func(context.Context, observeFn) error{"B": func(ctx context.Context, observe observeFn) error {
+					<-ctx.Done()
+					observe(store.AnalyticsPublishPhase, store.ErrAnalyticsPrecomputedInvalidated)
+					return errors.Join(store.ErrAnalyticsPrecomputedInvalidated, ctx.Err())
+				}}
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, s := newMulti(t, "A", "B")
+			tight(s)
+			newHarness(t, s)
+			logs := captureLogs(t)
+			c.set(e)
+			cycle(t, s, e)
+			if !slices.Equal(e.recordBy, c.wantRecorded) {
+				t.Fatalf("recorded %v, want %v", e.recordBy, c.wantRecorded)
+			}
+			if strings.Contains(logs.String(), "pass budget spent") {
+				t.Fatalf("classified as budget spent: %s", logs)
+			}
+		})
+	}
+	t.Run("an invalidated publish retries after a minute, not at once", func(t *testing.T) {
+		e, s := newMulti(t, "A", "B")
+		tight(s)
+		newHarness(t, s)
+		e.sess.publishFor = map[string]func(context.Context, observeFn) error{"B": func(ctx context.Context, observe observeFn) error {
+			<-ctx.Done()
+			observe(store.AnalyticsPublishPhase, store.ErrAnalyticsPrecomputedInvalidated)
+			return errors.Join(store.ErrAnalyticsPrecomputedInvalidated, ctx.Err())
+		}}
+		cycle(t, s, e)
+		e.sess.publishFor = nil
+		e.log = nil
+		e.clock.set(t0.Add(invalidationBackoffBase - time.Nanosecond))
+		cycle(t, s, e)
+		if e.count("status:B") != 0 {
+			t.Fatalf("B retried before its minute: %v", e.log)
+		}
+		e.clock.set(t0.Add(invalidationBackoffBase))
+		cycle(t, s, e)
+		if e.count("status:B") != 1 {
+			t.Fatalf("B not retried at its deadline: %v", e.log)
+		}
+	})
+}
+
+// (d2) An error no phase observer saw is a recorded failure of the build or publish phase, never
+// the budget running out (even at the deadline), and nothing is published after a build error.
+func TestUnobservedErrorsAreRecordedFailures(t *testing.T) {
+	for name, c := range map[string]struct {
+		set       func(e *env)
+		wantPhase string
+		published bool
+	}{
+		"builder succeeded, rollback failed": {
+			set: func(e *env) {
+				e.sess.runBuildFor = map[string]runBuildFn{"B": func(ctx context.Context, _ observeFn, fn func(context.Context, *store.AnalyticsSnapshot, int64) error) error {
+					if err := fn(ctx, nil, 7); err != nil {
+						return err
+					}
+					return errors.New("analytics precompute: rollback: connection is not idle after rollback")
+				}}
+			},
+			wantPhase: "phase=build",
+		},
+		"builder succeeded, rollback timed out at the deadline": {
+			set: func(e *env) {
+				e.sess.runBuildFor = map[string]runBuildFn{"B": func(ctx context.Context, _ observeFn, fn func(context.Context, *store.AnalyticsSnapshot, int64) error) error {
+					if err := fn(ctx, nil, 7); err != nil {
+						return err
+					}
+					return fmt.Errorf("analytics precompute: rollback: %w", untilBudget(ctx))
+				}}
+			},
+			wantPhase: "phase=build",
+		},
+		"RunBuildObserved refuses at the deadline": {
+			set: func(e *env) {
+				e.sess.runBuildFor = map[string]runBuildFn{"B": func(ctx context.Context, _ observeFn, _ func(context.Context, *store.AnalyticsSnapshot, int64) error) error {
+					return fmt.Errorf("analytics precompute: session is closed, broken or busy: %w", untilBudget(ctx))
+				}}
+			},
+			wantPhase: "phase=build",
+		},
+		"PublishObserved refuses at the deadline": {
+			set: func(e *env) {
+				e.sess.publishFor = map[string]func(context.Context, observeFn) error{"B": func(ctx context.Context, _ observeFn) error {
+					return fmt.Errorf("analytics precompute: session is closed, broken or busy: %w", untilBudget(ctx))
+				}}
+			},
+			wantPhase: "phase=publish",
+			published: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, s := newMulti(t, "A", "B")
+			tight(s)
+			newHarness(t, s)
+			logs := captureLogs(t)
+			c.set(e)
+			cycle(t, s, e)
+			if !slices.Equal(e.recordBy, []string{"B"}) {
+				t.Fatalf("recorded %v, want B", e.recordBy)
+			}
+			if got := e.count("publish:B") == 1; got != c.published {
+				t.Fatalf("publish attempted = %v, want %v: %v", got, c.published, e.log)
+			}
+			if !strings.Contains(logs.String(), c.wantPhase) || strings.Contains(logs.String(), "pass budget spent") {
+				t.Fatalf("log: %s", logs)
+			}
+		})
+	}
+}
+
+// (e) A is fresh and B's build expires: exactly one failure for B, on the second pass. The first
+// pass only spent the budget.
+func TestASecondPassRecordsTheExpiredBuildOnce(t *testing.T) {
+	e, s := newMulti(t, "A", "B")
+	tight(s)
+	newHarness(t, s)
+	e.buildBy["B"] = untilBudget
+	cycle(t, s, e) // A builds and publishes; B runs out of budget
+	if len(e.recorded) != 0 {
+		t.Fatalf("first pass recorded %v", e.recorded)
+	}
+	cycle(t, s, e) // A is fresh now, so B is the first section that builds
+	if !slices.Equal(e.recordBy, []string{"B"}) {
+		t.Fatalf("recorded %v after the second pass, want exactly one for B", e.recordBy)
+	}
+}
+
+// (f) The deadline inside the first section's commit is an unresolved publish, not a failure.
+func TestDeadlineInsideTheCommitIsUnresolvedNotAFailure(t *testing.T) {
+	e, s := newMulti(t, "A", "B")
+	tight(s)
+	newHarness(t, s)
+	logs := captureLogs(t)
+	e.sess.publishFor = map[string]func(context.Context, observeFn) error{"A": func(ctx context.Context, observe observeFn) error {
+		err := fmt.Errorf("%w: %w", store.ErrAnalyticsPrecomputePublishUnresolved, untilBudget(ctx))
+		observe(store.AnalyticsPublishPhase, err)
+		return err
+	}}
+	cycle(t, s, e)
+	if len(e.recorded) != 0 || !strings.Contains(logs.String(), "publish result unknown") || e.count("status:B") != 0 {
+		t.Fatalf("recorded %v log %v logs %s", e.recorded, e.log, logs)
+	}
+}
+
+// (g) An unresolved publish is that section's business only.
+//
+// Red on the base scheduler: it counted an unresolved publish toward one process-wide 5 minute
+// delay, so a later section that became due inside it was not looked at.
+func TestUnresolvedSectionDoesNotDeferALaterDueSection(t *testing.T) {
+	e, s := newMulti(t, "A", "B")
+	newHarness(t, s)
+	// B is fresh now and becomes due 30 seconds on.
+	*e.states["B"] = *freshPtr(t0.Add(-interval + 30*time.Second))
+	e.sess.publishBy = map[string]error{"A": unresolvedErr()}
+	cycle(t, s, e)
+	if len(e.recorded) != 0 || e.count("publish:A") != 1 || e.count("status:B") != 1 || e.count("publish:B") != 0 {
+		t.Fatalf("recorded %v log %v", e.recorded, e.log)
+	}
+	e.log = nil
+	e.clock.add(30 * time.Second) // before A's one minute, B is now due
+	if !cycle(t, s, e) {
+		t.Fatal("no pass launched for the due section B")
+	}
+	if e.count("publish:B") != 1 || e.count("status:A") != 0 {
+		t.Fatalf("B did not publish with A skipped: %v", e.log)
+	}
+	// At A's own deadline it is looked at again, and it was never recorded.
+	e.log = nil
+	e.clock.add(30 * time.Second)
+	cycle(t, s, e)
+	if e.count("status:A") != 1 || len(e.recorded) != 0 {
+		t.Fatalf("A not looked at at its deadline: recorded %v log %v", e.recorded, e.log)
+	}
+}
+
+// (g) After A's deadline the next look decides from the stored status: a fresh set is not rebuilt,
+// a missing one is.
+func TestUnresolvedSectionAfterItsDeadlineDecidesFromStatus(t *testing.T) {
+	for name, c := range map[string]struct {
+		stored         func() *store.AnalyticsPrecomputeState
+		wantBuilds     int
+		wantOpensAfter int
+	}{
+		"the commit had landed": {stored: func() *store.AnalyticsPrecomputeState { return freshPtr(t0) }, wantBuilds: 1},
+		"the commit had not":    {stored: func() *store.AnalyticsPrecomputeState { return &store.AnalyticsPrecomputeState{} }, wantBuilds: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, s := newMulti(t, "A", "B")
+			newHarness(t, s)
+			*e.states["B"] = *freshPtr(t0)
+			e.sess.publishBy = map[string]error{"A": unresolvedErr()}
+			cycle(t, s, e)
+			*e.states["A"] = *c.stored()
+			e.sess.publishBy = nil
+			e.clock.add(unresolvedBackoffBase)
+			cycle(t, s, e)
+			if e.buildsBy["A"] != c.wantBuilds || len(e.recorded) != 0 {
+				t.Fatalf("A builds %d recorded %v, want %d builds", e.buildsBy["A"], e.recorded, c.wantBuilds)
+			}
+		})
+	}
+}
+
+// (g) The unresolved delay doubles with each repeat and resets once a status read finds the set
+// fresh.
+func TestUnresolvedDelayDoublesAndResetsOnAFreshStatusRead(t *testing.T) {
+	e, s := newEnv(t)
+	newHarness(t, s)
+	e.sess.publish = unresolvedErr()
+	if !cycle(t, s, e) {
+		t.Fatal("first attempt did not start")
+	}
+	// Second attempt after 1 minute; its own delay is then 2 minutes.
+	e.clock.set(t0.Add(time.Minute - time.Nanosecond))
+	if cycle(t, s, e) {
+		t.Fatal("retried before 1m")
+	}
+	e.clock.set(t0.Add(time.Minute))
+	if !cycle(t, s, e) {
+		t.Fatal("not retried at 1m")
+	}
+	e.clock.set(t0.Add(3*time.Minute - time.Nanosecond))
+	if cycle(t, s, e) {
+		t.Fatal("retried before the doubled 2m delay")
+	}
+	// The commit had landed: a fresh status read resets the count.
+	at := t0.Add(3 * time.Minute)
+	e.clock.set(at)
+	e.state = fresh(at)
+	builds := e.builds
+	if !cycle(t, s, e) {
+		t.Fatal("not looked at at 3m")
+	}
+	if e.builds != builds || e.sess.publishes != 2 {
+		t.Fatalf("builds %d publishes %d: a fresh set must not be rebuilt", e.builds, e.sess.publishes)
+	}
+	// Missing again and unresolved again: the delay is back to 1 minute, not 4.
+	e.state = store.AnalyticsPrecomputeState{}
+	if !cycle(t, s, e) {
+		t.Fatal("no attempt after the reset")
+	}
+	e.clock.set(at.Add(time.Minute - time.Nanosecond))
+	if cycle(t, s, e) {
+		t.Fatal("retried before the reset 1m delay")
+	}
+	e.clock.set(at.Add(time.Minute))
+	if !cycle(t, s, e) {
+		t.Fatal("the unresolved delay did not reset to 1m (it kept doubling)")
+	}
+}
+
+// (g, preservation coverage; the base loop does this too) An unresolved publish in an earlier
+// section does not stop the later one from publishing in the same pass.
+func TestUnresolvedPublishDoesNotStopALaterSectionInTheSamePass(t *testing.T) {
+	e, s := newMulti(t, "A", "B")
+	newHarness(t, s)
+	e.sess.publishBy = map[string]error{"A": unresolvedErr()}
+	cycle(t, s, e)
+	if len(e.recorded) != 0 || e.count("publish:B") != 1 || e.states["B"].Present != 2 {
+		t.Fatalf("recorded %v log %v", e.recorded, e.log)
+	}
+}
+
+// (h) A's stored (database) backoff does not defer B.
+func TestASectionsStoredBackoffDoesNotDeferAnother(t *testing.T) {
+	e, s := newMulti(t, "A", "B")
+	newHarness(t, s)
+	failedAt := t0.Add(-time.Minute)
+	e.states["A"].FailureCount, e.states["A"].LastFailureAt = 3, failedAt // 20 minute backoff
+	e.shared.FailureCount, e.shared.LastFailureAt = 3, failedAt           // what the shared model would show B
+	cycle(t, s, e)
+	if e.count("open:A") != 0 || e.count("publish:B") != 1 || len(e.recorded) != 0 {
+		t.Fatalf("recorded %v log %v, want A skipped without a lock attempt and B published", e.recorded, e.log)
+	}
+}
+
+// (j) A restarted process has no local state: it decides from the stored status, so sections that
+// are fresh or backed off in the database are not built.
+func TestARestartedSchedulerSkipsFreshAndStoredBackoffSections(t *testing.T) {
+	e, first := newMulti(t, "A", "B")
+	newHarness(t, first)
+	*e.states["A"] = *freshPtr(t0)
+	e.states["B"].FailureCount, e.states["B"].LastFailureAt = 1, t0
+	restarted := newScheduler(interval, first.sections, first.d)
+	newHarness(t, restarted)
+	if !cycle(t, restarted, e) {
+		t.Fatal("the restarted scheduler did not look")
+	}
+	if e.count("status:A") != 1 || e.count("status:B") != 1 || e.opens != 0 || e.builds != 0 {
+		t.Fatalf("opens %d builds %d log %v", e.opens, e.builds, e.log)
+	}
+	// B's stored backoff ends at 5 minutes: the restarted scheduler builds it then.
+	e.clock.set(t0.Add(failureBackoffBase))
+	cycle(t, restarted, e)
+	if e.buildsBy["B"] != 1 {
+		t.Fatalf("B builds %d at its stored deadline", e.buildsBy["B"])
+	}
+}
+
+// A success resets that section's backoff only: B keeps its own doubled delay.
+func TestSuccessResetsOnlyThatSectionsBackoff(t *testing.T) {
+	e, s := newMulti(t, "A", "B")
+	newHarness(t, s)
+	boom := func(context.Context) error { return errors.New("boom") }
+	e.buildBy["A"], e.buildBy["B"] = boom, boom
+	cycle(t, s, e) // both fail at t0: 5 minutes each
+	at := t0.Add(failureBackoffBase)
+	e.clock.set(at)
+	e.buildBy["A"] = nil
+	cycle(t, s, e) // A publishes (reset); B fails again (10 minutes)
+	if e.states["A"].Present != 2 || e.states["B"].FailureCount != 2 {
+		t.Fatalf("A stored %d, B failures %d", e.states["A"].Present, e.states["B"].FailureCount)
+	}
+	*e.states["A"] = store.AnalyticsPrecomputeState{}
+	e.buildBy["A"] = boom
+	e.clock.set(at.Add(time.Minute))
+	cycle(t, s, e) // A fails again: its delay is back to 5 minutes
+	e.log = nil
+	e.clock.set(at.Add(time.Minute + failureBackoffBase - time.Nanosecond))
+	cycle(t, s, e)
+	if e.count("status:A") != 0 || e.count("status:B") != 0 {
+		t.Fatalf("a section was looked at early: %v", e.log)
+	}
+	e.clock.set(at.Add(time.Minute + failureBackoffBase))
+	cycle(t, s, e)
+	if e.count("status:A") != 1 || e.count("status:B") != 0 {
+		t.Fatalf("A (reset to 5m) not looked at, or B (10m) looked at early: %v", e.log)
+	}
+	e.log = nil
+	e.clock.set(at.Add(2 * failureBackoffBase))
+	cycle(t, s, e)
+	if e.count("status:B") != 1 {
+		t.Fatalf("B not looked at at its doubled deadline: %v", e.log)
 	}
 }
