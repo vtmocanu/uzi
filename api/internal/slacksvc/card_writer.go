@@ -1,0 +1,769 @@
+package slacksvc
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/slack-go/slack"
+
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
+	"github.com/vtmocanu/uzi/api/internal/store"
+)
+
+// The live run card writer (PRD #4845 module 4): the only code that posts, edits or replaces a
+// run's root once a card source is set. One goroutine, started by Notifier.Run, serves a dirty set
+// of run ids (one entry per run, carrying no content). Every pass re-reads the run, so any number
+// of marks collapse into the latest state.
+//
+//   - Priority: decision > terminal > status > telemetry, then the run whose last write is oldest.
+//   - Telemetry marks wait until 20 s after the run's last card write (the floor).
+//   - Reads: every RunCard read takes a permit from a rolling window of 100 a minute, so the read
+//     rate is bounded whatever the mark rate.
+//   - Limits: a denied or failed run keeps its entry with a not-before time (the budget's next
+//     token, a 429's Retry-After, or a backoff of 30 s doubling to 5 min). Nothing sleeps on a
+//     limit and nothing here blocks the notifier drain.
+//   - Hand-off: after a root is created or replaced the writer enqueues a state event, so the
+//     drain re-posts the open gate or question into the new thread; after any write or skip it
+//     checks the thread work (a missing decision, a pending gate close) and enqueues a
+//     threadReconcile event for the drain when there is some.
+
+const (
+	cardTelemetryFloor = 20 * time.Second
+	cardReadWindow     = time.Minute
+	cardReadsPerWindow = 100
+	cardBackoffMin     = 30 * time.Second
+	cardBackoffMax     = 5 * time.Minute
+	// cardMemoMax bounds the writer's per-run memos (last write, excluded, wake keys).
+	cardMemoMax = 4096
+	// cardLinkRunsTimeout bounds the store reads of OnLinkConfirmed.
+	cardLinkRunsTimeout = 15 * time.Second
+)
+
+// CardStore is the card bookkeeping slice of the store. *store.Queries satisfies it; the notifier
+// discovers it on its NotifierStore, and the card writer stays off when the store lacks it.
+type CardStore interface {
+	RecordSlackCardRender(ctx context.Context, arg store.RecordSlackCardRenderParams) (store.SlackRunMessage, error)
+	RecordSlackCardCheck(ctx context.Context, arg store.RecordSlackCardCheckParams) (store.SlackRunMessage, error)
+	SetSlackGateClosePendingIf(ctx context.Context, arg store.SetSlackGateClosePendingIfParams) (store.SlackRunMessage, error)
+	ListSlackCardRunsForUser(ctx context.Context, arg store.ListSlackCardRunsForUserParams) ([]uuid.UUID, error)
+	GetConfirmedUserBySlackID(ctx context.Context, slackResolvedID pgtype.Text) (store.User, error)
+}
+
+// cardExcludedKind reports whether a run kind never gets a card: chat has its own surface, a
+// cross_check child reports on its parent, and judge and self_improve runs are not user-facing.
+func cardExcludedKind(kind string) bool {
+	switch kind {
+	case runkind.Chat, runkind.CrossCheck, runkind.Judge, runkind.SelfImprove:
+		return true
+	}
+	return false
+}
+
+// cardExcludedKinds is cardExcludedKind as the list the user-run query takes.
+func cardExcludedKinds() []string {
+	return []string{runkind.Chat, runkind.CrossCheck, runkind.Judge, runkind.SelfImprove}
+}
+
+// cardActive reports whether the live card is on: a source is set and the store has the card
+// bookkeeping. While it is, the drain never posts or edits a root.
+func (n *Notifier) cardActive() bool {
+	return n.cardStore != nil && n.runCardSource() != nil
+}
+
+// cardEventPrio is the priority of the mark a state event leaves for the writer.
+func cardEventPrio(status string) Priority {
+	if isTerminalStatus(status) {
+		return PriorityTerminal
+	}
+	return PriorityStatus
+}
+
+// markCard marks a run dirty at prio. It carries no content, takes one short lock and never
+// blocks, so it is safe on every hot path (PublishState, PublishMessage). A no-op while the card
+// is off, and for a run kind that never gets a card.
+func (n *Notifier) markCard(runID uuid.UUID, prio Priority) {
+	if !n.cardActive() {
+		return
+	}
+	n.cards.mark(runID, prio, time.Time{})
+}
+
+// markCardAfter marks a run dirty at prio but not before at (zero: after the minimum backoff). An
+// entry that already exists keeps its own time.
+func (n *Notifier) markCardAfter(runID uuid.UUID, prio Priority, at time.Time) {
+	if !n.cardActive() {
+		return
+	}
+	if at.IsZero() {
+		at = n.cards.now().Add(cardBackoffMin)
+	}
+	n.cards.mark(runID, prio, at)
+}
+
+// MarkDecision marks a run for an immediate decision-priority card refresh: the owner resolved a
+// gate or answered a question from Slack. It never blocks.
+func (n *Notifier) MarkDecision(runID uuid.UUID) { n.markCard(runID, PriorityDecision) }
+
+// WakeAt arms a one-shot immediate mark for runID at t, keyed by an identity the caller supplies
+// (a deadline value, say). A key that is armed or already consumed is not armed again.
+func (n *Notifier) WakeAt(runID uuid.UUID, t time.Time, key string) {
+	if !n.cardActive() {
+		return
+	}
+	n.cards.wakeAt(runID, t, key)
+}
+
+// OnLinkConfirmed is the Linker's link-confirmed hook: the user behind slackID may have runs that
+// were waiting on a deliverable DM (a gate or question, say), so every non-terminal card-eligible
+// run of theirs is marked immediate and the writer gives each its card. It does its own bounded
+// store reads and returns; the Linker calls it off the inbound path.
+func (n *Notifier) OnLinkConfirmed(slackID string) {
+	if !n.cardActive() || slackID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cardLinkRunsTimeout)
+	defer cancel()
+	user, err := n.cardStore.GetConfirmedUserBySlackID(ctx, pgconv.Text(slackID))
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			n.logf("resolve linked user", err)
+		}
+		return
+	}
+	ids, err := n.cardStore.ListSlackCardRunsForUser(ctx, store.ListSlackCardRunsForUserParams{
+		UserID: user.ID, ExcludedKinds: cardExcludedKinds(),
+	})
+	if err != nil {
+		n.logf("list linked user's runs", err)
+		return
+	}
+	for _, id := range ids {
+		n.markCard(id, PriorityStatus)
+	}
+}
+
+// nextAdmission is when the poster's admission budget will next admit a write at prio, or zero
+// when the poster does not say.
+func (n *Notifier) nextAdmission(prio Priority) time.Time {
+	if h, ok := n.poster.(interface {
+		NextAdmission(method string, prio Priority) time.Time
+	}); ok {
+		return h.NextAdmission(MethodChatUpdate, prio)
+	}
+	return time.Time{}
+}
+
+// permanentEditError reports whether a failed edit can never succeed (the message or channel is
+// gone), so retrying it forever would only burn budget.
+func permanentEditError(err error) bool {
+	msg := err.Error()
+	for _, code := range []string{"message_not_found", "channel_not_found", "cant_update_message", "edit_window_closed", "is_archived"} {
+		if strings.Contains(msg, code) {
+			return true
+		}
+	}
+	return false
+}
+
+// cardMark is one run's dirty entry. gen counts marks, so a write that finishes can tell whether
+// another mark landed meanwhile (then the entry stays).
+type cardMark struct {
+	prio      Priority
+	gen       uint64
+	notBefore time.Time
+	fails     int
+}
+
+type wakeKey struct {
+	run uuid.UUID
+	key string
+}
+
+type wakeEntry struct {
+	wakeKey
+	at time.Time
+}
+
+type cardWriter struct {
+	n   *Notifier
+	now func() time.Time
+
+	mu        sync.Mutex
+	dirty     map[uuid.UUID]*cardMark
+	lastWrite map[uuid.UUID]time.Time
+	excluded  map[uuid.UUID]struct{}
+	reads     []time.Time
+	wakes     []wakeEntry
+	wakeKeys  map[wakeKey]struct{} // armed or consumed
+	// editNotBefore is the method-wide not-before a 429 on chat.update set.
+	editNotBefore time.Time
+
+	wake       chan struct{}
+	noPlan     atomic.Bool
+	noPlanOnce sync.Once
+}
+
+func newCardWriter(n *Notifier) *cardWriter {
+	return &cardWriter{
+		n: n, now: time.Now,
+		dirty:     make(map[uuid.UUID]*cardMark),
+		lastWrite: make(map[uuid.UUID]time.Time),
+		excluded:  make(map[uuid.UUID]struct{}),
+		wakeKeys:  make(map[wakeKey]struct{}),
+		wake:      make(chan struct{}, 1),
+	}
+}
+
+func (w *cardWriter) signal() {
+	select {
+	case w.wake <- struct{}{}:
+	default: // a full channel is fine: the dirty set holds the mark
+	}
+}
+
+// mark records a mark. not-before applies only to a new entry.
+func (w *cardWriter) mark(runID uuid.UUID, prio Priority, notBefore time.Time) {
+	w.mu.Lock()
+	if _, ex := w.excluded[runID]; ex {
+		w.mu.Unlock()
+		return
+	}
+	e := w.dirty[runID]
+	if e == nil {
+		e = &cardMark{notBefore: notBefore}
+		w.dirty[runID] = e
+	}
+	e.gen++
+	if prio > e.prio {
+		// A higher priority may be admitted where the entry's last attempt was denied.
+		e.prio = prio
+		if notBefore.IsZero() {
+			e.notBefore, e.fails = time.Time{}, 0
+		}
+	}
+	w.mu.Unlock()
+	w.signal()
+}
+
+func (w *cardWriter) wakeAt(runID uuid.UUID, t time.Time, key string) {
+	k := wakeKey{runID, key}
+	w.mu.Lock()
+	if _, seen := w.wakeKeys[k]; seen {
+		w.mu.Unlock()
+		return
+	}
+	if len(w.wakeKeys) >= cardMemoMax {
+		clear(w.wakeKeys) // loses only the not-re-armed guarantee of old keys
+	}
+	w.wakeKeys[k] = struct{}{}
+	w.wakes = append(w.wakes, wakeEntry{k, t})
+	w.mu.Unlock()
+	w.signal()
+}
+
+// promoteWakes turns the wakes due at now into immediate marks and returns the earliest one left.
+func (w *cardWriter) promoteWakes(now time.Time) (next time.Time) {
+	w.mu.Lock()
+	var due []uuid.UUID
+	keep := w.wakes[:0]
+	for _, e := range w.wakes {
+		if e.at.After(now) {
+			keep = append(keep, e)
+			if next.IsZero() || e.at.Before(next) {
+				next = e.at
+			}
+			continue
+		}
+		due = append(due, e.run)
+	}
+	w.wakes = keep
+	w.mu.Unlock()
+	for _, id := range due {
+		w.mark(id, PriorityStatus, time.Time{})
+	}
+	return next
+}
+
+// takeRead takes one RunCard read permit from the rolling window; when none is free, at is when
+// the oldest one expires.
+func (w *cardWriter) takeRead(now time.Time) (at time.Time, ok bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	cut := now.Add(-cardReadWindow)
+	i := 0
+	for i < len(w.reads) && !w.reads[i].After(cut) {
+		i++
+	}
+	w.reads = w.reads[i:]
+	if len(w.reads) >= cardReadsPerWindow {
+		return w.reads[0].Add(cardReadWindow), false
+	}
+	w.reads = append(w.reads, now)
+	return time.Time{}, true
+}
+
+// refundRead gives back the newest permit: the pass learned it needed no read.
+func (w *cardWriter) refundRead() {
+	w.mu.Lock()
+	if n := len(w.reads); n > 0 {
+		w.reads = w.reads[:n-1]
+	}
+	w.mu.Unlock()
+}
+
+func (w *cardWriter) exclude(runID uuid.UUID) {
+	w.mu.Lock()
+	if len(w.excluded) >= cardMemoMax {
+		clear(w.excluded)
+	}
+	w.excluded[runID] = struct{}{}
+	delete(w.lastWrite, runID)
+	w.mu.Unlock()
+}
+
+func (w *cardWriter) setLastWrite(runID uuid.UUID, at time.Time) {
+	w.mu.Lock()
+	if _, ok := w.lastWrite[runID]; !ok && len(w.lastWrite) >= cardMemoMax {
+		for id := range w.lastWrite { // eviction only costs a telemetry floor
+			delete(w.lastWrite, id)
+			break
+		}
+	}
+	w.lastWrite[runID] = at
+	w.mu.Unlock()
+}
+
+func (w *cardWriter) forgetLastWrite(runID uuid.UUID) {
+	w.mu.Lock()
+	delete(w.lastWrite, runID)
+	w.mu.Unlock()
+}
+
+// cardResult is how one run's pass ended: done, or retry at a time (zero with backoff: the
+// failure backoff).
+type cardResult struct {
+	retry   bool
+	at      time.Time
+	backoff bool
+}
+
+func cardFail() cardResult { return cardResult{retry: true, backoff: true} }
+
+func backoffFor(fails int) time.Duration {
+	d := cardBackoffMin
+	for i := 1; i < fails && d < cardBackoffMax; i++ {
+		d *= 2
+	}
+	return min(d, cardBackoffMax)
+}
+
+// pick selects the next due entry: highest priority, then the oldest last write. next is the
+// earliest time an entry not yet due becomes due.
+func (w *cardWriter) pick(now time.Time) (runID uuid.UUID, prio Priority, gen uint64, found bool, next time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var bestLast time.Time
+	for id, e := range w.dirty {
+		due := e.notBefore
+		if e.prio == PriorityTelemetry {
+			if lw, ok := w.lastWrite[id]; ok {
+				if f := lw.Add(cardTelemetryFloor); f.After(due) {
+					due = f
+				}
+			}
+		}
+		if due.After(now) {
+			if next.IsZero() || due.Before(next) {
+				next = due
+			}
+			continue
+		}
+		lw := w.lastWrite[id]
+		if !found || e.prio > prio || (e.prio == prio && lw.Before(bestLast)) {
+			runID, prio, gen, found, bestLast = id, e.prio, e.gen, true, lw
+		}
+	}
+	return runID, prio, gen, found, next
+}
+
+func (w *cardWriter) finish(runID uuid.UUID, gen uint64, res cardResult, now time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	e := w.dirty[runID]
+	if e == nil {
+		return
+	}
+	if !res.retry {
+		if e.gen == gen {
+			delete(w.dirty, runID)
+		} else { // a mark landed mid-write: the entry stays, ready now
+			e.notBefore, e.fails = time.Time{}, 0
+		}
+		return
+	}
+	at := res.at
+	if res.backoff {
+		e.fails++
+		at = now.Add(backoffFor(e.fails))
+	}
+	if at.After(e.notBefore) {
+		e.notBefore = at
+	}
+}
+
+// pass serves at most one due run. It reports whether it did, and when to look again.
+func (w *cardWriter) pass(ctx context.Context) (processed bool, next time.Time) {
+	now := w.now()
+	wakeNext := w.promoteWakes(now)
+	runID, prio, gen, found, next := w.pick(now)
+	if !wakeNext.IsZero() && (next.IsZero() || wakeNext.Before(next)) {
+		next = wakeNext
+	}
+	if !found {
+		return false, next
+	}
+	res := w.n.writeCard(ctx, runID, prio)
+	w.finish(runID, gen, res, w.now())
+	return true, next
+}
+
+// run is the writer goroutine: serve due runs, then sleep until a mark, a timer or ctx.
+func (w *cardWriter) run(ctx context.Context) {
+	for ctx.Err() == nil {
+		processed, next := w.pass(ctx)
+		if processed {
+			continue
+		}
+		var timer *time.Timer
+		var fire <-chan time.Time
+		if !next.IsZero() {
+			timer = time.NewTimer(max(next.Sub(w.now()), time.Millisecond))
+			fire = timer.C
+		}
+		select {
+		case <-ctx.Done():
+		case <-w.wake:
+		case <-fire:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+	}
+}
+
+// cardNonce is the per-write suffix of the plan block id.
+func cardNonce() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "0"
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func hasPlanBlock(blocks []slack.Block) bool {
+	for _, b := range blocks {
+		if _, ok := b.(planBlock); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func isInvalidBlocks(err error) bool { return strings.Contains(err.Error(), "invalid_blocks") }
+
+// renderCard builds the card for a view: its blocks, the fallback text and the fingerprint.
+func (w *cardWriter) renderCard(v cardView, base string) (blocks []slack.Block, fallback, fp string) {
+	v.planFallback = v.planFallback || w.noPlan.Load()
+	blocks, fallback = cardBlocks(v, base, cardNonce)
+	return blocks, fallback, cardFingerprint(fallback, blocks)
+}
+
+// writeCard serves one run's mark: it reads the run, renders its card and makes the one write the
+// anchor needs (see the file comment). prio is the strongest priority of the marks it serves.
+func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority) cardResult {
+	w := n.cards
+	src := n.runCardSource()
+	if src == nil || n.cardStore == nil {
+		return cardResult{} // the card was switched off: nothing to do
+	}
+	now := w.now()
+	if at, ok := w.takeRead(now); !ok {
+		return cardResult{retry: true, at: at}
+	}
+
+	// The run context first: its last_seq is the card_seq, so an event landing before RunCard
+	// reads leaves last_seq above card_seq and the next sweep re-checks the card.
+	rc, err := n.store.GetSlackRunContext(ctx, runID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		w.exclude(runID) // repo-less (chat, judge, job) or gone: never carded
+		return cardResult{}
+	}
+	if err != nil {
+		n.logf("card: load run context", err)
+		return cardFail()
+	}
+	if cardExcludedKind(rc.Kind) {
+		w.exclude(runID)
+		return cardResult{}
+	}
+	cardSeq := int64(rc.LastSeq)
+
+	channel, _, verdict := n.verifier.VerifiedDM(ctx, rc.UserID)
+	switch verdict {
+	case VerdictMatch:
+	case VerdictUndeliverable:
+		return cardResult{} // unlinked, opted out or deactivated: nothing may be sent; a relink re-marks
+	default:
+		return cardFail()
+	}
+
+	anchor, err := n.store.GetSlackRunMessage(ctx, runID)
+	hasAnchor := err == nil
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		n.logf("card: load anchor", err)
+		return cardFail()
+	}
+	if hasAnchor && anchor.CardFinalAt.Valid && prio == PriorityTelemetry {
+		w.forgetLastWrite(runID) // the final card is out: telemetry no longer changes it
+		return cardResult{}
+	}
+	// A 429 on chat.update defers every edit; creation (chat.postMessage) is unaffected.
+	w.mu.Lock()
+	editBlock := w.editNotBefore
+	w.mu.Unlock()
+	if hasAnchor && w.now().Before(editBlock) && n.verifier.Check(channel, anchor) == VerdictMatch {
+		w.refundRead()
+		return cardResult{retry: true, at: editBlock}
+	}
+
+	dto, readAt, err := src.RunCard(ctx, rc.UserID, runID)
+	if err != nil {
+		n.logf("card: read run", err)
+		return cardFail()
+	}
+	pp := n.publicationParkOf(ctx, rc)
+	base, _ := n.baseURL(ctx)
+	view := projectCard(dto, rc, pp, readAt)
+	blocks, fallback, fp := w.renderCard(view, base)
+	meta := &cardMeta{fingerprint: fp, seq: cardSeq, status: rc.Status + "|" + rc.Health, final: view.Terminal}
+	render := func() (string, []slack.Block) { return fallback, blocks }
+	w.setLastWrite(runID, w.now())
+
+	switch {
+	case !hasAnchor:
+		_, recorded, st := n.postFirstRootCard(ctx, rc, fallback, blocks, " (card)", meta)
+		if st != stepOK {
+			return cardFail()
+		}
+		if !recorded {
+			return cardResult{} // posted but not recorded: a retry would post a second root
+		}
+		n.afterRootMoved(rc)
+		return cardResult{}
+
+	case n.verifier.Check(channel, anchor) == VerdictMismatch:
+		if _, ok := n.replaceAnchorCard(ctx, rc, anchor, render, meta); !ok {
+			return cardFail()
+		}
+		n.afterRootMoved(rc)
+		return cardResult{}
+	}
+
+	// A live anchor on the verified DM: an equal fingerprint makes no call.
+	current := anchor
+	if anchor.CardFingerprint.Valid && anchor.CardFingerprint.String == fp {
+		row, err := n.cardStore.RecordSlackCardCheck(ctx, store.RecordSlackCardCheckParams{
+			CardSeq: pgtype.Int8{Int64: meta.seq, Valid: true}, CardRenderedStatus: pgconv.Text(meta.status), Final: meta.final,
+			RunID: runID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
+		})
+		if err != nil {
+			return n.cardRecordFailed("record card check", err)
+		}
+		current = row
+	} else {
+		editPrio := prio
+		switch {
+		case view.Terminal && editPrio < PriorityTerminal:
+			editPrio = PriorityTerminal
+		case editPrio == 0:
+			editPrio = PriorityStatus
+		}
+		for attempt := 0; ; attempt++ {
+			st, err := n.sendAnchoredCard(ctx, rc, &anchor, render, meta, func(ch string) error {
+				return n.poster.UpdateBlocks(WithSlackPriority(ctx, editPrio), ch, anchor.RootTs, fallback, blocks)
+			})
+			if st == stepMoved {
+				n.afterRootMoved(rc)
+				return cardResult{}
+			}
+			if st == stepStop {
+				return cardFail()
+			}
+			if err == nil {
+				break
+			}
+			if attempt == 0 && isInvalidBlocks(err) && hasPlanBlock(blocks) {
+				// Slack refused the plan block: render the plan as a bullet list from now on, for
+				// the life of the process, and retry once through the same admission.
+				w.noPlanOnce.Do(func() {
+					n.logger.Warn("slack card: plan blocks rejected by Slack (invalid_blocks); rendering plans as lists from now on")
+				})
+				w.noPlan.Store(true)
+				blocks, fallback, fp = w.renderCard(view, base)
+				meta.fingerprint = fp
+				continue
+			}
+			return n.cardEditFailed(err, editPrio)
+		}
+		row, err := n.cardStore.RecordSlackCardRender(ctx, store.RecordSlackCardRenderParams{
+			CardFingerprint: pgconv.Text(meta.fingerprint), CardSeq: pgtype.Int8{Int64: meta.seq, Valid: true},
+			CardRenderedStatus: pgconv.Text(meta.status), Final: meta.final,
+			RunID: runID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
+		})
+		if err != nil {
+			return n.cardRecordFailed("record card render", err)
+		}
+		current = row
+	}
+	w.setLastWrite(runID, w.now())
+	if meta.final {
+		w.forgetLastWrite(runID)
+	}
+	n.cardThreadWork(ctx, rc, current)
+	return cardResult{}
+}
+
+// cardRecordFailed ends a pass whose bookkeeping write failed. No row means the anchor moved
+// under the write, so the run is looked at again soon; anything else is logged and retried.
+func (n *Notifier) cardRecordFailed(what string, err error) cardResult {
+	if !errors.Is(err, pgx.ErrNoRows) {
+		n.logf(what, err)
+	}
+	return cardFail()
+}
+
+// cardEditFailed classifies a failed card edit: a 429 defers every edit until its Retry-After, a
+// budget denial waits for the budget's next token, anything else backs off.
+func (n *Notifier) cardEditFailed(err error, prio Priority) cardResult {
+	w := n.cards
+	now := w.now()
+	var rl *slack.RateLimitedError
+	switch {
+	case errors.As(err, &rl):
+		at := now.Add(max(rl.RetryAfter, time.Second))
+		w.mu.Lock()
+		if at.After(w.editNotBefore) {
+			w.editNotBefore = at
+		}
+		w.mu.Unlock()
+		return cardResult{retry: true, at: at}
+	case errors.Is(err, ErrSlackBudgetDenied):
+		if at := n.nextAdmission(prio); at.After(now) {
+			return cardResult{retry: true, at: at}
+		}
+		return cardFail()
+	}
+	n.logf("card: edit root", err)
+	return cardFail()
+}
+
+// afterRootMoved is what a root creation or replacement hands the drain: the gate and question
+// bound to the old message are gone, so a state event re-drives them against the new anchor.
+func (n *Notifier) afterRootMoved(rc store.GetSlackRunContextRow) {
+	select {
+	case n.ch <- stateEvent{runID: rc.ID, status: rc.Status}:
+	default:
+		n.logger.Warn("slack notifier: queue full, the card writer's state event was dropped; the next event restores the thread", "run", rc.ID.String())
+	}
+}
+
+// cardThreadWork enqueues a threadReconcile event when the run's thread has work the card pass
+// can see: a missing decision (the gate or question the state calls for is not the anchor's), a
+// pending gate close, or a gate card left open after the run left awaiting_approval.
+func (n *Notifier) cardThreadWork(ctx context.Context, rc store.GetSlackRunContextRow, anchor store.SlackRunMessage) {
+	gateOpen := anchor.GateTs.Valid && anchor.GateTs.String != ""
+	need := false
+	switch {
+	case anchor.GateClosePending:
+		need = true
+	case gateOpen && rc.Status != "awaiting_approval":
+		need = true
+	case rc.Status == "awaiting_approval":
+		// handleGate's own condition: a plan newer than the card's generation, or a higher revision.
+		count, err := n.store.CountRunPlanMessages(ctx, rc.ID)
+		if err != nil || count < 1 {
+			break
+		}
+		stored := int64(0)
+		if anchor.GateGeneration.Valid {
+			stored = int64(anchor.GateGeneration.Int32)
+		}
+		need = count > stored || gateRevisionAdvanced(rc, anchor)
+	case rc.Status == "awaiting_input":
+		need = rc.LatestQuestionID != "" && (!anchor.QuestionID.Valid || anchor.QuestionID.String != rc.LatestQuestionID)
+	}
+	if need {
+		n.enqueueReconcile(rc.ID)
+	}
+}
+
+// enqueueReconcile queues a threadReconcile event for the drain without blocking, one per run
+// until the drain takes it.
+func (n *Notifier) enqueueReconcile(runID uuid.UUID) {
+	if _, queued := n.reconcileQueued.LoadOrStore(runID, struct{}{}); queued {
+		return
+	}
+	select {
+	case n.ch <- stateEvent{runID: runID, reconcile: true}:
+	default:
+		n.reconcileQueued.Delete(runID)
+		n.logger.Warn("slack notifier: queue full, dropping a thread reconcile", "run", runID.String())
+	}
+}
+
+// handleReconcile is the drain's threadReconcile event: only the run's gate, question and pending
+// gate close, never a root edit.
+func (n *Notifier) handleReconcile(ctx context.Context, runID uuid.UUID) {
+	n.reconcileQueued.Delete(runID)
+	if !n.cardActive() {
+		return
+	}
+	rc, err := n.store.GetSlackRunContext(ctx, runID)
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			n.logf("load run context (reconcile)", err)
+		}
+		return
+	}
+	if cardExcludedKind(rc.Kind) || !n.deliverable(ctx, rc.UserID) {
+		return
+	}
+	anchor, err := n.store.GetSlackRunMessage(ctx, runID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			n.markCard(runID, cardEventPrio(rc.Status)) // no root yet: the writer creates it
+		} else {
+			n.logf("load anchor (reconcile)", err)
+		}
+		return
+	}
+	base, _ := n.baseURL(ctx)
+	render := func() (string, []slack.Block) {
+		blocks, fallback := rootBlocks(rc, base)
+		return fallback, blocks
+	}
+	if n.handleGate(ctx, rc, &anchor, render, base) != stepOK {
+		return
+	}
+	n.handleQuestion(ctx, rc, &anchor, render, base)
+}

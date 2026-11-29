@@ -26,6 +26,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/agentsource"
 	"github.com/vtmocanu/uzi/api/internal/analyticsprecompute"
 	"github.com/vtmocanu/uzi/api/internal/anthropic"
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/codexauth"
 	"github.com/vtmocanu/uzi/api/internal/codexusagepoller"
 	"github.com/vtmocanu/uzi/api/internal/config"
@@ -746,6 +747,11 @@ func run() error {
 		slacksvc.WithWeeklyLimit(weeklyLimits.ForRunID),
 		slacksvc.WithDeliveryVerifier(slackDelivery),
 	)
+	// Live run card (PRD #4845): an inbound gate or answer, and a Slack link confirmation, mark the
+	// run for the card writer. All three are non-blocking.
+	slackGate.SetOnDecision(slackNotifier.MarkDecision)
+	slackReplier.SetOnDecision(slackNotifier.MarkDecision)
+	slackLinker.SetOnLinkConfirmed(slackNotifier.OnLinkConfirmed)
 	// Notifications write seam (PRD #46 M2): the one place that creates notification
 	// rows. It persists the row first, then delivers best-effort through slackNotifier
 	// (reusing its per-user opt-in gating + drain goroutine via a separate queue). The
@@ -1175,6 +1181,9 @@ func run() error {
 
 	h := handler.New(pool, q, cfg, box, svc, wsvc, pcheck, liveHub, settingsCache)
 	h.SetWeeklyLimit(weeklyLimits)
+	// The Slack live run card reads the run detail through the handler, as the owner and trimmed
+	// to what the card projects (PRD #4845). Set before slackNotifier.Run starts the card writer.
+	slackNotifier.SetRunCardSource(slackCardSource{h: h, q: q})
 	// External issue tracker connections and the repo link (PRD #4173 M4). The link and
 	// the reconnect rule run in transactions on the pool. An empty allowlist
 	// (ISSUE_TRACKER_ALLOWED_BASE_URLS) still boots: Connect then refuses every URL.
@@ -2344,4 +2353,22 @@ func stripXFF(next http.Handler) http.Handler {
 		r.Header.Del("Forwarded")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// slackCardSource is the slacksvc.RunCardSource: the run detail the live run card renders, read
+// through the handler's RunDetail as the run's owner (never widened to an admin's view) and
+// trimmed to what the card projects.
+type slackCardSource struct {
+	h *handler.Handler
+	q *store.Queries
+}
+
+func (s slackCardSource) RunCard(ctx context.Context, ownerID, runID uuid.UUID) (apitypes.RunDTO, time.Time, error) {
+	owner, err := s.q.GetUserByID(ctx, ownerID)
+	if err != nil {
+		return apitypes.RunDTO{}, time.Time{}, fmt.Errorf("load run owner: %w", err)
+	}
+	owner.IsAdmin = false
+	dto, meta, err := s.h.RunDetail(ctx, owner, runID, handler.RunDetailOptions{OwnerOnly: true, ForCard: true})
+	return dto, meta.ReadAt, err
 }

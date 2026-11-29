@@ -88,7 +88,15 @@ type Linker struct {
 	// dmSent tracks the last DM time per Slack target for the per-target cooldown.
 	// Guarded by mu; pruned on each check so it stays bounded by the request rate.
 	dmSent map[string]time.Time
+	// onConfirmed is told the Slack id of a link that was just confirmed (PRD #4845), off the
+	// inbound path. Set once at startup, before the Linker handles anything.
+	onConfirmed func(slackID string)
 }
+
+// SetOnLinkConfirmed registers the listener told when a Confirm press linked an account, so the
+// notifier can give that user's waiting runs their cards and gates. The Linker runs it on its own
+// goroutine; it is never called for a repeated press that changed nothing.
+func (l *Linker) SetOnLinkConfirmed(fn func(slackID string)) { l.onConfirmed = fn }
 
 // NewLinker builds a Linker. poster is the shared bot-token Slack surface (reads
 // the current token per call, so a hot rotation is picked up).
@@ -241,6 +249,9 @@ func (l *Linker) HandleBlockAction(ctx context.Context, a BlockAction) {
 			return
 		}
 		if n > 0 {
+			if l.onConfirmed != nil {
+				go l.onConfirmed(slackID)
+			}
 			l.updateDM(ctx, a, "✅ Linked — run notifications will arrive here.")
 		} else {
 			// 0 rows: already confirmed, or the link was cleared / never existed.

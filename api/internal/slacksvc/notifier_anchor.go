@@ -3,11 +3,14 @@ package slacksvc
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/slack-go/slack"
 
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -45,14 +48,36 @@ func (n *Notifier) deliverable(ctx context.Context, ownerID uuid.UUID) bool {
 // anchor, rebinds *anchor to the replacement and reports stepMoved. Undeliverable and Unknown
 // make no call and report stepStop. op's own error is returned with stepOK for the caller to
 // log, exactly as before the verifier existed.
+//
+// With the live card active the drain never replaces an anchor (PRD #4845 module 4, one writer):
+// a Mismatch marks the run for the card writer, which replaces the root, and stops the event.
 func (n *Notifier) sendAnchored(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage,
 	render func() (string, []slack.Block), op func(channel string) error) (step, error) {
+	return n.sendAnchoredCard(ctx, rc, anchor, render, nil, op)
+}
+
+// cardMeta is the card render bookkeeping a root post or swap records with the anchor.
+type cardMeta struct {
+	fingerprint string
+	seq         int64
+	status      string // composite `status|health`
+	final       bool
+}
+
+// sendAnchoredCard is sendAnchored for the card writer when meta is set: a Mismatch then replaces
+// the anchor with the card render and records meta with the swap. A nil meta is a drain caller.
+func (n *Notifier) sendAnchoredCard(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage,
+	render func() (string, []slack.Block), meta *cardMeta, op func(channel string) error) (step, error) {
 	res := n.verifier.sendRun(ctx, rc.UserID, ToAnchor(*anchor), op)
 	switch res.Verdict {
 	case VerdictMatch:
 		return stepOK, res.Err
 	case VerdictMismatch:
-		moved, ok := n.replaceAnchor(ctx, rc, *anchor, render)
+		if meta == nil && n.cardActive() {
+			n.markCard(rc.ID, PriorityStatus)
+			return stepStop, nil
+		}
+		moved, ok := n.replaceAnchorCard(ctx, rc, *anchor, render, meta)
 		if !ok {
 			return stepStop, nil
 		}
@@ -77,6 +102,12 @@ func (n *Notifier) sendAnchored(ctx context.Context, rc store.GetSlackRunContext
 // Mismatch and retries.
 func (n *Notifier) replaceAnchor(ctx context.Context, rc store.GetSlackRunContextRow, old store.SlackRunMessage,
 	render func() (string, []slack.Block)) (store.SlackRunMessage, bool) {
+	return n.replaceAnchorCard(ctx, rc, old, render, nil)
+}
+
+// replaceAnchorCard is replaceAnchor that records the card render meta (nil = none) with the swap.
+func (n *Notifier) replaceAnchorCard(ctx context.Context, rc store.GetSlackRunContextRow, old store.SlackRunMessage,
+	render func() (string, []slack.Block), meta *cardMeta) (store.SlackRunMessage, bool) {
 	if _, err := n.store.InvalidateSlackRunDelivery(ctx, store.InvalidateSlackRunDeliveryParams{
 		RunID: old.RunID, ChannelID: old.ChannelID, RootTs: old.RootTs,
 	}); err != nil {
@@ -101,10 +132,14 @@ func (n *Notifier) replaceAnchor(ctx context.Context, rc store.GetSlackRunContex
 		return store.SlackRunMessage{}, false
 	}
 
-	swapped, err := n.store.SwapSlackRunAnchor(ctx, store.SwapSlackRunAnchorParams{
+	swap := store.SwapSlackRunAnchorParams{
 		NewChannelID: res.Channel, NewRootTs: ts,
 		RunID: old.RunID, OldChannelID: old.ChannelID, OldRootTs: old.RootTs,
-	})
+	}
+	if meta != nil {
+		swap.CardFingerprint, swap.CardSeq, swap.CardRenderedStatus, swap.CardFinalAt = meta.params(n.cards.now())
+	}
+	swapped, err := n.store.SwapSlackRunAnchor(ctx, swap)
 	if errors.Is(err, pgx.ErrNoRows) {
 		n.deleteMessage(ctx, res.Channel, ts)
 		return store.SlackRunMessage{}, false
@@ -126,6 +161,11 @@ func (n *Notifier) replaceAnchor(ctx context.Context, rc store.GetSlackRunContex
 // deletes the post and reports stepStop: another writer owns the thread, so nothing more is
 // posted under this orphan. what names the call site in the log line.
 func (n *Notifier) postFirstRoot(ctx context.Context, rc store.GetSlackRunContextRow, fallback string, blocks []slack.Block, what string) (saved store.SlackRunMessage, recorded bool, st step) {
+	return n.postFirstRootCard(ctx, rc, fallback, blocks, what, nil)
+}
+
+// postFirstRootCard is postFirstRoot that records the card render meta (nil = none) with the insert.
+func (n *Notifier) postFirstRootCard(ctx context.Context, rc store.GetSlackRunContextRow, fallback string, blocks []slack.Block, what string, meta *cardMeta) (saved store.SlackRunMessage, recorded bool, st step) {
 	var ts string
 	res := n.verifier.sendRun(ctx, rc.UserID, ToVerifiedDM(), func(ch string) error {
 		var err error
@@ -139,12 +179,14 @@ func (n *Notifier) postFirstRoot(ctx context.Context, rc store.GetSlackRunContex
 		n.logf("post root"+what, res.Err)
 		return store.SlackRunMessage{}, false, stepStop
 	}
-	saved, err := n.store.InsertSlackRunAnchor(ctx, store.InsertSlackRunAnchorParams{
-		RunID: rc.ID, ChannelID: res.Channel, RootTs: ts,
-	})
+	insert := store.InsertSlackRunAnchorParams{RunID: rc.ID, ChannelID: res.Channel, RootTs: ts}
+	if meta != nil {
+		insert.CardFingerprint, insert.CardSeq, insert.CardRenderedStatus, insert.CardFinalAt = meta.params(n.cards.now())
+	}
+	saved, err := n.store.InsertSlackRunAnchor(ctx, insert)
 	if errors.Is(err, pgx.ErrNoRows) {
 		n.deleteMessage(ctx, res.Channel, ts)
-		delete(n.rootRenders, rc.ID)
+		n.forgetRoot(rc.ID)
 		return store.SlackRunMessage{}, false, stepStop
 	}
 	n.rememberRoot(rc, res.Channel, ts, fallback, blocks)
@@ -153,6 +195,15 @@ func (n *Notifier) postFirstRoot(ctx context.Context, rc store.GetSlackRunContex
 		return store.SlackRunMessage{RunID: rc.ID, ChannelID: res.Channel, RootTs: ts}, false, stepOK
 	}
 	return saved, true, stepOK
+}
+
+// params is the render metadata as the insert and swap queries take it.
+func (m *cardMeta) params(now time.Time) (fp pgtype.Text, seq pgtype.Int8, status pgtype.Text, final pgtype.Timestamptz) {
+	fp, seq, status = pgconv.Text(m.fingerprint), pgtype.Int8{Int64: m.seq, Valid: true}, pgconv.Text(m.status)
+	if m.final {
+		final = pgtype.Timestamptz{Time: now, Valid: true}
+	}
+	return fp, seq, status, final
 }
 
 // deleteMessage retires a root the notifier posted and may not keep. Best-effort and bounded by

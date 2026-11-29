@@ -37,7 +37,7 @@ func (n *Notifier) handleHealth(ctx context.Context, ev healthEvent) {
 		return
 	}
 	if isTerminalStatus(rc.Status) {
-		defer func() { delete(n.rootRenders, rc.ID) }()
+		defer n.forgetRoot(rc.ID)
 	}
 	if !n.deliverable(ctx, rc.UserID) {
 		return // unlinked, opted out mid-run, deactivated, unconfirmed or unproven → drop
@@ -146,6 +146,19 @@ func (n *Notifier) redriveDecisions(ctx context.Context, rc store.GetSlackRunCon
 // unrecoverable error; moved is true when the anchor was replaced with a fresh root. It is the health path's counterpart to handle's inline anchor
 // flow (which also threads terminal outcome events, so the two are not merged).
 func (n *Notifier) ensureRoot(ctx context.Context, rc store.GetSlackRunContextRow, base string) (anchor store.SlackRunMessage, moved, ok bool) {
+	if n.cardActive() {
+		// One writer (PRD #4845): the card writer posts, edits and replaces the root. This path
+		// only needs the existing anchor to thread under; with none, the nudge is dropped.
+		n.markCard(rc.ID, PriorityStatus)
+		existing, err := n.store.GetSlackRunMessage(ctx, rc.ID)
+		if err != nil {
+			if !errors.Is(err, pgx.ErrNoRows) {
+				n.logf("load anchor (health)", err)
+			}
+			return store.SlackRunMessage{}, false, false
+		}
+		return existing, false, true
+	}
 	blocks, fallback := rootBlocks(rc, base)
 	render := func() (string, []slack.Block) { return fallback, blocks }
 	existing, err := n.store.GetSlackRunMessage(ctx, rc.ID)
@@ -173,7 +186,19 @@ type rootRender struct {
 	blocks                        []slack.Block
 }
 
+// forgetRoot drops a run's remembered root render. The card writer owns the root once the card is
+// active and never uses rootRenders, a drain-owned map, so this is then a no-op.
+func (n *Notifier) forgetRoot(runID uuid.UUID) {
+	if n.cardActive() {
+		return
+	}
+	delete(n.rootRenders, runID)
+}
+
 func (n *Notifier) rememberRoot(rc store.GetSlackRunContextRow, channel, ts, fallback string, blocks []slack.Block) {
+	if n.cardActive() {
+		return // the card writer's goroutine may be the caller; rootRenders is drain-owned
+	}
 	const maxRootRenders = 1024
 	if n.rootRenders == nil {
 		n.rootRenders = make(map[uuid.UUID]rootRender)
@@ -189,6 +214,10 @@ func (n *Notifier) rememberRoot(rc store.GetSlackRunContextRow, channel, ts, fal
 }
 
 func (n *Notifier) updateRoot(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block)) step {
+	if n.cardActive() {
+		n.markCard(rc.ID, cardEventPrio(rc.Status)) // the card writer owns the root
+		return stepOK
+	}
 	fallback, blocks := render()
 	st, err := n.sendAnchored(ctx, rc, anchor, render, func(ch string) error {
 		prior, known := n.rootRenders[rc.ID]

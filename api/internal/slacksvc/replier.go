@@ -94,6 +94,9 @@ type Replier struct {
 	poster Poster
 	logger *slog.Logger
 
+	// onDecision: see SetOnDecision.
+	onDecision func(runID uuid.UUID)
+
 	mu      sync.Mutex
 	inbound map[string]*floodWindow // per-Slack-user flood window
 	told    map[string]time.Time    // per (user, notice-kind) coalesce memory
@@ -139,6 +142,16 @@ type floodWindow struct {
 
 // NewReplier builds a Replier. svc is the ownership-checked run service (the same
 // adapter the gatekeeper uses); poster is the shared bot-token Slack surface.
+// SetOnDecision registers the listener told, without blocking, after a reply resolved a run's gate
+// or answered its question (PRD #4845: the card writer refreshes the root). Call once at startup.
+func (r *Replier) SetOnDecision(fn func(runID uuid.UUID)) { r.onDecision = fn }
+
+func (r *Replier) decided(runID uuid.UUID) {
+	if r.onDecision != nil {
+		r.onDecision(runID)
+	}
+}
+
 func NewReplier(s ReplierStore, svc PlanGateSubmitter, poster Poster, logger *slog.Logger) *Replier {
 	if logger == nil {
 		logger = slog.Default()
@@ -297,6 +310,7 @@ func (r *Replier) HandleMessage(ctx context.Context, m MessageReply) {
 			return
 		}
 		r.editGateMessage(ctx, user.ID, m, anchor, "🔁 Revising the plan with your feedback…")
+		r.decided(anchor.RunID)
 		r.ack(ctx, m)
 
 	case run.Status == "awaiting_approval" && anchor.GateState.Valid && anchor.GateState.String == gateStateRejectPending:
@@ -458,6 +472,7 @@ func (r *Replier) answer(ctx context.Context, m MessageReply, userID uuid.UUID, 
 	err := r.svc.SubmitAnswer(ctx, userID, anchor.RunID, qid, text)
 	switch {
 	case err == nil:
+		r.decided(anchor.RunID)
 		r.ack(ctx, m)
 	case errors.Is(err, ErrAnswerStale), errors.Is(err, ErrNotAwaitingInput):
 		// Lost a race to another surface between the status read and this submit. Surfaced
@@ -513,6 +528,7 @@ func (r *Replier) resolveGate(ctx context.Context, ownerID uuid.UUID, m MessageR
 	}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		r.logf("clear gate", err)
 	}
+	r.decided(anchor.RunID)
 }
 
 // editGateMessage edits the gate message to a neutral, button-free state WITHOUT clearing the

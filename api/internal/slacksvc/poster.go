@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/slack-go/slack"
 )
@@ -46,6 +47,11 @@ func (p *slackPoster) api(ctx context.Context) (*slack.Client, error) {
 		opts = append(opts, slack.OptionAPIURL(base))
 	}
 	return slack.New(tok, opts...), nil
+}
+
+// NextAdmission is when the chat.update budget next admits a write at prio (zero: unlimited).
+func (p *slackPoster) NextAdmission(method string, prio Priority) time.Time {
+	return p.budget.NextAdmit(method, prio)
 }
 
 func (p *slackPoster) OpenDM(ctx context.Context, slackUserID string) (string, error) {

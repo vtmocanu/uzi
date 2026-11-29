@@ -414,3 +414,50 @@ func TestSlackAnchorFencesLiveDB(t *testing.T) {
 		}
 	})
 }
+
+// ListSlackCardRunsForUser backs the link-confirmed hook: the user's own non-terminal repo-backed
+// runs of a kind that gets a card, newest first and bounded.
+func TestListSlackCardRunsForUserLiveDB(t *testing.T) {
+	fx := newWPFixture(t)
+	excluded := []string{"chat", "cross_check", "judge", "self_improve"}
+	live := fx.run(wpRun{status: "running"})
+	waiting := fx.run(wpRun{status: "awaiting_approval"})
+	queued := fx.run(wpRun{status: "queued"})
+	fx.run(wpRun{status: "completed"})
+	fx.run(wpRun{status: "failed"})
+	fx.run(wpRun{status: "cancelled"})
+	fx.run(wpRun{status: "running", kind: "self_improve"})
+
+	// Another user's live run on the same repo is never listed.
+	other := saUser(fx, true)
+	fx.iid++
+	mustExec(fx.ctx, t, fx.pool, `INSERT INTO runs (id, user_id, repo_id, issue_iid, issue_title, issue_description, status)
+		VALUES ($1, $2, $3, $4, 't', 'd', 'running')`, uuid.New(), other, fx.repoID, fx.iid)
+
+	ids, err := fx.q.ListSlackCardRunsForUser(fx.ctx, store.ListSlackCardRunsForUserParams{UserID: fx.userID, ExcludedKinds: excluded})
+	if err != nil {
+		t.Fatalf("ListSlackCardRunsForUser: %v", err)
+	}
+	got := map[uuid.UUID]bool{}
+	for _, id := range ids {
+		got[id] = true
+	}
+	if len(ids) != 3 || !got[live] || !got[waiting] || !got[queued] {
+		t.Fatalf("want exactly the three non-terminal issue runs of the user, got %v", ids)
+	}
+
+	// The exclusion list is the caller's: without self_improve in it the run is listed.
+	ids, err = fx.q.ListSlackCardRunsForUser(fx.ctx, store.ListSlackCardRunsForUserParams{UserID: fx.userID, ExcludedKinds: []string{"chat"}})
+	if err != nil || len(ids) != 4 {
+		t.Fatalf("a kind the caller does not exclude must be listed: %v err=%v", ids, err)
+	}
+
+	// Bounded.
+	for i := 0; i < 205; i++ {
+		fx.run(wpRun{status: "queued"})
+	}
+	ids, err = fx.q.ListSlackCardRunsForUser(fx.ctx, store.ListSlackCardRunsForUserParams{UserID: fx.userID, ExcludedKinds: excluded})
+	if err != nil || len(ids) != 200 {
+		t.Fatalf("the list is bounded to 200, got %d err=%v", len(ids), err)
+	}
+}

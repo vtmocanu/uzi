@@ -43,7 +43,11 @@ func (n *Notifier) handle(ctx context.Context, ev stateEvent) {
 	// by setupChatConvo's terminal check + the evict-cap.
 	if isTerminalStatus(ev.status) {
 		defer n.evictChatConvo(ev.runID)
-		defer func() { delete(n.rootRenders, ev.runID) }()
+		defer n.forgetRoot(ev.runID)
+	}
+	if ev.reconcile {
+		n.handleReconcile(ctx, ev.runID)
+		return
 	}
 	rc, err := n.store.GetSlackRunContext(ctx, ev.runID)
 	if err != nil {
@@ -98,8 +102,14 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 	render := func() (string, []slack.Block) { return fallback, blocks }
 
 	existing, err := n.store.GetSlackRunMessage(ctx, rc.ID)
+	carded := n.cardActive()
 	var anchor store.SlackRunMessage
 	switch {
+	case errors.Is(err, pgx.ErrNoRows) && carded:
+		// One writer (PRD #4845): the card writer creates the root and then enqueues a state
+		// event, which drives everything below against the new anchor.
+		n.markCard(rc.ID, cardEventPrio(rc.Status))
+		return stepStop
 	case errors.Is(err, pgx.ErrNoRows):
 		saved, recorded, st := n.postFirstRoot(ctx, rc, fallback, blocks, "")
 		if st != stepOK {
@@ -138,7 +148,9 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 		return stepStop
 	default:
 		anchor = existing
-		if st := n.updateRoot(ctx, rc, &anchor, render); st != stepOK {
+		if carded {
+			n.markCard(rc.ID, cardEventPrio(rc.Status)) // the card writer owns the root
+		} else if st := n.updateRoot(ctx, rc, &anchor, render); st != stepOK {
 			return st
 		}
 		// State events are serial, but can be late or repeated. The fetched hold and
@@ -513,6 +525,7 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 		}
 		n.logf("record question", err)
 	}
+	n.markCard(rc.ID, PriorityDecision)
 	return stepOK
 }
 
@@ -660,29 +673,63 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 			}
 			n.logf("record gate", err)
 		}
+		n.markCard(rc.ID, PriorityDecision)
 		return stepOK
 	}
 
 	if gateOpen {
-		// The clear is bound to the gate this event closes (ts and generation), so a newer card
-		// stamped meanwhile survives it; it runs whether or not the edit landed.
-		closedTs, closedGen := anchor.GateTs, anchor.GateGeneration
-		st, err := n.sendAnchored(ctx, rc, anchor, render, func(ch string) error {
-			return n.poster.UpdateBlocks(ctx, ch, closedTs.String, "Plan gate closed",
-				gateResolvedBlocks("Plan already handled — this gate is closed."))
-		})
-		if st != stepOK {
-			return st
-		}
-		if err != nil {
-			n.logf("close gate", err)
-		}
-		if _, err := n.store.ClearSlackRunGateIf(ctx, store.ClearSlackRunGateIfParams{
+		return n.closeGate(ctx, rc, anchor, render)
+	}
+	return stepOK
+}
+
+// closeGate closes the open gate card of a run that left awaiting_approval.
+//
+// With the live card active the close is durable (PRD #4845 module 4): the decision to close is
+// first recorded as gate_close_pending, fenced to this gate, then the edit is made at decision
+// priority and the gate cleared only after it landed. A denied, failed or rate-limited edit keeps
+// gate_ts and the pending flag, and the writer's thread check enqueues a threadReconcile event
+// that runs this again (a mark is also armed, so a quiet run is retried too). Without the card
+// the clear runs whether or not the edit landed, exactly as before.
+//
+// The clear is bound to the gate this call closes (ts and generation), so a newer card stamped
+// meanwhile survives it.
+func (n *Notifier) closeGate(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block)) step {
+	closedTs, closedGen := anchor.GateTs, anchor.GateGeneration
+	carded := n.cardActive()
+	if carded {
+		if _, err := n.cardStore.SetSlackGateClosePendingIf(ctx, store.SetSlackGateClosePendingIfParams{
 			RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
 			ExpectedGateTs: closedTs, ExpectedGateGeneration: closedGen,
-		}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			n.logf("clear gate", err)
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return stepStop // the gate moved on or the anchor moved: nothing of ours to close
+			}
+			n.logf("mark gate close pending", err)
 		}
+	}
+	st, err := n.sendAnchored(ctx, rc, anchor, render, func(ch string) error {
+		return n.poster.UpdateBlocks(WithSlackPriority(ctx, PriorityDecision), ch, closedTs.String, "Plan gate closed",
+			gateResolvedBlocks("Plan already handled — this gate is closed."))
+	})
+	if st != stepOK {
+		return st
+	}
+	if err != nil {
+		n.logf("close gate", err)
+		if carded && !permanentEditError(err) {
+			// Keep the gate: the close is retried, paced by the admission budget's next token.
+			n.markCardAfter(rc.ID, PriorityDecision, n.nextAdmission(PriorityDecision))
+			return stepOK
+		}
+	}
+	if _, err := n.store.ClearSlackRunGateIf(ctx, store.ClearSlackRunGateIfParams{
+		RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
+		ExpectedGateTs: closedTs, ExpectedGateGeneration: closedGen,
+	}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		n.logf("clear gate", err)
+	} else if err == nil {
+		n.markCard(rc.ID, PriorityDecision)
 	}
 	return stepOK
 }

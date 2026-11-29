@@ -124,7 +124,14 @@ type Gatekeeper struct {
 	logger *slog.Logger
 	// verifier re-resolves the owner's DM before every card edit (PRD #4845).
 	verifier *DeliveryVerifier
+	// onDecision is told, without blocking, when a press resolved a run's gate (PRD #4845: the
+	// card writer refreshes the root). Nil = nobody listens.
+	onDecision func(runID uuid.UUID)
 }
+
+// SetOnDecision registers the listener told after a gate press resolved a run's gate. Call once
+// at startup; the listener must not block.
+func (g *Gatekeeper) SetOnDecision(fn func(runID uuid.UUID)) { g.onDecision = fn }
 
 // SetDeliveryVerifier shares the process-wide verifier (and its DM cache) with the notifier and
 // replier. Call once at startup; without it the gatekeeper uses one built from its own store and
@@ -339,6 +346,9 @@ func (g *Gatekeeper) resolveGate(ctx context.Context, ownerID uuid.UUID, a Block
 		ExpectedGateTs: anchor.GateTs, ExpectedGateGeneration: anchor.GateGeneration,
 	}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		g.logf("clear gate", err)
+	}
+	if g.onDecision != nil {
+		g.onDecision(anchor.RunID)
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,28 +19,26 @@ type RunCardSource interface {
 	RunCard(ctx context.Context, ownerID, runID uuid.UUID) (dto apitypes.RunDTO, readAt time.Time, err error)
 }
 
-// cardSources holds the source set by SetRunCardSource, keyed by notifier. The Notifier struct
-// is not edited in this unit; the writer unit moves the value onto the struct and deletes this.
-var cardSources sync.Map // *Notifier -> RunCardSource
+// cardSourceBox lets the notifier hold the source in an atomic pointer.
+type cardSourceBox struct{ src RunCardSource }
 
 // SetRunCardSource installs the run card source. A nil source (the default) keeps today's root
-// rendering. It changes no behaviour in this unit: nothing reads the source yet.
+// rendering; a non-nil one (with a store that has the card queries) turns the card writer on.
+// Call it before Run.
 func (n *Notifier) SetRunCardSource(src RunCardSource) {
 	if src == nil {
-		cardSources.Delete(n)
+		n.cardSource.Store(nil)
 		return
 	}
-	cardSources.Store(n, src)
+	n.cardSource.Store(&cardSourceBox{src: src})
 }
 
 // runCardSource returns the installed source, or nil.
 func (n *Notifier) runCardSource() RunCardSource {
-	v, ok := cardSources.Load(n)
-	if !ok {
-		return nil
+	if b := n.cardSource.Load(); b != nil {
+		return b.src
 	}
-	src, _ := v.(RunCardSource)
-	return src
+	return nil
 }
 
 // cardView is the allowlisted projection the card renderer reads: identity, status and park

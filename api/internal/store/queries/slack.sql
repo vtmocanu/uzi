@@ -509,3 +509,17 @@ SET card_seq = @card_seq, card_rendered_status = @card_rendered_status, card_che
 WHERE run_id = @run_id
   AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
 RETURNING *;
+
+-- name: ListSlackCardRunsForUser :many
+-- The user's live-card candidates (PRD #4845 M3): their non-terminal, repo-backed runs whose kind
+-- gets a card (@excluded_kinds is chat, cross_check, judge, self_improve, passed from
+-- internal/runkind). Used when the user (re)links Slack, so a run that was already awaiting a
+-- decision gets its card and gate without waiting for the next event. Newest first, bounded.
+SELECT r.id
+FROM runs r
+WHERE r.user_id = @user_id
+  AND r.repo_id IS NOT NULL
+  AND r.status NOT IN ('completed', 'failed', 'cancelled')
+  AND r.kind <> ALL(@excluded_kinds::text[])
+ORDER BY r.created_at DESC
+LIMIT 200;

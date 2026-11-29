@@ -159,3 +159,31 @@ func (b *SlackBudget) Observe(method string, err error) {
 		m.notBefore = nb
 	}
 }
+
+// NextAdmit is when a write on method at prio would next be admitted: after the 429 window and
+// once the bucket holds the priority's reserve. Zero when the budget does not limit the method.
+// It consumes nothing.
+func (b *SlackBudget) NextAdmit(method string, prio Priority) time.Time {
+	if b == nil {
+		return time.Time{}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	m, ok := b.methods[method]
+	if !ok {
+		return time.Time{}
+	}
+	now := b.now()
+	tokens := m.tokens
+	if elapsed := now.Sub(m.last); elapsed > 0 {
+		tokens = min(tokens+elapsed.Seconds()*budgetRefillPerSec, budgetCapacity)
+	}
+	at := now
+	if need := prio.reserve() - tokens; need > 0 {
+		at = now.Add(time.Duration(need / budgetRefillPerSec * float64(time.Second)))
+	}
+	if m.notBefore.After(at) {
+		at = m.notBefore
+	}
+	return at
+}

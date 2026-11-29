@@ -12,7 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/slack-go/slack"
+
+	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
 type fakeClock struct {
@@ -338,5 +341,177 @@ func TestDeniedGateEditFallsBackToEphemeral(t *testing.T) {
 	last := e.fp.ephemerals[len(e.fp.ephemerals)-1]
 	if !strings.Contains(last.text, "Plan approved") {
 		t.Fatalf("a budget-denied gate edit must send the ephemeral: %+v", e.fp.ephemerals)
+	}
+}
+
+// A 429 on chat.update itself (not just Update): the next UpdateBlocks is denied without reaching
+// Slack until Retry-After has passed, and a 429 with no Retry-After header falls back to the
+// default 30 s window. Both end to end through the production poster and a stub server.
+func TestPosterUpdateBlocks429WindowEndToEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		retry string // Retry-After header, "" = none
+		wait  time.Duration
+	}{
+		{"retry-after header", "20", 20 * time.Second},
+		{"no retry-after header", "", budgetDefaultRetry},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, c := newTestBudget()
+			var limited atomic.Bool
+			limited.Store(true)
+			p, calls := posterAgainst(t, func(w http.ResponseWriter, r *http.Request) {
+				if limited.Load() {
+					if tc.retry != "" {
+						w.Header().Set("Retry-After", tc.retry)
+					}
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				okSlack(w, r)
+			}, b)
+			err := p.UpdateBlocks(context.Background(), "C1", "1.2", "x", nil)
+			if err == nil || errors.Is(err, ErrSlackBudgetDenied) {
+				t.Fatalf("the first call must reach Slack and fail with its 429, got %v", err)
+			}
+			limited.Store(false)
+			reached := calls.Load()
+			for _, call := range []func() error{
+				func() error { return p.UpdateBlocks(context.Background(), "C1", "1.2", "x", nil) },
+				func() error { return p.Update(context.Background(), "C1", "1.2", "x") },
+			} {
+				if err := call(); !errors.Is(err, ErrSlackBudgetDenied) {
+					t.Fatalf("inside the 429 window the call must be denied, got %v", err)
+				}
+			}
+			if calls.Load() != reached {
+				t.Fatal("a call denied by the 429 window reached Slack")
+			}
+			c.advance(tc.wait - time.Second)
+			if err := p.UpdateBlocks(context.Background(), "C1", "1.2", "x", nil); !errors.Is(err, ErrSlackBudgetDenied) {
+				t.Fatalf("still inside the window one second early, got %v", err)
+			}
+			c.advance(2 * time.Second)
+			if err := p.UpdateBlocks(context.Background(), "C1", "1.2", "x", nil); err != nil {
+				t.Fatalf("after the window the edit must go through: %v", err)
+			}
+		})
+	}
+}
+
+// A 429 from chat.postMessage is a different method's limit: it must not close the chat.update
+// budget.
+func TestPostMessage429DoesNotPoisonChatUpdate(t *testing.T) {
+	b, _ := newTestBudget()
+	p, calls := posterAgainst(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "chat.postMessage") {
+			w.Header().Set("Retry-After", "120")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		okSlack(w, r)
+	}, b)
+	var rl *slack.RateLimitedError
+	if _, err := p.PostBlocks(context.Background(), "C1", "", "x", nil); !errors.As(err, &rl) {
+		t.Fatalf("postMessage must surface the slack 429, got %v", err)
+	}
+	if _, err := p.Post(context.Background(), "C1", "", "x"); !errors.As(err, &rl) {
+		t.Fatalf("postMessage must surface the slack 429, got %v", err)
+	}
+	before := calls.Load()
+	if err := p.UpdateBlocks(context.Background(), "C1", "1.2", "x", nil); err != nil {
+		t.Fatalf("chat.update must still be admitted after a chat.postMessage 429: %v", err)
+	}
+	if err := p.Update(context.Background(), "C1", "1.2", "x"); err != nil {
+		t.Fatalf("chat.update must still be admitted after a chat.postMessage 429: %v", err)
+	}
+	if calls.Load() != before+2 {
+		t.Fatalf("both edits must reach Slack, calls %d -> %d", before, calls.Load())
+	}
+	if next := b.NextAdmit(MethodChatUpdate, PriorityDecision); next.After(b.now()) {
+		t.Fatalf("the update budget gained a not-before from a postMessage 429: %v", next)
+	}
+}
+
+// budgetEditPoster is a Poster whose edits go through the production poster's real admission
+// budget, and everything else through the recording fake.
+type budgetEditPoster struct {
+	*fakePoster
+	real *slackPoster
+}
+
+func (p *budgetEditPoster) UpdateBlocks(ctx context.Context, ch, ts, fb string, b []slack.Block) error {
+	return p.real.UpdateBlocks(ctx, ch, ts, fb, b)
+}
+
+func exhaustedBudgetPoster(t *testing.T) (*budgetEditPoster, *atomic.Int64) {
+	t.Helper()
+	b, _ := newTestBudget()
+	drainTo(t, b, 0)
+	real, calls := posterAgainst(t, okSlack, b)
+	return &budgetEditPoster{fakePoster: &fakePoster{}, real: real}, calls
+}
+
+// The gatekeeper's and replier's ephemeral fallbacks, driven by ErrSlackBudgetDenied from a really
+// exhausted budget rather than an injected error.
+func TestGatekeeperEphemeralFallbackOnExhaustedBudget(t *testing.T) {
+	e := newLiveEnv(t, "awaiting_approval")
+	e.withPlan()
+	e.state("awaiting_approval")
+	bp, calls := exhaustedBudgetPoster(t)
+	sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID)}
+	g := NewGatekeeper(e.ls, sub, bp, nil)
+	a := gateAction(ActionGateApprove, e.rc.ID)
+	a.MessageTS = e.ls.row.GateTs.String
+	g.HandleBlockAction(context.Background(), a)
+	if len(sub.approvals) != 1 {
+		t.Fatalf("the approval must still be recorded: %+v", sub.approvals)
+	}
+	if calls.Load() != 0 {
+		t.Fatal("the denied edit reached Slack")
+	}
+	if len(bp.ephemerals) == 0 || !strings.Contains(bp.ephemerals[len(bp.ephemerals)-1].text, "Plan approved") {
+		t.Fatalf("an edit denied by the real budget must fall back to the ephemeral: %+v", bp.ephemerals)
+	}
+}
+
+func TestReplierEphemeralFallbackOnExhaustedBudget(t *testing.T) {
+	runID, user := uuid.New(), store.User{ID: uuid.New()}
+	fs := &fakeReplierStore{user: user, anchor: anchorRow(runID, gateStateRejectPending)}
+	sub := &fakeSubmitter{run: awaitingRun(runID, user.ID)}
+	bp, calls := exhaustedBudgetPoster(t)
+	r := NewReplier(fs, sub, bp, nil)
+	r.HandleMessage(context.Background(), reply("wrong approach"))
+	if len(sub.submitted) != 1 || sub.submitted[0].kind != "reject_plan" {
+		t.Fatalf("the rejection must still be submitted: %+v", sub.submitted)
+	}
+	if calls.Load() != 0 {
+		t.Fatal("the denied edit reached Slack")
+	}
+	if len(bp.ephemerals) == 0 || !strings.Contains(bp.ephemerals[len(bp.ephemerals)-1].text, "Plan rejected") {
+		t.Fatalf("an edit denied by the real budget must fall back to the ephemeral: %+v", bp.ephemerals)
+	}
+}
+
+func TestBudgetNextAdmit(t *testing.T) {
+	b, c := newTestBudget()
+	if !b.NextAdmit(MethodChatUpdate, PriorityTelemetry).Equal(c.now()) {
+		t.Fatal("a full bucket admits now")
+	}
+	drainTo(t, b, 0)
+	// Status needs 5 free tokens at 40 a minute: 7.5 s.
+	if got := b.NextAdmit(MethodChatUpdate, PriorityStatus).Sub(c.now()); got != 7500*time.Millisecond {
+		t.Fatalf("status next admission in %v, want 7.5s", got)
+	}
+	c.advance(7500 * time.Millisecond)
+	if !b.Admit(MethodChatUpdate, PriorityStatus) {
+		t.Fatal("NextAdmit named a time the budget did not admit at")
+	}
+	b.Observe(MethodChatUpdate, &slack.RateLimitedError{RetryAfter: time.Minute})
+	if got := b.NextAdmit(MethodChatUpdate, PriorityDecision).Sub(c.now()); got != time.Minute {
+		t.Fatalf("inside a 429 window the next admission is its end, got %v", got)
+	}
+	if !b.NextAdmit("chat.postMessage", PriorityDecision).IsZero() {
+		t.Fatal("an unbudgeted method has no admission time")
 	}
 }

@@ -873,6 +873,46 @@ func (q *Queries) InvalidateSlackRunDelivery(ctx context.Context, arg Invalidate
 	return i, err
 }
 
+const listSlackCardRunsForUser = `-- name: ListSlackCardRunsForUser :many
+SELECT r.id
+FROM runs r
+WHERE r.user_id = $1
+  AND r.repo_id IS NOT NULL
+  AND r.status NOT IN ('completed', 'failed', 'cancelled')
+  AND r.kind <> ALL($2::text[])
+ORDER BY r.created_at DESC
+LIMIT 200
+`
+
+type ListSlackCardRunsForUserParams struct {
+	UserID        uuid.UUID `json:"user_id"`
+	ExcludedKinds []string  `json:"excluded_kinds"`
+}
+
+// The user's live-card candidates (PRD #4845 M3): their non-terminal, repo-backed runs whose kind
+// gets a card (@excluded_kinds is chat, cross_check, judge, self_improve, passed from
+// internal/runkind). Used when the user (re)links Slack, so a run that was already awaiting a
+// decision gets its card and gate without waiting for the next event. Newest first, bounded.
+func (q *Queries) ListSlackCardRunsForUser(ctx context.Context, arg ListSlackCardRunsForUserParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listSlackCardRunsForUser, arg.UserID, arg.ExcludedKinds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSlackNotifiableUsers = `-- name: ListSlackNotifiableUsers :many
 SELECT id, email, slack_resolved_id
 FROM users
