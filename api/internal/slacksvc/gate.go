@@ -188,8 +188,12 @@ type AnswerOptions struct {
 	RootTS     string
 	QuestionTS string
 	QuestionID string
-	Mode       AnswerMode
-	Label      string
+	// QuestionDigest is the digest of the payload the surface was rendered from; the answer
+	// transaction refuses when the newest stored payload differs. Empty skips that check (a
+	// threaded free-text reply resolves no option index).
+	QuestionDigest string
+	Mode           AnswerMode
+	Label          string
 }
 
 // maxGateAgentNames bounds how many repo agent names the gate lists (Slack's

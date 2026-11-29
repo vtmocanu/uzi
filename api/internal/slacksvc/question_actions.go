@@ -124,7 +124,7 @@ type verified struct {
 // step 1 and is applied by the caller). bind says whether the surface the request came from
 // (a button's container, or a modal's private_metadata) names the anchor's live question card.
 // It returns a non-empty refusal text when the request must not proceed.
-func (q *QuestionActions) verify(ctx context.Context, slackID string, runID uuid.UUID, questionID string, bind func(store.SlackRunMessage) bool) (verified, string) {
+func (q *QuestionActions) verify(ctx context.Context, slackID string, runID uuid.UUID, questionID, digest string, bind func(store.SlackRunMessage) bool) (verified, string) {
 	var v verified
 	user, err := q.store.GetConfirmedUserBySlackID(ctx, pgconv.Text(slackID))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -197,6 +197,13 @@ func (q *QuestionActions) verify(ctx context.Context, slackID string, runID uuid
 		p.QuestionID != questionID || p.QuestionID != anchor.QuestionID.String || p.QuestionID != run.OpenQuestionID.String {
 		return v, answerMovedOnText
 	}
+	// The surface must have been rendered from THIS payload. A same-id re-park (a resumed run)
+	// can store different options under the same question id while the card keeps its
+	// coordinates, so the ids above all agree. Fail closed on a missing digest: every surface
+	// that carries question buttons or an Answer modal sets one.
+	if digest == "" || digest != questionPayloadDigest(p) {
+		return v, answerMovedOnText
+	}
 	return v, ""
 }
 
@@ -223,7 +230,7 @@ func (q *QuestionActions) HandleBlockAction(ctx context.Context, a BlockAction) 
 		q.ephemeral(ctx, a.ChannelID, slackID, answerMovedOnText)
 		return
 	}
-	v, refusal := q.verify(ctx, slackID, runID, val.QuestionID, func(anc store.SlackRunMessage) bool {
+	v, refusal := q.verify(ctx, slackID, runID, val.QuestionID, val.Digest, func(anc store.SlackRunMessage) bool {
 		return a.ChannelID == anc.ChannelID && a.MessageTS == anc.QuestionTs.String
 	})
 	if refusal != "" {
@@ -251,7 +258,7 @@ func (q *QuestionActions) HandleBlockAction(ctx context.Context, a BlockAction) 
 	defer cancel()
 	err = q.svc.SubmitAnswers(wctx, v.user.ID, runID, v.payload.QuestionID, []string{label}, AnswerOptions{
 		ChannelID: v.anchor.ChannelID, RootTS: v.anchor.RootTs, QuestionTS: v.anchor.QuestionTs.String,
-		QuestionID: v.payload.QuestionID, Mode: AnswerRequired, Label: label,
+		QuestionID: v.payload.QuestionID, QuestionDigest: val.Digest, Mode: AnswerRequired, Label: label,
 	})
 	if err != nil {
 		// wctx is dead when the commit failed on its deadline: notices get a fresh context.
@@ -268,6 +275,7 @@ func (q *QuestionActions) openAnswerModal(ctx context.Context, a BlockAction, v 
 	meta, err := EncodeViewMetadata(ViewMetadata{
 		Kind: viewKindAnswer, RunID: v.run.ID.String(), ChannelID: v.anchor.ChannelID,
 		MessageTS: v.anchor.QuestionTs.String, RootTS: v.anchor.RootTs, QuestionID: v.payload.QuestionID,
+		QuestionDigest: questionPayloadDigest(v.payload),
 	})
 	var view slack.ModalViewRequest
 	if err == nil && len(v.payload.Questions) <= maxQuestionsInModal {

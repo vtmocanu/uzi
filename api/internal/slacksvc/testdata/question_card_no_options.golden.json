@@ -25,7 +25,7 @@
           "emoji": false
         },
         "action_id": "slack_q_answer",
-        "value": "{\"run_id\":\"11111111-2222-4333-8444-555555555555\",\"question_id\":\"q-1\"}",
+        "value": "{\"run_id\":\"11111111-2222-4333-8444-555555555555\",\"question_id\":\"q-1\",\"d\":\"73f7d1f1d5329874\"}",
         "style": "primary"
       }
     ]

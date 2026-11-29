@@ -25,7 +25,7 @@
           "emoji": false
         },
         "action_id": "slack_q_option_0",
-        "value": "{\"run_id\":\"11111111-2222-4333-8444-555555555555\",\"question_id\":\"q-1\",\"index\":0}"
+        "value": "{\"run_id\":\"11111111-2222-4333-8444-555555555555\",\"question_id\":\"q-1\",\"index\":0,\"d\":\"c7bf9526de9f9a3d\"}"
       },
       {
         "type": "button",
@@ -35,7 +35,7 @@
           "emoji": false
         },
         "action_id": "slack_q_option_1",
-        "value": "{\"run_id\":\"11111111-2222-4333-8444-555555555555\",\"question_id\":\"q-1\",\"index\":1}"
+        "value": "{\"run_id\":\"11111111-2222-4333-8444-555555555555\",\"question_id\":\"q-1\",\"index\":1,\"d\":\"c7bf9526de9f9a3d\"}"
       },
       {
         "type": "button",
@@ -45,7 +45,7 @@
           "emoji": false
         },
         "action_id": "slack_q_answer",
-        "value": "{\"run_id\":\"11111111-2222-4333-8444-555555555555\",\"question_id\":\"q-1\"}",
+        "value": "{\"run_id\":\"11111111-2222-4333-8444-555555555555\",\"question_id\":\"q-1\",\"d\":\"c7bf9526de9f9a3d\"}",
         "style": "primary"
       }
     ]

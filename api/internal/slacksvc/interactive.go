@@ -764,15 +764,17 @@ func busyBlockID(v ViewSubmission) string {
 // the live anchor and run state before any effect. Keys are short to stay inside the
 // 512-byte cap Slack-side limits and our own bound allow.
 type ViewMetadata struct {
-	V            int    `json:"v"`
-	Kind         string `json:"kind"`
-	RunID        string `json:"run_id"`
-	ChannelID    string `json:"channel_id"`
-	MessageTS    string `json:"message_ts"`
-	RootTS       string `json:"root_ts,omitempty"`
-	QuestionID   string `json:"question_id,omitempty"`
-	GateTS       string `json:"gate_ts,omitempty"`
-	GateRevision *int64 `json:"gate_revision,omitempty"`
+	V          int    `json:"v"`
+	Kind       string `json:"kind"`
+	RunID      string `json:"run_id"`
+	ChannelID  string `json:"channel_id"`
+	MessageTS  string `json:"message_ts"`
+	RootTS     string `json:"root_ts,omitempty"`
+	QuestionID string `json:"question_id,omitempty"`
+	// QuestionDigest is questionPayloadDigest of the payload an Answer modal was rendered from.
+	QuestionDigest string `json:"qd,omitempty"`
+	GateTS         string `json:"gate_ts,omitempty"`
+	GateRevision   *int64 `json:"gate_revision,omitempty"`
 }
 
 // ErrViewMetadata is returned by EncodeViewMetadata / DecodeViewMetadata for

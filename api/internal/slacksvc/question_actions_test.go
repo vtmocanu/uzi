@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -360,7 +361,7 @@ func TestQuestionPressSubmitsStoredLabel(t *testing.T) {
 		t.Fatalf("answers = %+v, want exactly one submit", e.sub.answers)
 	}
 	got := e.sub.answers[0]
-	want := AnswerOptions{ChannelID: "D1", RootTS: qRootTS, QuestionTS: qCardTS, QuestionID: "q-1", Mode: AnswerRequired, Label: "Both"}
+	want := AnswerOptions{ChannelID: "D1", RootTS: qRootTS, QuestionTS: qCardTS, QuestionID: "q-1", QuestionDigest: questionPayloadDigest(e.payload), Mode: AnswerRequired, Label: "Both"}
 	if got.userID != e.userID || got.runID != e.runID || got.questionID != "q-1" ||
 		len(got.answers) != 1 || got.answers[0] != "Both" || got.opts != want {
 		t.Fatalf("submit = %+v, want [Both] with %+v", got, want)
@@ -629,7 +630,7 @@ func TestQuestionAnswerPressOpensModalBoundToTheCard(t *testing.T) {
 		t.Fatalf("callback %q trigger %q", v.CallbackID, e.opener.acts[0].TriggerID)
 	}
 	meta, err := DecodeViewMetadata(v.PrivateMetadata)
-	want := ViewMetadata{V: 1, Kind: "answer", RunID: e.runID.String(), ChannelID: "D1", MessageTS: qCardTS, RootTS: qRootTS, QuestionID: "q-1"}
+	want := ViewMetadata{V: 1, Kind: "answer", RunID: e.runID.String(), ChannelID: "D1", MessageTS: qCardTS, RootTS: qRootTS, QuestionID: "q-1", QuestionDigest: questionPayloadDigest(e.payload)}
 	if err != nil || meta != want {
 		t.Fatalf("metadata = %+v (%v), want %+v", meta, err, want)
 	}
@@ -707,7 +708,7 @@ func TestAnswerModalBlockStructure(t *testing.T) {
 
 func (e *qEnv) meta(t *testing.T, mutate func(*ViewMetadata)) string {
 	t.Helper()
-	m := ViewMetadata{Kind: "answer", RunID: e.runID.String(), ChannelID: "D1", MessageTS: qCardTS, RootTS: qRootTS, QuestionID: e.payload.QuestionID}
+	m := ViewMetadata{Kind: "answer", RunID: e.runID.String(), ChannelID: "D1", MessageTS: qCardTS, RootTS: qRootTS, QuestionID: e.payload.QuestionID, QuestionDigest: questionPayloadDigest(e.payload)}
 	if mutate != nil {
 		mutate(&m)
 	}
@@ -769,7 +770,7 @@ func TestAnswerModalValidSubmissionSendsIndexAlignedAnswers(t *testing.T) {
 	if len(got.answers) != 2 || got.answers[0] != "memcached\nwith TTL" || got.answers[1] != "eu; ap" {
 		t.Fatalf("answers = %q", got.answers)
 	}
-	want := AnswerOptions{ChannelID: "D1", RootTS: qRootTS, QuestionTS: qCardTS, QuestionID: "q-1", Mode: AnswerRequired}
+	want := AnswerOptions{ChannelID: "D1", RootTS: qRootTS, QuestionTS: qCardTS, QuestionID: "q-1", QuestionDigest: questionPayloadDigest(e.payload), Mode: AnswerRequired}
 	if got.opts != want || got.questionID != "q-1" || got.userID != e.userID {
 		t.Fatalf("opts = %+v", got.opts)
 	}
@@ -1140,5 +1141,80 @@ func TestQuestionTextOfOnlyFormatRunesFallsBack(t *testing.T) {
 	// Only the real label becomes a button and a modal option.
 	if got := actionButtons(questionThreadBlocks(uuid.New(), p, "")); len(got) != 2 || got[0].Text.Text != "Real" {
 		t.Errorf("buttons = %+v", got)
+	}
+}
+
+// ---- same-id re-park with a changed payload (PRD #4847, CodeRabbit thread on verify) ----
+
+// repark stores a new payload under the SAME question id, as a resumed run does, leaving the
+// anchor's coordinates and the card untouched.
+func (e *qEnv) repark(t *testing.T, p runquestion.Payload) {
+	t.Helper()
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.st.question = raw
+}
+
+func reordered(p runquestion.Payload) runquestion.Payload {
+	out := p
+	out.Questions = append([]runquestion.Item(nil), p.Questions...)
+	q := out.Questions[0]
+	q.Options = append([]runquestion.Option(nil), q.Options...)
+	for i, j := 0, len(q.Options)-1; i < j; i, j = i+1, j-1 {
+		q.Options[i], q.Options[j] = q.Options[j], q.Options[i]
+	}
+	out.Questions[0] = q
+	return out
+}
+
+func TestQuestionPressOnAReparkedReorderedPayloadIsRefused(t *testing.T) {
+	e := newQEnv(t, qShapes()["single"])
+	press := e.button(t, "slack_q_option_0") // drawn from the payload the owner saw
+	e.repark(t, reordered(e.payload))
+	e.qa.HandleBlockAction(context.Background(), press)
+	if len(e.sub.answers) != 0 {
+		t.Fatalf("a press drawn from an older payload must not submit: %+v", e.sub.answers)
+	}
+	if got := e.lastEphemeral(t); got != answerMovedOnText {
+		t.Fatalf("refusal = %q, want the moved-on notice", got)
+	}
+}
+
+func TestQuestionPressWithoutADigestIsRefused(t *testing.T) {
+	e := newQEnv(t, qShapes()["single"])
+	press := e.button(t, "slack_q_option_0")
+	press.Value = strings.Replace(press.Value, `,"d":"`+questionPayloadDigest(e.payload)+`"`, ``, 1)
+	if strings.Contains(press.Value, `"d":`) {
+		t.Fatalf("fixture: digest not stripped from %s", press.Value)
+	}
+	e.qa.HandleBlockAction(context.Background(), press)
+	if len(e.sub.answers) != 0 || e.lastEphemeral(t) != answerMovedOnText {
+		t.Fatalf("a press without a digest must fail closed: %+v", e.sub.answers)
+	}
+}
+
+func TestAnswerModalOnAReparkedReorderedPayloadIsRefused(t *testing.T) {
+	e := newQEnv(t, qShapes()["single"])
+	meta := e.meta(t, nil) // the modal was rendered from the payload the owner saw
+	e.repark(t, reordered(e.payload))
+	resp := e.submit(t, meta, vals("q0_choice", choice("0"), "q0_text", textVal("")))
+	if len(e.sub.answers) != 0 {
+		t.Fatalf("a modal rendered from an older payload must not submit: %+v", e.sub.answers)
+	}
+	if resp.ResponseAction != "errors" || !strings.Contains(fmt.Sprint(resp.Errors), answerMovedOnText) {
+		t.Fatalf("response = %+v, want the moved-on field error", resp)
+	}
+}
+
+func TestAnswerModalUnchangedPayloadStillSubmitsTheShownLabel(t *testing.T) {
+	e := newQEnv(t, qShapes()["single"])
+	meta := e.meta(t, nil)
+	e.repark(t, e.payload) // re-stored, unchanged: same digest
+	e.submit(t, meta, vals("q0_choice", choice("0"), "q0_text", textVal("")))
+	want := optionLabels(e.payload.Questions[0])[0]
+	if len(e.sub.answers) != 1 || len(e.sub.answers[0].answers) != 1 || e.sub.answers[0].answers[0] != want {
+		t.Fatalf("answers = %+v, want [%q]", e.sub.answers, want)
 	}
 }

@@ -108,12 +108,22 @@ func oneClickLabels(p runquestion.Payload) []string {
 }
 
 // questionButtonValue is a question button's value: a ROUTING HINT. The handler re-reads the
-// label from the stored payload by Index.
+// label from the stored payload by Index. Digest binds the press to the payload the card was
+// rendered from (questionPayloadDigest): a resumed run can re-park the SAME question id with
+// different options, and an index is only meaningful against the payload it was drawn from.
 type questionButtonValue struct {
 	RunID      string `json:"run_id"`
 	QuestionID string `json:"question_id"`
 	Index      *int   `json:"index,omitempty"`
+	Digest     string `json:"d,omitempty"`
 }
+
+// questionPayloadDigest is runquestion.Digest of the payload a card or modal was rendered
+// from. The handler compares it with the newest stored payload in verify, and the answer
+// transaction compares it again under the run lock (AnswerOptions.QuestionDigest), so an option
+// index or a per-question field is never resolved against a payload the owner did not see. A
+// client that forges it can only name the current payload, and the actor is owner-verified.
+func questionPayloadDigest(p runquestion.Payload) string { return runquestion.Digest(p) }
 
 // questionBody renders the questions as ONE untrusted plain-text blob, carrying no
 // markup of its own. Everything in it is model-authored, so the caller escapes it
@@ -170,17 +180,18 @@ func questionBody(p runquestion.Payload) string {
 // scrubbed and bounded to 75 runes as plain_text; the value is a routing hint only.
 func questionActionsBlockFor(runID uuid.UUID, p runquestion.Payload) *slack.ActionBlock {
 	var elems []slack.BlockElement
+	digest := questionPayloadDigest(p)
 	for i, label := range oneClickLabels(p) {
 		text := inlineModelText(label)
 		if text == "" {
 			text = fmt.Sprintf("Option %d", i+1)
 		}
 		idx := i
-		val, _ := json.Marshal(questionButtonValue{RunID: runID.String(), QuestionID: p.QuestionID, Index: &idx})
+		val, _ := json.Marshal(questionButtonValue{RunID: runID.String(), QuestionID: p.QuestionID, Index: &idx, Digest: digest})
 		elems = append(elems, slack.NewButtonBlockElement(fmt.Sprintf("%s%d", ActionQuestionOptionPrefix, i), string(val),
 			slack.NewTextBlockObject(slack.PlainTextType, text, false, false)))
 	}
-	val, _ := json.Marshal(questionButtonValue{RunID: runID.String(), QuestionID: p.QuestionID})
+	val, _ := json.Marshal(questionButtonValue{RunID: runID.String(), QuestionID: p.QuestionID, Digest: digest})
 	answer := slack.NewButtonBlockElement(ActionQuestionAnswer, string(val),
 		slack.NewTextBlockObject(slack.PlainTextType, "Answer…", false, false))
 	answer.Style = slack.StylePrimary

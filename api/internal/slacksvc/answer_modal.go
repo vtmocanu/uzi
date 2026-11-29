@@ -197,7 +197,7 @@ func (q *QuestionActions) answerSubmission(ctx context.Context, v ViewSubmission
 	if err != nil || rerr != nil || meta.Kind != viewKindAnswer || slackID == "" {
 		return fail(busyBlockID(v), answerMovedOnText)
 	}
-	ver, refusal := q.verify(ctx, slackID, runID, meta.QuestionID, func(anc store.SlackRunMessage) bool {
+	ver, refusal := q.verify(ctx, slackID, runID, meta.QuestionID, meta.QuestionDigest, func(anc store.SlackRunMessage) bool {
 		return meta.ChannelID == anc.ChannelID && meta.MessageTS == anc.QuestionTs.String && meta.RootTS == anc.RootTs
 	})
 	if refusal != "" {
@@ -255,7 +255,7 @@ func (q *QuestionActions) answerSubmission(ctx context.Context, v ViewSubmission
 	defer cancel()
 	err = q.svc.SubmitAnswers(wctx, ver.user.ID, runID, p.QuestionID, answers, AnswerOptions{
 		ChannelID: ver.anchor.ChannelID, RootTS: ver.anchor.RootTs, QuestionTS: ver.anchor.QuestionTs.String,
-		QuestionID: p.QuestionID, Mode: AnswerRequired,
+		QuestionID: p.QuestionID, QuestionDigest: meta.QuestionDigest, Mode: AnswerRequired,
 	})
 	switch {
 	case err == nil:

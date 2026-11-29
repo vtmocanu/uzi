@@ -585,7 +585,7 @@ func TestGateClaimReconcileVersusAnswerLockOrderLiveDB(t *testing.T) {
 			defer wg.Done()
 			<-start
 			_, aerr = a.svc.SubmitAnswers(a.ctx, a.userID, a.run, qid, []string{"yes"}, AnswerOptions{
-				Mode: AnswerRecordOnly, Precondition: SlackAnswerAnchorPrecondition("D1-"+a.run.String(), "root-"+a.run.String(), "100.2", qid),
+				Mode: AnswerRecordOnly, Precondition: SlackAnswerAnchorPrecondition("D1-"+a.run.String(), "root-"+a.run.String(), "100.2", qid, ""),
 			})
 		}()
 		go func() {

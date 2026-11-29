@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/runkind"
+	"github.com/vtmocanu/uzi/api/internal/runquestion"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -54,8 +55,12 @@ type AnswerOptions struct {
 // SlackAnswerAnchorPrecondition builds the AnswerOptions.Precondition for a Slack answer. It
 // locks the run's slack_run_messages row and refuses with ErrAnswerCardReplaced unless
 // channel, root ts, question ts and question id all still match the coordinates the answer
-// was written against (a missing anchor or a re-card counts as replaced).
-func SlackAnswerAnchorPrecondition(channelID, rootTS, questionTS, questionID string) func(context.Context, *store.Queries, store.Run) error {
+// was written against (a missing anchor or a re-card counts as replaced). A non-empty
+// questionDigest must also equal runquestion.Digest of the newest stored question payload: the
+// run row is already locked and the worker's message append takes the same lock, so this closes
+// the window between the handler's preflight and the enqueue for a same-id re-park whose
+// questions or options changed (an option index would otherwise name a different option).
+func SlackAnswerAnchorPrecondition(channelID, rootTS, questionTS, questionID, questionDigest string) func(context.Context, *store.Queries, store.Run) error {
 	return func(ctx context.Context, q *store.Queries, run store.Run) error {
 		m, err := q.LockSlackRunMessageForUpdate(ctx, run.ID)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -67,6 +72,20 @@ func SlackAnswerAnchorPrecondition(channelID, rootTS, questionTS, questionID str
 		if m.ChannelID != channelID || m.RootTs != rootTS ||
 			!m.QuestionTs.Valid || m.QuestionTs.String != questionTS ||
 			!m.QuestionID.Valid || m.QuestionID.String != questionID {
+			return ErrAnswerCardReplaced
+		}
+		if questionDigest == "" {
+			return nil
+		}
+		raw, err := q.GetLatestRunQuestion(ctx, run.ID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrAnswerCardReplaced
+		}
+		if err != nil {
+			return err
+		}
+		p, ok := runquestion.Parse(raw)
+		if !ok || p.QuestionID != questionID || runquestion.Digest(p) != questionDigest {
 			return ErrAnswerCardReplaced
 		}
 		return nil

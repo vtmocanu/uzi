@@ -2,6 +2,7 @@ package workersvc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/vtmocanu/uzi/api/internal/runquestion"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -194,11 +196,68 @@ func (a *answerFix) anchor(t *testing.T, channel, root, questionTS, questionID s
 	a.exec(`UPDATE slack_run_messages SET question_ts = $2, question_id = $3 WHERE run_id = $1`, a.run, questionTS, questionID)
 }
 
+// question stores a kind='question' run message at seq, as the worker's flush does.
+func (a *answerFix) question(t *testing.T, seq int, p runquestion.Payload) {
+	t.Helper()
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.exec(`INSERT INTO run_messages (run_id, seq, kind, payload) VALUES ($1, $2, 'question', $3::jsonb)`, a.run, seq, string(raw))
+}
+
+// A same-id re-park that changed the options between the handler's preflight and the answer
+// transaction is refused UNDER the run lock: the digest the surface was rendered from no longer
+// matches the newest stored payload (PRD #4847, CodeRabbit verify thread).
+func TestSlackAnswerDigestPreconditionLiveDB(t *testing.T) {
+	const ch, root, qts, qid = "D1", "100.1", "100.2", "q-digest"
+	seen := runquestion.Payload{QuestionID: qid, Questions: []runquestion.Item{{
+		Question: "Which store?", Options: []runquestion.Option{{Label: "redis"}, {Label: "memcached"}}}}}
+	reordered := runquestion.Payload{QuestionID: qid, Questions: []runquestion.Item{{
+		Question: "Which store?", Options: []runquestion.Option{{Label: "memcached"}, {Label: "redis"}}}}}
+	submit := func(a *answerFix, digest string) error {
+		_, err := a.svc.SubmitAnswers(a.ctx, a.userID, a.run, qid, []string{"redis"}, AnswerOptions{
+			Mode: AnswerRequired, Precondition: SlackAnswerAnchorPrecondition(ch, root, qts, qid, digest),
+		})
+		return err
+	}
+
+	t.Run("a re-park with reordered options refuses the old digest", func(t *testing.T) {
+		a := newAnswerFix(t, qid)
+		a.anchor(t, ch, root, qts, qid)
+		a.question(t, 1, seen)
+		a.question(t, 2, reordered) // the resumed run re-parked the SAME id
+		if err := submit(a, runquestion.Digest(seen)); !errors.Is(err, ErrAnswerCardReplaced) {
+			t.Fatalf("stale digest = %v, want ErrAnswerCardReplaced", err)
+		}
+		a.wantCounts(t, qid, 0, 0)
+	})
+
+	t.Run("an unchanged payload accepts its digest", func(t *testing.T) {
+		a := newAnswerFix(t, qid)
+		a.anchor(t, ch, root, qts, qid)
+		a.question(t, 1, seen)
+		if err := submit(a, runquestion.Digest(seen)); err != nil {
+			t.Fatalf("matching digest = %v, want success", err)
+		}
+		a.wantCounts(t, qid, 1, 1)
+	})
+
+	t.Run("no stored question refuses a digest", func(t *testing.T) {
+		a := newAnswerFix(t, qid)
+		a.anchor(t, ch, root, qts, qid)
+		if err := submit(a, runquestion.Digest(seen)); !errors.Is(err, ErrAnswerCardReplaced) {
+			t.Fatalf("no question = %v, want ErrAnswerCardReplaced", err)
+		}
+		a.wantCounts(t, qid, 0, 0)
+	})
+}
+
 func TestSlackAnswerAnchorPreconditionLiveDB(t *testing.T) {
 	const ch, root, qts, qid = "D1", "100.1", "100.2", "q-anchor"
 	submit := func(a *answerFix, c, r, ts, id string) error {
 		_, err := a.svc.SubmitAnswers(a.ctx, a.userID, a.run, qid, []string{"yes"}, AnswerOptions{
-			Mode: AnswerRequired, Precondition: SlackAnswerAnchorPrecondition(c, r, ts, id),
+			Mode: AnswerRequired, Precondition: SlackAnswerAnchorPrecondition(c, r, ts, id, ""),
 		})
 		return err
 	}

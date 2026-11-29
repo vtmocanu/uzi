@@ -2193,7 +2193,7 @@ func (g gateSubmitter) SubmitAnswers(ctx context.Context, userID, runID uuid.UUI
 		mode = workersvc.AnswerRecordOnly
 	}
 	_, err := g.svc.SubmitAnswers(ctx, userID, runID, questionID, answers, workersvc.AnswerOptions{
-		Precondition: workersvc.SlackAnswerAnchorPrecondition(opts.ChannelID, opts.RootTS, opts.QuestionTS, opts.QuestionID),
+		Precondition: workersvc.SlackAnswerAnchorPrecondition(opts.ChannelID, opts.RootTS, opts.QuestionTS, opts.QuestionID, opts.QuestionDigest),
 		Mode:         mode,
 		Label:        opts.Label,
 	})
