@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
@@ -110,6 +111,20 @@ func TestSourceAdmission(t *testing.T) {
 	}
 }
 
+// A miss at the optimistic lookup models a legacy insert becoming visible
+// just before Create takes the owner lock and searches again.
+type firstEvalLookupMiss struct {
+	DB
+}
+
+func (db firstEvalLookupMiss) QueryRow(context.Context, string, ...any) pgx.Row {
+	return evalLookupMiss{}
+}
+
+type evalLookupMiss struct{}
+
+func (evalLookupMiss) Scan(...any) error { return pgx.ErrNoRows }
+
 func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 	dsn := os.Getenv("UZI_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -144,27 +159,70 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 	threshold := 1.25
 	req := CreateRequest{RepoID: repo, IssueIID: 9, IdempotencyKey: "retry", SpendThresholdUSD: &threshold,
 		Candidates: []Candidate{{Label: "a", Harness: "claude", Model: "sonnet", Effort: "medium", Trials: 1}, {Label: "b", Harness: "claude", Model: "sonnet", Effort: "medium", Trials: 1}}}
+	legacy := req
+	legacyJSON := fmt.Sprintf(`{"repo_id":%q,"issue_iid":9,"idempotency_key":"retry","spend_threshold_usd":1.25,"candidates":[{"label":"a","harness":"claude","model":"sonnet","effort":"medium","trials":1},{"label":"b","harness":"claude","model":"sonnet","effort":"medium","trials":1}]}`, repo.String())
+	legacyID := uuid.New()
+	exec(`INSERT INTO evals (id, owner_user_id, repo_id, idempotency_key, issue_iid, issue_title,
+		issue_body, issue_digest, base_sha, max_trials, trial_settings, admission_summary, status, confirmed_at, finished_at)
+		VALUES ($1,$2,$3,'retry',9,'issue','',$4,$5,2,'{"version":1}',jsonb_build_object('request_digest', $4::text),'completed',now(),now())`,
+		legacyID, owner, repo, fmt.Sprintf("%x", sha256.Sum256([]byte(legacyJSON))), src.base)
+	for _, db := range []DB{pool, firstEvalLookupMiss{DB: pool}} {
+		replaySvc := New(db, nil, nil)
+		view, err := replaySvc.Create(ctx, owner, legacy)
+		if err != nil || view.ID != legacyID || view.AdmissionSummary.Grading != nil {
+			t.Fatalf("legacy replay via %T = %+v, %v", db, view, err)
+		}
+	}
+	legacy.IdempotencyKey = "missing-reviewer"
+	if _, err := New(pool, nil, nil).Create(ctx, owner, legacy); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("new request without lead reviewer: %v", err)
+	}
+
+	req.IdempotencyKey = "graded"
+	req.LeadReviewer = &ReviewerRequest{Harness: "claude", Model: "opus"}
 	if _, err := svc.Create(ctx, other, req); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("foreign create: %v", err)
 	}
 	if _, err := svc.Create(ctx, owner, req); !errors.Is(err, ErrCredentialUnavailable) {
 		t.Fatalf("create with no owner credential: %v", err)
 	}
-	exec(`INSERT INTO user_secrets (user_id, kind, label, ciphertext, sealed_with, is_default)
-		VALUES ($1,'anthropic_token','eval credential',$2,'master',true)`, owner, []byte{1})
+	secretID := uuid.New()
+	exec(`INSERT INTO user_secrets (id, user_id, kind, label, ciphertext, sealed_with, is_default)
+		VALUES ($1,$2,'anthropic_token','eval credential',$3,'master',true)`, secretID, owner, []byte{1})
+	unavailable := req
+	unavailable.LeadReviewer = &ReviewerRequest{Harness: "codex", Model: "gpt-6.2-sol"}
+	if _, err := svc.Create(ctx, owner, unavailable); !errors.Is(err, ErrCredentialUnavailable) {
+		t.Fatalf("create with unusable reviewer credential: %v", err)
+	}
 	draft, err := svc.Create(ctx, owner, req)
 	if err != nil || draft.Status != "draft" || draft.Revision != 1 || draft.TrialID != nil ||
 		draft.AdmissionSummary.BaseSHA != src.base || draft.AdmissionSummary.HasRepoEnv {
 		t.Fatalf("draft = %+v, %v", draft, err)
 	}
+	consent := draft.AdmissionSummary.Grading
+	if consent == nil || consent.MaxRuns != 2 || consent.Endpoint != "https://api.anthropic.com" ||
+		consent.RubricVersion != 1 || consent.LeadReviewer.Model != "opus" || consent.LeadReviewer.Effort != "high" {
+		t.Fatalf("grading consent = %+v", consent)
+	}
+	var frozenID uuid.UUID
+	var rubricVersion int
+	var admission []byte
+	if err := pool.QueryRow(ctx, `SELECT grade_config->>'vendor_secret_id', grade_config->>'rubric_version', admission_summary
+		FROM evals WHERE id=$1`, draft.ID).Scan(&frozenID, &rubricVersion, &admission); err != nil ||
+		frozenID != secretID || rubricVersion != 1 || bytes.Contains(admission, []byte(secretID.String())) {
+		t.Fatalf("frozen grade config = %v, %d, %v, admission = %s", frozenID, rubricVersion, err, admission)
+	}
+	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, false); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("confirm without grading consent: %v", err)
+	}
 	var count int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM runs WHERE user_id=$1`, owner).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("draft runs = %d, %v", count, err)
 	}
-	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision+1); !errors.Is(err, ErrRevisionConflict) {
+	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision+1, true); !errors.Is(err, ErrRevisionConflict) {
 		t.Fatalf("wrong revision: %v", err)
 	}
-	if _, err := svc.Confirm(ctx, other, draft.ID, draft.Revision); !errors.Is(err, ErrNotFound) {
+	if _, err := svc.Confirm(ctx, other, draft.ID, draft.Revision, true); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("foreign confirm: %v", err)
 	}
 	if _, err := svc.Get(ctx, other, draft.ID); !errors.Is(err, ErrNotFound) {
@@ -173,7 +231,7 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 	varID := uuid.New()
 	exec(`INSERT INTO run_env_vars (var_id,user_id,repo_id,name,secret,ciphertext,sealed_with,value_bytes,rev)
 		VALUES ($1,$2,$3,'EXAMPLE',true,$4,'master_aad',1,1)`, varID, owner, repo, []byte{1})
-	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision); !errors.Is(err, ErrAdmissionChanged) {
+	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true); !errors.Is(err, ErrAdmissionChanged) {
 		t.Fatalf("confirm after env became effective: %v", err)
 	}
 	envReq := req
@@ -195,17 +253,17 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 		t.Fatalf("create replay = %+v, %v", replayed, err)
 	}
 	changed := req
-	changed.IssueIID++
+	changed.LeadReviewer = &ReviewerRequest{Harness: "claude", Model: "sonnet"}
 	if _, err := svc.Create(ctx, owner, changed); !errors.Is(err, ErrIdempotencyConflict) {
 		t.Fatalf("changed request replay: %v", err)
 	}
 	// Confirm rechecks the issue on the forge: a forge error or an issue closed after the
 	// draft was created refuses confirmation and admits nothing.
-	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision); err == nil {
+	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true); err == nil {
 		t.Fatal("confirm with the forge offline succeeded")
 	}
 	src.issueErr, src.issue.State = nil, "closed"
-	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision); !errors.Is(err, ErrIssueNotOpen) {
+	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true); !errors.Is(err, ErrIssueNotOpen) {
 		t.Fatalf("confirm after the issue closed: %v", err)
 	}
 	still, err := svc.Get(ctx, owner, draft.ID)
@@ -221,13 +279,13 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 		t.Fatalf("runs after refused confirm = %d, %v", count, err)
 	}
 	src.issue.State = "opened"
-	running, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
+	running, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true)
 	if err != nil || running.Status != "running" || len(running.Trials) != 2 {
 		t.Fatalf("confirm = %+v, %v", running, err)
 	}
 	// A confirmed eval keeps returning its result even after the issue closes.
 	src.issue.State = "closed"
-	again, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
+	again, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true)
 	if err != nil || len(again.Trials) != 2 || again.Trials[0].ID != running.Trials[0].ID {
 		t.Fatalf("confirm retry = %+v, %v", again, err)
 	}

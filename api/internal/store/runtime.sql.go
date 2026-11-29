@@ -1607,6 +1607,11 @@ WITH checker_template_pins AS MATERIALIZED (
       -- Eval trials require a worker that implements forge-silent delivery.
       -- This protocol fence is independent of the ordinary capability override.
       AND (r.kind <> 'eval_trial' OR (r.claim_generation = 0 AND 'eval_trial_v1' = ANY($29::text[])))
+      AND (r.kind <> 'eval_grade' OR (
+          r.claim_generation = 0 AND 'eval_grade_v1' = ANY($29::text[])
+          AND EXISTS (SELECT 1 FROM eval_gradings eg WHERE eg.run_id = r.id
+                      AND eg.finished_at IS NULL AND eg.deadline_at > clock_timestamp())
+      ))
       -- PRD #1908 (D-A): the NON-BYPASSABLE job-runner claim clause, a standalone sibling of the
       -- Codex clauses above. A repo-less 'job' run may be claimed ONLY by a NON-docker worker whose
       -- SELF-REPORTED protocol_capabilities contain 'job_runner_v1'. Every other kind is unaffected.
@@ -1856,6 +1861,7 @@ WITH checker_template_pins AS MATERIALIZED (
       AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
            OR 'cross_check_codex_lead_v1' = ANY(p.protocol_capabilities))
       AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(p.protocol_capabilities))
+      AND (r.kind <> 'eval_grade' OR 'eval_grade_v1' = ANY(p.protocol_capabilities))
       AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
            OR 'cross_check_semantic_plan_v1' = ANY(p.protocol_capabilities))
       AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -2183,6 +2189,13 @@ hold AS (
     FROM forge_admitted t
     WHERE t.policy_pending_fresh
     RETURNING 1
+), grade_claim AS (
+    UPDATE eval_gradings g SET claiming_registration_nonce = w.snapshot_register_nonce
+    FROM forge_admitted t, workers w
+    WHERE t.kind = 'eval_grade' AND g.run_id = t.id AND w.id = $1::uuid
+      AND w.snapshot_register_nonce IS NOT NULL AND g.claiming_registration_nonce IS NULL
+      AND g.finished_at IS NULL AND g.deadline_at > clock_timestamp()
+    RETURNING g.run_id
 )
 UPDATE runs SET
     forge_admission = jsonb_build_object('generation', runs.claim_generation + 1, 'worker_id', $1::uuid,
@@ -2243,6 +2256,7 @@ UPDATE runs SET
     -- the detector raised (e.g. "no worker online"). health_notified_at is NOT reset.
     health = 'ok', health_reason = NULL, health_since = NULL
 WHERE runs.id = (SELECT id FROM forge_admitted)
+  AND (runs.kind <> 'eval_grade' OR runs.id IN (SELECT run_id FROM grade_claim))
   AND runs.status = 'queued'
   AND runs.claim_generation = (SELECT claim_generation FROM forge_admitted)
 RETURNING runs.id, runs.user_id, runs.repo_id, runs.issue_iid, runs.issue_title, runs.issue_description, runs.status, runs.requeue_count, runs.worker_id, runs.session_id, runs.last_seq, runs.branch, runs.mr_iid, runs.failure_reason, runs.plan_md, runs.iteration_count, runs.claimed_at, runs.started_at, runs.finished_at, runs.created_at, runs.updated_at, runs.origin_column, runs.board_column, runs.move_pending_since, runs.mr_state, runs.auto_approve, runs.autopilot_commented_at, runs.kind, runs.pipeline_id, runs.pipeline_ref, runs.failure_snapshot, runs.fix_verdict, runs.stop_kind, runs.agent_source, runs.agent_exclusions, runs.repo_agents, runs.title, runs.resume_of_run_id, runs.last_activity_at, runs.health, runs.health_reason, runs.health_since, runs.health_notified_at, runs.target_run_id, runs.mr_web_url, runs.prd_done_path, runs.prd_patch_settled_at, runs.anthropic_secret_id, runs.anthropic_secret_label, runs.anthropic_select_reason, runs.anthropic_headroom_pct, runs.wait_on_limit, runs.limit_resets_at, runs.retry_not_before, runs.limit_wait_count, runs.rate_limit_type, runs.open_question_id, runs.revise_count, runs.plan_source, runs.planned_base_commit, runs.require_base_match, runs.milestones_candidate, runs.milestones_frozen, runs.milestones_completed, runs.milestones_in_progress, runs.budget_max_iterations, runs.budget_wall_seconds, runs.schedule_id, runs.limit_dead_secret_id, runs.report_only, runs.report_md, runs.ci_config_paths, runs.model, runs.override_subagent_model, runs.fail_origin, runs.priority, runs.summary_intent, runs.summary_plan, runs.summary_deltas, runs.issue_comments, runs.base_branch, runs.open_mr, runs.dispatched_at, runs.review_target_run_id, runs.review_requested, runs.then_fix_requested, runs.then_fix_of_run_id, runs.preserved_patch, runs.required_capabilities, runs.stop_reason, runs.required_tools, runs.size_class, runs.interactive, runs.open_followup_id, runs.plan_changed_files, runs.scope_ceiling, runs.status_since, runs.review_comments, runs.budget_paused_seconds, runs.mr_rework_enabled, runs.trigger_source, runs.checkpoint_tip, runs.usage_refolded, runs.codex_secret_id, runs.codex_auth_mode, runs.codex_secret_label, runs.codex_account_key, runs.codex_material_revision, runs.codex_account_revision, runs.codex_claim_epoch, runs.codex_cap_hash, runs.pause_requested_at, runs.pause_mode, runs.pause_after_count, runs.checkpoint_tip_at, runs.recovery_wait_count, runs.recovery_retry_not_before, runs.completion_contract_version, runs.contract_revision, runs.completion_contract, runs.completion_attempts, runs.latest_completion_attempt, runs.milestones_agents, runs.hold_reason, runs.hold_captured_head, runs.completion_budget_exhausted_at, runs.completion_question_at, runs.budget_extension_seconds, runs.claim_generation, runs.harness, runs.recovery_wait_cause, runs.forge_park_count, runs.credential_override_mode, runs.credential_override_secret_id, runs.claim_released_at, runs.credential_switch_requested_at, runs.credential_switch_generation, runs.stale_requeue_generation, runs.budget_finalize_seconds, runs.released_worker_id, runs.released_worker_nonce, runs.gate_revision, runs.gate_presentation_id, runs.gate_presented_payload, runs.gate_payload_digest, runs.gate_refusal_count, runs.gate_refusal_generation, runs.disk_park_count, runs.checkpoint_contains_latest, runs.egress_profile_id, runs.egress_snapshot, runs.job_type, runs.finalize_resume_generation, runs.job_protocol, runs.first_started_at, runs.plan_cross_check_required, runs.plan_cross_check_gate_reason, runs.issue_raw_digest, runs.issue_saved_body, runs.issue_input_reason, runs.auto_approve_blocked_reasons, runs.plan_cross_check_diff_refusal, runs.worker_recovery_episode, runs.requeue_episode_baseline, runs.worker_recovery_evidence, runs.cross_check_lane, runs.cross_check_lane_generation, runs.completion_final_head, runs.code_cross_check_required, runs.provider_park_count, runs.provider_park_streak_started_at, runs.ci_config_guard, runs.memory_episode, runs.memory_intervention_count, runs.memory_policy, runs.completion_non_closing_reason, runs.ci_artifact_manifest, runs.checkpoint_attested_source, runs.source_publication_intent, runs.continued_issue_iid, runs.checkpoint_coordinates, runs.retained_park_count, runs.ignored_inferred_capabilities, runs.reserve_hold_reason, runs.reserve_exempt_until, runs.reserve_exempt_granted_at, runs.reserve_exempt_credential_id, runs.reserve_exempt_window_reset, runs.reserve_exempt_prior_pct, runs.hinted_capabilities, runs.capability_inference_evidence, runs.idle_stall_park_count, runs.forge_admission, runs.codex_select_reason, runs.recovery_wait_phase, runs.plan_cross_check_gated, runs.policy_preserve_required, runs.policy_pending_fresh, runs.policy_outcome_id, runs.policy_continuation_mode, runs.policy_resolved_at, runs.policy_applying_worker_id, runs.policy_applying_generation, runs.policy_source_generation, runs.policy_refusal_count, runs.policy_refusal_tag, runs.policy_refusal_phase, runs.policy_refusal_correlation_id, runs.policy_hold_published, runs.harness_preferred, runs.harness_decision_reason, runs.harness_preferred_score, runs.harness_other_score, runs.harness_preferred_measured, runs.harness_other_measured, runs.harness_preferred_held, runs.harness_other_held, runs.harness_preferred_weekly_reset_at, runs.harness_other_weekly_reset_at, runs.registration_evidence_generation, runs.registration_evidence_nonce, runs.registration_evidence_epoch, runs.snapshot_departed_generation, runs.snapshot_departed_nonce, runs.snapshot_departed_epoch, runs.repo_agent_source_commit, runs.repo_agent_source_required, runs.agent_source_requested, runs.agent_source_requested_basis, runs.plan_agent_source, runs.ci_fix_mr_iid, runs.policy_required_head, runs.policy_recovery_verified_generation, runs.policy_recovery_verified_head, runs.policy_hold_cause, runs.policy_fresh_consumed_generation, runs.policy_fresh_confirmed_generation, runs.recovery_wait_detail, runs.credential_switch_op_id, runs.credential_switch_hold_op_id, runs.credential_switch_hold_generation, runs.credential_switch_hold_worker_id, runs.credential_switch_hold_register_nonce, runs.effort, runs.model_source, runs.effort_source, runs.checkpoint_withheld_since, runs.checkpoint_withheld_status_since, runs.checkpoint_withheld_worker_id, runs.checkpoint_withheld_generation, runs.checkpoint_withheld_nonce, runs.checkpoint_withheld_report_seq, runs.model_provider_id, runs.model_provider_revision, runs.model_provider_key_mode, runs.model_provider_key_secret_id, runs.model_provider_key_rev, runs.model_provider_limit_streak, runs.claim_provenance_worker_id, runs.claim_provenance_generation, runs.health_owner_hold_since, runs.followup_park_seq, runs.followup_finalize_generation, runs.codex_switch_target_secret_id, runs.codex_switch_target_generation, runs.codex_switch_target_op_id, runs.codex_switch_target_auth_mode, runs.codex_switch_target_material_revision, runs.codex_switch_target_account_key, runs.codex_switch_target_account_revision, runs.ci_autofix_enabled, runs.fresh_hold_version, runs.checkpoint_tip_generation, runs.checkpoint_tip_generation_tip
@@ -3044,7 +3058,7 @@ func (q *Queries) CountCredentialSwitchMessages(ctx context.Context, arg CountCr
 const countInProgressRunsForUser = `-- name: CountInProgressRunsForUser :one
 SELECT count(*) FROM runs
 WHERE user_id = $1
-  AND kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial')
+  AND kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
   AND status NOT IN ('completed', 'failed', 'cancelled')
 `
 
@@ -3271,6 +3285,7 @@ WHERE run.id = $1
       AND (NOT (run.plan_cross_check_required OR (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(w.protocol_capabilities))
       AND (run.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
+      AND (run.kind <> 'eval_grade' OR 'eval_grade_v1' = ANY(w.protocol_capabilities))
       AND (NOT (run.kind = 'cross_check' AND run.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
            OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
       AND (NOT (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = run.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
@@ -4346,7 +4361,7 @@ WITH extended AS (
                     updated_at = now()
     WHERE id = $1
       AND status NOT IN ('completed', 'failed', 'cancelled')
-      AND kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial')
+      AND kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
       AND interactive = false
       AND $3::int <= $4::int
       AND GREATEST(COALESCE(budget_wall_seconds, 0), $5::int)::bigint
@@ -8670,7 +8685,7 @@ SELECT r.id, r.kind, r.status, r.issue_iid, r.issue_title, r.branch, r.mr_iid, r
        rp.path_with_namespace AS repo_path, rp.web_url AS repo_web_url
 FROM runs r
 LEFT JOIN repos rp ON rp.id = r.repo_id
-WHERE r.id = $1 AND r.user_id = $2 AND r.kind NOT IN ('judge', 'job', 'cross_check', 'eval_trial')
+WHERE r.id = $1 AND r.user_id = $2 AND r.kind NOT IN ('judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
 `
 
 type GetRunForWorkerUserParams struct {
@@ -12685,7 +12700,7 @@ LEFT JOIN workers w ON w.id = r.worker_id
 JOIN users u ON u.id = r.user_id
 WHERE r.status NOT IN ('completed', 'failed', 'cancelled')
   -- Omit chat and judge meta-runs and cross-check children, as in ListRunsForUser.
-  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial')
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
 ORDER BY r.created_at DESC
 LIMIT 500
 `
@@ -15122,7 +15137,7 @@ LEFT JOIN forge_connections c ON c.id = rp.connection_id   -- forge_type for the
 LEFT JOIN issues i ON i.repo_id = r.repo_id AND i.forge_issue_iid = r.issue_iid   -- PRD #411: 1:1 (issues UNIQUE (repo_id, forge_issue_iid)); yields the issue web URL for the run's #<iid> link
 LEFT JOIN workers w ON w.id = r.worker_id
 JOIN users u ON u.id = r.user_id
-WHERE r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial')
+WHERE r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
   AND ($2::uuid IS NULL OR r.user_id = $2::uuid)
   AND ($3::timestamptz IS NULL OR r.created_at >= $3::timestamptz)
   AND ($4::text[] IS NULL OR r.status = ANY($4::text[]))
@@ -15542,7 +15557,7 @@ LEFT JOIN run_reviews rv
 WHERE r.user_id = $2
   -- Chat and judge are repo-less meta-runs; cross-check children surface through their lead.
   -- Self-improve and job remain listed (runkind.Listed mirrors this filter).
-  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial')
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
   AND ($3::uuid IS NULL OR r.repo_id = $3)
   AND ($4::bigint IS NULL OR r.issue_iid = $4)
 ORDER BY r.created_at DESC
@@ -15927,7 +15942,7 @@ SELECT r.id, r.kind, r.status, r.issue_iid, r.issue_title, r.branch, r.mr_iid,
        rp.path_with_namespace AS repo_path, rp.web_url AS repo_web_url
 FROM runs r
 LEFT JOIN repos rp ON rp.id = r.repo_id
-WHERE r.user_id = $1 AND r.kind NOT IN ('judge', 'job', 'cross_check', 'eval_trial')
+WHERE r.user_id = $1 AND r.kind NOT IN ('judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
 ORDER BY r.created_at DESC
 LIMIT $2
 `
@@ -16485,6 +16500,7 @@ WHERE r.status = 'queued'
         AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
         AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_grade' OR 'eval_grade_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -16608,6 +16624,7 @@ WHERE r.status = 'queued'
         AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
         AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_grade' OR 'eval_grade_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -16890,7 +16907,7 @@ WHERE r.status = 'queued'
   -- PRD #4320 / #4505: a provider-bound run (model_provider_key_mode set) is demand too. Provider
   -- execution is activated, so a fresh ephemeral worker can claim it; fn_placement_admitting_workers'
   -- provider clause (migration 00486) lets an online capable idle worker suppress it below.
-  AND (r.checkpoint_coordinates IS NOT NULL OR cardinality(r.required_capabilities) > 0 OR r.model_provider_key_mode IS NOT NULL OR r.plan_cross_check_required OR r.kind IN ('cross_check', 'eval_trial') OR r.ci_config_guard OR r.repo_agent_source_required OR EXISTS (SELECT 1 FROM repos lr WHERE lr.id = r.repo_id AND lr.issue_tracker_connection_id IS NOT NULL) OR (fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) AND NOT fn_run_env_capability_ok(ARRAY[]::text[], r.kind, r.review_target_run_id, r.egress_profile_id, r.user_id, r.repo_id, r.id)) OR fn_ephemeral_docker_preference_applies(u.ephemeral_docker_enabled, $3::boolean, r.repo_id, r.kind, r.egress_profile_id, $4::uuid[])
+  AND (r.checkpoint_coordinates IS NOT NULL OR cardinality(r.required_capabilities) > 0 OR r.model_provider_key_mode IS NOT NULL OR r.plan_cross_check_required OR r.kind IN ('cross_check', 'eval_trial', 'eval_grade') OR r.ci_config_guard OR r.repo_agent_source_required OR EXISTS (SELECT 1 FROM repos lr WHERE lr.id = r.repo_id AND lr.issue_tracker_connection_id IS NOT NULL) OR (fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) AND NOT fn_run_env_capability_ok(ARRAY[]::text[], r.kind, r.review_target_run_id, r.egress_profile_id, r.user_id, r.repo_id, r.id)) OR fn_ephemeral_docker_preference_applies(u.ephemeral_docker_enabled, $3::boolean, r.repo_id, r.kind, r.egress_profile_id, $4::uuid[])
       -- PRD #3252: a lead-lane run whose owner has a planning value set is demand too: with no
       -- worker reporting its harness phase capability online, only a freshly provisioned worker can claim it
       -- (required_capabilities stays '{}' for it). The same predicate text as every claim site.
@@ -16920,6 +16937,7 @@ WHERE r.status = 'queued'
         AND NOT w.maintenance_fenced
         AND w.hibernation_state = 'none'
         AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_grade' OR 'eval_grade_v1' = ANY(w.protocol_capabilities))
         AND ((fn_worker_accepts_new_intake(w))
              OR (r.kind = 'cross_check' AND r.worker_id = w.id))
   )
@@ -18011,7 +18029,7 @@ func (q *Queries) LockCodexAccountWaitRunForUpdate(ctx context.Context, id uuid.
 const lockFailAttestedFinalizeRunsOverCap = `-- name: LockFailAttestedFinalizeRunsOverCap :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-WHERE runs.kind <> 'eval_trial'
+WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
   AND runs.worker_id = $1
   AND runs.claim_released_at IS NULL
@@ -18101,7 +18119,7 @@ func (q *Queries) LockFailAttestedFinalizeRunsOverCap(ctx context.Context, arg L
 
 const lockFailRunsMissingFromSnapshot = `-- name: LockFailRunsMissingFromSnapshot :many
 WITH candidates AS MATERIALIZED (
-    SELECT runs.id, runs.kind FROM runs    WHERE runs.kind <> 'eval_trial'
+    SELECT runs.id, runs.kind FROM runs    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND runs.worker_id = $1
   AND runs.kind <> 'chat'
   AND runs.status IN ('running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
@@ -18223,7 +18241,7 @@ WITH locked AS (
     FOR UPDATE
 ), candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-WHERE runs.kind <> 'eval_trial'
+WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
   AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND (runs.requeue_count - runs.requeue_episode_baseline) >= $1
@@ -18302,7 +18320,7 @@ const lockFailWorkerRunsOverCap = `-- name: LockFailWorkerRunsOverCap :many
 
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-WHERE runs.kind <> 'eval_trial'
+WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
   AND runs.worker_id = $1
   AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
@@ -21079,7 +21097,7 @@ WITH locked AS (
         WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
           AND r.worker_id = w.id
           AND r.status = 'running'
-          AND r.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial')
+          AND r.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
           AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = r.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > now())
           AND r.interactive = false
           AND r.started_at < ($1::timestamptz
@@ -21115,7 +21133,7 @@ parked AS (
     WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = l.id
       AND runs.status = 'running'
-      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial')
+      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = runs.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > now())
       AND runs.interactive = false
       AND runs.started_at < ($1::timestamptz
@@ -21352,7 +21370,7 @@ func (q *Queries) PromoteCodexAccountWaitRun(ctx context.Context, id uuid.UUID) 
 const promoteLimitWaitRunNow = `-- name: PromoteLimitWaitRunNow :execrows
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND runs.id = $1 AND runs.user_id = $2 AND runs.status = 'limit_wait'
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
@@ -21456,7 +21474,7 @@ func (q *Queries) PromoteLimitWaitRunNow(ctx context.Context, arg PromoteLimitWa
 const promoteLimitWaitRuns = `-- name: PromoteLimitWaitRuns :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.status = 'limit_wait' AND runs.retry_not_before <= $1
 ), parent_mapping AS MATERIALIZED (
@@ -22040,7 +22058,7 @@ func (q *Queries) PublishRunGatePresentation(ctx context.Context, arg PublishRun
 const readoptRunsFromSnapshot = `-- name: ReadoptRunsFromSnapshot :many
 WITH candidates AS MATERIALIZED (
     SELECT r.id, r.kind FROM runs r, worker_active_runs a
-    WHERE r.kind <> 'eval_trial'
+    WHERE r.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
       AND a.worker_id = $1 AND a.run_id = r.id AND a.terminal_pending = false
   AND r.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -23477,7 +23495,7 @@ WITH requested AS (
                                       (LEAST($1::timestamptz, cc.deadline_at) - cc.created_at)))::int))::int
                                       FROM cross_checks cc WHERE cc.lead_run_id = runs.id
                                         AND ((cc.stage = 'plan' AND cc.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = cc.lead_run_id AND latest.stage = cc.stage) AND (cc.round = 1 OR (cc.automatic_rounds_enabled AND cc.round <= cc.automatic_revision_limit + 1)) AND cc.verdict = 'pending') OR (cc.stage = 'code' AND cc.outcome = 'pending' AND cc.interrupted_at IS NULL)) AND NOT cc.wait_credited), 0)))
-      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial')
+      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = runs.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > $1::timestamptz)
       AND runs.interactive = false
       -- idempotent across ticks: a row already carrying a 'wall' request is not re-requested.
@@ -23592,7 +23610,7 @@ const requeueAttestedFinalizeRuns = `-- name: RequeueAttestedFinalizeRuns :many
 
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $2
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -23895,7 +23913,7 @@ func (q *Queries) RequeueClaimAssemblyExact(ctx context.Context, arg RequeueClai
 const requeueClaimedRunToQueued = `-- name: RequeueClaimedRunToQueued :execrows
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.id = $1 AND runs.status = 'claimed'
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -23983,7 +24001,7 @@ func (q *Queries) RequeueClaimedRunToQueued(ctx context.Context, id uuid.UUID) (
 const requeueRunsMissingFromSnapshot = `-- name: RequeueRunsMissingFromSnapshot :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
@@ -24197,7 +24215,7 @@ WITH locked AS (
     FOR UPDATE
 ), candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
       AND (runs.requeue_count - runs.requeue_episode_baseline) < $1
@@ -24354,7 +24372,7 @@ func (q *Queries) RequeueRunsOfStaleWorkers(ctx context.Context, arg RequeueRuns
 const requeueWorkerRuns = `-- name: RequeueWorkerRuns :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $1
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -31604,7 +31622,7 @@ WHERE status = 'running'
                                   (LEAST($1::timestamptz, cc.deadline_at) - cc.created_at)))::int))::int
                                   FROM cross_checks cc WHERE cc.lead_run_id = runs.id
                                     AND ((cc.stage = 'plan' AND cc.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = cc.lead_run_id AND latest.stage = cc.stage) AND (cc.round = 1 OR (cc.automatic_rounds_enabled AND cc.round <= cc.automatic_revision_limit + 1)) AND cc.verdict = 'pending') OR (cc.stage = 'code' AND cc.outcome = 'pending' AND cc.interrupted_at IS NULL)) AND NOT cc.wait_credited), 0)))
-  AND kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial')
+  AND kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
   AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = runs.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > now())
   AND interactive = false
   AND completion_attempts > 0
@@ -32112,7 +32130,7 @@ const sweepClaimedNeverStarted = `-- name: SweepClaimedNeverStarted :many
 
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.status = 'claimed' AND runs.claimed_at < $1
   AND (runs.kind = 'chat'
@@ -32695,7 +32713,7 @@ func (q *Queries) UpsertWorkerActiveRun(ctx context.Context, arg UpsertWorkerAct
 const failAttestedFinalizeRunsOverCapLocked = `-- name: failAttestedFinalizeRunsOverCapLocked :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $3
   AND runs.claim_released_at IS NULL
@@ -32881,7 +32899,7 @@ func (q *Queries) failAttestedFinalizeRunsOverCapLocked(ctx context.Context, arg
 const failRunsMissingFromSnapshotLocked = `-- name: failRunsMissingFromSnapshotLocked :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $3
   AND runs.kind <> 'chat'
@@ -33134,7 +33152,7 @@ WITH locked AS (
     FOR UPDATE
 ), candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
       AND (runs.requeue_count - runs.requeue_episode_baseline) >= $3
@@ -33326,7 +33344,7 @@ func (q *Queries) failRunsOfStaleWorkersOverCapLocked(ctx context.Context, arg f
 const failWorkerRunsOverCapLocked = `-- name: failWorkerRunsOverCapLocked :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $3
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')

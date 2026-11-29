@@ -315,8 +315,8 @@ uzi job cancel <job-id>
 uzi job list [--limit <n>] [--cursor <cursor>]
 uzi job files <job-id>
 uzi job file get <file-id> [-o <path>]
-uzi eval create --repo <repo-id> --issue <n> --candidate a=<harness>:<model> --candidate b=<harness>:<model> [--trials <n>] [--effort <label=value>] [--provider-id <label=uuid>] [--base <sha>] [--spend-threshold <usd>] [--idempotency-key <key>]
-uzi eval confirm <eval-id> --revision <n>
+uzi eval create --repo <repo-id> --issue <n> --candidate a=<harness>:<model> --candidate b=<harness>:<model> --lead-reviewer <harness>:<model> [--trials <n>] [--effort <label=value>] [--provider-id <label=uuid>] [--base <sha>] [--spend-threshold <usd>] [--idempotency-key <key>]
+uzi eval confirm <eval-id> --revision <n> --confirm-grading
 uzi eval get <eval-id>
 uzi eval list [--cursor <cursor>]
 uzi eval report <eval-id>
@@ -2229,12 +2229,12 @@ choices.
 ### Evals — compare two configurations on one issue
 
 - `uzi eval create --repo <repo-id> --issue <n> --candidate a=claude:<model> --candidate
-  b=codex:<model> --trials <n>` drafts an eval (two candidates, 1 to 3 trials each) and starts
+  b=codex:<model> --trials <n> --lead-reviewer claude:<model>` drafts an eval (two candidates, 1 to 3 trials each) and starts
   nothing. It prints the draft with its revision and admission summary. `--effort`,
   `--provider-id` take `label=value` per candidate; `--base <sha>` pins the base commit;
   `--spend-threshold <usd>` stops admitting trials once finalized metered cost reaches it;
   `--idempotency-key` makes a retried create return the same draft.
-- `uzi eval confirm <eval-id> --revision <n>` starts the trials, one at a time, bound to that
+- `uzi eval confirm <eval-id> --revision <n> --confirm-grading` starts the trials, one at a time, bound to that
   draft revision. Trials never write to the forge.
 - `uzi eval get <eval-id>`, `uzi eval list [--cursor <cursor>]`, `uzi eval report <eval-id>`
   (per-trial outcome, failure reason, timing and cost, plus per-candidate pass counts) and

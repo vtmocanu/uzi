@@ -138,9 +138,11 @@ func (s trialSettlement) snapshotAndFinish(ctx context.Context, tx pgx.Tx, finis
 		return ErrStaleClaim
 	}
 
-	// The core eval ends when its last trial settles. Keep the eval running
-	// while additional trials remain for a sequential admission caller.
-	const finishEval = `UPDATE evals SET status='completed', finished_at=$2
+	// Legacy evals end when their last trial settles. Grader-bearing evals
+	// retain their artifacts until grading has also settled.
+	const finishEval = `UPDATE evals SET
+	status = CASE WHEN grade_config IS NULL THEN 'completed' ELSE 'grading' END,
+	finished_at = CASE WHEN grade_config IS NULL THEN $2::timestamptz END
 	WHERE id=$1 AND status='running' AND NOT EXISTS (
 	    SELECT 1 FROM eval_trials WHERE eval_id=$1
 	    AND ((status = 'running' OR (status = 'not_started' AND failure_reason IS NULL)) OR (run_id IS NOT NULL AND usage_finalized_at IS NULL))

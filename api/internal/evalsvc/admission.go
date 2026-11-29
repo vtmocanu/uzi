@@ -29,20 +29,23 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if view, err := replayCreate(ctx, s.db, s.q, key, requestDigest); !errors.Is(err, pgx.ErrNoRows) {
 		return view, err
 	}
-	repo, err := getOwnedRepo(ctx, s.q, ownerID, req.RepoID)
-	if err != nil {
-		return View{}, err
-	}
-	if len(req.Candidates) != 2 {
-		return View{}, fmt.Errorf("%w: new evals require candidates a and b", ErrInvalidRequest)
-	}
-	issue, base, err := s.freezeSource(ctx, ownerID, repo, req)
-	if err != nil {
-		return View{}, err
-	}
-	issueDigest, err := digestJSON([2]string{issue.Title, issue.Description})
-	if err != nil {
-		return View{}, err
+	// An older request can replay even if the winning insert commits between
+	// the optimistic lookup and the owner lock. It has no need to reach the forge.
+	var issueTitle, issueBody, base, issueDigest string
+	if req.LeadReviewer != nil && len(req.Candidates) == 2 {
+		repo, err := getOwnedRepo(ctx, s.q, ownerID, req.RepoID)
+		if err != nil {
+			return View{}, err
+		}
+		issue, resolvedBase, err := s.freezeSource(ctx, ownerID, repo, req)
+		if err != nil {
+			return View{}, err
+		}
+		issueTitle, issueBody, base = issue.Title, issue.Description, resolvedBase
+		issueDigest, err = digestJSON([2]string{issueTitle, issueBody})
+		if err != nil {
+			return View{}, err
+		}
 	}
 	threshold, err := numericThreshold(req.SpendThresholdUSD)
 	if err != nil {
@@ -67,6 +70,12 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if view, err := replayCreate(ctx, tx, q, key, requestDigest); !errors.Is(err, pgx.ErrNoRows) {
 		return view, err
 	}
+	if req.LeadReviewer == nil {
+		return View{}, fmt.Errorf("%w: new evals require lead_reviewer", ErrInvalidRequest)
+	}
+	if len(req.Candidates) != 2 {
+		return View{}, fmt.Errorf("%w: new evals require candidates a and b", ErrInvalidRequest)
+	}
 	nonterminal, err := q.CountNonTerminalEvalsForOwner(ctx, ownerID)
 	if err != nil {
 		return View{}, err
@@ -74,7 +83,8 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if nonterminal >= 2 {
 		return View{}, fmt.Errorf("%w: owner already has two non-terminal evals", ErrInvalidRequest)
 	}
-	if _, err := getOwnedRepo(ctx, q, ownerID, repo.ID); err != nil {
+	repo, err := getOwnedRepo(ctx, q, ownerID, req.RepoID)
+	if err != nil {
 		return View{}, err
 	}
 	hasEnv, err := hasRepoEnv(ctx, tx, ownerID, repo.ID)
@@ -127,18 +137,30 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if err != nil {
 		return View{}, err
 	}
+	grading, err := s.freezeGrading(ctx, q, ownerID, *req.LeadReviewer, summary.MaxTrials)
+	if err != nil {
+		return View{}, err
+	}
+	summary.Grading = &grading.GradingConsent
+	rawGrading, err := json.Marshal(grading)
+	if err != nil {
+		return View{}, err
+	}
 	raw, err := json.Marshal(storedAdmission{AdmissionSummary: summary, RequestDigest: requestDigest})
 	if err != nil {
 		return View{}, err
 	}
 	row, err := q.CreateEval(ctx, store.CreateEvalParams{
 		OwnerUserID: ownerID, RepoID: repo.ID, IdempotencyKey: req.IdempotencyKey,
-		IssueIid: req.IssueIID, IssueTitle: issue.Title, IssueBody: issue.Description,
+		IssueIid: req.IssueIID, IssueTitle: issueTitle, IssueBody: issueBody,
 		IssueDigest: issueDigest, BaseSha: base, MaxTrials: summary.MaxTrials, TrialWallSeconds: trialWallSeconds,
 		SpendThresholdUsd: threshold, AdmissionSummary: raw, TrialSettings: rawSettings,
 	})
 	if err != nil {
 		return View{}, mapNotFound(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE evals SET grade_config = $1 WHERE id = $2`, rawGrading, row.ID); err != nil {
+		return View{}, err
 	}
 	for _, candidate := range frozen {
 		candidate.EvalID = row.ID
@@ -205,7 +227,7 @@ func replayCreate(ctx context.Context, db store.DBTX, q *store.Queries, key stor
 	return loadView(ctx, db, row)
 }
 
-func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision int32) (View, error) {
+func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision int32, confirmGrading bool) (View, error) {
 	if revision <= 0 {
 		return View{}, ErrInvalidRequest
 	}
@@ -246,6 +268,9 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	}
 	if row.Revision != revision {
 		return View{}, ErrRevisionConflict
+	}
+	if err := checkGradingConsent(ctx, tx, q, row, confirmGrading); err != nil {
+		return View{}, err
 	}
 	if row.Status != "draft" {
 		if !row.ConfirmedAt.Valid {

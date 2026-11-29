@@ -33,17 +33,22 @@ func runEvalTest(t *testing.T, handler http.HandlerFunc, tty bool, args ...strin
 }
 
 func TestEvalCreate(t *testing.T) {
-	for _, key := range []string{"", "retry-key"} {
+	for _, key := range []string{"", "retry-key", "old-two-candidate-key"} {
 		t.Run("key="+key, func(t *testing.T) {
 			args := []string{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex:provider:model",
 				"--base", strings.Repeat("a", 40), "--spend-threshold", "0"}
 			trials := 1
-			if key != "" {
+			if key == "retry-key" {
 				args = append(args, "--idempotency-key", key, "--effort", "high", "--provider-id", evalTestTrial)
 			} else {
 				trials = 3
 				args = append(args, "--candidate", "b=claude:model", "--trials", "3",
 					"--effort", "a=high", "--provider-id", "a="+evalTestTrial, "--effort", "b=low")
+				if key == "" {
+					args = append(args, "--lead-reviewer", "claude:opus", "--lead-reviewer-effort", "high")
+				} else {
+					args = append(args, "--idempotency-key", key)
+				}
 			}
 			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodPost || r.URL.Path != "/api/evals" || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Authorization") != "Bearer uzc_test" {
@@ -68,6 +73,9 @@ func TestEvalCreate(t *testing.T) {
 					}},
 				}
 				if key == "" {
+					want["lead_reviewer"] = map[string]any{"harness": "claude", "model": "opus", "effort": "high"}
+				}
+				if key != "retry-key" {
 					want["candidates"] = append(want["candidates"].([]any), map[string]any{
 						"label": "b", "harness": "claude", "model": "model", "effort": "low", "trials": float64(3),
 					})
@@ -98,12 +106,12 @@ func TestEvalCreateLegacyEmptyOverrides(t *testing.T) {
 func TestEvalConfirmStaleRevision(t *testing.T) {
 	code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
-		if err != nil || r.Method != http.MethodPost || r.URL.Path != "/api/evals/"+evalTestID+"/confirm" || string(body) != `{"revision":7}` {
+		if err != nil || r.Method != http.MethodPost || r.URL.Path != "/api/evals/"+evalTestID+"/confirm" || string(body) != `{"revision":7,"confirm_grading":true}` {
 			t.Errorf("confirm request: %s %s %q (%v)", r.Method, r.URL.Path, body, err)
 		}
 		w.WriteHeader(http.StatusConflict)
 		_, _ = io.WriteString(w, `{"error":"stale revision","reason":"revision_mismatch"}`)
-	}, false, "confirm", evalTestID, "--revision", "7")
+	}, false, "confirm", evalTestID, "--revision", "7", "--confirm-grading")
 	if code != uzicli.ExitConflict || out != "" || !strings.Contains(stderr, "revision_mismatch") {
 		t.Fatalf("code=%d, stdout=%q, stderr=%q", code, out, stderr)
 	}
@@ -203,6 +211,8 @@ func TestEvalRejectsInvalidArgumentsBeforeRequest(t *testing.T) {
 	for _, args := range [][]string{
 		{"confirm", evalTestID},
 		{"get", "../me"},
+		{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex:model", "--candidate", "b=claude:model"},
+		{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex:model", "--idempotency-key", "retry", "--lead-reviewer", ""},
 		{"patch", evalTestID, "not-a-trial-id"},
 		{"create", "--repo", evalTestRepo, "--issue", "0", "--candidate", "a=codex:model"},
 		{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex:model", "--trials", "2"},

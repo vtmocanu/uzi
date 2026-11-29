@@ -171,6 +171,7 @@ export class Worker {
     // PRD #4208 M1: present only on the DinD lane with epoch participation. Its presence is what
     // advertises `hibernation_inventory_v1`; its heartbeat report and member handling live here.
     private readonly hibernation?: HibernationInventoryController,
+    private readonly executeEvalGrade?: (claim: ClaimResponse, signal: AbortSignal) => Promise<void>,
   ) {
     // Existing constructor callers with a real outbox/client also reconcile after restart.
     if (!this.terminalRejections && outbox && typeof client.reportTerminalRejections === "function" &&
@@ -1044,6 +1045,7 @@ export class Worker {
           "job_files_v1",
           // This image isolates eval trial delivery and uploads artifacts to the API.
           "eval_trial_v1",
+          ...(this.executeEvalGrade ? ["eval_grade_v1"] : []),
           // PRD #2149 M1: claims requiring a plan cross-check park at the human gate
           // until the checker arrives in M2. The server only offers them to workers
           // that advertise this fail-closed gate.
@@ -1667,7 +1669,9 @@ export class Worker {
           const releaseProtection = this.terminalRejections?.protectExecution(claim.run_id);
           let exec: Promise<void>;
           try {
-            exec = claim.kind === "eval_trial" || claim.eval_trial !== undefined || claim.secrets?.forge_fetch_pat !== undefined
+            exec = claim.kind === "eval_grade"
+            ? this.executeEvalGrade?.(claim, signal) ?? Promise.reject(new Error("no eval grade runner wired"))
+            : claim.kind === "eval_trial" || claim.eval_trial !== undefined || claim.secrets?.forge_fetch_pat !== undefined
             ? this.runner.execute(claim)
             : claim.kind === "cross_check"
             ? this.crossCheckRunner

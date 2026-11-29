@@ -1,0 +1,175 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs/promises";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { reconstructEvalGradeTree } from "../src/eval-grade-tree.js";
+import { ClaudeCrossCheck } from "../src/claude-cross-check.js";
+import { WorkerClient } from "../src/client.js";
+import { runEvalGrade } from "../src/eval-grade.js";
+import type { SdkQueryFn } from "../src/sdk-executor.js";
+import type { EvalGradeClaim } from "../src/eval-grade-contract.js";
+import { GitCache, gitEnv } from "../src/git.js";
+import { makeFixture } from "./fixture-repo.js";
+import { latchResidueQuarantine, resetResidueQuarantineForTests } from "../src/residue-quarantine.js";
+import { nullLogger } from "./helpers.js";
+
+async function setup(t: TestContext) {
+  const fixture = makeFixture();
+  t.after(() => fixture.cleanup());
+  const git = (...args: string[]) => execFileSync("git", ["-C", fixture.originPath, ...args], { env: gitEnv() });
+  const cache = new GitCache(fixture.dataDir, nullLogger());
+  const baseSha = git("rev-parse", "HEAD").toString().trim();
+  const directory = await fs.mkdtemp(path.join(fixture.dataDir, "grade-"));
+  const reconstruct = (treeSha: string, patch: Buffer, signal = new AbortController().signal) =>
+    reconstructEvalGradeTree(cache, { repoUrl: fixture.originPath, baseSha, treeSha, patch }, directory,
+      Date.now() + 10_000, signal);
+  return { fixture, git, cache, baseSha, directory, reconstruct };
+}
+
+test("reconstructs an exact base with binary, executable, and symlink entries without checkout attributes", async t => {
+  const { fixture, git, cache, baseSha, directory, reconstruct } = await setup(t);
+  const binary = Buffer.from([0, 255, 127, 0]);
+  await fs.writeFile(path.join(fixture.originPath, ".gitattributes"), "data export-ignore\n");
+  await fs.writeFile(path.join(fixture.originPath, "data"), binary, { mode: 0o755 });
+  await fs.symlink("data", path.join(fixture.originPath, "link"));
+  git("add", ".");
+  const tree = git("write-tree").toString().trim();
+  const patch = git("diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "--full-index", baseSha);
+  git("commit", "-m", "Move origin beyond the pinned base");
+  const checkout = await reconstruct(tree, patch);
+  assert.deepEqual(await fs.readFile(path.join(checkout, "data")), binary);
+  assert.equal((await fs.stat(path.join(checkout, "data"))).mode & 0o111, 0o111);
+  assert.equal(await fs.readlink(path.join(checkout, "link")), "data");
+  assert.deepEqual(await fs.readdir(directory), ["tree"]);
+  await assert.rejects(fs.stat(path.join(checkout, ".git")), { code: "ENOENT" });
+  const bare = await cache.ensureEvalBase(fixture.originPath, baseSha);
+  assert.throws(() => execFileSync("git", ["-C", bare, "cat-file", "-e", tree], { stdio: "ignore" }));
+});
+
+test("rejects malformed patches, tree mismatches, escaping links and aborted work", async t => {
+  const { fixture, git, baseSha, directory, reconstruct } = await setup(t);
+  await fs.symlink("../outside", path.join(fixture.originPath, "link"));
+  git("add", "link");
+  const tree = git("write-tree").toString().trim();
+  const patch = git("diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "--full-index", baseSha);
+  await assert.rejects(reconstruct(tree, Buffer.from("invalid patch")), /artifact_mismatch/);
+  await assert.rejects(reconstruct("f".repeat(40), patch), /artifact_mismatch/);
+  await assert.rejects(reconstruct(tree, patch, AbortSignal.abort(new Error("cancelled"))), /cancelled/);
+  assert.deepEqual(await fs.readdir(directory), []);
+  await assert.rejects(reconstruct(tree, patch), /symlink escapes tree/);
+  assert.deepEqual(await fs.readdir(directory), ["tree"]);
+});
+
+test("worker fixture grades from fenced HTTP input with an unchanged blinded Claude prompt", async t => {
+  const { fixture, git, cache, baseSha, directory } = await setup(t);
+  await fs.writeFile(path.join(fixture.originPath, "README.md"), "Graded tree\n");
+  git("add", "README.md");
+  const treeSha = git("write-tree").toString().trim();
+  const patch = git("diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "--full-index", baseSha);
+  const prompt = "Frozen issue and proposed change";
+  const grade = { rubric_version: 1, verdict: "pass", findings: [],
+    criteria: Object.fromEntries(["solves_issue", "acceptance_criteria", "correctness", "tests", "scope_discipline",
+      "maintainability"].map(name => [name, { score: 4, evidence: "Observed in the export" }])) };
+  const results: unknown[] = [];
+  const requests: string[] = [];
+  const log = nullLogger();
+  let offeredTree = treeSha;
+  const client = new WorkerClient("http://worker.invalid", "fixture-join", "test", log, {
+    fetch: async (url, init) => {
+      const endpoint = new URL(String(url)).pathname;
+      assert.equal(new Headers(init?.headers).get("X-Eval-Claim-Generation"), "3");
+      requests.push(`${init?.method} ${endpoint}`);
+      if (init?.method === "GET") return Response.json({
+        prompt, patch: patch.toString("base64"), base_sha: baseSha, tree_sha: offeredTree,
+      });
+      results.push(JSON.parse(String(init?.body)));
+      return new Response(null, { status: 204 });
+    },
+  });
+  let calls = 0;
+  let malformed = false;
+  const queryFn = (async function* ({ prompt: stream, options }) {
+    calls++;
+    assert.notEqual(typeof stream, "string");
+    for await (const frame of stream) assert.deepEqual(frame, {
+      type: "user", message: { role: "user", content: prompt },
+      parent_tool_use_id: null,
+    });
+    assert.equal(await fs.readFile(path.join(options!.cwd!, "README.md"), "utf8"), "Graded tree\n");
+    assert.deepEqual(await fs.readdir(options!.cwd!), ["README.md"]);
+    assert.deepEqual(options!.outputFormat?.schema.properties &&
+      Object.keys(options!.outputFormat.schema.properties), ["rubric_version", "criteria", "verdict", "findings"]);
+    yield { type: "system", subtype: "init", session_id: "grade", model: "sonnet", tools: ["Read", "Grep", "Glob"],
+      mcp_servers: [], plugins: [], agents: ["claude", "general-purpose", "statusline-setup"], skills: ["doctor"] };
+    yield { type: "result", subtype: "success", is_error: false, structured_output: malformed ? { verdict: "approve" } : grade };
+  }) as SdkQueryFn;
+  const claude = new ClaudeCrossCheck(log, { secretPaths: ["/run/secrets"], queryFn });
+  const claim = { kind: "eval_grade", run_id: "frozen", repo: { clone_url: fixture.originPath },
+    claim_generation: 3, secrets: { forge_pat: "", anthropic_oauth_token: "fixture-claude-token" },
+    eval_grade: { mode: "single", harness: "claude", wall_deadline_at: new Date(Date.now() + 10_000).toISOString() },
+    issue_description: "candidate identity must stay out of the prompt",
+  } as EvalGradeClaim;
+  const run = () => runEvalGrade(claim, {
+    client, git: cache, claude, log, homeRoot: directory, deadline: Date.now() + 10_000,
+    signal: new AbortController().signal, postUsage: async () => {},
+    codex: { runGrade: async () => { assert.fail("unexpected Codex dispatch"); } },
+  });
+  await run();
+  malformed = true;
+  await run();
+  offeredTree = "f".repeat(40);
+  await run();
+  assert.equal(calls, 2);
+  assert.deepEqual(results, [grade, {}, { rubric_version: 1, verdict: "unknown", reason: "artifact_mismatch" }]);
+  assert.deepEqual(requests, Array.from({ length: 3 }, () => [
+    "GET /api/worker/runs/frozen/eval-grade-input", "POST /api/worker/runs/frozen/eval-grade-result",
+  ]).flat());
+  assert.deepEqual(await fs.readdir(directory), []);
+});
+
+test("Codex grade release sends only its capability and rejects a cross-mode response", async () => {
+  const client = new WorkerClient("http://worker.invalid", "fixture-join", "test", nullLogger(), {
+    fetch: async (url, init) => {
+      assert.equal(new URL(String(url)).pathname, "/api/worker/runs/grade/codex/release");
+      assert.equal(init?.method, "POST");
+      assert.deepEqual(JSON.parse(String(init?.body)), { capability: "fixture-release-capability" });
+      return Response.json({ auth_mode: "subscription", access_token: "fixture-access", generation: 5,
+        chatgpt_account_id: "fixture-account", chatgpt_plan_type: null });
+    },
+  });
+  const signal = new AbortController().signal;
+  const released = await client.releaseEvalGradeCodex("grade", "fixture-release-capability", "subscription", signal);
+  assert.equal(released.auth_mode, "subscription");
+  assert.equal(released.access_token, "fixture-access");
+  await assert.rejects(client.releaseEvalGradeCodex("grade", "fixture-release-capability", "api_key", signal),
+    /invalid codex credential response/);
+});
+
+test("a grade waiting on a warm bare rechecks the residue latch after acquiring its lock", async t => {
+  const { fixture, cache, git, baseSha, directory, reconstruct } = await setup(t);
+  const bare = await cache.ensureEvalBase(fixture.originPath, baseSha);
+  let acquired!: () => void;
+  let unlock!: () => void;
+  const holding = new Promise<void>(resolve => { acquired = resolve; });
+  const release = new Promise<void>(resolve => { unlock = resolve; });
+  const owner = cache.withBareLock(bare, async () => {
+    acquired();
+    await release;
+  });
+  await holding;
+  const tree = git("rev-parse", "HEAD^{tree}").toString().trim();
+  const pending = assert.rejects(reconstruct(tree, Buffer.from("invalid patch")), /worker_residue_blocked/);
+  try {
+    latchResidueQuarantine({ site: "fixture", cause: "fixture stopped source" }, nullLogger());
+  } finally {
+    unlock();
+  }
+  try {
+    await owner;
+    await pending;
+    assert.deepEqual(await fs.readdir(directory), []);
+  } finally {
+    resetResidueQuarantineForTests();
+  }
+});

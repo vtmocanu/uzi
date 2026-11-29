@@ -104,7 +104,10 @@ func TestProviderDraftBindingLiveDB(t *testing.T) {
 			svc := New(pool, src, resolver)
 			other := c
 			other.Label = "b"
-			req := CreateRequest{RepoID: repo, IssueIID: 9, IdempotencyKey: "frozen", Candidates: []Candidate{c, other}}
+			exec(`INSERT INTO user_secrets (user_id,kind,label,ciphertext,sealed_with,is_default)
+				VALUES ($1,'anthropic_token','reviewer',$2,'master',true)`, owner, []byte{1})
+			req := CreateRequest{RepoID: repo, IssueIID: 9, IdempotencyKey: "frozen", Candidates: []Candidate{c, other},
+				LeadReviewer: &ReviewerRequest{Harness: "claude", Model: "opus"}}
 			draft, err := svc.Create(ctx, owner, req)
 			if err != nil {
 				t.Fatal(err)
@@ -139,11 +142,11 @@ func TestProviderDraftBindingLiveDB(t *testing.T) {
 				exec(`UPDATE users SET claude_provider_id=NULL, claude_provider_scope_id=NULL WHERE id=$1`, owner)
 			}
 			resolver.allowed = ""
-			if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision); !errors.Is(err, ErrCredentialUnavailable) {
+			if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true); !errors.Is(err, ErrCredentialUnavailable) {
 				t.Fatalf("confirm after destination removed: %v", err)
 			}
 			resolver.allowed = baseURL
-			confirmed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
+			confirmed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true)
 			if err != nil || len(confirmed.Trials) != 2 {
 				t.Fatalf("confirm frozen revision: trial=%v err=%v", confirmed.TrialID, err)
 			}
@@ -166,7 +169,7 @@ func TestProviderDraftBindingLiveDB(t *testing.T) {
 				t.Fatal(err)
 			}
 			exec(`UPDATE user_secrets SET enablement_rev=enablement_rev+1 WHERE id=$1`, key.ID)
-			if _, err := svc.Confirm(ctx, owner, stale.ID, stale.Revision); !errors.Is(err, ErrAdmissionChanged) {
+			if _, err := svc.Confirm(ctx, owner, stale.ID, stale.Revision, true); !errors.Is(err, ErrAdmissionChanged) {
 				t.Fatalf("confirm after key rotation: %v", err)
 			}
 			view, err := svc.Get(ctx, owner, stale.ID)
@@ -233,7 +236,8 @@ func TestVendorDraftBindingLiveDB(t *testing.T) {
 			src := &sourceFixture{base: strings.Repeat("a", 40), issue: forge.Issue{IID: 9, State: "opened"}}
 			svc := New(pool, src, workersvc.New(q, nil, workersvc.Params{}))
 			req := CreateRequest{RepoID: repo, IssueIID: 9, IdempotencyKey: "frozen",
-				Candidates: []Candidate{{Label: "a", Harness: tc.harness, Model: tc.model, Trials: 1}, {Label: "b", Harness: tc.harness, Model: tc.model, Trials: 1}}}
+				Candidates:   []Candidate{{Label: "a", Harness: tc.harness, Model: tc.model, Trials: 1}, {Label: "b", Harness: tc.harness, Model: tc.model, Trials: 1}},
+				LeadReviewer: &ReviewerRequest{Harness: tc.harness, Model: tc.model}}
 			draft, err := svc.Create(ctx, owner, req)
 			if err != nil {
 				t.Fatal(err)
@@ -254,7 +258,7 @@ func TestVendorDraftBindingLiveDB(t *testing.T) {
 			}
 			exec(`UPDATE user_secrets SET is_default=false WHERE id=$1`, original)
 			exec(`UPDATE user_secrets SET is_default=true WHERE id=$1`, replacement)
-			confirmed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
+			confirmed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true)
 			if err != nil || len(confirmed.Trials) != 2 {
 				t.Fatalf("confirm after moving default: trial=%v err=%v", confirmed.TrialID, err)
 			}
@@ -272,7 +276,7 @@ func TestVendorDraftBindingLiveDB(t *testing.T) {
 			}
 			exec(`UPDATE user_secrets SET disabled_at=now(), enablement_rev=enablement_rev+1 WHERE id=$1`, original)
 			exec(`UPDATE user_secrets SET disabled_at=NULL, enablement_rev=enablement_rev+1 WHERE id=$1`, original)
-			if _, err := svc.Confirm(ctx, owner, stale.ID, stale.Revision); !errors.Is(err, ErrAdmissionChanged) {
+			if _, err := svc.Confirm(ctx, owner, stale.ID, stale.Revision, true); !errors.Is(err, ErrAdmissionChanged) {
 				t.Fatalf("confirm after disable and re-enable: %v", err)
 			}
 			view, err := svc.Get(ctx, owner, stale.ID)

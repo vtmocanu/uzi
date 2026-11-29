@@ -148,7 +148,7 @@ SELECT
     -- predicate refuses a run authority over a quarantined/in-progress account.
     cpa.coord_state AS current_coord_state,
     -- The bound alias's own kind, for the bind-time kind↔auth-mode check.
-    us.kind AS bound_kind
+    us.kind AS bound_kind, r.kind AS run_kind
 FROM runs r
 JOIN codex_credential_state ccs
     ON ccs.user_secret_id = r.codex_secret_id AND ccs.user_id = r.user_id

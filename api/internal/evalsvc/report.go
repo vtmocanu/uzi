@@ -137,14 +137,25 @@ type CandidateReport struct {
 	Passes                 int    `json:"passes"`
 	Denominator            int    `json:"denominator"`
 	InfrastructureFailures int    `json:"infrastructure_failures"`
+	Ungraded               int    `json:"ungraded,omitempty"`
+	Pending                int    `json:"pending,omitempty"`
+	AllTrialsPassed        string `json:"all_trials_passed,omitempty"`
 	TimingNotice           string `json:"timing_notice,omitempty"`
 }
 
 type Report struct {
 	View
+	Grades       []GradeReport     `json:"grades,omitempty"`
 	Counts       []CandidateReport `json:"candidate_counts"`
 	CostNotice   string            `json:"cost_notice"`
 	TimingNotice string            `json:"timing_notice"`
+}
+
+type GradeReport struct {
+	TrialID  uuid.UUID       `json:"trial_id"`
+	Reviewer string          `json:"reviewer"`
+	Result   json.RawMessage `json:"result,omitempty"`
+	CostUSD  *json.Number    `json:"cost_usd,omitempty"`
 }
 
 func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, error) {
@@ -153,6 +164,35 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 		return Report{}, err
 	}
 	report := Report{View: view, CostNotice: CostNotice, TimingNotice: "Active time includes any usage-limit waits."}
+	grading := view.AdmissionSummary.Grading != nil
+	verdicts := make(map[uuid.UUID]string)
+	if grading {
+		grades, err := s.q.ListEvalGradings(ctx, store.ListEvalGradingsParams{EvalID: id, OwnerID: owner})
+		if err != nil {
+			return Report{}, err
+		}
+		for _, grade := range grades {
+			entry := GradeReport{TrialID: grade.TrialID, Reviewer: grade.Reviewer, Result: grade.Result}
+			if grade.CostUsd.Valid {
+				value, err := grade.CostUsd.MarshalJSON()
+				if err != nil {
+					return Report{}, err
+				}
+				cost := json.Number(value)
+				entry.CostUSD = &cost
+			}
+			report.Grades = append(report.Grades, entry)
+			if grade.Result != nil {
+				var result struct {
+					Verdict string `json:"verdict"`
+				}
+				if err := json.Unmarshal(grade.Result, &result); err != nil {
+					return Report{}, err
+				}
+				verdicts[grade.TrialID] = result.Verdict
+			}
+		}
+	}
 	candidates := view.AdmissionSummary.Candidates
 	if len(candidates) == 0 && view.AdmissionSummary.Candidate != nil {
 		candidates = []AdmissionCandidate{{Candidate: *view.AdmissionSummary.Candidate}}
@@ -164,6 +204,10 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 		}
 		for _, t := range view.Trials {
 			if t.Candidate != c.Label {
+				continue
+			}
+			if grading {
+				countGradedTrial(&count, t, verdicts[t.ID])
 				continue
 			}
 			switch t.Status {
@@ -178,7 +222,37 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 				count.Denominator++
 			}
 		}
+		if grading {
+			switch {
+			case count.Passes < count.Denominator:
+				count.AllTrialsPassed = "no"
+			case count.Ungraded != 0 || count.Pending != 0 || count.Denominator == 0:
+				count.AllTrialsPassed = "unavailable"
+			default:
+				count.AllTrialsPassed = "yes"
+			}
+		}
 		report.Counts = append(report.Counts, count)
 	}
 	return report, nil
+}
+
+func countGradedTrial(count *CandidateReport, t TrialView, verdict string) {
+	switch {
+	case t.Status == "infra_failure":
+		count.InfrastructureFailures++
+	case t.Status == "running" || t.Status == "not_started" && t.FailureReason == nil:
+		count.Pending++
+	case t.Status != "completed" || t.PatchSize == nil || *t.PatchSize <= 0:
+		count.Denominator++
+	case verdict == "":
+		count.Pending++
+	case verdict == "unknown":
+		count.Ungraded++
+	default:
+		count.Denominator++
+		if verdict == "pass" {
+			count.Passes++
+		}
+	}
 }

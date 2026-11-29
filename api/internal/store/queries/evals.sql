@@ -149,7 +149,9 @@ ORDER BY t.ordinal, c.label LIMIT 1;
 -- name: EvalSpendThresholdReached :one
 SELECT (e.spend_threshold_usd IS NOT NULL AND
     COALESCE((SELECT sum(t.cost_usd) FROM eval_trials t
-              WHERE t.eval_id = e.id AND t.usage_finalized_at IS NOT NULL), 0) >= e.spend_threshold_usd)::boolean
+              WHERE t.eval_id = e.id AND t.usage_finalized_at IS NOT NULL), 0)
+    + COALESCE((SELECT sum(g.cost_usd) FROM eval_gradings g
+                WHERE g.eval_id = e.id AND g.finished_at IS NOT NULL), 0) >= e.spend_threshold_usd)::boolean
 FROM evals e WHERE e.id = $1;
 
 -- name: StopEvalAdmission :exec

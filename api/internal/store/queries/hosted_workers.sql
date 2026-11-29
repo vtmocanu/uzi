@@ -363,6 +363,12 @@ WHERE w.ephemeral
                       AND r.kind = 'eval_trial'
                       AND r.status = 'queued'
                       AND r.claim_generation = 0))
+      OR (w.last_heartbeat_at IS NOT NULL
+          AND NOT ('eval_grade_v1' = ANY(w.protocol_capabilities))
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_grade'
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
       OR (w.online_since IS NOT NULL
           AND NOT ('codex_runtime_v3' = ANY(w.protocol_capabilities))
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
@@ -438,6 +444,12 @@ WHERE w.id = ANY(@ids::uuid[])
           AND NOT ('eval_trial_v1' = ANY(w.protocol_capabilities))
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
                       AND r.kind = 'eval_trial'
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
+      OR (w.last_heartbeat_at IS NOT NULL
+          AND NOT ('eval_grade_v1' = ANY(w.protocol_capabilities))
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_grade'
                       AND r.status = 'queued'
                       AND r.claim_generation = 0))
       OR (w.online_since IS NOT NULL

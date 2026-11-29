@@ -62,6 +62,8 @@ type EvalProviderDestinationChecker interface {
 }
 
 type Service struct {
+	gradeAdmissionEnabled bool
+
 	maintenance maintenanceState
 	db          DB
 	q           *store.Queries
@@ -83,12 +85,13 @@ type Candidate struct {
 }
 
 type CreateRequest struct {
-	RepoID            uuid.UUID   `json:"repo_id"`
-	IssueIID          int64       `json:"issue_iid"`
-	BaseSHA           string      `json:"base_sha,omitempty"`
-	IdempotencyKey    string      `json:"idempotency_key"`
-	SpendThresholdUSD *float64    `json:"spend_threshold_usd,omitempty"`
-	Candidates        []Candidate `json:"candidates"`
+	RepoID            uuid.UUID        `json:"repo_id"`
+	IssueIID          int64            `json:"issue_iid"`
+	BaseSHA           string           `json:"base_sha,omitempty"`
+	IdempotencyKey    string           `json:"idempotency_key"`
+	SpendThresholdUSD *float64         `json:"spend_threshold_usd,omitempty"`
+	Candidates        []Candidate      `json:"candidates"`
+	LeadReviewer      *ReviewerRequest `json:"lead_reviewer,omitempty"`
 }
 
 type AdmissionSummary struct {
@@ -108,6 +111,7 @@ type AdmissionSummary struct {
 	ProviderRevision  *int32               `json:"provider_revision,omitempty"`
 	Candidate         *Candidate           `json:"candidate,omitempty"`
 	Candidates        []AdmissionCandidate `json:"candidates,omitempty"`
+	Grading           *GradingConsent      `json:"grading,omitempty"`
 }
 
 type AdmissionCandidate struct {
@@ -169,6 +173,13 @@ func normalize(req CreateRequest) (CreateRequest, error) {
 		if req.Candidates[0].Label == "b" {
 			req.Candidates[0], req.Candidates[1] = req.Candidates[1], req.Candidates[0]
 		}
+	}
+	if req.LeadReviewer != nil {
+		reviewer, err := normalizeReviewer(*req.LeadReviewer)
+		if err != nil {
+			return req, err
+		}
+		req.LeadReviewer = &reviewer
 	}
 	return req, nil
 }

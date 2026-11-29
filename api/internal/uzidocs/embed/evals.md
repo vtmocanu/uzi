@@ -10,8 +10,9 @@ Compare two configurations on one open issue without writing to the forge. An ev
 
 ```sh
 uzi eval create --repo <repo-id> --issue 42 \
-  --candidate a=claude:<model> --candidate b=codex:<model> --trials 2
-uzi eval confirm <eval-id> --revision 1
+  --candidate a=claude:<model> --candidate b=codex:<model> --trials 2 \
+  --lead-reviewer claude:<reviewer-model>
+uzi eval confirm <eval-id> --revision 1 --confirm-grading
 uzi eval report <eval-id>
 uzi eval patch <eval-id> <trial-id> > trial.patch
 ```
@@ -22,8 +23,14 @@ Use `--effort a=high` or `--provider-id b=<provider-id>` for a candidate-specifi
 
 Use `uzi eval list` to find evals and `uzi eval get <eval-id>` to see the draft and current trials. `list --cursor <cursor>` continues a page. `get`, `list` and `report` support `--json`. `uzi eval cancel <eval-id>` stops admission and cancels the current trial. `uzi eval delete <eval-id>` removes a draft or a finished eval and its artifacts.
 
-The report distinguishes trials that never started, worker loss, and other failures. A completed trial with a nonempty patch counts as a pass. Infrastructure failures are reported separately. Queue time ends at first start. Active time excludes budget pauses and includes usage-limit waits. A custom provider's response time contributes to trial duration. A base commit that contains a Git submodule cannot be captured, so its trials fail with `unsupported_base` before any model call.
+The report distinguishes trials that never started, worker loss, and other failures. For older evals created without a reviewer, a completed trial with a nonempty patch counts as a pass. Infrastructure failures are reported separately. Queue time ends at first start. Active time excludes budget pauses and includes usage-limit waits. A custom provider's response time contributes to trial duration. A base commit that contains a Git submodule cannot be captured, so its trials fail with `unsupported_base` before any model call.
 
 Use `uzi eval patch --json` to receive the patch in the `patch_base64` field. For finished evals, patch bytes are retained for up to 30 days and subject to a 200 MiB patch-and-pack cap per owner. Size and outcome summaries remain after artifact removal. The pinned base and upload limits do not impose a hard sandbox disk quota on a cold fetch or checkout.
 
-The authenticated API uses `POST /api/evals` to draft and `POST /api/evals/{id}/confirm` with `{"revision":1}` to start. Use `GET /api/evals` with optional `cursor`, `GET /api/evals/{id}`, `GET /api/evals/{id}/report` and `GET /api/evals/{id}/trials/{trial}/patch` to read. Use `POST /api/evals/{id}/cancel` to cancel and `DELETE /api/evals/{id}` to delete. Cookie-authenticated writes require CSRF protection. The CLI uses its Bearer token.
+## Grading
+
+New eval drafts require `--lead-reviewer <harness:model>`. The admission summary names the reviewer endpoint that will receive trial diffs and the maximum number of grading runs. Review the summary with `uzi eval get <eval-id>` before confirming its revision with `--confirm-grading`.
+
+The reviewer receives the frozen task, rubric and patch after the trial ends. It can read a bounded copy of the proposed tree. The report shows rubric scores and evidence, pass counts, and grading spend separately. Infrastructure failures and completed trials with unknown grades are excluded from the pass denominator. A pending grade remains pending while the eval runs.
+
+The authenticated API uses `POST /api/evals` to draft. Include a `lead_reviewer` object for new creates, for example `"lead_reviewer":{"harness":"claude","model":"sonnet"}`. Use `POST /api/evals/{id}/confirm` with `{"revision":1,"confirm_grading":true}` to start a draft with grading. Legacy drafts continue to accept revision-only confirmation. Use `GET /api/evals` with optional `cursor`, `GET /api/evals/{id}`, `GET /api/evals/{id}/report` and `GET /api/evals/{id}/trials/{trial}/patch` to read. Use `POST /api/evals/{id}/cancel` to cancel and `DELETE /api/evals/{id}` to delete. Cookie-authenticated writes require CSRF protection. The CLI uses its Bearer token.

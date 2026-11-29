@@ -59,7 +59,7 @@ const claim = (subscription = false): ClaimResponse => ({
   required_tools: [], size_class: "small", base_commit: "a".repeat(40), planning_diff: "diff" },
 } as ClaimResponse);
 
-type Frame = { id?: number | string; method?: string; params?: Record<string, any>; result?: any };
+type Frame = { id?: number | string; method?: string; params?: Record<string, any>; result?: any; error?: { message?: string } };
 type Emit = (frame: unknown) => void;
 
 // Both injected roots speak the real NDJSON contracts. The fileop stand-in exposes
@@ -208,7 +208,7 @@ function rig(options: {
   launchProvider: async (spec) => { specs.push(spec); return provider; },
  };
  let releases = 0;
- const client: Pick<WorkerClient, "releaseCodex" | "refreshCodex"> & Partial<Pick<WorkerClient, "codexAdmissionReporter" | "hasFeature" | "codexOperationNegotiation" | "checkCodexOperationAdmission" | "retainCodexOperationFlight">> = {
+ const client: Pick<WorkerClient, "releaseCodex" | "refreshCodex"> & Partial<Pick<WorkerClient, "releaseEvalGradeCodex" | "codexAdmissionReporter" | "hasFeature" | "codexOperationNegotiation" | "checkCodexOperationAdmission" | "retainCodexOperationFlight">> = {
   codexAdmissionReporter: () => options.admissionReporter,
   hasFeature: () => !!options.operationRead,
   codexOperationNegotiation: options.operationRead ? 1 : 0,
@@ -217,6 +217,13 @@ function rig(options: {
   releaseCodex: async () => { releases++; return options.subscription
    ? { auth_mode: "subscription", access_token: "released-token", generation: 7, chatgpt_account_id: "account", chatgpt_plan_type: null }
    : { auth_mode: "api_key", access_token: "released-token" }; },
+  releaseEvalGradeCodex: async (_id, capability, authMode) => {
+   assert.equal(capability, "grade-release-cap");
+   assert.equal(authMode, "subscription");
+   releases++;
+   return { auth_mode: "subscription", access_token: "released-token", generation: 7,
+    chatgpt_account_id: "account", chatgpt_plan_type: null };
+  },
   refreshCodex: async (_run, request, expected) => {
    if (!options.refresh) throw new Error("unused");
    refreshes.push({ request, expected });
@@ -227,7 +234,7 @@ function rig(options: {
  const recorded = recordingLogger();
  const log = { ...recorded.logger, addSecret: (s: string) => secrets.add(s), removeSecret: (s: string) => secrets.delete(s) } as unknown as Logger;
  const checker = new CodexCrossCheck(client, log, deps);
- return { logs: recorded.lines, get releases() { return releases; }, requests, ops, specs, disposed, secrets, usage, refreshes, terminal, fail: () => failProvider(new Error("root failed")),
+ return { checker, logs: recorded.lines, get releases() { return releases; }, requests, ops, specs, disposed, secrets, usage, refreshes, terminal, fail: () => failProvider(new Error("root failed")),
   run: (signal = new AbortController().signal, cleanupConfirmed?: () => void) => {
    const c = options.claim ?? claim(options.subscription);
    if (options.round !== undefined) c.cross_check!.round = options.round;
@@ -1907,4 +1914,38 @@ it("a failing checkpoint post never changes the outcome and the result is last",
  assert.equal(checkpoints(r.usage).length, 1);
  assert.equal(r.usage.at(-1)!.event, "result");
  assert.equal(r.usage.at(-1)!.is_error, false);
+});
+
+it("native Codex grade sends the exact frozen prompt and refuses a subscription refresh", async () => {
+ const result = {
+  rubric_version: 1, verdict: "pass", findings: [],
+  criteria: Object.fromEntries(["solves_issue", "acceptance_criteria", "correctness", "tests", "scope_discipline",
+   "maintainability"].map(name => [name, { score: null, evidence: "No evidence in the diff" }])),
+ };
+ const resultText = JSON.stringify(result);
+ const r = rig({ subscription: true, refresh: true,
+  notes: emit => emit({ id: 91, method: "account/chatgptAuthTokens/refresh",
+   params: { reason: "unauthorized", previousAccountId: "untrusted-hint" } }),
+  onToolReply: (frame, emit) => {
+   assert.equal(frame.id, 91);
+   assert.equal(frame.error?.message, "codex authentication refresh unavailable");
+   assert.equal(frame.result, undefined);
+   r.terminal(emit, resultText);
+  },
+ });
+ let clean = false;
+ const prompt = "Frozen issue and proposed change";
+ const text = await r.checker.runGrade({
+  ...claim(true), kind: "eval_grade", secrets: { forge_pat: "" },
+  eval_grade: { mode: "single", harness: "codex", wall_deadline_at: new Date(Date.now() + 10_000).toISOString(),
+   codex_capability: "grade-release-cap", codex_auth_mode: "subscription" },
+ }, prompt, "/checkout", "/owned",
+  new AbortController().signal, async () => {}, () => { clean = true; });
+ assert.equal(text, resultText);
+ assert.equal(r.releases, 1);
+ assert.equal(r.refreshes.length, 0);
+ assert.equal(clean, true);
+ const turn = r.requests.find(frame => frame.method === "turn/start")!.params!;
+ assert.deepEqual(turn.input, [{ type: "text", text: prompt }]);
+ assert.deepEqual(turn.outputSchema.required, ["rubric_version", "criteria", "verdict", "findings"]);
 });

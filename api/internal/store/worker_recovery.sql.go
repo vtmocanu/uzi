@@ -16,7 +16,7 @@ const frozenReadoptRunsFromSnapshot = `-- name: FrozenReadoptRunsFromSnapshot :m
 
 WITH candidates AS MATERIALIZED (
     SELECT r.id, r.kind FROM runs r, worker_active_runs a
-    WHERE r.kind <> 'eval_trial'
+    WHERE r.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
       AND a.worker_id = $1 AND a.run_id = r.id AND a.terminal_pending = false
   AND r.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -272,7 +272,7 @@ func (q *Queries) FrozenReadoptRunsFromSnapshot(ctx context.Context, arg FrozenR
 const frozenRequeueAttestedFinalizeRuns = `-- name: FrozenRequeueAttestedFinalizeRuns :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $2
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -527,7 +527,7 @@ func (q *Queries) FrozenRequeueAttestedFinalizeRuns(ctx context.Context, arg Fro
 const frozenRequeueRunsMissingFromSnapshot = `-- name: FrozenRequeueRunsMissingFromSnapshot :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $2
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -830,7 +830,7 @@ func (q *Queries) FrozenRequeueRunsMissingFromSnapshot(ctx context.Context, arg 
 const frozenRequeueWorkerRuns = `-- name: FrozenRequeueWorkerRuns :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $1
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -1165,7 +1165,7 @@ func (q *Queries) LockClaimedNeverStartedWorkers(ctx context.Context, cutoff pgt
 const lockFrozenFailAttestedFinalizeRunsOverCap = `-- name: LockFrozenFailAttestedFinalizeRunsOverCap :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $1
   AND runs.claim_released_at IS NULL
@@ -1380,7 +1380,7 @@ func (q *Queries) LockFrozenFailAttestedFinalizeRunsOverCap(ctx context.Context,
 const lockFrozenFailRunsMissingFromSnapshot = `-- name: LockFrozenFailRunsMissingFromSnapshot :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $1
   AND runs.kind <> 'chat'
@@ -1647,7 +1647,7 @@ func (q *Queries) LockFrozenFailRunsMissingFromSnapshot(ctx context.Context, arg
 const lockFrozenFailWorkerRunsOverCap = `-- name: LockFrozenFailWorkerRunsOverCap :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $1
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
@@ -2305,7 +2305,7 @@ func (q *Queries) chargeClaimedNeverStartedContinuationsLocked(ctx context.Conte
 const frozenFailAttestedFinalizeRunsOverCapLocked = `-- name: frozenFailAttestedFinalizeRunsOverCapLocked :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $3
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -2607,7 +2607,7 @@ func (q *Queries) frozenFailAttestedFinalizeRunsOverCapLocked(ctx context.Contex
 const frozenFailRunsMissingFromSnapshotLocked = `-- name: frozenFailRunsMissingFromSnapshotLocked :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $4
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -2971,7 +2971,7 @@ func (q *Queries) frozenFailRunsMissingFromSnapshotLocked(ctx context.Context, a
 const frozenFailWorkerRunsOverCapLocked = `-- name: frozenFailWorkerRunsOverCapLocked :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $3
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'

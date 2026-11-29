@@ -26,6 +26,12 @@ type evalCandidateRequest struct {
 	Trials     int    `json:"trials"`
 }
 
+type evalReviewerRequest struct {
+	Harness string `json:"harness"`
+	Model   string `json:"model"`
+	Effort  string `json:"effort,omitempty"`
+}
+
 type evalCreateRequest struct {
 	RepoID            string                 `json:"repo_id"`
 	IssueIID          int64                  `json:"issue_iid"`
@@ -33,10 +39,12 @@ type evalCreateRequest struct {
 	IdempotencyKey    string                 `json:"idempotency_key"`
 	SpendThresholdUSD *float64               `json:"spend_threshold_usd,omitempty"`
 	Candidates        []evalCandidateRequest `json:"candidates"`
+	LeadReviewer      *evalReviewerRequest   `json:"lead_reviewer,omitempty"`
 }
 
 type evalConfirmRequest struct {
-	Revision int32 `json:"revision"`
+	Revision       int32 `json:"revision"`
+	ConfirmGrading bool  `json:"confirm_grading,omitempty"`
 }
 
 func newEvalCmd(env Env, gf *globalFlags) *cobra.Command {
@@ -54,12 +62,23 @@ func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 	var specs, efforts, providers []string
 	var trials int
 	var threshold float64
+	var reviewerSpec, reviewerEffort string
 	cmd := &cobra.Command{
 		Use:   "create",
 		Short: "Create an eval draft for review before confirming",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			req := req
+			if cmd.Flags().Changed("lead-reviewer") {
+				harness, model, ok := strings.Cut(reviewerSpec, ":")
+				harness, model = strings.TrimSpace(harness), strings.TrimSpace(model)
+				if !ok || harness == "" || model == "" {
+					return uzicli.Exitf(uzicli.ExitUsage, "--lead-reviewer requires harness:model")
+				}
+				req.LeadReviewer = &evalReviewerRequest{Harness: harness, Model: model, Effort: reviewerEffort}
+			} else if cmd.Flags().Changed("lead-reviewer-effort") {
+				return uzicli.Exitf(uzicli.ExitUsage, "--lead-reviewer-effort requires --lead-reviewer")
+			}
 			if err := req.prepare(specs, efforts, providers, trials, cmd.Flags().Changed("spend-threshold"), threshold); err != nil {
 				return err
 			}
@@ -71,6 +90,8 @@ func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 	f.Int64Var(&req.IssueIID, "issue", 0, "open issue number")
 	f.StringVar(&req.BaseSHA, "base", "", "base commit SHA (defaults to the default branch head)")
 	f.StringArrayVar(&specs, "candidate", nil, "candidate as label=harness:model")
+	f.StringVar(&reviewerSpec, "lead-reviewer", "", "native reviewer as harness:model (required for a new eval)")
+	f.StringVar(&reviewerEffort, "lead-reviewer-effort", "", "lead reviewer reasoning effort")
 	f.IntVar(&trials, "trials", 1, "trials per candidate (1–3)")
 	f.StringArrayVar(&efforts, "effort", nil, "candidate reasoning effort as label=value")
 	f.StringArrayVar(&providers, "provider-id", nil, "candidate custom provider as label=UUID")
@@ -88,7 +109,11 @@ func (req *evalCreateRequest) prepare(specs, efforts, providers []string, trials
 	if req.IssueIID <= 0 {
 		return uzicli.Exitf(uzicli.ExitUsage, "--issue must be a positive issue number")
 	}
-	legacy := len(specs) == 1 && trials == 1 && strings.TrimSpace(req.IdempotencyKey) != ""
+	explicitKey := strings.TrimSpace(req.IdempotencyKey) != ""
+	if req.LeadReviewer == nil && !explicitKey {
+		return uzicli.Exitf(uzicli.ExitUsage, "--lead-reviewer is required for a new eval")
+	}
+	legacy := len(specs) == 1 && trials == 1 && explicitKey && req.LeadReviewer == nil
 	if (!legacy && len(specs) != 2) || trials < 1 || trials > 3 {
 		return uzicli.Exitf(uzicli.ExitUsage, "eval create requires candidates a and b and 1–3 trials each")
 	}
@@ -169,11 +194,51 @@ func newEvalConfirmCmd(env Env, gf *globalFlags) *cobra.Command {
 			if req.Revision <= 0 {
 				return uzicli.Exitf(uzicli.ExitUsage, "--revision must be a positive revision")
 			}
+			if env.StdinTTY && !req.ConfirmGrading {
+				proceed, consent, err := previewEvalGrading(cmd, env, gf, id, req.Revision)
+				if err != nil || !proceed {
+					return err
+				}
+				req.ConfirmGrading = consent
+			}
 			return requestEval(cmd, env, gf, http.MethodPost, evalPath+"/"+id+"/confirm", req)
 		},
 	}
 	cmd.Flags().Int32Var(&req.Revision, "revision", 0, "reviewed draft revision (required)")
+	cmd.Flags().BoolVar(&req.ConfirmGrading, "confirm-grading", false, "consent to the reviewed grading runs and sending trial diffs to the listed endpoint")
 	return cmd
+}
+
+func previewEvalGrading(cmd *cobra.Command, env Env, gf *globalFlags, id string, rev int32) (bool, bool, error) {
+	body, err := evalRequest(cmd.Context(), env, gf, http.MethodGet, evalPath+"/"+id, nil, false)
+	if err != nil {
+		return false, false, err
+	}
+	var draft struct {
+		Revision  int32 `json:"revision"`
+		Admission struct {
+			Grading *struct {
+				Endpoint string `json:"endpoint"`
+				MaxRuns  int32  `json:"max_runs"`
+			} `json:"grading"`
+		} `json:"admission_summary"`
+	}
+	if err := json.Unmarshal(body, &draft); err != nil {
+		return false, false, uzicli.Exitf(uzicli.ExitGeneric, "malformed eval draft response")
+	}
+	if draft.Revision != rev {
+		return false, false, uzicli.Exitf(uzicli.ExitConflict, "draft revision changed")
+	}
+	grading := draft.Admission.Grading
+	if grading == nil {
+		return true, false, nil
+	}
+	fmt.Fprintf(env.Stderr, "Revision %d allows up to %d grading runs and sends trial diffs to %s. Continue? [y/N] ",
+		rev, grading.MaxRuns, uzicli.CellText(grading.Endpoint))
+	var answer string
+	_, _ = fmt.Fscanln(env.Stdin, &answer)
+	confirmed := strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes")
+	return confirmed, confirmed, nil
 }
 
 func newEvalGetCmd(env Env, gf *globalFlags) *cobra.Command {
@@ -319,6 +384,7 @@ func renderEval(p *uzicli.Printer, body []byte) error {
 		Trials        json.RawMessage `json:"trials"`
 		FailureReason string          `json:"failure_reason"`
 		Counts        json.RawMessage `json:"candidate_counts"`
+		Grades        json.RawMessage `json:"grades"`
 		CostNotice    string          `json:"cost_notice"`
 		TimingNotice  string          `json:"timing_notice"`
 	}
@@ -356,6 +422,12 @@ func renderEval(p *uzicli.Printer, body []byte) error {
 	if len(eval.Counts) > 0 && string(eval.Counts) != "null" {
 		p.Println("Candidate outcomes")
 		if err := printEvalJSON(p, eval.Counts); err != nil {
+			return err
+		}
+	}
+	if len(eval.Grades) > 0 && string(eval.Grades) != "null" {
+		p.Println("Grades and reviewer spend")
+		if err := printEvalJSON(p, eval.Grades); err != nil {
 			return err
 		}
 	}

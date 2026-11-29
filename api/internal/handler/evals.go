@@ -66,14 +66,15 @@ func (h *Handler) confirmEval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Revision int32 `json:"revision"`
+		Revision       int32 `json:"revision"`
+		ConfirmGrading bool  `json:"confirm_grading"`
 	}
 	if err := httpx.DecodeJSONStrict(r, &req); err != nil {
 		httpx.RespondDecodeError(w, err, "invalid eval confirmation body")
 		return
 	}
 	user, _ := mw.UserFromContext(r.Context())
-	view, err := h.evalSvc.Confirm(r.Context(), user.ID, id, req.Revision)
+	view, err := h.evalSvc.Confirm(r.Context(), user.ID, id, req.Revision, req.ConfirmGrading)
 	writeEvalView(w, http.StatusOK, view, err)
 }
 

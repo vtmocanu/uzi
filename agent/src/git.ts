@@ -7191,10 +7191,12 @@ export class GitCache {
   }
 
   /** Prepare the worker bare for a trial under the caller's recovery deadline. */
-  async ensureEvalBase(repoUrl: string, commit: string, pat: string, username?: string): Promise<string> {
+  async ensureEvalBase(repoUrl: string, commit: string, pat?: string, username?: string,
+    options?: { grading: true }): Promise<string> {
     if (!SHA40_RE.test(commit)) throw new Error("invalid eval base");
     const barePath = this.barePathFor(repoUrl);
     return this.withLock(barePath, async () => {
+      if (options?.grading) assertResidueQuarantineOpen("git");
       await fs.mkdir(this.reposRoot, { recursive: true });
       if (await lstatPresent(barePath)) {
         await this.assertOwedBare(barePath);
@@ -7220,6 +7222,7 @@ export class GitCache {
         { GIT_ALLOW_PROTOCOL: RUNNER_GIT_NO_PROTOCOL })) === commit;
       if (!(await present())) {
         // Use the claim URL and an empty refmap so the shared cache's origin mapping is never applied.
+        if (options?.grading) assertResidueQuarantineOpen("git");
         await this.runGit(barePath, ["fetch", "--no-tags", "--no-prune", "--no-recurse-submodules",
           "--no-write-fetch-head", "--refmap=", "--", repoUrl, commit], pat, httpScopeForUrl(repoUrl), username);
         if (!(await present())) throw new Error("eval base unavailable");

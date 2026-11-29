@@ -165,6 +165,31 @@ binary can run older claim and lifecycle queries against the widened schema.
 After activation, recover by rolling forward with an eval-aware API, even if
 admission has stopped and eval records have been deleted.
 
+## Grading rollout
+
+Keep eval ingress closed during a mixed-version API rollout. Upgrade every API
+replica serving eval or worker traffic and stop or fence legacy maintenance
+processes sharing the database, even if they are already drained from ingress.
+Before reopening eval ingress, confirm every remaining process is running the
+complete #4810 release. Check claim, credential release and route fences, and
+verify worker registration on the provisioned image.
+
+After the cutover, enable grade admission using `UZI_EVAL_GRADING_ENABLED`.
+It defaults to false. With it off, the progression worker leaves expected
+grades pending without creating a run or starting the grade clock. Grade
+workers must advertise `eval_grade_v1`.
+
+From the first reviewer-bearing draft onward, the complete #4810 release is
+the API rollback floor, including when admission is disabled or evals have
+been deleted. Roll forward within that floor. The migration Down guard
+refuses reversal while reviewer configuration or grade run history remains.
+Use Down only before first use.
+
+Grade work reuses the worker-owned exact-SHA cache. Artifact input,
+reconstruction, tree export and rendered prompts have their own size limits.
+An in-flight cold fetch has no hard byte ceiling. Worker admission headroom,
+time limits, redirect refusal and scoped credentials still apply.
+
 ## Owner decision on cold Git disk use
 
 Trial count, wall time, upload limits, and retention bound different parts of

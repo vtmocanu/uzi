@@ -490,6 +490,7 @@ type Eval struct {
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 	ConfirmedAt       pgtype.Timestamptz `json:"confirmed_at"`
 	FinishedAt        pgtype.Timestamptz `json:"finished_at"`
+	GradeConfig       []byte             `json:"grade_config"`
 }
 
 type EvalCandidate struct {
@@ -508,6 +509,18 @@ type EvalCandidate struct {
 	VendorSecretID      pgtype.UUID `json:"vendor_secret_id"`
 	VendorAuthMode      pgtype.Text `json:"vendor_auth_mode"`
 	VendorEnablementRev pgtype.Int8 `json:"vendor_enablement_rev"`
+}
+
+type EvalGrading struct {
+	EvalID                    uuid.UUID          `json:"eval_id"`
+	TrialID                   uuid.UUID          `json:"trial_id"`
+	Reviewer                  string             `json:"reviewer"`
+	RunID                     pgtype.UUID        `json:"run_id"`
+	DeadlineAt                pgtype.Timestamptz `json:"deadline_at"`
+	ClaimingRegistrationNonce pgtype.Text        `json:"claiming_registration_nonce"`
+	Result                    []byte             `json:"result"`
+	FinishedAt                pgtype.Timestamptz `json:"finished_at"`
+	CostUsd                   pgtype.Numeric     `json:"cost_usd"`
 }
 
 type EvalTrial struct {

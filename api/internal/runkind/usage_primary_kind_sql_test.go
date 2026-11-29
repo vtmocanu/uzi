@@ -18,7 +18,7 @@ import (
 var usagePrimaryKinds = []string{Issue, Task, Prompt, Job, SelfImprove}
 
 // usagePrimaryHelperKinds are the kinds deliberately excluded from the primary population.
-var usagePrimaryHelperKinds = []string{Chat, Judge, CrossCheck, MRRework, CIFix, EvalTrial}
+var usagePrimaryHelperKinds = []string{Chat, Judge, CrossCheck, MRRework, CIFix, EvalTrial, EvalGrade}
 
 // liveUsagePrimaryKinds reads the allowlist from the highest-numbered migration Up section
 // that defines fn_usage_primary_kind.

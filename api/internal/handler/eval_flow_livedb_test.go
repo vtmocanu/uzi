@@ -57,6 +57,10 @@ func TestEvalWorkerFlowLiveDB(t *testing.T) {
 	}
 }
 
+func TestEvalGradeWorkerFlowLiveDB(t *testing.T) {
+	testEvalWorkerFlow(t, "grade_claim", "completed", "")
+}
+
 func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason string) {
 	t.Helper()
 	fixture, _, pool := cliLiveDB(t)
@@ -148,7 +152,7 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 	createEval := func(key string) *httptest.ResponseRecorder {
 		wantForgeCalls = append(wantForgeCalls, "GetIssue(1, 42)", fmt.Sprintf("LookupCommit(1, %q)", evalFlowBase))
 		body := fmt.Sprintf(`{"repo_id":%q,"issue_iid":42,"base_sha":%q,"idempotency_key":%q,
-			"candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":2},{"label":"b","harness":"claude","model":"inherit","trials":1}],"spend_threshold_usd":5}`, repo, evalFlowBase, key)
+			"candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":2},{"label":"b","harness":"claude","model":"inherit","trials":1}],"lead_reviewer":{"harness":"claude","model":"opus"},"spend_threshold_usd":5}`, repo, evalFlowBase, key)
 		return bearerReqBody(router, http.MethodPost, "/api/evals", ownerToken, body)
 	}
 	if scenario == "revoked_frozen_package" {
@@ -162,10 +166,14 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 	cliMustExec(t, pool, "UPDATE users SET default_claude_model='opus' WHERE id=$1", owner)
 	cliMustExec(t, pool, "UPDATE agent_templates SET prompt_body='changed prompt' WHERE id=$1", templateID)
 
+	// Keep the existing #4809 fixture scenarios on the legacy trial-only lifecycle.
+	if scenario != "grade_claim" {
+		cliMustExec(t, pool, `UPDATE evals SET grade_config=NULL, admission_summary=admission_summary-'grading' WHERE id=$1`, draft.ID)
+	}
 	evalPath := "/api/evals/" + draft.ID.String()
 	wantForgeCalls = append(wantForgeCalls, "GetIssue(1, 42)")
 	confirmed := readEval(bearerReqBody(router, http.MethodPost, evalPath+"/confirm", ownerToken,
-		fmt.Sprintf(`{"revision":%d}`, draft.Revision)), http.StatusOK)
+		fmt.Sprintf(`{"revision":%d,"confirm_grading":true}`, draft.Revision)), http.StatusOK)
 	if confirmed.ID != draft.ID || confirmed.Status != "running" || len(confirmed.Trials) != 3 {
 		t.Fatalf("unexpected confirmed eval: %+v", confirmed)
 	}
@@ -271,6 +279,59 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 	var covered int64
 	if err := pool.QueryRow(ctx, `SELECT covered_through FROM run_usage_legs WHERE run_id=$1`, runID).Scan(&covered); err != nil || covered != 1 {
 		t.Fatalf("duplicate usage frame changed coverage: %d, %v", covered, err)
+	}
+
+	if scenario == "grade_claim" {
+		cliMustExec(t, pool, `UPDATE eval_trials SET failure_reason='cancelled'
+			WHERE eval_id=$1 AND status='not_started'`, draft.ID)
+		patch := uploadEvalFlowArtifact(t, router, runID, token, claim.ClaimGeneration)
+		if err := h.evalSvc.Maintain(ctx); err != nil {
+			t.Fatal(err)
+		}
+		workerPost("/runs/claim", "", http.StatusNoContent)
+		var n int
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM eval_gradings WHERE eval_id=$1", draft.ID).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("closed activation gate created %d gradings: %v", n, err)
+		}
+		h.evalSvc.SetGradeAdmission(true)
+		if err := h.evalSvc.Advance(ctx, owner, draft.ID); err != nil {
+			t.Fatal(err)
+		}
+		workerPost("/runs/claim", "", http.StatusNoContent)
+		register(`["eval_trial_v1","eval_grade_v1","run_env_v1"]`)
+		claimed := workerPost("/runs/claim", "", http.StatusOK)
+		var grade workersvc.ClaimPayload
+		if err := json.Unmarshal(claimed.Body.Bytes(), &grade); err != nil || grade.EvalGrade == nil ||
+			grade.Kind != "eval_grade" || grade.Secrets.ForgePAT != "" || grade.Secrets.ForgeFetchPAT == "" ||
+			grade.EvalTrial != nil || grade.IssueDescription != "" || grade.Branch != nil {
+			t.Fatalf("incorrect grade claim (kind=%s): %v", grade.Kind, err)
+		}
+		gradePath := "/api/worker/runs/" + grade.RunID
+		makeRequest := func(method, suffix, body string, gen int64, want int) *httptest.ResponseRecorder {
+			t.Helper()
+			req := httptest.NewRequest(method, gradePath+suffix, strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("X-Eval-Claim-Generation", strconv.FormatInt(gen, 10))
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			assertStatus(rec, want)
+			return rec
+		}
+		input := makeRequest(http.MethodGet, "/eval-grade-input", "", 1, http.StatusOK)
+		var wire evalsvc.GradeInput
+		if err := json.Unmarshal(input.Body.Bytes(), &wire); err != nil || string(wire.Patch) != patch || wire.BaseSHA != evalFlowBase ||
+			!strings.Contains(wire.Prompt, patch) {
+			t.Fatalf("grade input did not carry the frozen artifact: %v", err)
+		}
+		makeRequest(http.MethodPost, "/eval-grade-result", "{", 2, http.StatusConflict)
+		makeRequest(http.MethodPost, "/eval-grade-result", "{", 1, http.StatusNoContent)
+		makeRequest(http.MethodPost, "/eval-grade-result", "{", 1, http.StatusConflict)
+		report := bearerReq(router, http.MethodGet, evalPath+"/report", ownerToken)
+		assertStatus(report, http.StatusOK)
+		if !strings.Contains(report.Body.String(), "malformed_result") || !strings.Contains(report.Body.String(), `"status":"completed"`) {
+			t.Fatalf("grade did not settle the report: %s", report.Body.String())
+		}
+		return
 	}
 
 	patchPath := evalPath + "/trials/" + confirmed.Trials[0].ID.String() + "/patch"
