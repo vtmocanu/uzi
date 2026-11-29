@@ -1918,7 +1918,7 @@ function PublicationParkBody({ run, mode, retryAt, ownerProof, busy, onResume, o
       {/* True only for a timed wait and a retry-exhausted hold. The source-unavailable,
           custodian-unavailable and model-required holds contradict it, and an unknown or
           absent reason cannot establish it. */}
-      {(mode === "timed" || reason === "publication_retry_exhausted") && (
+      {(mode === "timed" || reason === "publication_retry_exhausted" || reason === "publication_forge_auth_rejected") && (
         <p className="mt-1.5 text-xs text-muted">
           The work is kept on its worker. Publication resumes without running the model again.
         </p>
