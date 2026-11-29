@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 )
 
@@ -25,18 +26,8 @@ func checkPatch(ctx context.Context, patch []byte, changes map[string]fileChange
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		header, ok := strings.CutPrefix(string(cursor.pop()), "diff --git a/")
+		path, from, to, ok := patchPaths(cursor.pop())
 		if !ok {
-			return invalid("unsupported patch header")
-		}
-		// Both names must be the same literal path. Quoted/escaped paths,
-		// renames and copies are outside this verifier's supported subset.
-		n := (len(header) - len(" b/\n")) / 2
-		if n <= 0 || header != header[:n]+" b/"+header[:n]+"\n" {
-			return invalid("unsupported patch path")
-		}
-		path := header[:n]
-		if strings.ContainsAny(path, "\\\"\r\t") {
 			return invalid("unsupported patch path")
 		}
 		change, ok := changes[path]
@@ -55,7 +46,22 @@ func checkPatch(ctx context.Context, patch []byte, changes map[string]fileChange
 		if containsPAT([]byte(path), pat) || containsPAT(before, pat) || containsPAT(after, pat) {
 			return ErrPublicationCredential
 		}
-		if err := cursor.file(ctx, path, change, before, after); err != nil {
+		// Git emits a file type change as an adjacent deletion and addition.
+		// Permission-only changes still use old/new mode in one section.
+		if !change.before.id.IsZero() && !change.after.id.IsZero() &&
+			(change.before.mode == filemode.Symlink) != (change.after.mode == filemode.Symlink) {
+			if err := cursor.file(ctx, from, to, fileChange{before: change.before}, before, nil); err != nil {
+				return err
+			}
+			var secondPath string
+			secondPath, from, to, ok = patchPaths(cursor.pop())
+			if !ok || secondPath != path {
+				return invalid("patch type change missing matching addition")
+			}
+			change.before = fileEntry{}
+			before = nil
+		}
+		if err := cursor.file(ctx, from, to, change, before, after); err != nil {
 			return err
 		}
 	}
@@ -79,9 +85,69 @@ func (p *patchCursor) pop() []byte {
 
 func (p *patchCursor) line(want string) bool { return string(p.pop()) == want }
 
-func (p *patchCursor) file(ctx context.Context, path string, change fileChange, before, after []byte) error {
+// Git uses the same filename on both sides with fixed prefixes. With no
+// quoting, the midpoint disambiguates spaces inside the filename.
+func patchPaths(line []byte) (path, from, to string, ok bool) {
+	header, ok := strings.CutPrefix(string(line), "diff --git ")
+	if !ok || !strings.HasSuffix(header, "\n") {
+		return "", "", "", false
+	}
+	header = strings.TrimSuffix(header, "\n")
+	n := (len(header) - 1) / 2
+	if n <= len("a/") || len(header) != 2*n+1 || header[n] != ' ' {
+		return "", "", "", false
+	}
+	from, to = header[:n], header[n+1:]
+	if strings.HasPrefix(from, `"a/`) && strings.HasPrefix(to, `"b/`) && from[3:] == to[3:] &&
+		strings.HasSuffix(from, `"`) {
+		path, ok = decodePatchPath(from[3 : len(from)-1])
+		return path, from, to, ok
+	}
+	if !strings.HasPrefix(from, "a/") || !strings.HasPrefix(to, "b/") || from[2:] != to[2:] ||
+		!literalPatchPath.MatchString(from[2:]) {
+		return "", "", "", false
+	}
+	return from[2:], from, to, true
+}
+
+var literalPatchPath = regexp.MustCompile(`^[^\x00-\x1f\x7f"\\]+$`)
+
+// Decode Git's C quoting byte for byte, including three-digit octal escapes.
+func decodePatchPath(encoded string) (string, bool) {
+	var decoded strings.Builder
+	for i := 0; i < len(encoded); i++ {
+		b := encoded[i]
+		switch {
+		case b == '\\':
+			i++
+			if i == len(encoded) {
+				return "", false
+			}
+			const escapes = `abtnvfr"\`
+			const values = "\a\b\t\n\v\f\r\"\\"
+			if j := strings.IndexByte(escapes, encoded[i]); j >= 0 {
+				b = values[j]
+			} else {
+				if i+2 >= len(encoded) || encoded[i] < '0' || encoded[i] > '3' ||
+					encoded[i+1] < '0' || encoded[i+1] > '7' || encoded[i+2] < '0' || encoded[i+2] > '7' {
+					return "", false
+				}
+				b = (encoded[i]-'0')<<6 | (encoded[i+1]-'0')<<3 | (encoded[i+2] - '0')
+				if b == 0 {
+					return "", false
+				}
+				i += 2
+			}
+		case b < ' ' || b == 0x7f || b == '"':
+			return "", false
+		}
+		decoded.WriteByte(b)
+	}
+	return decoded.String(), decoded.Len() > 0
+}
+
+func (p *patchCursor) file(ctx context.Context, from, to string, change fileChange, before, after []byte) error {
 	a, b := change.before, change.after
-	from, to := "a/"+path, "b/"+path
 	modeChanged := a.mode != b.mode
 	switch {
 	case a.id.IsZero():
@@ -107,8 +173,8 @@ func (p *patchCursor) file(ctx context.Context, path string, change fileChange, 
 	if bytes.Equal(before, after) {
 		return nil
 	}
-	// Git terminates the file markers with a tab when a literal path contains
-	// spaces. Only those exact names and the optional trailing tab are accepted.
+	// Git may terminate a file marker containing spaces with a tab,
+	// including when the path is quoted.
 	if bytes.IndexByte(before, 0) >= 0 || bytes.IndexByte(after, 0) >= 0 || !p.marker("--- ", from) || !p.marker("+++ ", to) {
 		return invalid("unsupported patch body")
 	}
@@ -129,7 +195,8 @@ func (p *patchCursor) file(ctx context.Context, path string, change fileChange, 
 
 func (p *patchCursor) marker(prefix, path string) bool {
 	line := strings.TrimSuffix(string(p.pop()), "\n")
-	return line == prefix+path || line == prefix+path+"\t"
+	return line == prefix+path ||
+		(strings.Contains(path, " ") && line == prefix+path+"\t")
 }
 
 func gitMode(entry fileEntry) string { return strconv.FormatUint(uint64(entry.mode), 8) }

@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -36,7 +38,8 @@ func buildEvalArtifact(t *testing.T, f *gitFixture, o *pushbroker.EvalCreateOpti
 	t.Helper()
 	o.TreeSHA = treeOf(f, "HEAD")
 	o.NeutralSHA = strings.TrimSpace(string(evalGitBytes(t, f, "Eval artifact\n", "commit-tree", o.TreeSHA, "-p", o.BaseSHA)))
-	o.Patch = evalGitBytes(t, f, "", "diff", "--binary", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", o.BaseSHA, o.NeutralSHA)
+	o.Patch = evalGitBytes(t, f, "", "-c", "core.quotePath=true", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames",
+		"--no-color", "--src-prefix=a/", "--dst-prefix=b/", o.BaseSHA, o.NeutralSHA, "--")
 	o.Pack = evalGitBytes(t, f, o.NeutralSHA+"\n^"+o.BaseSHA+"\n", "pack-objects", "--stdout", "--thin", "--revs",
 		"--window=0", "--no-reuse-object", "--no-reuse-delta")
 }
@@ -100,6 +103,73 @@ func TestEvalCreateReadDeleteRealGit(t *testing.T) {
 	if tip, present, err := pushbroker.ReadEvalTip(ctx, pushbroker.ListRefsOptions{CloneURL: o.CloneURL}, o.Ref); err != nil || present || tip != "" || f.originRef("refs/heads/main") != o.BaseSHA {
 		t.Fatalf("post-delete read = %q, %v, %v", tip, present, err)
 	}
+}
+
+func TestEvalPrepareWorkerPatchPaths(t *testing.T) {
+	t.Run("quoted path", func(t *testing.T) {
+		_, _, o := evalFixture(t, "dir/café space.txt", "candidate\n", "base\n")
+		if !bytes.Contains(o.Patch, []byte(`"b/dir/caf\303\251 space.txt"`)) {
+			t.Fatalf("expected Git C quoting: %s", o.Patch)
+		}
+		if _, err := pushbroker.PrepareEvalCreate(t.Context(), o); err != nil {
+			t.Fatal(err)
+		}
+		for _, tt := range []struct{ name, from, to string }{
+			{"different header path", `"a/dir/caf\303\251 space.txt"`, `"a/dir/caf\303\250 space.txt"`},
+			{"different marker path", `+++ "b/dir/caf\303\251 space.txt"`, `+++ "b/dir/caf\303\250 space.txt"`},
+			{"non-Git escape", `\303\251`, `\xc3\xa9`},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				bad := o
+				bad.Patch = bytes.Replace(o.Patch, []byte(tt.from), []byte(tt.to), 1)
+				if _, err := pushbroker.PrepareEvalCreate(t.Context(), bad); !errors.Is(err, evalartifact.ErrInvalid) {
+					t.Fatalf("prepare = %v, want invalid patch", err)
+				}
+			})
+		}
+	})
+	t.Run("file to symlink", func(t *testing.T) {
+		f, _, o := evalFixture(t, "base.txt", "unused\n", "original\n")
+		path := filepath.Join(f.work, "base.txt")
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("target", path); err != nil {
+			t.Fatal(err)
+		}
+		f.git("add", "--", "base.txt")
+		f.git("commit", "-m", "replace with symlink")
+		buildEvalArtifact(t, f, &o)
+		header := []byte("diff --git a/base.txt b/base.txt\n")
+		split := bytes.LastIndex(o.Patch, header)
+		if split <= 0 || bytes.Count(o.Patch, header) != 2 {
+			t.Fatalf("expected a delete/add pair: %s", o.Patch)
+		}
+		if _, err := pushbroker.PrepareEvalCreate(t.Context(), o); err != nil {
+			t.Fatal(err)
+		}
+		for _, tt := range []struct {
+			name  string
+			patch []byte
+		}{
+			{"missing add", o.Patch[:split]},
+			{"missing delete", o.Patch[split:]},
+			{"reversed pair", bytes.Join([][]byte{o.Patch[split:], o.Patch[:split]}, nil)},
+			{"duplicate delete", bytes.Join([][]byte{o.Patch[:split], o.Patch}, nil)},
+			{"duplicate add", bytes.Join([][]byte{o.Patch, o.Patch[split:]}, nil)},
+			{"wrong mode", bytes.Replace(o.Patch, []byte("new file mode 120000"), []byte("new file mode 100644"), 1)},
+			{"wrong bytes", bytes.Replace(o.Patch, []byte("+target\n"), []byte("+tamper\n"), 1)},
+			{"wrong second path", bytes.Join([][]byte{o.Patch[:split], bytes.ReplaceAll(o.Patch[split:], []byte("base.txt"), []byte("else.txt"))}, nil)},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				bad := o
+				bad.Patch = tt.patch
+				if _, err := pushbroker.PrepareEvalCreate(t.Context(), bad); !errors.Is(err, evalartifact.ErrInvalid) {
+					t.Fatalf("prepare = %v, want invalid patch", err)
+				}
+			})
+		}
+	})
 }
 
 func TestEvalPrepareRefusals(t *testing.T) {

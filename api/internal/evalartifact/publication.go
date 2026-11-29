@@ -30,7 +30,16 @@ func VerifyPublication(ctx context.Context, p Publication, base storer.EncodedOb
 	packed := make(map[plumbing.Hash]bool)
 	if err := validate(ctx, p.Patch, p.Pack, p.BaseSHA, p.TreeSHA, p.NeutralSHA, func(kind byte, body []byte) error {
 		o := &plumbing.MemoryObject{}
-		o.SetType(plumbing.ObjectType(kind))
+		switch kind {
+		case commitObject:
+			o.SetType(plumbing.CommitObject)
+		case treeObject:
+			o.SetType(plumbing.TreeObject)
+		case blobObject:
+			o.SetType(plumbing.BlobObject)
+		default:
+			return invalid("unsupported publication object type")
+		}
 		_, _ = o.Write(body)
 		id := o.Hash()
 		if packed[id] {
