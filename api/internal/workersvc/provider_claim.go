@@ -612,11 +612,14 @@ func promotionRunBinding(r store.LockCredentialDisabledRunForPromotionRow) store
 // "" when the run's own frozen binding is intact and its frozen URL is allowlisted again (re-queue),
 // holdProviderDestinationNotAllowed while the URL is still off the list (stay held), and
 // holdProviderBindingStale when the binding broke while parked (frozen key or revision changed: the
-// caller rewrites the hold, whose "resumes automatically" copy is false then). Run under the owner's
-// secret mutation lock (so a rotation or disable serializes against this decision); the revision read
-// takes FOR KEY SHARE (GetModelProviderRevisionForOwner) and the key read is plain. The claim
-// re-checks under locks anyway. A retired provider does not block (retiring keeps bound
-// runs). Any other hold reason never reaches here.
+// caller rewrites the hold, whose "resumes automatically" copy is false then). For a user_key binding
+// the decision runs under the owner's secret mutation lock (so a rotation or disable serializes against
+// it); the revision read takes FOR KEY SHARE (GetModelProviderRevisionForOwner) and the key read is
+// plain. The operator arm is NOT serialized against admin writers (none takes the grantee's
+// LockSecretMutation): it relies on the claim finisher's final decision (lockedOperatorRefusal), so a
+// revoke committed after the promoter's read re-parks at the claim. The claim re-checks under locks
+// anyway. A retired provider does not block (retiring keeps bound runs). Any other hold reason never
+// reaches here.
 //
 // An organization-funded (operator_key) binding is dispatched first and reads only the operator twins and
 // custody, never user_secrets (PRD #4540 R10): identity (stale), then the grant (stale when the provider

@@ -92,8 +92,9 @@ const (
 	adminGrant  = "admin grant write or read (cookie + CSRF; the read is admin-read)"
 	// claimDecision is the authority of the claim statements of an organization-funded binding: the run's
 	// own frozen binding, judged by the claim's preliminary decision (no lock) and the finisher's final
-	// decision (under the exact-claim run lock and the definition-row fence).
-	claimDecision = "claim decisions (the run's frozen binding; the final decision under the run lock and the definition fence)"
+	// decision (under the exact-claim run lock and the definition-row fence), and by the promoter's operator
+	// arm for a destination hold (identity, grant, destination; never the sealed key).
+	claimDecision = "claim and promoter decisions (the run's frozen binding; the final decision under the run lock and the definition fence)"
 
 	// The production files that may call a shared-admin or custody statement (PRD #4540 M2): the admin
 	// definition routes, the organization key routes and the admin Test.
