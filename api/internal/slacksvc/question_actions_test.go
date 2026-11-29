@@ -1040,24 +1040,25 @@ func TestAnswerModalRefusalPostsNoNoticeItself(t *testing.T) {
 // The late notice re-verifies the actor and the DM on a fresh context.
 func TestNotifyLateRefusalPostsNoticeToVerifiedDM(t *testing.T) {
 	e := newQEnv(t, qShapes()["single"])
-	e.qa.NotifyLateRefusal(context.Background(), ViewSubmission{SlackUserID: "Uauth", CallbackID: "uzi_answer", PrivateMetadata: e.meta(t, nil)})
-	if len(e.poster.ephemerals) != 1 || e.poster.ephemerals[0].text != answerUncertainText || e.poster.ephemerals[0].channel != "D1" {
+	e.qa.NotifyLateRefusal(context.Background(), ViewSubmission{SlackUserID: "Uauth", CallbackID: "uzi_answer", PrivateMetadata: e.meta(t, nil)}, ViewErrors("q0_text", "Write an answer."))
+	if len(e.poster.ephemerals) != 1 || e.poster.ephemerals[0].text != "Your form wasn't sent: Write an answer." || e.poster.ephemerals[0].channel != "D1" {
 		t.Fatalf("late refusal must post the notice: %+v", e.poster.ephemerals)
 	}
 }
 
 func TestNotifyLateRefusalSuppressed(t *testing.T) {
 	for name, setup := range map[string]func(*qEnv){
-		"actor re-linked": func(e *qEnv) {
-			e.qa = NewQuestionActions(&flippingStore{fakeQStore: e.st}, e.sub, e.poster, fixedBase, NewLimiter(), nil)
-		},
-		"unlinked":     func(e *qEnv) { e.st.userErr = pgx.ErrNoRows },
-		"DM moved off": func(e *qEnv) { e.poster.dmChannel = "D2" },
+		// The actor is re-resolved from the Slack id; a user who does not own the run is refused.
+		"actor re-linked, not the owner": func(e *qEnv) { e.sub.runErr = pgx.ErrNoRows },
+		"no anchor":                      func(e *qEnv) { e.st.anchorErr = pgx.ErrNoRows },
+		"anchor without a channel":       func(e *qEnv) { e.st.anchor.ChannelID = "" },
+		"unlinked":                       func(e *qEnv) { e.st.userErr = pgx.ErrNoRows },
+		"DM moved off":                   func(e *qEnv) { e.poster.dmChannel = "D2" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newQEnv(t, qShapes()["single"])
 			setup(e)
-			e.qa.NotifyLateRefusal(context.Background(), ViewSubmission{SlackUserID: "Uauth", CallbackID: "uzi_answer", PrivateMetadata: e.meta(t, nil)})
+			e.qa.NotifyLateRefusal(context.Background(), ViewSubmission{SlackUserID: "Uauth", CallbackID: "uzi_answer", PrivateMetadata: e.meta(t, nil)}, ViewErrors("q0_text", "Write an answer."))
 			if len(e.poster.ephemerals) != 0 {
 				t.Fatalf("no notice may go out: %+v", e.poster.ephemerals)
 			}

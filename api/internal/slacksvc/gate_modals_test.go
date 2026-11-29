@@ -428,22 +428,45 @@ func TestGateModalLateRefusalNotice(t *testing.T) {
 	e := newModalEnv(t, openGateAnchor)
 	v := ViewSubmission{SlackUserID: "Uauth", CallbackID: CallbackRevise, PrivateMetadata: e.open(t)}
 	router := ViewRouter{CallbackRevise: e.m, CallbackReject: e.m}
-	router.NotifyLateRefusal(context.Background(), v)
-	if len(e.fp.ephemerals) != 1 || e.fp.ephemerals[0].text != gateUncertainText || e.fp.ephemerals[0].channel != "D1" {
-		t.Fatalf("a late refusal tells the user it may not have been recorded: %+v", e.fp.ephemerals)
+	lost := ViewErrors("feedback", "Write what should change.")
+	router.NotifyLateRefusal(context.Background(), v, lost)
+	if len(e.fp.ephemerals) != 1 || e.fp.ephemerals[0].text != "Your form wasn't sent: Write what should change." || e.fp.ephemerals[0].channel != "D1" {
+		t.Fatalf("a late definite refusal says the form wasn't sent and why, never that it may be recorded: %+v", e.fp.ephemerals)
 	}
 	// A user that no longer resolves gets nothing.
 	e.fp.ephemerals = nil
 	e.gs.userErr = pgx.ErrNoRows
-	router.NotifyLateRefusal(context.Background(), v)
+	router.NotifyLateRefusal(context.Background(), v, lost)
 	if len(e.fp.ephemerals) != 0 {
 		t.Fatalf("an unresolved actor gets no notice: %+v", e.fp.ephemerals)
 	}
 	// A foreign callback id is ignored.
 	e.gs.userErr = nil
-	e.m.NotifyLateRefusal(context.Background(), ViewSubmission{SlackUserID: "Uauth", CallbackID: "uzi_answer"})
+	e.m.NotifyLateRefusal(context.Background(), ViewSubmission{SlackUserID: "Uauth", CallbackID: "uzi_answer"}, lost)
 	if len(e.fp.ephemerals) != 0 {
 		t.Fatal("a foreign callback must be ignored")
+	}
+}
+
+// B4: the late notice goes only to the actor bound to the submission: a user who does not own the
+// run, a missing anchor or a DM that is not the anchor's channel gets nothing.
+func TestGateModalLateRefusalIdentityBinding(t *testing.T) {
+	lost := ViewErrors("feedback", "Write what should change.")
+	for name, setup := range map[string]func(*modalEnv){
+		"not the run's owner": func(e *modalEnv) { e.sub.runErr = pgx.ErrNoRows },
+		"no anchor":           func(e *modalEnv) { e.gs.anchorErr = pgx.ErrNoRows },
+		"anchor no channel":   func(e *modalEnv) { e.cl.mutate(func(a *store.SlackRunMessage) { a.ChannelID = "" }) },
+		"DM moved off":        func(e *modalEnv) { e.fp.dmChannel = "D9" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newModalEnv(t, openGateAnchor)
+			v := ViewSubmission{SlackUserID: "Uauth", CallbackID: CallbackRevise, PrivateMetadata: e.open(t)}
+			setup(e)
+			e.m.NotifyLateRefusal(context.Background(), v, lost)
+			if len(e.fp.ephemerals) != 0 {
+				t.Fatalf("no notice may go out: %+v", e.fp.ephemerals)
+			}
+		})
 	}
 }
 

@@ -265,7 +265,15 @@ func (q *QuestionActions) HandleBlockAction(ctx context.Context, a BlockAction) 
 
 // openAnswerModal opens the Answer modal for a verified press.
 func (q *QuestionActions) openAnswerModal(ctx context.Context, a BlockAction, v verified) {
-	if len(v.payload.Questions) > maxQuestionsInModal {
+	meta, err := EncodeViewMetadata(ViewMetadata{
+		Kind: viewKindAnswer, RunID: v.run.ID.String(), ChannelID: v.anchor.ChannelID,
+		MessageTS: v.anchor.QuestionTs.String, RootTS: v.anchor.RootTs, QuestionID: v.payload.QuestionID,
+	})
+	var view slack.ModalViewRequest
+	if err == nil && len(v.payload.Questions) <= maxQuestionsInModal {
+		view = answerModalView(v.payload, meta)
+	}
+	if len(v.payload.Questions) > maxQuestionsInModal || len(view.Blocks.BlockSet) > maxModalBlocks {
 		text := answerTooManyText
 		if q.base != nil {
 			if base, _ := q.base(ctx); base != "" {
@@ -277,10 +285,6 @@ func (q *QuestionActions) openAnswerModal(ctx context.Context, a BlockAction, v 
 		q.ephemeral(ctx, a.ChannelID, a.SlackUserID, text)
 		return
 	}
-	meta, err := EncodeViewMetadata(ViewMetadata{
-		Kind: viewKindAnswer, RunID: v.run.ID.String(), ChannelID: v.anchor.ChannelID,
-		MessageTS: v.anchor.QuestionTs.String, RootTS: v.anchor.RootTs, QuestionID: v.payload.QuestionID,
-	})
 	if err != nil {
 		q.logf("encode view metadata", err)
 		q.ephemeral(ctx, a.ChannelID, a.SlackUserID, openFailedText)
@@ -290,7 +294,7 @@ func (q *QuestionActions) openAnswerModal(ctx context.Context, a BlockAction, v 
 		q.logf("open answer modal", errors.New("no modal opener wired"))
 		return
 	}
-	_ = q.opener.OpenModal(ctx, a, answerModalView(v.payload, meta))
+	_ = q.opener.OpenModal(ctx, a, view)
 }
 
 // reportSubmitFailure maps a SubmitAnswers error onto an ephemeral for a button press. An

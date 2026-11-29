@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -319,18 +320,56 @@ type actorStore interface {
 	GetConfirmedUserBySlackID(ctx context.Context, slackResolvedID pgtype.Text) (store.User, error)
 }
 
+// noticePoster is the slice of the poster a verified notice needs.
+type noticePoster interface {
+	OpenDM(ctx context.Context, slackUserID string) (string, error)
+	PostEphemeral(ctx context.Context, channelID, userID, text string) error
+}
+
+// runOwnerReader is the owner-scoped run read every handler's service satisfies.
+type runOwnerReader interface {
+	GetRun(ctx context.Context, userID, runID uuid.UUID) (store.Run, error)
+}
+
 // postVerifiedNotice posts an ephemeral to the anchor's channel, but only when the actor still
-// resolves to the same confirmed user and their DM is still that channel: the notice is a message
-// to a person, and it must not go to a user or channel the world has moved off. ctx should be
-// fresh when the work's own context may be dead.
-func postVerifiedNotice(ctx context.Context, st actorStore, poster Poster, slackID string, want uuid.UUID, channelID, text string) error {
+// resolves to a confirmed user (the same one as want, when want is not uuid.Nil), that user still
+// owns the run, and their DM is still channelID. The notice is a message to a person: it must not
+// go to a user, a run or a channel the world has moved off, and with no channel to compare it
+// posts nothing. ctx should be fresh when the work's own context may be dead.
+func postVerifiedNotice(ctx context.Context, st actorStore, runs runOwnerReader, poster noticePoster, slackID string, want, runID uuid.UUID, channelID, text string) error {
+	if channelID == "" {
+		return nil
+	}
 	user, err := st.GetConfirmedUserBySlackID(ctx, pgconv.Text(slackID))
-	if err != nil || user.ID != want {
+	if err != nil || (want != uuid.Nil && user.ID != want) {
+		return err
+	}
+	if _, err := runs.GetRun(ctx, user.ID, runID); err != nil {
 		return err
 	}
 	dm, err := poster.OpenDM(ctx, slackID)
-	if err != nil || dm == "" || (channelID != "" && dm != channelID) {
+	if err != nil || dm == "" || dm != channelID {
 		return err
 	}
 	return poster.PostEphemeral(ctx, dm, slackID, ScrubSecrets(text))
+}
+
+// lateRefusalText is the notice for a definite refusal whose field errors the closed modal
+// dropped: it says the form was not sent and why, in a stable order.
+func lateRefusalText(lost ViewResponse) string {
+	blocks := make([]string, 0, len(lost.Errors))
+	for b := range lost.Errors {
+		blocks = append(blocks, b)
+	}
+	sort.Strings(blocks)
+	msgs := make([]string, 0, len(blocks))
+	for _, b := range blocks {
+		if msg := strings.TrimSpace(lost.Errors[b]); msg != "" {
+			msgs = append(msgs, msg)
+		}
+	}
+	if len(msgs) == 0 {
+		return "Your form wasn't sent."
+	}
+	return "Your form wasn't sent: " + strings.Join(msgs, " ")
 }
