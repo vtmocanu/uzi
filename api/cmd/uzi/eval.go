@@ -235,10 +235,14 @@ func previewEvalGrading(cmd *cobra.Command, env Env, gf *globalFlags, id string,
 		return true, false, nil
 	}
 	if grading.AdmissionNotice != "" {
-		fmt.Fprintln(env.Stderr, uzicli.CellText(grading.AdmissionNotice))
+		if _, err := fmt.Fprintln(env.Stderr, uzicli.CellText(grading.AdmissionNotice)); err != nil {
+			return false, false, err
+		}
 	}
-	fmt.Fprintf(env.Stderr, "Revision %d allows up to %d grading runs and sends trial diffs to %s. Continue? [y/N] ",
-		rev, grading.MaxRuns, uzicli.CellText(grading.Endpoint))
+	if _, err := fmt.Fprintf(env.Stderr, "Revision %d allows up to %d grading runs and sends trial diffs to %s. Continue? [y/N] ",
+		rev, grading.MaxRuns, uzicli.CellText(grading.Endpoint)); err != nil {
+		return false, false, err
+	}
 	var answer string
 	_, _ = fmt.Fscanln(env.Stdin, &answer)
 	confirmed := strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes")
