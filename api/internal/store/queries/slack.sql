@@ -534,10 +534,14 @@ LIMIT 200;
 -- claim still holds its row locks (FOR UPDATE SKIP LOCKED) a concurrent claim skips those rows. That
 -- is the only exclusion: under READ COMMITTED a claim whose snapshot predates another's commit, or
 -- one made later, can claim a row again when it is still eligible through the seq, status, thread or
--- invalidated terms (the stamp falsifies only the staleness term). That is acceptable because the
--- downstream is idempotent: the card writer renders the run's latest state (an equal fingerprint
--- makes no edit) and thread reconcile is state-derived with fenced, compare-and-set writes, so a
--- duplicate claim costs an extra read and mark, not a wrong result.
+-- invalidated terms (the stamp falsifies only the staleness term). That is harmless here because
+-- the api is a hard singleton (deploy/chart/values.yaml: replicaCount 1, Recreate), and inside it
+-- sweeps run one at a time on the card writer goroutine and the notifier drain handles events
+-- serially, each handler re-reading state first: the card writer renders the run's latest state
+-- (an equal fingerprint makes no edit), handleGate dedupes on generation/revision and
+-- handleQuestion on the question id. The guarded writes (SetSlackRunGateGen and the like) protect
+-- the record, not the Slack post: two drains in two processes could each post, which the singleton
+-- rules out.
 --
 -- The claim drives from slack_run_messages (m2, one row per anchored run), never from a scan of
 -- runs: the work set is ONE array, the live runs (over runs_user_nonterminal_idx; the terminal set

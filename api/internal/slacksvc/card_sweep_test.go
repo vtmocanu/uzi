@@ -481,6 +481,76 @@ func TestCardSweepRePostsAMissingGateWhenTheRootEditIsRefused(t *testing.T) {
 	}
 }
 
+// A claimed row that is Invalidated AND NeedsThread gets both a card mark and a reconcile. The
+// replacement must move the anchor first, so the plan and the gate land once under the new root and
+// nothing is posted or edited at the old coordinates.
+func TestCardSweepInvalidatedRowWithThreadWorkReplacesBeforeReconciling(t *testing.T) {
+	e := newCardEnv(t, "awaiting_approval")
+	e.withPlan()
+	sw := e.withSweep()
+	gateFails := true
+	e.fp.blocksErr = func(c blockCall) error {
+		if gateFails && isGateCard(c) {
+			return errors.New("slack: boom")
+		}
+		return nil
+	}
+	e.steady("awaiting_approval")
+	if e.row().GateTs.Valid {
+		t.Fatal("the gate post failed")
+	}
+	gateFails = false
+	oldRoot := e.row().RootTs
+	if e.row().ChannelID != "D1" {
+		t.Fatalf("setup: the old anchor must be in D1: %+v", e.row())
+	}
+	e.row().DeliveryInvalidatedAt = ts(e.clk.now())
+	e.cl.slackID = "U2" // the owner relinked
+	e.restart()
+	blocks, updates, posts, plain := len(e.fp.blocks), len(e.fp.updateBlocks), len(e.fp.posts), len(e.fp.updates)
+	sw.queue(e.claimRow("awaiting_approval", true, true, true))
+	e.sweep()
+	e.settle()
+
+	for _, c := range e.fp.blocks[blocks:] {
+		if c.channel == "D1" {
+			t.Fatalf("a post went to the old channel: %+v", c)
+		}
+	}
+	for _, c := range e.fp.updateBlocks[updates:] {
+		if c.channel == "D1" || c.ts == oldRoot {
+			t.Fatalf("an edit went to the old coordinates: %+v", c)
+		}
+	}
+	if len(e.fp.posts) != posts || len(e.fp.updates) != plain {
+		t.Fatalf("no plain post or update expected: posts+%d updates+%d", len(e.fp.posts)-posts, len(e.fp.updates)-plain)
+	}
+	r := e.row()
+	if r.ChannelID != "D2" || r.RootTs == oldRoot || r.DeliveryInvalidatedAt.Valid {
+		t.Fatalf("the anchor must move to the new DM: %+v", r)
+	}
+	if !r.GateTs.Valid {
+		t.Fatalf("the gate must be posted under the new root: %+v", r)
+	}
+	rootPosts, threadPosts, gates := 0, 0, 0
+	for _, c := range e.fp.blocks[blocks:] {
+		switch {
+		case c.thread == "":
+			rootPosts++
+		case c.channel == "D2" && c.thread == r.RootTs:
+			threadPosts++
+			if isGateCard(c) {
+				gates++
+			}
+		default:
+			t.Fatalf("a post outside the new root: %+v", c)
+		}
+	}
+	if rootPosts != 1 || threadPosts != 2 || gates != 1 {
+		t.Fatalf("one new root, then the plan and the gate once each: root=%d thread=%d gates=%d", rootPosts, threadPosts, gates)
+	}
+}
+
 func TestCardSweepFinalRowWithThreadWorkOnlyGetsAReconcile(t *testing.T) {
 	e := newCardEnv(t, "awaiting_approval")
 	e.withPlan()
