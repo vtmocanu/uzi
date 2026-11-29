@@ -183,7 +183,15 @@ func TestOperatorPromoterReadsNoPerUserKeyTablesLiveDB(t *testing.T) {
 	f := newOpClaim(t)
 	f.parkOnDestination(t)
 	f.allow(pvBase)
-	f.promote(t)
+	f.trace = traceService(t, f.env, f.svc, false, nil) // only the promoter pass is traced
+	if n := f.promote(t); n != 1 {
+		t.Fatalf("promoted %d runs, want 1", n)
+	}
+	for _, name := range []string{"GetOperatorBindingGrant", "GetOperatorBindingRevision"} {
+		if !f.trace.anyMentions("-- name: " + name + " ") {
+			t.Fatalf("the promoter pass never ran the operator read %s: the operator arm did not run", name)
+		}
+	}
 	wantNoFallback(t, f.trace)
 }
 
@@ -207,6 +215,31 @@ func TestOperatorPromoterReadsGrantOnFreshStatementUnderRepeatableReadLiveDB(t *
 	}
 	if revoked != 1 {
 		t.Fatalf("the revoke hook ran %d times, want once", revoked)
+	}
+	f.wantParked(t, runID, "provider_not_granted")
+}
+
+// TestOperatorPromoterReadsAllUsersOnFreshStatementUnderRepeatableReadLiveDB: the all-users twin of the
+// test above. The user is authorized by all-users alone (no named grant); the switch is turned off after
+// the transaction's first statement, so the one-statement grant read sees it and the hold is rewritten.
+func TestOperatorPromoterReadsAllUsersOnFreshStatementUnderRepeatableReadLiveDB(t *testing.T) {
+	f := newOpClaim(t)
+	runID := f.parkOnDestination(t)
+	f.d.revoke()
+	f.d.setAllUsers(true) // authorized by all-users alone
+	f.allow(pvBase)
+	f.trace = traceService(t, f.env, f.svc, true, nil)
+	switched := 0
+	f.svc.credPromoteHooks = &credentialPromoteTestHooks{afterLock: func(context.Context, uuid.UUID) error {
+		switched++
+		f.d.setAllUsers(false) // its own connection, committed before the grant read
+		return nil
+	}}
+	if n := f.promote(t); n != 0 {
+		t.Fatalf("promoted %d runs, want none for all-users switched off mid-transaction", n)
+	}
+	if switched != 1 {
+		t.Fatalf("the switch hook ran %d times, want once", switched)
 	}
 	f.wantParked(t, runID, "provider_not_granted")
 }
