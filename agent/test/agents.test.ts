@@ -261,6 +261,20 @@ describe("subagentsFromTemplates (PRD #37 repo source)", () => {
     }
   });
 
+  it("cold Go module cache: repo-sourced subagent prompts carry the module fetch rule", () => {
+    const rule =
+      "During implementation or validation, give a required Go build, test, vet or lint command enough time for a cold module cache and a possible toolchain download, within the harness limits and remaining turn budget. Run no Go command just to warm the cache, and report a fetch failure or timeout without skipping, weakening or claiming success for a required check. If you need dependency source during that work, locate it with `go list -m -f '{{.Dir}}' <module>` and read that directory through the permitted shell; an empty or failed lookup does not establish that the source is missing.";
+    const subagents = subagentsFromTemplates([repoLead, repoAuditor], new Set());
+    const guarded = shapeGuardedGrants(subagents).agents;
+    for (const [label, defs] of [["plain", subagents], ["guarded", guarded]] as const) {
+      for (const name of ["lead", "auditor"]) {
+        const flatPrompt = defs[name]?.prompt?.replace(/\s+/g, " ") ?? "";
+        assert.ok(flatPrompt.includes(rule), `${label} repo ${name}: carries the module fetch rule`);
+        assert.ok(!flatPrompt.includes("go mod download"), `${label} repo ${name}: no prefetch step`);
+      }
+    }
+  });
+
   it("drops excluded names", () => {
     const subagents = subagentsFromTemplates([repoLead, repoAuditor], new Set(["lead"]));
     assert.deepStrictEqual(Object.keys(subagents), ["auditor"]);
