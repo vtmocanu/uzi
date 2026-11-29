@@ -4,62 +4,26 @@ order: 49
 audience: user
 ---
 
-# Run an eval
+# Evals
 
-Evals are planned. The core workflow will run trials against one open issue,
-freeze its text and base commit, and save trial patches without publishing to
-the forge. It will require a worker that supports `eval_trial_v1`.
+Compare two configurations on one open issue without writing to the forge. An eval pins the issue and base commit, records the settings shown in its draft, and runs one trial at a time in ordinary worker slots. Each candidate can run one to three times.
 
-## Try one configuration (planned M1)
+```sh
+uzi eval create --repo <repo-id> --issue 42 \
+  --candidate a=claude:<model> --candidate b=codex:<model> --trials 2
+uzi eval confirm <eval-id> --revision 1
+uzi eval report <eval-id>
+uzi eval patch <eval-id> <trial-id>
+```
 
-1. Create a draft for a repo you own. The first milestone supports one
-   candidate and one trial. Replace the placeholder values before running.
+Use `--effort a=high` or `--provider-id b=<provider-id>` for a candidate-specific override. `--base <sha>` pins an explicit reachable commit. Save `--idempotency-key <key>` to retry draft creation if the response is lost. Draft creation does not start any trials. Review the settings, estimated spend and capacity notice before confirming the draft revision.
 
-   ```sh
-   uzi eval create --repo REPO_ID --issue 42 --candidate a=claude:MODEL --trials 1
-   ```
+`--spend-threshold <usd>` prevents starting another trial once finalized metered costs reach the threshold. Subscription and unreported usage have unknown amounts. Only metered costs count, and a trial already admitted can take the total above the threshold. An estimate is available only when recent comparable runs have metered costs.
 
-   Use `--base SHA` to pin a specific commit. By default the draft pins the
-   default branch head. Reuse the same `--idempotency-key` to retry creation.
-2. Review the draft's revision and admission summary, then confirm using that
-   revision. Creating the draft consumes no trial slot. If the repo has
-   enabled environment variables, the summary warns that trials omit them
-   and tests that depend on them may fail.
+Use `uzi eval list` to find evals and `uzi eval get <eval-id>` to see the draft and current trials. `list --cursor <cursor>` continues a page. `get`, `list` and `report` support `--json`. `uzi eval cancel <eval-id>` stops admission and cancels the current trial. `uzi eval delete <eval-id>` removes a draft or a finished eval and its artifacts.
 
-   ```sh
-   uzi eval confirm EVAL_ID --revision REVISION
-   ```
-3. Check the trial status and download its frozen patch when available.
+The report distinguishes trials that never started, worker loss, and other failures. A completed trial with a nonempty patch counts as a pass. Infrastructure failures are reported separately. Queue time ends at first start. Active time excludes budget pauses and includes usage-limit waits. A custom provider's response time contributes to trial duration.
 
-   ```sh
-   uzi eval get EVAL_ID
-   uzi eval patch EVAL_ID TRIAL_ID > trial.patch
-   ```
+For finished evals, patch bytes are retained for up to 30 days and subject to a 200 MiB patch-and-pack cap per owner. Size and outcome summaries remain after artifact removal. The pinned base and upload limits do not impose a hard sandbox disk quota on a cold fetch or checkout.
 
-   `uzi eval patch --json` with both IDs returns the bytes as `patch_base64`.
-
-## Compare configurations (planned M2)
-
-M2 plans two candidates with one to three trials each, sequentially within
-the eval, plus `uzi eval list`, `uzi eval cancel EVAL_ID`,
-`uzi eval delete EVAL_ID`, and `uzi eval report EVAL_ID`. The report will show
-timing, outcomes, and cost provenance. Before grading, a pass means
-completion with a non-empty diff. Infrastructure failures are reported
-separately from the pass count. Unreported cost stays unknown. The planned
-`--spend-threshold` check uses recorded spend from prior trials to decide
-whether to start another trial. It provides no hard cost ceiling.
-
-Trials use ordinary worker slots. A cold cache can use substantial shared
-disk for Git fetch and checkout, even for a single pinned commit. Concurrent
-evals and ordinary runs contribute to the same load. There is no hard
-per-trial disk quota or aggregate eval disk budget. Patch limits govern
-uploaded artifacts.
-
-## Use the API (planned M1)
-
-The owner-scoped API will accept a CLI bearer token or a cookie session with
-CSRF protection on writes. Draft creation uses `POST /api/evals` with a
-client-supplied `idempotency_key`. Read the draft or trial details with
-`GET /api/evals/{id}` and confirm with `POST /api/evals/{id}/confirm` and
-`{"revision": 1}` using the draft's actual revision. Download raw patch bytes
-with `GET /api/evals/{id}/trials/{trial}/patch`.
+The authenticated API uses `POST /api/evals` to draft and `POST /api/evals/{id}/confirm` with `{"revision":1}` to start. Use `GET /api/evals` with optional `cursor`, `GET /api/evals/{id}`, `GET /api/evals/{id}/report` and `GET /api/evals/{id}/trials/{trial}/patch` to read. Use `POST /api/evals/{id}/cancel` to cancel and `DELETE /api/evals/{id}` to delete. Cookie-authenticated writes require CSRF protection. The CLI uses its Bearer token.

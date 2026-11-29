@@ -87,6 +87,14 @@ func TestEvalCreate(t *testing.T) {
 	}
 }
 
+func TestEvalCreateLegacyEmptyOverrides(t *testing.T) {
+	req := evalCreateRequest{RepoID: evalTestRepo, IssueIID: 42, IdempotencyKey: "retry-key"}
+	err := req.prepare([]string{"a=codex:model"}, []string{""}, []string{""}, 1, false, 0)
+	if err != nil || len(req.Candidates) != 1 || req.Candidates[0].Effort != "" || req.Candidates[0].ProviderID != "" {
+		t.Fatalf("legacy replay prepare: %+v, %v", req.Candidates, err)
+	}
+}
+
 func TestEvalConfirmStaleRevision(t *testing.T) {
 	code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
@@ -201,6 +209,8 @@ func TestEvalRejectsInvalidArgumentsBeforeRequest(t *testing.T) {
 		{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex:model", "--candidate", "a=claude:model"},
 		{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex:model", "--candidate", "b=claude:model", "--effort", "c=high"},
 		{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex"},
+		{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex:model", "--candidate", "b=claude:model", "--trials", "0"},
+		{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex:model", "--candidate", "b=claude:model", "--trials", "4"},
 	} {
 		code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, _ *http.Request) {
 			t.Errorf("invalid args sent a request: %v", args)
@@ -209,5 +219,38 @@ func TestEvalRejectsInvalidArgumentsBeforeRequest(t *testing.T) {
 		if code != uzicli.ExitUsage || out != "" || stderr == "" {
 			t.Fatalf("%v: code=%d, stdout=%q, stderr=%q", args, code, out, stderr)
 		}
+	}
+}
+
+func TestEvalControlAndReportCommands(t *testing.T) {
+	for _, tc := range []struct {
+		cmd, method, suffix, reply, want string
+	}{
+		{"list", http.MethodGet, "", `{"evals":[{"id":"example","status":"completed"}],"next_cursor":"next"}`, "Next cursor"},
+		{"report", http.MethodGet, "/report", `{"id":"x","status":"failed","revision":1,"failure_reason":"configuration_invalidated","candidate_counts":[{"label":"a","passes":1}],"cost_notice":"cost unknown"}`, "configuration_invalidated"},
+		{"cancel", http.MethodPost, "/cancel", `{"id":"x","status":"cancelled","revision":1}`, "cancelled"},
+		{"delete", http.MethodDelete, "", "", ""},
+	} {
+		t.Run(tc.cmd, func(t *testing.T) {
+			args := []string{tc.cmd}
+			path := "/api/evals"
+			if tc.cmd != "list" {
+				args = append(args, evalTestID)
+				path += "/" + evalTestID + tc.suffix
+			}
+			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != tc.method || r.URL.Path != path {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+				if tc.reply == "" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				_, _ = io.WriteString(w, tc.reply)
+			}, false, args...)
+			if code != uzicli.ExitOK || !strings.Contains(out, tc.want) {
+				t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
+			}
+		})
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
 	"unicode"
 
@@ -40,7 +41,11 @@ type evalConfirmRequest struct {
 
 func newEvalCmd(env Env, gf *globalFlags) *cobra.Command {
 	eval := &cobra.Command{Use: "eval", Short: "Evaluate a run configuration on an open issue"}
-	eval.AddCommand(newEvalCreateCmd(env, gf), newEvalConfirmCmd(env, gf), newEvalGetCmd(env, gf), newEvalPatchCmd(env, gf))
+	eval.AddCommand(newEvalCreateCmd(env, gf), newEvalConfirmCmd(env, gf), newEvalGetCmd(env, gf), newEvalPatchCmd(env, gf),
+		newEvalListCmd(env, gf),
+		newEvalActionCmd(env, gf, "report", "Report trials and candidate outcomes", http.MethodGet, "/report"),
+		newEvalActionCmd(env, gf, "cancel", "Stop this eval and cancel its current trial", http.MethodPost, "/cancel"),
+		newEvalActionCmd(env, gf, "delete", "Delete a draft or finished eval", http.MethodDelete, ""))
 	return eval
 }
 
@@ -142,7 +147,7 @@ func evalCandidateOverrides(values []string, indices map[string]int, firstLabel 
 		}
 		index, known := indices[label]
 		_, duplicate := out[index]
-		if !known || duplicate || strings.TrimSpace(value) == "" {
+		if !known || duplicate || (strings.TrimSpace(value) == "" && (keyed || !legacy)) {
 			return nil, uzicli.Exitf(uzicli.ExitUsage, "%s requires one label=value override per configured candidate", flag)
 		}
 		out[index] = value
@@ -219,6 +224,68 @@ func newEvalPatchCmd(env Env, gf *globalFlags) *cobra.Command {
 	}
 }
 
+func newEvalListCmd(env Env, gf *globalFlags) *cobra.Command {
+	var cursor string
+	cmd := &cobra.Command{Use: "list", Short: "List your evals", Args: cobra.NoArgs}
+	cmd.Flags().StringVar(&cursor, "cursor", "", "continue an earlier list page")
+	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		path := evalPath
+		if cursor != "" {
+			path += "?cursor=" + url.QueryEscape(cursor)
+		}
+		body, err := evalRequest(cmd.Context(), env, gf, http.MethodGet, path, nil, false)
+		if err != nil {
+			return err
+		}
+		var page struct {
+			Evals []struct {
+				ID            string `json:"id"`
+				Status        string `json:"status"`
+				FailureReason string `json:"failure_reason"`
+				CreatedAt     string `json:"created_at"`
+			} `json:"evals"`
+			NextCursor string `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(body, &page); err != nil {
+			return uzicli.Exitf(uzicli.ExitGeneric, "malformed eval list response")
+		}
+		p := env.printer(gf)
+		if gf.json {
+			return p.JSON(json.RawMessage(body))
+		}
+		rows := make([][]string, 0, len(page.Evals))
+		for _, item := range page.Evals {
+			rows = append(rows, []string{item.ID, item.Status, item.FailureReason, item.CreatedAt})
+		}
+		if err := p.Table([]string{"Eval", "Status", "Reason", "Created"}, rows); err != nil {
+			return err
+		}
+		if page.NextCursor != "" {
+			p.Printf("Next cursor: %s\n", page.NextCursor)
+		}
+		return nil
+	}
+	return cmd
+}
+
+func newEvalActionCmd(env Env, gf *globalFlags, name, short, method, suffix string) *cobra.Command {
+	return &cobra.Command{
+		Use: name + " <eval>", Short: short, Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id, err := evalUUID(args[0], "eval")
+			if err != nil {
+				return err
+			}
+			path := evalPath + "/" + id + suffix
+			if method == http.MethodDelete {
+				_, err := evalRequest(cmd.Context(), env, gf, method, path, nil, false)
+				return err
+			}
+			return requestEval(cmd, env, gf, method, path, nil)
+		},
+	}
+}
+
 func evalUUID(raw, name string) (string, error) {
 	id, err := uuid.Parse(raw)
 	if err != nil || id == uuid.Nil {
@@ -244,18 +311,25 @@ func requestEval(cmd *cobra.Command, env Env, gf *globalFlags, method, path stri
 
 func renderEval(p *uzicli.Printer, body []byte) error {
 	var eval struct {
-		ID        string          `json:"id"`
-		Status    string          `json:"status"`
-		Revision  int64           `json:"revision"`
-		Admission json.RawMessage `json:"admission_summary"`
-		TrialID   string          `json:"trial_id"`
-		Trials    json.RawMessage `json:"trials"`
+		ID            string          `json:"id"`
+		Status        string          `json:"status"`
+		Revision      int64           `json:"revision"`
+		Admission     json.RawMessage `json:"admission_summary"`
+		TrialID       string          `json:"trial_id"`
+		Trials        json.RawMessage `json:"trials"`
+		FailureReason string          `json:"failure_reason"`
+		Counts        json.RawMessage `json:"candidate_counts"`
+		CostNotice    string          `json:"cost_notice"`
+		TimingNotice  string          `json:"timing_notice"`
 	}
 	if json.Unmarshal(body, &eval) != nil || eval.ID == "" || eval.Status == "" || eval.Revision <= 0 {
 		return printEvalJSON(p, body)
 	}
 
 	rows := [][]string{{"Eval", eval.ID}, {"Status", eval.Status}, {"Revision", fmt.Sprint(eval.Revision)}}
+	if eval.FailureReason != "" {
+		rows = append(rows, []string{"Reason", eval.FailureReason})
+	}
 	if eval.TrialID != "" {
 		rows = append(rows, []string{"Trial", eval.TrialID})
 	}
@@ -275,7 +349,20 @@ func renderEval(p *uzicli.Printer, body []byte) error {
 	}
 	if len(eval.Trials) > 0 && string(eval.Trials) != "null" {
 		p.Println("Trials")
-		return printEvalJSON(p, eval.Trials)
+		if err := printEvalJSON(p, eval.Trials); err != nil {
+			return err
+		}
+	}
+	if len(eval.Counts) > 0 && string(eval.Counts) != "null" {
+		p.Println("Candidate outcomes")
+		if err := printEvalJSON(p, eval.Counts); err != nil {
+			return err
+		}
+	}
+	for _, notice := range []string{eval.CostNotice, eval.TimingNotice} {
+		if notice != "" {
+			p.Println(uzicli.CellText(notice))
+		}
 	}
 	return nil
 }
