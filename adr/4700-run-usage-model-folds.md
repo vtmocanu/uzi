@@ -147,11 +147,13 @@ failure or power loss.
     finds nothing.
 - Each lane runs its fresh query first, then its pending retries, then the fold of the ids
   the query returned. When both the query and retries are due, the query phase is capped at
-  a quarter of the lane (its deadline, its `statement_timeout` and its rollback), which is
-  the time left to attempt a retry; whether an attempt completes is still up to the
-  database. The missing lane's backoff gates only its query, so retries and the fold still
-  run. With `LaneLimit` 1 a lane with a retry pending alternates retry and fresh ticks. A
-  retry kept by a deadline rotates to the tail of the pending queue, and the queue merges
+  a quarter of what remains of the lane at lane start (its deadline, its `statement_timeout`
+  and its rollback), leaving the rest as the time left to attempt a retry; database
+  availability still decides whether a retry completes. The missing lane's backoff gates
+  only its query, so its retries still run. With `LaneLimit` 1 a lane with a retry pending
+  alternates retry and fresh ticks. A retry that reached the materializer and ran short of
+  a full budget rotates to the tail of the pending queue (one kept because the materializer
+  was busy keeps its place), and the queue merges
   (existing ids first, capped at `LaneLimit`). Accepted trade-off: when retries use up a
   lane, that tick's fresh ids are queued unattempted and come back as single-run retries
   (correct, at lower throughput under sustained load).
@@ -292,10 +294,12 @@ Follow these steps in order.
    - The counter is bumped before the documents are deleted. An in-flight builder's publish
      guard (`GuardAnalyticsPrecomputePublish`, `queries/analytics_precomputed.sql:34-36`)
      then either matches nothing, or the set it just published is deleted.
-   - If the `DO` block fails with `55P03` (lock_timeout), nothing changed: retry it.
+   - If the `DO` block fails with `55P03` (lock_timeout), nothing changed: `ROLLBACK`
+     (the transaction is aborted unless `ON_ERROR_ROLLBACK` is on) and rerun the whole block
+     from `BEGIN`.
 3. **Restart** the components stopped in step 1.
-4. **Outcome.** A failed `DO` block undoes its own effects, so nothing is committed. After the commit, a fresh Spend statement
-   computes live (`queries/analytics.sql:629-653`). The admin all-users all-time Spend view
+4. **Outcome.** A failed `DO` block undoes its own effects, so nothing is committed. After
+   the commit, a fresh Spend statement computes live (`queries/analytics.sql:629-653`). The admin all-users all-time Spend view
    answers 503 "snapshot pending" with `Retry-After: 60`
    (`handler/analytics_precomputed.go:87-90`) until the restarted builder publishes again.
    The restarted folder re-folds every eligible terminal run (see

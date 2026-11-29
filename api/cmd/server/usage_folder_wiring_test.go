@@ -160,7 +160,9 @@ func TestMainWiresUsageFolderPassAndWait(t *testing.T) {
 // literal with parameters or results, and a goto that jumps over a required statement.
 //
 // Recorded limits, none detected: panic, os.Exit, log.Fatal, `select {}` and `for {}` that end or
-// stall run before the drain, and a close of the channel through an alias.
+// stall run before the drain, a close of the channel through an alias, and a WithTimeout whose
+// parent is not the run's live context (any WithTimeout parent is accepted, so the already
+// cancelled signal ctx would pass).
 func shutdownWaitViolations(src, folderVar string) []string {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "main.go", src, 0)
@@ -371,20 +373,23 @@ func shutdownWaitViolations(src, folderVar string) []string {
 		return []string{"run: the launched func literal must have no parameters or results"}
 	}
 	madeCh := false
-	for _, st := range stmts[ctxIdx+1 : goIdx] {
-		as, ok := st.(*ast.AssignStmt)
+	makeIdx := -1
+	for i := ctxIdx + 1; i < goIdx; i++ {
+		as, ok := stmts[i].(*ast.AssignStmt)
 		if !ok || as.Tok != token.DEFINE || len(as.Lhs) != 1 || len(as.Rhs) != 1 || !isName(as.Lhs[0], chName) {
 			continue
 		}
 		if call, ok := as.Rhs[0].(*ast.CallExpr); ok && isName(call.Fun, "make") && len(call.Args) > 0 {
 			_, isChan := call.Args[0].(*ast.ChanType)
-			madeCh = madeCh || isChan
+			if isChan && !madeCh {
+				madeCh, makeIdx = true, i
+			}
 		}
 	}
 	if !madeCh {
 		return []string{"run: the channel " + chName + " is not defined by a top-level `" + chName + " := make(chan ...)` between the WithTimeout and the launch"}
 	}
-	for _, st := range stmts[goIdx+1 : recvIdx] {
+	for _, st := range stmts[makeIdx+1 : recvIdx] {
 		redeclared := false
 		switch x := st.(type) {
 		case *ast.AssignStmt:
@@ -405,15 +410,18 @@ func shutdownWaitViolations(src, folderVar string) []string {
 			}
 		}
 		if redeclared {
-			return []string{"run: the channel " + chName + " is redeclared between the launch and the receive"}
+			return []string{"run: the channel " + chName + " is redeclared between its make and the receive"}
 		}
 	}
-	if rebinds(stmts[goIdx:recvIdx], chName) {
-		return []string{"run: the channel " + chName + " is reassigned between the launch and the receive (assignment, range binding or address-of)"}
+	if rebinds(stmts[makeIdx+1:recvIdx], chName) {
+		return []string{"run: the channel " + chName + " is reassigned between its make and the receive (assignment, range binding or address-of)"}
 	}
-	for _, st := range stmts[goIdx+1 : recvIdx] {
+	for i := makeIdx + 1; i < recvIdx; i++ {
+		if i == goIdx {
+			continue // the goroutine body closes the channel by design
+		}
 		closedOrSent := false
-		ast.Inspect(st, func(n ast.Node) bool {
+		ast.Inspect(stmts[i], func(n ast.Node) bool {
 			switch x := n.(type) {
 			case *ast.CallExpr:
 				if isName(x.Fun, "close") && len(x.Args) == 1 && isName(x.Args[0], chName) {
@@ -427,7 +435,7 @@ func shutdownWaitViolations(src, folderVar string) []string {
 			return !closedOrSent
 		})
 		if closedOrSent {
-			return []string{"run: the channel " + chName + " is closed or sent on between the launch and the receive"}
+			return []string{"run: the channel " + chName + " is closed or sent on between its make and the receive"}
 		}
 	}
 	// A goto outside func literals may not jump over a required statement: forward from before it
@@ -530,6 +538,9 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 		"done address in go":      build(map[string]string{"launch": "go func() {\ndefer close(done)\nusageFolder.Wait(c)\nrebind(&done)\n}()\n"}),
 		"done closed early":       build(map[string]string{"recv": "close(done)\n<-done\n"}),
 		"done sent on":            build(map[string]string{"recv": "done <- struct{}{}\n<-done\n"}),
+		"done sent before launch": build(map[string]string{"ch": "done := make(chan struct{}, 1)\ndone <- struct{}{}\n"}),
+		"done closed before go":   build(map[string]string{"ch": base["ch"] + "close(done)\n"}),
+		"done rebound before go":  build(map[string]string{"ch": base["ch"] + "done = alreadyClosed\n"}),
 		"ctx address taken":       build(map[string]string{"ch": base["ch"] + "rebind(&c)\n"}),
 		"ctx assigned in range":   build(map[string]string{"ch": base["ch"] + "for c = range xs {\n}\n"}),
 		"goto over receive":       build(map[string]string{"recv": "goto cleanup\n<-done\n", "tail": "cleanup:\ncancel()\nlifecycle.Wait()\n"}),
@@ -557,17 +568,20 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 	// The reason each fixture must be rejected for, so none passes by tripping an earlier check.
 	want := map[string]string{
 		"cancel before receive":   "cancel cancel is referenced before the folder receive",
-		"done set to nil":         "channel done is reassigned between the launch and the receive",
+		"done set to nil":         "channel done is reassigned between its make and the receive",
 		"named result launch":     "launched func literal must have no parameters or results",
 		"launch with params":      "launched func literal must have no parameters or results",
 		"package level done":      "channel done is not defined by a top-level `done := make(chan ...)`",
-		"var done after launch":   "channel done is redeclared between the launch and the receive",
-		"done assigned in range":  "channel done is reassigned between the launch and the receive",
-		"done address taken":      "channel done is reassigned between the launch and the receive",
-		"done assigned in go":     "channel done is reassigned between the launch and the receive",
-		"done address in go":      "channel done is reassigned between the launch and the receive",
-		"done closed early":       "channel done is closed or sent on between the launch and the receive",
-		"done sent on":            "channel done is closed or sent on between the launch and the receive",
+		"var done after launch":   "channel done is redeclared between its make and the receive",
+		"done assigned in range":  "channel done is reassigned between its make and the receive",
+		"done address taken":      "channel done is reassigned between its make and the receive",
+		"done assigned in go":     "channel done is reassigned between its make and the receive",
+		"done address in go":      "channel done is reassigned between its make and the receive",
+		"done closed early":       "channel done is closed or sent on between its make and the receive",
+		"done sent on":            "channel done is closed or sent on between its make and the receive",
+		"done sent before launch": "channel done is closed or sent on between its make and the receive",
+		"done closed before go":   "channel done is closed or sent on between its make and the receive",
+		"done rebound before go":  "channel done is reassigned between its make and the receive",
 		"ctx address taken":       "ctx c is reassigned before the folder Wait",
 		"ctx assigned in range":   "ctx c is reassigned before the folder Wait",
 		"goto over receive":       "goto cleanup jumps over a required statement",

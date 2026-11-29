@@ -32,7 +32,9 @@ import (
 // An alias hides the table name, so after ONLY (run_usage) or a quoted alias (with or without AS)
 // only <alias>.run_id qualifies; the ONLY-paren and quoted-alias forms are covered.
 //
-// Recorded limits (not detected): dynamic SQL built and run through EXECUTE format(...); COPY
+// Recorded limits (not detected): the "reads lk" rules match `FROM lk` textually, so
+// `FROM lk.lk` or `FROM lk(...)` would still pass them (it needs a schema or function named lk);
+// dynamic SQL built and run through EXECUTE format(...); COPY
 // run_usage FROM; U&"..." identifiers; functions defined at or below migration 00549; the scope of
 // UPDATE, INSERT and MERGE (checked for the lock only); TRUNCATE ... CASCADE on a table that
 // run_usage references, which empties run_usage through its foreign key (migration 00062);
