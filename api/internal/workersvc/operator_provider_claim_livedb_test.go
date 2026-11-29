@@ -1301,10 +1301,11 @@ func TestOperatorCollidingIdentityIsStaleLiveDB(t *testing.T) {
 	})
 }
 
-// TestOperatorInheritAndPromotionStillRefuseAsStaleLiveDB: the inherit and promotion decisions are not this
-// unit's (they learn the organization mode later), and until then they must keep refusing an organization
-// binding as stale, never open or accept it through the per-user-key tables.
-func TestOperatorInheritAndPromotionStillRefuseAsStaleLiveDB(t *testing.T) {
+// TestOperatorInheritStillRefusesAsStaleAndPromotionDecidesByOperatorArmLiveDB: the inherit decision is not
+// learned yet (m4) and keeps refusing an organization binding as stale, never accepting it through the
+// per-user-key tables; the promoter's hold decision (m3c) decides an intact organization binding by the
+// operator arm, which finds it intact.
+func TestOperatorInheritStillRefusesAsStaleAndPromotionDecidesByOperatorArmLiveDB(t *testing.T) {
 	f := newOpClaim(t)
 	f.d.grant()
 	run := mustRun(t, f.env, f.issue(t))
@@ -1317,7 +1318,7 @@ func TestOperatorInheritAndPromotionStillRefuseAsStaleLiveDB(t *testing.T) {
 	if _, err := f.svc.inheritProviderBinding(f.env.ctx, tx, q, run); !errors.Is(err, ErrProviderBindingStale) {
 		t.Fatalf("inheritProviderBinding err = %v, want provider_binding_stale", err)
 	}
-	if reason, err := f.svc.providerHoldRefusal(f.env.ctx, q, run); err != nil || reason != holdProviderBindingStale {
-		t.Fatalf("providerHoldRefusal = (%q, %v), want provider_binding_stale", reason, err)
+	if reason, err := f.svc.providerHoldRefusal(f.env.ctx, q, run); err != nil || reason != "" {
+		t.Fatalf("providerHoldRefusal = (%q, %v), want an intact binding (empty)", reason, err)
 	}
 }

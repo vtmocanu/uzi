@@ -849,6 +849,37 @@ func (q *Queries) RecordScheduleHeldFire(ctx context.Context, arg RecordSchedule
 	return result.RowsAffected(), nil
 }
 
+const rewriteProviderDestinationHoldNotGranted = `-- name: RewriteProviderDestinationHoldNotGranted :execrows
+UPDATE runs SET
+    hold_reason = 'provider_not_granted',
+    updated_at = now()
+WHERE id = $1 AND user_id = $2
+  AND status = 'paused' AND hold_reason = 'provider_destination_not_allowed'
+  AND claim_generation = $3
+  AND model_provider_id IS NOT NULL
+  AND model_provider_key_mode = 'operator_key'
+`
+
+type RewriteProviderDestinationHoldNotGrantedParams struct {
+	ID              uuid.UUID `json:"id"`
+	UserID          uuid.UUID `json:"user_id"`
+	ClaimGeneration int64     `json:"claim_generation"`
+}
+
+// PRD #4540 R10: the promoter's rewrite of a provider_destination_not_allowed hold on an
+// organization-funded (operator_key) run whose grant was revoked while it was parked. The hold's copy
+// ("resumes automatically when the URL is allowed") is false then: re-allowlisting alone cannot re-queue
+// it. provider_not_granted is not in the promoter's worklist, so only an explicit owner Resume re-queues
+// the run. Same fence as the stale rewrite (status, hold, claim generation, owner), plus the frozen
+// mode; status_since is untouched.
+func (q *Queries) RewriteProviderDestinationHoldNotGranted(ctx context.Context, arg RewriteProviderDestinationHoldNotGrantedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, rewriteProviderDestinationHoldNotGranted, arg.ID, arg.UserID, arg.ClaimGeneration)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const rewriteProviderDestinationHoldStale = `-- name: RewriteProviderDestinationHoldStale :execrows
 UPDATE runs SET
     hold_reason = 'provider_binding_stale',

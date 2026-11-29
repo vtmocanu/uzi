@@ -617,9 +617,17 @@ func promotionRunBinding(r store.LockCredentialDisabledRunForPromotionRow) store
 // takes FOR KEY SHARE (GetModelProviderRevisionForOwner) and the key read is plain. The claim
 // re-checks under locks anyway. A retired provider does not block (retiring keeps bound
 // runs). Any other hold reason never reaches here.
+//
+// An organization-funded (operator_key) binding is dispatched first and reads only the operator twins and
+// custody, never user_secrets (PRD #4540 R10): identity (stale), then the grant (stale when the provider
+// is gone, provider_not_granted when revoked), then the destination, in that precedence. Each read is a
+// plain statement; the promoter runs READ COMMITTED so each sees committed state.
 func (s *Service) providerHoldRefusal(ctx context.Context, q *store.Queries, run store.Run) (string, error) {
 	if !providerBoundRun(run) {
 		return holdProviderDestinationNotAllowed, nil
+	}
+	if frozenBindingMode(run) == providerKeyModeOperator {
+		return s.operatorHoldRefusal(ctx, q, run)
 	}
 	keyID, ok := frozenProviderKeyID(run)
 	if !ok {
@@ -644,4 +652,41 @@ func (s *Service) providerHoldRefusal(ctx context.Context, q *store.Queries, run
 		return "", fmt.Errorf("provider requirement: read key: %w", err)
 	}
 	return s.providerBindingRefusal(run, revp, keyp), nil
+}
+
+// operatorHoldRefusal is the operator_key arm of providerHoldRefusal.
+func (s *Service) operatorHoldRefusal(ctx context.Context, q *store.Queries, run store.Run) (string, error) {
+	pid := uuid.UUID(run.ModelProviderID.Bytes)
+	var revp *store.GetOperatorBindingRevisionRow
+	rev, err := q.GetOperatorBindingRevision(ctx, store.GetOperatorBindingRevisionParams{ProviderID: pid, Revision: run.ModelProviderRevision.Int32})
+	switch {
+	case err == nil:
+		revp = &rev
+	case !errors.Is(err, pgx.ErrNoRows):
+		return "", fmt.Errorf("provider requirement: read organization revision: %w", err)
+	}
+	var custp *store.GetOperatorProviderKeyIdentityRow
+	cust, err := q.GetOperatorProviderKeyIdentity(ctx, pid)
+	switch {
+	case err == nil:
+		custp = &cust
+	case !errors.Is(err, pgx.ErrNoRows):
+		return "", fmt.Errorf("provider requirement: read organization key identity: %w", err)
+	}
+	if operatorIdentityStale(run, revp, custp) {
+		return holdProviderBindingStale, nil
+	}
+	granted, err := q.GetOperatorBindingGrant(ctx, store.GetOperatorBindingGrantParams{ProviderID: pid, UserID: run.UserID})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return holdProviderBindingStale, nil
+	case err != nil:
+		return "", fmt.Errorf("provider requirement: read organization grant: %w", err)
+	case !granted:
+		return holdProviderNotGranted, nil
+	}
+	if _, ok := s.providerAllow(rev.BaseUrl); !ok {
+		return holdProviderDestinationNotAllowed, nil
+	}
+	return "", nil
 }
