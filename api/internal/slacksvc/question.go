@@ -43,6 +43,10 @@ func normalizeModelText(s string) string {
 	}, s)
 }
 
+// noQuestionText stands in for a model question that normalizes to nothing (only control or
+// format runes), so no Slack text object is ever empty.
+const noQuestionText = "(no question text)"
+
 // boundRunes cuts s to at most n runes on a rune boundary.
 func boundRunes(s string, n int) string {
 	if r := []rune(s); len(r) > n {
@@ -65,14 +69,20 @@ func blockModelText(s string, n int) string {
 	return strings.TrimSpace(boundRunes(ScrubSecrets(normalizeModelText(s)), n))
 }
 
-// optionLabels returns the item's non-empty option labels (trimmed) in order. The index of a
+// normalizedLabel is an option's label with control and format runes dropped and trimmed; a
+// label that is only such runes is empty and is treated as absent everywhere.
+func normalizedLabel(o runquestion.Option) string {
+	return strings.TrimSpace(normalizeModelText(o.Label))
+}
+
+// optionLabels returns the item's non-empty option labels (normalized, trimmed) in order. The index of a
 // label in THIS list is what a button value or a modal option value carries; the handler
 // re-reads the label by that index from the stored payload and never trusts what the client
 // sent back.
 func optionLabels(it runquestion.Item) []string {
 	var out []string
 	for _, o := range it.Options {
-		if l := strings.TrimSpace(o.Label); l != "" {
+		if l := normalizedLabel(o); l != "" {
 			out = append(out, l)
 		}
 	}
@@ -123,7 +133,11 @@ func questionBody(p runquestion.Payload) string {
 		if h := strings.TrimSpace(normalizeModelText(q.Header)); h != "" {
 			b.WriteString(h + "\n")
 		}
-		b.WriteString(strings.TrimSpace(normalizeModelText(q.Question)))
+		if qt := strings.TrimSpace(normalizeModelText(q.Question)); qt != "" {
+			b.WriteString(qt)
+		} else {
+			b.WriteString(noQuestionText)
+		}
 		if len(q.Options) == 0 {
 			continue
 		}
@@ -133,7 +147,7 @@ func questionBody(p runquestion.Payload) string {
 			b.WriteString("\nSuggested answers (or your own words):")
 		}
 		for _, o := range q.Options {
-			label := strings.TrimSpace(normalizeModelText(o.Label))
+			label := normalizedLabel(o)
 			if label == "" {
 				continue
 			}

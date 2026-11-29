@@ -1496,9 +1496,10 @@ func (n *Notifier) syncQuestionCard(ctx context.Context, runID uuid.UUID, anchor
 			blocks, fallback = questionStateBlocks(false, receipt.AnswerLabel.String)
 			state = submittedState(receipt)
 		case errors.Is(err, pgx.ErrNoRows):
-			// Open and unanswered. The card is already in that state unless an earlier event
-			// closed it (a requeue, then a re-park on the same question): restore it.
-			if !known || memo.state == "open" {
+			// Open and unanswered. A card this process last edited to open is already right.
+			// Anything else (a requeue closed it, or a restart emptied the memo and a previous
+			// process may have closed it) is rendered open again: one idempotent chat.update.
+			if known && memo.state == "open" {
 				return
 			}
 			var ok bool

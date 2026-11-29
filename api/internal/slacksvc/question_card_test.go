@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -208,12 +209,50 @@ func TestQuestionCardReparkRestoresOpenCardInPlace(t *testing.T) {
 	}
 }
 
-// An open, unanswered card with nothing remembered is left alone by a refresh.
-func TestQuestionCardRefreshOfOpenCardEditsNothing(t *testing.T) {
+// A restarted notifier has an empty memo and a previous process may have closed the card: a
+// refresh of an open, unanswered question renders the open card once (idempotent), and a second
+// refresh edits nothing more.
+func TestQuestionCardRefreshWithEmptyMemoRendersOpenCardOnce(t *testing.T) {
 	e := newCardEnv(t, qShapes()["single"])
 	e.publish(e.rc.ID)
-	if len(e.cardEdits()) != 0 {
-		t.Fatalf("edits = %+v", e.cardEdits())
+	e.publish(e.rc.ID)
+	edits := e.cardEdits()
+	if len(edits) != 1 || strings.Join(edits[0].actionIDs, ",") != "slack_q_option_0,slack_q_option_1,slack_q_answer" {
+		t.Fatalf("edits = %+v", edits)
+	}
+}
+
+// A previous process closed the card ("Question closed" on screen), this process restarted, and
+// the run re-parks on the same question: the fresh notifier reopens the card in place.
+func TestQuestionCardReopensAfterRestartOnRepark(t *testing.T) {
+	e := newCardEnv(t, qShapes()["single"]) // fresh Notifier: nothing remembered about the card
+	e.n.handle(context.Background(), stateEvent{runID: e.rc.ID, status: "awaiting_input"})
+	edits := e.cardEdits()
+	if len(edits) != 1 || strings.Join(edits[0].actionIDs, ",") != "slack_q_option_0,slack_q_option_1,slack_q_answer" {
+		t.Fatalf("a closed card must reopen with its buttons: %+v", edits)
+	}
+	if len(e.fp.blocks) != 0 || len(e.fs.questionSet) != 0 {
+		t.Fatalf("reopened in place, never re-posted: %+v %+v", e.fp.blocks, e.fs.questionSet)
+	}
+}
+
+// PublishQuestionCard is called from the answer path and must never block, even with the queue full.
+func TestNotifierPublishQuestionCardNeverBlocksWhenFull(t *testing.T) {
+	e := newCardEnv(t, qShapes()["single"])
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < notifierQueue+5; i++ {
+			e.n.PublishQuestionCard(e.rc.ID)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("PublishQuestionCard blocked on a full queue")
+	}
+	if got := len(e.n.qcardCh); got != notifierQueue {
+		t.Fatalf("queue holds %d, want it capped at %d", got, notifierQueue)
 	}
 }
 

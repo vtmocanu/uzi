@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/slack-go/slack"
@@ -49,6 +50,9 @@ func answerModalView(p runquestion.Payload, privateMetadata string) slack.ModalV
 	var blocks []slack.Block
 	for i, it := range p.Questions {
 		prompt := blockModelText(it.Question, maxModalPromptRunes)
+		if prompt == "" {
+			prompt = noQuestionText
+		}
 		if h := inlineModelText(it.Header, maxOptionLabelRunes); h != "" {
 			prompt = h + "\n" + prompt
 			prompt = boundRunes(prompt, maxModalPromptRunes)
@@ -64,7 +68,7 @@ func answerModalView(p runquestion.Payload, privateMetadata string) slack.ModalV
 			opts := make([]*slack.OptionBlockObject, 0, len(labels))
 			k := 0
 			for _, o := range it.Options {
-				l := strings.TrimSpace(o.Label)
+				l := normalizedLabel(o)
 				if l == "" {
 					continue
 				}
@@ -136,6 +140,37 @@ func (q *QuestionActions) HandleViewSubmission(ctx context.Context, v ViewSubmis
 	if v.CallbackID != callbackAnswer {
 		return ViewResponse{}
 	}
+	var ver verified
+	resp := q.answerSubmission(ctx, v, &ver)
+	// A response that outlasts the submission's deadline is never delivered: the transport has
+	// already ACKed empty (closing the modal) and drops this send. A refusal would vanish, so
+	// the submitter is told on a fresh context, after the actor and the DM are verified again.
+	// Success and the uncertain outcome both return an empty response and need nothing here
+	// (the uncertain path posts its own notice).
+	if !resp.isEmpty() && q.pastDeadline(v) {
+		wctx, cancel := writeContext(ctx)
+		defer cancel()
+		q.noticeUncertain(wctx, strings.TrimSpace(v.SlackUserID), ver)
+	}
+	return resp
+}
+
+// pastDeadline reports whether the submission's ACK budget has run out on the interactive
+// clock. A submission with no ReceivedAt (never produced by the transport) is not late.
+func (q *QuestionActions) pastDeadline(v ViewSubmission) bool {
+	if v.ReceivedAt.IsZero() {
+		return false
+	}
+	now := time.Now
+	if q.now != nil {
+		now = q.now
+	}
+	return now().After(v.Deadline())
+}
+
+// answerSubmission is the submission's work. out receives whatever verify proved, so the late
+// path can re-verify against the same actor and anchor.
+func (q *QuestionActions) answerSubmission(ctx context.Context, v ViewSubmission, out *verified) ViewResponse {
 	fail := func(block, msg string) ViewResponse { return ViewErrors(block, msg) }
 	slackID := strings.TrimSpace(v.SlackUserID)
 	meta, err := DecodeViewMetadata(v.PrivateMetadata)
@@ -146,6 +181,7 @@ func (q *QuestionActions) HandleViewSubmission(ctx context.Context, v ViewSubmis
 	ver, refusal := q.verify(ctx, slackID, runID, meta.QuestionID, func(anc store.SlackRunMessage) bool {
 		return meta.ChannelID == anc.ChannelID && meta.MessageTS == anc.QuestionTs.String && meta.RootTS == anc.RootTs
 	})
+	*out = ver
 	if refusal != "" {
 		return fail(busyBlockID(v), refusal)
 	}
@@ -216,7 +252,10 @@ func (q *QuestionActions) HandleViewSubmission(ctx context.Context, v ViewSubmis
 		return fail(first, answerInvalidText)
 	case errors.Is(err, ErrAnswerUncertain):
 		// Close the modal and tell the user, after re-verifying the actor and the DM.
-		q.noticeUncertain(wctx, slackID, ver)
+		// wctx may be dead (the commit failed on its deadline), so the notice gets its own.
+		nctx, ncancel := writeContext(ctx)
+		defer ncancel()
+		q.noticeUncertain(nctx, slackID, ver)
 		return ViewResponse{}
 	}
 	q.logf("submit answer", err)
