@@ -311,8 +311,9 @@ func shutdownWaitViolations(src, folderVar string) []string {
 	if lcIdx < 0 {
 		return []string{"run: top-level lifecycle.Wait() not found after the folder drain receive"}
 	}
+	// isName unwraps parentheses: Go accepts (done) = nil and &(done) as the same name.
 	isName := func(e ast.Expr, name string) bool {
-		id, ok := e.(*ast.Ident)
+		id, ok := ast.Unparen(e).(*ast.Ident)
 		return ok && id.Name == name
 	}
 	// rebinds reports whether any statement in list assigns to name (any assignment, also inside
@@ -534,6 +535,9 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 		"var done after launch":   build(map[string]string{"recv": "var done chan struct{}\n<-done\n"}),
 		"done assigned in range":  build(map[string]string{"recv": "for done = range chans {\n}\n<-done\n"}),
 		"done address taken":      build(map[string]string{"recv": "rebind(&done)\n<-done\n"}),
+		"done parenthesized nil":  build(map[string]string{"recv": "(done) = nil\n<-done\n"}),
+		"done parenthesized addr": build(map[string]string{"recv": "rebind(&(done))\n<-done\n"}),
+		"ctx parenthesized nil":   build(map[string]string{"ch": base["ch"] + "(c) = nil\n"}),
 		"done assigned in go":     build(map[string]string{"launch": "go func() {\ndefer close(done)\nusageFolder.Wait(c)\ndone = nil\n}()\n"}),
 		"done address in go":      build(map[string]string{"launch": "go func() {\ndefer close(done)\nusageFolder.Wait(c)\nrebind(&done)\n}()\n"}),
 		"done closed early":       build(map[string]string{"recv": "close(done)\n<-done\n"}),
@@ -575,6 +579,9 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 		"var done after launch":   "channel done is redeclared between its make and the receive",
 		"done assigned in range":  "channel done is reassigned between its make and the receive",
 		"done address taken":      "channel done is reassigned between its make and the receive",
+		"done parenthesized nil":  "channel done is reassigned between its make and the receive",
+		"done parenthesized addr": "channel done is reassigned between its make and the receive",
+		"ctx parenthesized nil":   "the WithTimeout ctx c is reassigned before the folder Wait",
 		"done assigned in go":     "channel done is reassigned between its make and the receive",
 		"done address in go":      "channel done is reassigned between its make and the receive",
 		"done closed early":       "channel done is closed or sent on between its make and the receive",

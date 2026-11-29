@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 // Issue #4700 enforcement: run_usage fold freshness (migration 00549) holds only while EVERY
@@ -66,7 +67,7 @@ var (
 	// byte after the name (empty at the end of the text).
 	// It runs on the comment-stripped text WITH quoted identifiers intact (norm), and a match only
 	// counts when its keyword is also visible in the mask, i.e. is not inside a string.
-	runUsageDMLRE = regexp.MustCompile(`(?is)\b(INSERT\s+INTO|MERGE\s+INTO|UPDATE|DELETE\s+FROM)\s*(?:ONLY\b\s*\(?\s*)?` + usageQual + usageRel + `([^A-Za-z0-9_$.\x{80}-\x{10FFFF}]|$)`)
+	runUsageDMLRE = regexp.MustCompile(`(?is)\b(INSERT\s+INTO|MERGE\s+INTO|UPDATE|DELETE\s+FROM)\s*(?:ONLY\b\s*\(?\s*)?` + usageQual + usageRel + `([^A-Za-z0-9_$."\x{80}-\x{10FFFF}]|$)`)
 	// TRUNCATE [TABLE] [ONLY] t1 [*] [, ...]: run_usage may be anywhere in the target list, which
 	// stops at ON (GRANT / CREATE TRIGGER ... TRUNCATE ON), CASCADE, RESTRICT, RESTART, CONTINUE,
 	// ";" or the end of the statement.
@@ -110,6 +111,11 @@ func runUsageWrites(norm, mask string) []usageWrite {
 		if norm[m[2]:m[3]] != mask[m[2]:m[3]] {
 			continue
 		}
+		// run_usage . archive names the table archive in schema run_usage: a dot after the name,
+		// even past whitespace, means the name was a qualifier.
+		if strings.HasPrefix(strings.TrimLeftFunc(norm[m[4]:], unicode.IsSpace), ".") {
+			continue
+		}
 		out = append(out, usageWrite{start: m[0], end: m[4], kind: strings.ToUpper(strings.Fields(norm[m[2]:m[3]])[0])})
 	}
 	for _, m := range runUsageTruncateRE.FindAllStringIndex(norm, -1) {
@@ -122,8 +128,13 @@ func runUsageWrites(norm, mask string) []usageWrite {
 		}
 		listStart := m[1] + head[1]
 		listEnd := len(norm)
-		if e := truncateListEndRE.FindStringIndex(mask[listStart:]); e != nil {
+		for _, e := range truncateListEndRE.FindAllStringIndex(mask[listStart:], -1) {
+			// ON after a dot, even past whitespace (public. on), is a relation name, not a stop.
+			if isTruncateOnStop(mask[listStart+e[0]:listStart+e[1]]) && strings.HasSuffix(strings.TrimRightFunc(mask[listStart:listStart+e[0]], unicode.IsSpace), ".") {
+				continue
+			}
 			listEnd = listStart + e[0]
+			break
 		}
 		if truncateListHasRunUsage(norm[listStart:listEnd], mask[listStart:listEnd]) {
 			out = append(out, usageWrite{start: m[0], end: listEnd, kind: "TRUNCATE"})
@@ -131,6 +142,12 @@ func runUsageWrites(norm, mask string) []usageWrite {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].start < out[j].start })
 	return out
+}
+
+// isTruncateOnStop reports whether a truncateListEndRE match is its ON alternative.
+func isTruncateOnStop(m string) bool {
+	m = strings.TrimLeftFunc(m, func(r rune) bool { return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') })
+	return len(m) >= 2 && strings.EqualFold(m[:2], "on")
 }
 
 // truncateListHasRunUsage reports whether one item of a TRUNCATE target list (norm and mask of
@@ -497,6 +514,11 @@ func TestRunUsageWriterClassifier(t *testing.T) {
 		"TRUNCATE \"archive,run_usage\"",
 		"TRUNCATE \"usage-data\".\"run_usage,x\"",
 		"TRUNCATE \"usage-data\".run_usage_legs",
+		// A quote after the name continues the identifier, and a dot past whitespace qualifies it.
+		"DELETE FROM \"run_usage\"\"archive\" WHERE x",
+		"DELETE FROM run_usage . archive WHERE x",
+		"TRUNCATE public . on",
+		"TRUNCATE public . on, run_usage_legs",
 		// Same lock, same scope, and EXISTS reads lk (also through an alias that contains "with").
 		"WITH lk AS (SELECT fn_run_usage_fold_lock($1) AS ok) DELETE FROM run_usage WHERE run_id = $1 AND EXISTS (SELECT 1 FROM lk WHERE lk.ok)",
 		"WITH lk AS (SELECT fn_run_usage_fold_lock($1) AS ok) DELETE FROM run_usage WHERE run_id = $1 AND EXISTS (SELECT 1 FROM lk AS lc$with WHERE lc$with.ok)",
@@ -516,6 +538,7 @@ func TestRunUsageWriterClassifier(t *testing.T) {
 		"INSERT INTO run_usage\n(a) VALUES (1)",
 		"UPDATE run_usage SET a = 1",
 		"DELETE FROM run_usage WHERE run_id = $1",
+		"DELETE FROM public.\"run_usage\" AS u WHERE u.run_id = $1",
 		"DELETE FROM run_usage",
 		"WITH lk AS (SELECT fn_run_usage_fold_lock($1) AS ok) DELETE FROM run_usage WHERE run_id = $1", // CTE never read
 		"DELETE FROM run_usage WHERE run_id = $1 -- fn_run_usage_fold_lock( FROM lk",                   // lock only in a comment
@@ -561,6 +584,8 @@ func TestRunUsageWriterClassifier(t *testing.T) {
 		// ON inside an identifier ("$" continues it) or after a dot is a relation name, not a stop.
 		"TRUNCATE scratch$on, run_usage",
 		"TRUNCATE public.on, run_usage",
+		"TRUNCATE public. on, \"usage-data\".run_usage",
+		"TRUNCATE public . on, run_usage",
 		"DELETE FROM run_usage* WHERE run_id = $1",
 		// A plpgsql body whose lock and FROM lk exist only in a comment.
 		"DO $$ BEGIN -- WITH lk AS (SELECT fn_run_usage_fold_lock(1)) FROM lk\n DELETE FROM run_usage WHERE run_id = x; END $$",

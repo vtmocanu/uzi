@@ -1948,9 +1948,14 @@ func TestUsageFolderJoinedLaneErrorKeepsQueryFailureLiveDB(t *testing.T) {
 	k := &laneKit{e: e, name: "missing"}
 	var phase atomic.Int32
 	phase.Store(1)
+	// The retained run must reach Materialize and see the lane deadline there: otherwise the error
+	// assertions below also pass when the lane returns the query error without ever retrying.
+	var reached, sawDeadline atomic.Bool
 	c := e.startContended(t, 3, lane, func(ctx context.Context, ids []uuid.UUID) (int64, error) {
 		if phase.Load() == 2 && len(ids) == 1 && ids[0] == k.r {
+			reached.Store(true)
 			<-ctx.Done()
+			sawDeadline.Store(ctx.Err() != nil)
 			return 0, ctx.Err()
 		}
 		return e.realMaterialize(ctx, ids)
@@ -1974,6 +1979,9 @@ func TestUsageFolderJoinedLaneErrorKeepsQueryFailureLiveDB(t *testing.T) {
 	c.db.mu.Unlock()
 	c.db.failTx.Store(true)
 	_, err := c.f.Pass(context.Background())
+	if !reached.Load() || !sawDeadline.Load() {
+		t.Fatalf("tick 2: retained run reached Materialize = %v, saw the lane deadline there = %v, want both (Pass returned %v)", reached.Load(), sawDeadline.Load(), err)
+	}
 	if err == nil || !strings.Contains(err.Error(), "injected begin failure") {
 		t.Fatalf("tick 2: Pass returned %v, want an error carrying the injected query failure", err)
 	}
