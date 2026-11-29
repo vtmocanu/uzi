@@ -480,5 +480,5 @@ RETURNING *;
 
 -- name: GetRunUserInputByClientRef :one
 -- The verdict input a Slack gate claim enqueued (PRD #4847 m4): run_user_inputs.client_ref is
--- the claim id, unique per run by run_user_inputs_client_ref_key. Absent = the verdict did not land.
+-- the claim id, unique across all runs by run_user_inputs_client_ref_key. Absent = the verdict did not land.
 SELECT * FROM run_user_inputs WHERE run_id = @run_id AND client_ref = @client_ref;
