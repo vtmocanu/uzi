@@ -845,10 +845,11 @@ covers Spend, Reliability, Capacity, Quality and Flow, and is controlled by
     in the same pass while the shared budget has time left. A section cut off
     because an earlier section used the budget is not counted as a failure and
     the next pass starts with it, but only when an earlier section in the same
-    pass began building. Otherwise (it was the first section of the pass to
-    build, or nothing built before it) the timeout is a recorded failure. A
-    publish that hits the budget is always a recorded failure, since nothing was
-    published.
+    pass began building. Otherwise (no earlier section of the pass began
+    building) the timeout is a recorded failure. A publish cut off by the budget
+    is never treated as budget spent: it is a recorded failure (nothing was
+    published), except an interrupted commit, which is the unresolved outcome
+    above.
 - **Publication.** One transaction replaces a section's whole set. The failure
   model is an API process or connection failure while PostgreSQL survives
   (disconnects observed in operation): a single-statement reader sees a
@@ -935,7 +936,7 @@ available for all users` before any analytics database work (authentication
 runs first). Only Spend's live time was measured above. Quality's all-users
 all-time scope was measured at statement level only (about 2.2 s median on one
 seed, see [Quality analytics](quality-analytics.md#performance-limit)); the
-Reliability, Capacity and Flow pages record no all-users all-time figure, and
+Reliability, Capacity and Flow sections record no all-users all-time figure, and
 none of the four was measured end to end as a request. All-time stays
 available live for the owner route and for admin `user=<uuid>`; owner `all` Spend
 measured about 1.8 s (statement-level median, custom plan) on the same seed, and
