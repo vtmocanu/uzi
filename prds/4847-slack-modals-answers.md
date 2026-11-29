@@ -2,7 +2,7 @@
 
 **Issue**: #4847
 **Umbrella**: #4844
-**Status**: Draft
+**Status**: Implemented on branch agent/issue-4847 (pending landing; live Slack acceptance tracked in #4844)
 **Priority**: Medium
 **Blocked by**: none (lands before or after #4845; see "Landing with #4845")
 **Design mock**: `prds/mockups/4845-slack-live-run-card.html` (tabs "Live run card" thread pane and "Modals"; yellow notes name each element's block and data source).
@@ -42,25 +42,28 @@ Acceptance examples:
 
 ### 1. Interactive transport
 
-- **New pure seam.** `handleInteractive(ctx, acker, deps, req, cb)` with a one-method `acker` interface (`Ack(req, payload ...any)`). `dialSocketMode` calls it for `EventTypeInteractive`. `routeInteractive` stays unchanged for `block_actions`; it keeps its signature, per the cleanroom note.
+- **New pure seam.** `handleInteractive(ctx, acker, deps, req, cb)` with a one-method `acker` interface (`Ack(req, payload ...any)`). `dialSocketMode` calls it for `EventTypeInteractive`. `routeInteractive` stays unchanged for `block_actions`; it keeps its signature (it only gains the trigger id), per the cleanroom note.
 - **Off the receive loop.**
-  - `block_actions` are ACKed first, as today, then handed to per-Slack-user serial lanes. A lane is a bounded queue (depth 16) keyed by Slack user id, with at most 8 lanes active at once. Handlers, including `views.open` and card edits, never run in the receive loop.
+  - Lanes carry only the gate action ids, the `slack_q_option_0` ... `slack_q_option_4` / `slack_q_answer` ids, `view_submission` and `view_closed`. Everything else (messages, chat actions, the linker, URL buttons such as `slack_gate_open`) stays inline in the receive loop as before.
+  - Every envelope is ACKed as today, except `view_submission`, which gets exactly one ACK (see "Deadline from receipt"). Block actions are ACKed first, then handed to per-Slack-user serial lanes. A lane is a bounded queue (depth 16) keyed by Slack user id, with at most 8 lanes active at once. `views.open` and card edits for lane work never run in the receive loop.
   - One user's presses still run in order, as they do today for Gatekeeper, ChatActions and Linker. Two presses from the same user can never interleave (for example two run starts from one proposal card). Different users run in parallel.
   - A full lane gets the busy reply.
-  - An admitted `view_submission` (see "Deadline from receipt") goes to its user lane. The lane worker ACKs it itself, which is safe because slack-go's `socketmode.Client.Ack` is a channel send through `SendCtx` and rejects responses of 20 KB or more.
+  - An admitted `view_submission` (see "Deadline from receipt") goes to its user lane. The lane worker ACKs it itself with the payload, which is safe because slack-go's `socketmode.Client.Ack` is a channel send through `SendCtx` and rejects responses of 20 KB or more.
   - A full lane makes a block action get an ephemeral busy reply; a `view_submission` to a non-idle lane is refused at admission with `response_action: "errors"` ("uzi is busy, try again").
   - `view_closed` is ACKed and ignored.
+  - On socket exit, queued unstarted block actions are dropped and running handlers finish. Writes use a 10 s context detached from cancellation, so a handler that started is not cut off by the reconnect.
 - **`BlockAction` gains `TriggerID`.**
 - **`ViewHandler` interface.** `HandleViewSubmission(ctx, ViewSubmission) ViewResponse`, routed by `callback_id` to exactly one responder. This is a separate interface; `InboundHandler` and `InboundMux` are unchanged. `ViewResponse` is either empty (close the modal) or `{response_action: "errors", errors: {block_id: message}}`.
 - **`ViewOpener` interface.** `OpenView(ctx, triggerID, view) error` (slack-go `OpenViewContext`), kept out of `Poster`. A failed open (expired trigger) posts an ephemeral pointing to the thread-reply path.
-- **Deadline from receipt.** Every envelope is stamped `received_at` in the receive loop, and its budget is 2.5 s from that moment. Slack's 3 s window covers both the ACK and a `trigger_id`.
-  - **Admission.** A `view_submission` is admitted to its user's lane only when that lane is idle: nothing running and nothing queued. Otherwise the receive loop ACKs it at once with the busy field error. This is a non-blocking check, so a submission never waits in a queue for its ACK, and it gets exactly one ACK.
-  - **Block actions** are ACKed in the receive loop as today, then queued. When a lane picks one up, the handler's context deadline is whatever is left of the budget. With less than 300 ms left, it skips `views.open` (an expired trigger can never open a modal) and posts an ephemeral "That took too long, press again".
+- **Deadline from receipt.** Every envelope is stamped `received_at` in the receive loop. The 2.5 s budget from that moment covers only trigger-bound work: `views.open`, the under-300 ms skip below, and the `view_submission` ACK. Slack's 3 s window covers both the ACK and a `trigger_id`. Handlers keep the connection context and their own timeouts; the budget does not bound them.
+  - **Admission.** A `view_submission` is admitted to its user's lane only when that lane is idle: nothing running and nothing queued. Otherwise the receive loop ACKs it at once with the busy field error. This is a non-blocking check, so a submission never waits in a queue for its ACK.
+  - **Exactly one ACK.** A `view_submission` is ACKed once, by whichever comes first: its lane worker with the payload, a 2.5 s guard (empty ACK), or an inline busy or over-limit refusal.
+  - **Block actions** are ACKed in the receive loop as today, then queued. When a lane picks one up, the `views.open` call gets whatever is left of the budget. With less than 300 ms left, it skips `views.open` (an expired trigger can never open a modal) and posts an ephemeral "That took too long, press again".
   - **Tests:**
     - a submission arriving while the same user's lane runs an operation that outlasts the full 3 s window is ACKed busy at admission, within the window, exactly once;
     - a queued button press whose trigger expired opens no modal.
 
-  If a running submission's deadline passes, the worker ACKs empty and posts an ephemeral "This may not have been recorded. Check the thread before trying again." to the verified DM. A retry is safe:
+  If a running submission's deadline passes, the guard ACKs empty and the handler posts an ephemeral "This may not have been recorded. Check the thread before trying again." to the verified DM. A retry is safe:
   - for answers, the receipt (module 2) makes it single-shot;
   - for gate decisions, the left claim and its reconciliation (module 3) decide it.
 - **`private_metadata`.** `{v:1, kind, run_id, channel_id, message_ts, question_id | gate_ts + gate_revision}`, at most 512 bytes; anything larger or unparsable is refused. It is a routing hint only. Every submission:
@@ -68,7 +71,7 @@ Acceptance examples:
   - reads the run owner-scoped (`GetRun`);
   - checks that the metadata's channel is the owner's current DM (`VerifiedDM` when #4845 has landed; otherwise `OpenDM` of the current resolved id compared with the anchor's channel);
   - compares the metadata with the live anchor and run state before any effect.
-- **Shared flood limiter.** The per-Slack-user window (20 events per minute) is extracted from `Replier` (`replier.go`) into one limiter. `Replier`, `Gatekeeper`, the question handler, modal opens and submissions all use it, so gate presses are rate-limited for the first time.
+- **Shared flood limiter.** The per-Slack-user window (20 events per minute) is extracted from `Replier` (`replier.go`) into one limiter. `Replier`, `Gatekeeper`, the question handler, modal opens and submissions all use it, so modal-opening presses, question buttons and view submissions are rate-limited for the first time. Approve and Reject without reason are not newly limited.
 
 ### 2. Question card, Answer modal and the single-shot receipt
 
@@ -86,7 +89,7 @@ Acceptance examples:
 
   #4845's anchor replacement updates that same row, so a replacement and an answer serialize: an answer submitted after a swap finds new coordinates and gets "This card was replaced, answer in the newer thread". The hook keeps Slack names out of `workersvc`; thread replies pass the same hook. Test: a replacement between the preflight read and the enqueue refuses the answer and writes no receipt.
 
-  Any failure rolls back the receipt, so a failed submission is never marked accepted. Buttons and the modal require the receipt: a conflict returns `ErrAnswerAlreadySubmitted`, shown as "Already submitted". Thread replies keep today's behaviour (a second reply is still accepted) but record the receipt with the same insert, so a later button press is refused. The receipt is keyed by run and question, not by the DM anchor, so it survives #4845's anchor replacement.
+  Any failure rolls back the receipt, so a failed submission is never marked accepted. Buttons and the modal require the receipt: a conflict returns `ErrAnswerAlreadySubmitted`, shown as "Already submitted". An existing receipt answers "Already submitted" before the stale checks. Thread replies keep today's behaviour (a second reply is still accepted) but record the receipt with the same insert, so a later button press is refused. The receipt is keyed by run and question, not by the DM anchor, so it survives #4845's anchor replacement.
 - **Question card** (`questionThreadBlocks`). The body rendering is unchanged (ScrubSecrets, then SlackMrkdwn, then rune truncation). It gains an actions block:
   - **One-click case:** exactly one question, not multi-select, with 1 to 5 non-empty option labels. One button per option, with distinct action ids `slack_q_option_0` … `slack_q_option_4` and value `{run_id, question_id, index}`, plus "Answer…" (`slack_q_answer`).
   - **Every other shape:** "Answer…" only.
@@ -108,10 +111,10 @@ Acceptance examples:
 ### 3. Plan feedback and reject modals
 
 - **Buttons open modals.** "Request changes" (`slack_gate_request_changes`) and "Reject" (`slack_gate_reject`) open a modal, and no longer enter `revise_pending` / `reject_pending`.
-  - Request changes (`callback_id: uzi_revise`): required feedback (max_length 4000) and an optional milestone select built from the candidate milestones (up to 50). A chosen milestone is prepended to the feedback as `Milestone M3: …`.
+  - Request changes (`callback_id: uzi_revise`): required feedback (max_length 4000) and an optional milestone select built from the candidate milestones (up to 50). A chosen milestone is prepended to the feedback as `Milestone M3: …`. Fresh Request-changes and Reject presses never enter `revise_pending` / `reject_pending`.
   - Reject (`callback_id: uzi_reject`): an optional reason input (block id `reason`, max_length 2000). It is a real input block, so a busy or failed submission has a field-error target.
   - Field errors always name a real input `block_id`: `feedback` / `reason` for gate modals, and the first question's `q0_choice` or `q0_text` for "busy" on the Answer modal.
-  - "Reject without reason" (`slack_gate_reject_noreason`) stays a direct button.
+  - Reject's modal reason is optional; the no-reason button (`slack_gate_reject_noreason`) remains only on legacy reject-pending cards.
 - **Opening a modal is bound to:**
   - the actor (`GetConfirmedUserBySlackID`);
   - the owner-scoped run in `awaiting_approval`;
@@ -119,7 +122,9 @@ Acceptance examples:
   - the exact live `gate_ts` and gate revision.
 
   Opening changes no anchor state.
-- **One claim for every gate decision.** Approve (`slack_gate_approve`, `_approve_repo`, `_approve_own`), direct Reject without reason, the Request-changes and Reject modals, and the legacy reply path all compete for the same claim. The claim is a compare-and-set on the anchor: `gate_state` goes from `open` (or the legacy `revise_pending` / `reject_pending`) to `submitting`, fenced on `gate_ts` and the gate revision. It records `gate_claim_kind`, `gate_claim_prior_state` and `gate_claimed_at`.
+- **One claim for every gate decision.** Approve (`slack_gate_approve`, `_approve_repo`, `_approve_own`), direct Reject without reason, the Request-changes and Reject modals, and the legacy reply path all compete for the same claim. The claim is one atomic, anchor-local UPDATE: `gate_state` goes to `submitting`, fenced on `gate_ts` and the gate revision. It records `gate_claim_kind`, `gate_claim_prior_state` and `gate_claimed_at`.
+  - Allowed source states: `{open}` for approve and both modals; `{open, reject_pending}` for `slack_gate_reject_noreason`; `{revise_pending}` / `{reject_pending}` for the legacy replies.
+  - The revision fence is a decided-revision check: `gate_decided_revision IS NULL OR COALESCE(gate_revision,0) > gate_decided_revision`. Legacy NULL revisions read as 0.
   - Only the winner calls the service: `SubmitApproval(..., expectedGateRevision)` or `SubmitInput("revise_plan" | "reject_plan", text, expectedGateRevision)`.
   - A loser gets "Already handled" (or "A decision is being sent"), and its handler has done nothing.
   - The current Approve path (`gatekeeper.go`) reads `open` and then submits. It moves to claim-then-submit, so an interleaving where both handlers are past their initial reads cannot produce two inputs.
@@ -130,14 +135,15 @@ Acceptance examples:
      - **approve:** resolve the gate and close the card as today.
   2. on `ErrGateRevisionMismatch`, the modal shows the field error "This plan was replaced. Open the newer one in the thread", and the claim stays, since the gate is superseded;
   3. on the revision cap, it edits the card exactly as today ("Revision limit reached…");
-  4. on a definite failure (a typed error proving no input was written), it restores `gate_claim_prior_state`, fenced on `gate_ts`. A legacy reply returns to its pending state, so the thread's "reply with your feedback" instruction stays true; a modal returns to `open` and shows the field error;
-  5. on an uncertain outcome (deadline, transport error, crash), it leaves the claim. Reconciliation then decides.
+  4. on a definite failure (a typed failure raised before COMMIT was issued; see "Commit boundary"), it restores `gate_claim_prior_state`, fenced on `gate_ts`. A legacy reply returns to its pending state, so the thread's "reply with your feedback" instruction stays true; a modal returns to `open` and shows the field error;
+  5. on an uncertain outcome (deadline, transport error, crash, or any error returned from COMMIT), it leaves the claim. Reconciliation then decides.
+  - **Commit boundary.** Every error returned from COMMIT is uncertain, `pgx.ErrTxCommitRollback` and `*pgconn.PgError` included. The claim is kept, and reconciliation decides by `client_ref` under the anchor lock, restoring after 30 s only if no input exists. An immediate restore happens only on typed failures raised before COMMIT was issued. The server-side reject fan-out runs on the outer service only after COMMIT.
 - **Claim correlation.** The claim also records a fresh `gate_claim_id` (uuid). The winner passes it to the service write as the input's `client_ref`: a new nullable column on the run inputs table with a partial unique index, set through a new optional service parameter that web and CLI never set. The claim is therefore tied to exactly one input row, never to "some input at this revision".
 - **The gate write is fenced by the claim.** The winner's service write runs the same kind of precondition hook as answers, inside the input transaction. The hook locks the run's `slack_run_messages` row (`SELECT … FOR UPDATE`) and checks that `gate_state = 'submitting'` and that `gate_claim_id` is the writer's own id, then the input is inserted. A writer whose claim was restored or replaced is refused with no input written. Two inputs under two successive claim ids are therefore impossible.
 - **Claim reconciliation.** A claim is reconciled on the next gate event, the next press on that gate, or #4845's sweep once it has landed (before that, on the next notifier state event for the run), once it is older than 30 s, so it never competes with a live request. Reconciliation takes the same row lock first, then looks up the input whose `client_ref` equals `gate_claim_id`. The lock serializes it against the writer: either the write committed first and is found, or recovery restores first and the late writer's hook refuses it. Under the lock:
-  - **found:** settle the claim by that input's actual kind, using the end states in step 1 (a revise clears `gate_ts` and `gate_state` without resolving; an approve or reject resolves);
-  - **not found, and the run is still `awaiting_approval` at the claimed revision:** restore `gate_claim_prior_state`, using a compare-and-set on `gate_claim_id` so a concurrent settle wins;
-  - **not found, and the gate moved on:** leave the claim and let the superseded card close as today.
+  - **found:** settle the claim by that input's actual kind, using the end states in step 1 (a revise clears `gate_ts` and `gate_state` without resolving; an approve or reject resolves), and record the decided revision;
+  - **not found, and the run is still `awaiting_approval` at the claimed revision:** restore `gate_claim_prior_state` (claim at least 30 s old), using a compare-and-set on `gate_claim_id` so a concurrent settle wins;
+  - **not found, and the run left the gate or the revision moved:** clear the claim.
 
   Inputs from other surfaces, and earlier inputs at the same revision, never settle a claim.
 - **Reconciliation tests:**
@@ -145,7 +151,7 @@ Acceptance examples:
   - a write and a recovery racing on the row lock end in exactly one of two outcomes: the write commits and is found (settled), or recovery restores and the old writer is refused with no input;
   - a crash after the claim with no write is restored.
 - **Races, tested with both handlers past their initial reads:** modal versus Approve, Approve versus direct Reject, and legacy reply versus modal.
-- **Legacy anchors.** Anchors in `revise_pending` or `reject_pending` at deploy keep accepting the thread reply through `submitGateFeedback`. For gates opened after deploy, a thread reply never becomes feedback: it is a normal follow-up, as on any gate without a pending state today.
+- **Legacy anchors.** Anchors in `revise_pending` or `reject_pending` at deploy keep accepting the thread reply through `submitGateFeedback`. For gates opened after deploy, a thread reply never becomes feedback and is not a verdict. On an open gate it keeps the nudge, with new copy: "The plan gate takes Approve, Request changes, or Reject — a bare reply isn't a verdict. Press Request changes or Reject to open a form, or open the run in uzi."
 - **Spec sync.** Change `specs/human.md` "Approve/reject the plan-approval gate from Slack: buttons + threaded reject reason" to "buttons; feedback and reject reasons in a modal (AI-synced 2026-11-29)".
 
 ### Resource bounds (untrusted input: Slack payloads)
@@ -157,7 +163,7 @@ Acceptance examples:
 
 ## Landing with #4845
 
-The shared files are the same as #4845 lists. Each PRD ships one additive, independently usable migration. Whichever lands second rebases, renumbers its migration, regenerates sqlc and the docs mirror (never hand-merging generated files), and owns these couplings:
+The shared files are the same as #4845 lists. Each PRD ships one additive migration set (here 00561, transactional, and 00562, a `CREATE UNIQUE INDEX CONCURRENTLY run_user_inputs_client_ref_key` NO TRANSACTION migration), renumbered at landing. Whichever lands second rebases, renumbers its migration, regenerates sqlc and the docs mirror (never hand-merging generated files), and owns these couplings:
 
 - question and gate posts and edits use #4845's `VerifiedDM` and fenced writes;
 - `chat.update` edits go through `slackBudget` at decision priority;
@@ -230,3 +236,32 @@ Landing obligations (not milestones):
 | D7 | "Submitted", then "Question closed", without attribution, and no free-text echo | The answer path queues before settlement, and another surface may win; echoing text adds exposure | "Answered · <text>" |
 | D8 | Slack-only single-shot | Smallest fix for the observed double-press class; no cross-surface incident | A cross-surface answer lock in workersvc |
 | D9 | Separate `ViewHandler` and `ViewOpener` interfaces | Existing `InboundHandler` implementations stay unchanged; narrow seams are easy to fake | Widening `InboundHandler` and `Poster` |
+| D11 | The 2.5 s budget covers trigger-bound work only (`views.open`, the under-300 ms skip, the `view_submission` ACK) | Slack's 3 s window binds the ACK and the trigger id, not the handler; handlers keep the connection context and their own timeouts | A 2.5 s deadline on every handler |
+| D12 | One additive migration set, two files: 00561 (transactional) and 00562 (`CREATE UNIQUE INDEX CONCURRENTLY run_user_inputs_client_ref_key`, NO TRANSACTION) | The concurrent index build cannot share a transaction; both stay additive and are renumbered at landing | One migration with a blocking index build |
+| D13 | Claim-aware notifier: re-read the anchor, reconcile now if `submitting`, post, CAS the anchor, edit the old card only after the CAS; a CAS failure marks the new card superseded | A new gate card never replaces a claimed anchor, and the old card is never edited for a post that lost the anchor | Editing the old card before the CAS; posting over a claim |
+| D14 | Reconcile outcomes: found settles (decided revision recorded); not found and still awaiting at the claimed revision restores (claim at least 30 s old); not found and the run left the gate or the revision moved clears | Each case has one safe end state, decided under the anchor lock by `client_ref` | Leaving a moved-on claim in place |
+| D15 | Definite-error set, all raised before COMMIT: revision mismatch (the claim is kept and cleared when the gate moves on), semantic-gate mismatch, plan revision pending, invalid selection, capability unmet, reconciliation required, milestones moved, revise cap (restore, with the exact copy "🔁 Revision limit reached — approve or reject this plan in uzi."), run terminal or not found, precondition refusal, statement or lock timeout | Each proves no input was written, so restoring is safe; everything else stays claimed | Treating any database error as definite |
+| D16 | Deploy: single replica, Recreate strategy; migrations run with no API serving | No rolling window has old and new code on one claim schema | A rolling deploy with mixed versions |
+| D17 | (R1) Lane scope is limited to this PRD's handlers; the shared limiter is extracted to `limiter.go` | Messages, chat actions, the linker and URL buttons keep their inline behaviour; one limiter serves every caller | Moving every interactive handler onto lanes |
+| D18 | (R2) `view_submission` ACK carve-out: an ack-once guard, the `views.open` deadline and fallback text "Couldn't open the form — press the button again, or open the run in uzi." when the open fails | A submission needs exactly one ACK from the worker, the guard or a refusal; an expired trigger gets a usable next step | ACKing every envelope up front; a silent open failure |
+| D19 | (R3) Shutdown semantics: queued unstarted block actions are dropped, running handlers finish, writes use a 10 s context detached from cancellation; no session framework | A reconnect must not cut off a started write, and a dropped press is safe to repeat | A session framework; cancelling running handlers |
+| D20 | (R4) `slack_gate_reject_noreason` claims from `{open, reject_pending}`; fresh presses do not enter the pending states | The no-reason button lives only on legacy cards, which are in `reject_pending` | Entering `reject_pending` on a fresh press |
+| D21 | (R5) A legacy NULL revision is normalized to 0 everywhere: the claim, the hook, settle, reconcile, downgrade, the notifier guard `gateRevisionAdvanced` and the `SetSlackRunGateGen` SQL guard. Two legacy-guard tests were inverted | The decided-revision fence needs one reading of NULL | Per-site NULL handling |
+| D22 | (R6 and owner follow-up) Commit-boundary classification: every error returned from COMMIT is uncertain, including `pgx.ErrTxCommitRollback` and `*pgconn.PgError`; reconciliation decides by `client_ref` under the anchor lock and restores after 30 s only if no input exists; immediate restore only on typed failures raised before COMMIT was issued; the server-side reject fan-out runs on the outer service only after COMMIT | A failed COMMIT does not prove the transaction did not commit | Restoring on a rollback-shaped COMMIT error |
+| D23 | (R7) Evidence: a single transaction plus LiveDB race, oversize and lost-result tests; no paused-transaction or process-exit test is claimed | Only what the tests exercise is claimed | Claiming crash coverage that no test runs |
+| D24 | (R8) Regression tests for lost results and cap restores; the superseded copy and the cap copy are kept | The uncertain and cap paths are the ones most likely to regress silently | Relying on the happy-path tests |
+| D25 | (R9) Per-field rune limits are checked server-side before persistence: `q<i>_text` 2000, feedback 4000, reason 2000 | A view's `max_length` is client-side; the server is the boundary | Trusting the view limits |
+| D26 | (R10) Text pipeline: normalize model fields (strip control runes except `\n`, strip Cf) before assembly, then scrub, mrkdwn, truncate | Hidden control runes cannot reach a label, button or field | Normalizing after truncation |
+| D27 | (R11) Modal shapes are pinned in goldens | A view change is a visible diff | Asserting on fragments |
+| D28 | (R12) Gate thread replies: an open-gate reply gets the new nudge copy; legacy pending replies compete for the claim and then submit; the legacy revise loser gets the loser text, not the nudge | A reply is never a silent verdict, and a lost race is reported as one | One nudge for every loser |
+
+### Accepted edges
+
+- An inline handler can still delay the receive loop (existing behaviour).
+- A late or lost ACK makes Slack show its own error; a retry is safe.
+- On socket exit, queued block actions are dropped and a submission's ACK may be lost.
+- A crash after a fenced transition leaves the Slack edit undone.
+- A claim with no later event stays `submitting` until one arrives.
+- A post-commit fan-out lost to an API exit is not re-run.
+- If the winning claimant fails definitely, the loser must press again.
+- The rolling-deploy window (see D16).
