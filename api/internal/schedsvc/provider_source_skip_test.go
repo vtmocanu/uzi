@@ -47,7 +47,8 @@ func TestTickOnceProviderSourceUnusableHoldsAndRecurringAdvances(t *testing.T) {
 		}
 	})
 	t.Run("other provider refusals do not hold a once row", func(t *testing.T) {
-		for _, err := range []error{workersvc.ErrProviderModelUnmapped, workersvc.ErrProviderLaneUnsupported, workersvc.ErrProviderBindingStale} {
+		for _, err := range []error{workersvc.ErrProviderModelUnmapped, workersvc.ErrProviderLaneUnsupported, workersvc.ErrProviderBindingStale,
+			workersvc.ErrProviderDestinationNotAllowed, workersvc.ErrProviderNotGranted} {
 			if holdsOnceCredentialDisabled(onceOf(store.RunSchedule{}), err) {
 				t.Errorf("a once row is held on %v, want it consumed like any benign skip", err)
 			}

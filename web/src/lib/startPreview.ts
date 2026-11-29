@@ -38,6 +38,7 @@ export const REFUSAL_LABELS: Record<Refusal, string> = {
   provider_binding_stale: "The model provider binding is out of date",
   provider_destination_not_allowed: "The model provider destination is not allowed",
   credential_override_provider_source: "A token choice does not apply to this model provider",
+  provider_not_granted: "The model provider is no longer shared with you",
 };
 
 type RefusalDetail = StartPreview["refusal_detail"];
