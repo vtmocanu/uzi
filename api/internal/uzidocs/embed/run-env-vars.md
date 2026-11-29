@@ -518,7 +518,9 @@ own, so services of one product that share a value need it entered once.
   under the two-uid split. A worker that reports only `run_env_v1` still serves
   repo variables, but never receives a user-level one; such a run waits (run
   health gives the reason quoted under [Which runs get them](#which-runs-get-them))
-  until a current worker is online.
+  until a current worker is online. While an upgrade is rolling out, an API
+  server still on the older version can start such a run without its
+  user-level variables, plain or secret; this short window is accepted.
 - **Size**: a user-level save checks the secret size budget against your largest
   repo, because the variable reaches every repo's runs.
 - **Masking**: a user-level secret that was delivered to a run and is later

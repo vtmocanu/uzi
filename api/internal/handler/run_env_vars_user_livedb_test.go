@@ -181,15 +181,17 @@ func TestMeEnvAuthDifferentialLiveDB(t *testing.T) {
 
 	// Another user never sees this user's variables, over a token or a cookie, and cannot
 	// touch them: their own scope is empty, so a write by name finds nothing.
-	for _, rec := range []string{
-		bearerReq(f.router, http.MethodGet, f.path(""), otherToken).Body.String(),
-		cookieReq(t, f.router, http.MethodGet, f.path(""), otherJWT, "").Body.String(),
+	// Each answer must be a 200 before its list counts: an error body decodes as an empty list.
+	for _, rec := range []*httptest.ResponseRecorder{
+		bearerReq(f.router, http.MethodGet, f.path(""), otherToken),
+		cookieReq(t, f.router, http.MethodGet, f.path(""), otherJWT, ""),
 	} {
+		f.must(rec, http.StatusOK)
 		var ol apitypes.RunEnvListDTO
-		if err := json.Unmarshal([]byte(rec), &ol); err != nil {
+		if err := json.Unmarshal(rec.Body.Bytes(), &ol); err != nil {
 			t.Fatal(err)
 		}
-		if len(ol.Variables) != 0 || strings.Contains(rec, "SHARED_") {
+		if len(ol.Variables) != 0 || strings.Contains(rec.Body.String(), "SHARED_") {
 			t.Fatalf("another user's list shows variables: %s", listShape(ol))
 		}
 	}

@@ -38,6 +38,9 @@ type matrixCase struct {
 	receipt    []string // "scope:name" of each row an earlier claim delivered, so a secret receipt names it
 	wantEff    []string
 	wantRedact int
+	// wantMask, when set, lists "scope:name" of every masking row the claim carries, in
+	// var_id order; each must name that row's own var_id at rev 1.
+	wantMask []string
 }
 
 func envMatrixCases() []matrixCase {
@@ -53,8 +56,8 @@ func envMatrixCases() []matrixCase {
 		{name: "retired rows only", rows: []matrixRow{{"repo", "A", "retired", true}, {"user", "B", "retired", true}}, wantEff: nil},
 		{name: "user disabled", rows: []matrixRow{{"user", "A", "disabled", false}}, wantEff: nil},
 		{name: "user pending deletion", rows: []matrixRow{{"user", "A", "pending", true}}, wantEff: nil},
-		{name: "receipt only", receipt: []string{"user:A"}, rows: []matrixRow{{"user", "A", "retired", true}}, wantEff: nil, wantRedact: 1},
-		{name: "delivered user secret shadowed by a new repo variable", rows: []matrixRow{{"user", "A", "live", true}, {"repo", "A", "live", false}}, receipt: []string{"user:A"}, wantEff: []string{"repo:A"}, wantRedact: 1},
+		{name: "receipt only", receipt: []string{"user:A"}, rows: []matrixRow{{"user", "A", "retired", true}}, wantEff: nil, wantRedact: 1, wantMask: []string{"user:A"}},
+		{name: "delivered user secret shadowed by a new repo variable", rows: []matrixRow{{"user", "A", "live", true}, {"repo", "A", "live", false}}, receipt: []string{"user:A"}, wantEff: []string{"repo:A"}, wantRedact: 1, wantMask: []string{"user:A"}},
 		{name: "delivered user secret still effective", rows: []matrixRow{{"user", "A", "live", true}}, receipt: []string{"user:A"}, wantEff: []string{"user:A"}},
 		{name: "nothing at all", wantEff: nil},
 	}
@@ -157,6 +160,35 @@ func TestRunEnvUserScopeEquivalenceMatrixLiveDB(t *testing.T) {
 			for _, e := range full {
 				if e.UserID != user {
 					t.Errorf("effective row of owner %s delivered to a run of %s", e.UserID, user)
+				}
+			}
+			// Row identity, not only counts: both effective reads order by name and both
+			// redact reads by (var_id, rev), so the i-th rows must be the same version.
+			for i, e := range full {
+				k := eff[i]
+				if e.VarID != k.VarID || e.Rev != k.Rev || e.Name != k.Name || !e.RepoID.Valid != k.UserScope {
+					t.Errorf("effective row %d: full (%s rev %d %s user=%v) != key (%s rev %d %s user=%v)",
+						i, e.VarID, e.Rev, e.Name, !e.RepoID.Valid, k.VarID, k.Rev, k.Name, k.UserScope)
+				}
+			}
+			for i, r := range redFull {
+				k := red[i]
+				if r.VarID != k.VarID || r.Rev != k.Rev || r.Name != k.Name || r.Scope != k.Scope {
+					t.Errorf("redact row %d: full (%s rev %d %s %s) != key (%s rev %d %s %s)",
+						i, r.VarID, r.Rev, r.Name, r.Scope, k.VarID, k.Rev, k.Name, k.Scope)
+				}
+			}
+			if c.wantMask != nil {
+				if len(red) != len(c.wantMask) {
+					t.Fatalf("masking rows = %d, want %d", len(red), len(c.wantMask))
+				}
+				for i, key := range c.wantMask {
+					scope, name, _ := strings.Cut(key, ":")
+					k := red[i]
+					if k.VarID != varIDs[key] || k.Rev != 1 || k.Scope != scope || k.Name != name || !k.Present {
+						t.Errorf("masking row %d = (%s rev %d %s:%s present=%v), want %s (%s rev 1, present)",
+							i, k.VarID, k.Rev, k.Scope, k.Name, k.Present, key, varIDs[key])
+					}
 				}
 			}
 

@@ -33,7 +33,7 @@ import { maskEmail, maskName } from "../lib/demoMask";
 const ROTATE_NOTICE_KEY = "uzi.vault.rotateNoticeDismissed";
 
 export function Settings() {
-  const { user, vaultMode } = useAuth();
+  const { user, vaultMode, vaultUnlocked } = useAuth();
   const [rotateDismissed, setRotateDismissed] = useState(() => prefs.get(ROTATE_NOTICE_KEY, false));
   const dismissRotate = () => {
     prefs.set(ROTATE_NOTICE_KEY, true);
@@ -201,7 +201,7 @@ export function Settings() {
       {/* User-level run environment variables (PRD #4416 M4), after the vault card: plain values are withheld while it is locked. */}
       {user && (
         <Card>
-          <RunEnvPanel key={`env-${user.id}`} scope={{ kind: "user" }} />
+          <RunEnvPanel key={`env-${user.id}`} scope={{ kind: "user" }} vaultUnlocked={vaultUnlocked} />
         </Card>
       )}
 

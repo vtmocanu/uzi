@@ -398,8 +398,16 @@ func TestRunEnvUserScopeExcludedLanesGetNothingLiveDB(t *testing.T) {
 		if err := fx.svc.attachRunEnv(fx.env.ctx, wkr, run, p); err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
-		if delivered := len(p.Secrets.RunEnv) == 2; delivered != c.want || (p.runEnv != nil) != c.want {
-			t.Errorf("%s: delivered=%d snapshot=%v, want delivered=%v", c.name, len(p.Secrets.RunEnv), p.runEnv != nil, c.want)
+		// Exactly both variables on the issue lane, exactly none on an excluded one.
+		wantN := 0
+		if c.want {
+			wantN = 2
+		}
+		if len(p.Secrets.RunEnv) != wantN {
+			t.Errorf("%s: delivered=%d, want %d", c.name, len(p.Secrets.RunEnv), wantN)
+		}
+		if (p.runEnv != nil) != c.want {
+			t.Errorf("%s: snapshot=%v, want %v", c.name, p.runEnv != nil, c.want)
 		}
 		if !c.want && len(p.Secrets.RunEnvRedact) != 0 {
 			t.Errorf("%s: redact = %s, want none", c.name, redactShape(p.Secrets.RunEnvRedact))

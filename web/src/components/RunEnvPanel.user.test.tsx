@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { RunEnvPanel } from "./RepoEnvPanel";
+import { RepoEnvPanel, RunEnvPanel } from "./RepoEnvPanel";
 import { api, ApiError, type RunEnvList, type RunEnvVar } from "../lib/api";
 
 vi.mock("../lib/api", async (importOriginal) => {
@@ -149,5 +149,63 @@ describe("RunEnvPanel in the user scope", () => {
     fireEvent.change(within(panel).getByLabelText("Value"), { target: { value: SECRET_VALUE } });
     fireEvent.click(within(panel).getByRole("button", { name: "Save variable" }));
     expect((await within(panel).findByRole("link", { name: "run-42" })).getAttribute("href")).toBe("/runs/run-42");
+  });
+
+  it("drops plain values loaded before the vault locks and reloads them withheld", async () => {
+    const view = render(
+      <MemoryRouter>
+        <RunEnvPanel scope={{ kind: "user" }} vaultUnlocked={true} />
+      </MemoryRouter>,
+    );
+    const panel = await screen.findByRole("group", { name: "Environment variables for all your repos" });
+    await within(panel).findByText("https://registry.example.com");
+    // An open edit form carries the plain value too.
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit NPM_REGISTRY_URL" }));
+    expect((within(panel).getByLabelText("Value") as HTMLInputElement).value).toBe("https://registry.example.com");
+
+    let resolveLocked: (l: RunEnvList) => void = () => {};
+    mockApi.listMyEnv.mockReturnValue(new Promise<RunEnvList>((r) => (resolveLocked = r)));
+    view.rerender(
+      <MemoryRouter>
+        <RunEnvPanel scope={{ kind: "user" }} vaultUnlocked={false} />
+      </MemoryRouter>,
+    );
+    // Cleared at once, before the reload answers.
+    await waitFor(() => expect(document.body.innerHTML).not.toContain("https://registry.example.com"));
+    expect(mockApi.listMyEnv).toHaveBeenCalledTimes(2);
+
+    resolveLocked({ ...list([TOKEN, { ...REGISTRY, value: null, value_withheld: true }]), vault_locked: true });
+    await screen.findByText(/Your vault is locked: plain values are withheld/);
+    expect(screen.getByText("NPM_REGISTRY_URL")).toBeTruthy();
+    expect(screen.queryByLabelText("Value")).toBeNull();
+    expect(document.body.innerHTML).not.toContain("https://registry.example.com");
+  });
+
+  it("does not reload when the vault state is unknown", async () => {
+    const view = render(
+      <MemoryRouter>
+        <RunEnvPanel scope={{ kind: "user" }} />
+      </MemoryRouter>,
+    );
+    await screen.findByText("https://registry.example.com");
+    view.rerender(
+      <MemoryRouter>
+        <RunEnvPanel scope={{ kind: "user" }} vaultUnlocked={false} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByText("https://registry.example.com")).toBeTruthy();
+    expect(mockApi.listMyEnv).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a repo panel's plain values when the vault locks", async () => {
+    mockApi.listRepoEnv.mockResolvedValue(list([REGISTRY]));
+    const onLive = vi.fn();
+    const view = render(<RepoEnvPanel repoId="repo-1" repoLabel="acme/app" onLiveCount={onLive} vaultUnlocked={true} />);
+    await screen.findByText("https://registry.example.com");
+    mockApi.listRepoEnv.mockResolvedValue({ ...list([{ ...REGISTRY, value: null, value_withheld: true }]), vault_locked: true });
+    view.rerender(<RepoEnvPanel repoId="repo-1" repoLabel="acme/app" onLiveCount={onLive} vaultUnlocked={false} />);
+    await screen.findByText(/Your vault is locked: plain values are withheld/);
+    expect(mockApi.listRepoEnv).toHaveBeenCalledTimes(2);
+    expect(document.body.innerHTML).not.toContain("https://registry.example.com");
   });
 });

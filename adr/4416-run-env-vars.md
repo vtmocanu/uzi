@@ -892,7 +892,10 @@ Rollout and residuals:
 
 - During the API rollout an old api pod claims without user variables. That is safe for masking: a
   receipted user secret lands in `run_env_redact`. Runs with user variables wait until a worker
-  image with `run_env_v2` is deployed, and run health says so.
+  image with `run_env_v2` is deployed, and run health says so, once no old api pod claims.
+- Accepted rollout window: an old api pod's claim gate matches repo rows only, so it can hand a
+  run whose variables are all user-level to any worker, and the run starts without its
+  user-level variables, plain or secret.
 - `fn_run_env_capability_ok` is a non-inlinable scalar SQL function evaluated per (run, worker
   without `run_env_v2`) at claim, placement and demand sites. Its cost is unmeasured.
 - Rollback: roll the application back before the migration's Down, because the new queries call

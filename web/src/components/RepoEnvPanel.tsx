@@ -88,20 +88,33 @@ function envOps(repoId: string | null) {
       };
 }
 
-export function RepoEnvPanel({ repoId, repoLabel, onLiveCount }: { repoId: string; repoLabel: string; onLiveCount: (n: number) => void }) {
-  return <RunEnvPanel scope={{ kind: "repo", repoId }} label={repoLabel} onLiveCount={onLiveCount} />;
+export function RepoEnvPanel({
+  repoId,
+  repoLabel,
+  onLiveCount,
+  vaultUnlocked,
+}: {
+  repoId: string;
+  repoLabel: string;
+  onLiveCount: (n: number) => void;
+  vaultUnlocked?: boolean;
+}) {
+  return <RunEnvPanel scope={{ kind: "repo", repoId }} label={repoLabel} onLiveCount={onLiveCount} vaultUnlocked={vaultUnlocked} />;
 }
 
 export function RunEnvPanel({
   scope,
   label,
   onLiveCount,
+  vaultUnlocked,
 }: {
   scope: RunEnvScope;
   /** The repo's name; unused for the user scope. */
   label?: string;
   /** Reports the live variable count (enabled plus disabled) so the repo row stays current. */
   onLiveCount?: (n: number) => void;
+  /** The session's vault state; a change from unlocked to locked drops the plain values loaded before it. */
+  vaultUnlocked?: boolean;
 }) {
   const repoId = scope.kind === "repo" ? scope.repoId : null;
   const ops = useMemo(() => envOps(repoId), [repoId]);
@@ -136,6 +149,19 @@ export function RunEnvPanel({
   useEffect(() => {
     void load();
   }, [load]);
+
+  // When the vault locks, stop showing plain values loaded while it was open: drop the list
+  // (and an edit form prefilled with a plain value), then reload, which the server answers
+  // with those values withheld. Only a strict unlocked-to-locked change fires.
+  const prevUnlocked = useRef(vaultUnlocked);
+  useEffect(() => {
+    const was = prevUnlocked.current;
+    prevUnlocked.current = vaultUnlocked;
+    if (was !== true || vaultUnlocked !== false) return;
+    setList(null);
+    setDraft((d) => (d?.editing && !d.editing.secret ? null : d));
+    void load();
+  }, [vaultUnlocked, load]);
 
   // After an intercepted paste, focus the value field with the caret after the pasted text. The
   // field may have been swapped for the textarea or may keep its input; the counter is bumped on
