@@ -21,6 +21,9 @@ import (
 )
 
 type fakeNotifStore struct {
+	receipt       store.AnswerSubmissionReceipt
+	receiptErr    error
+	receiptAsked  []store.GetAnswerSubmissionReceiptParams
 	codexCurrent  bool
 	codexErr      error
 	codexAsked    []store.IsCodexEarlyResetCurrentParams
@@ -175,6 +178,10 @@ func (f *fakeNotifStore) GetSlackChatContext(context.Context, uuid.UUID) (store.
 }
 func (f *fakeNotifStore) GetSlackDeliveryForUser(context.Context, uuid.UUID) (pgtype.Text, error) {
 	return f.delivery, f.deliveryErr
+}
+func (f *fakeNotifStore) GetAnswerSubmissionReceipt(_ context.Context, arg store.GetAnswerSubmissionReceiptParams) (store.AnswerSubmissionReceipt, error) {
+	f.receiptAsked = append(f.receiptAsked, arg)
+	return f.receipt, f.receiptErr
 }
 func (f *fakeNotifStore) GetSlackRunMessage(context.Context, uuid.UUID) (store.SlackRunMessage, error) {
 	return f.msg, f.msgErr
@@ -2660,12 +2667,13 @@ func TestNotifierRecardsWhenRevisionAdvancesAtSameGeneration(t *testing.T) {
 	}
 }
 
-// A legacy anchor (NULL stamped revision) keeps the generation-only guard: a run revision above
-// nothing is not a reason to re-card, so a same-generation re-broadcast stays silent.
-func TestNotifierLegacyAnchorKeepsGenerationGuard(t *testing.T) {
+// A legacy anchor (NULL stamped revision) reads as revision 0: the run's first real revision at
+// the same generation re-cards it once, the card is stamped with that revision, and a repeat
+// event for the same revision stays silent.
+func TestNotifierLegacyAnchorRecardsOnceAtFirstRevision(t *testing.T) {
 	rc := baseRun("awaiting_approval")
 	rc.PlanMd = txt("## Plan\ndo the thing")
-	rc.GateRevision = 3
+	rc.GateRevision = 1
 	fs := &fakeNotifStore{
 		rc:        rc,
 		delivery:  txt("U1"),
@@ -2673,9 +2681,22 @@ func TestNotifierLegacyAnchorKeepsGenerationGuard(t *testing.T) {
 		planCount: 1,
 	}
 	fp := &fakePoster{dmChannel: "D1"}
-	NewNotifier(fs, fp, fixedBase, nil).handle(context.Background(), stateEvent{runID: rc.ID, status: "awaiting_approval"})
-	if len(fp.blocks) != 0 || len(fs.gateSetGen) != 0 {
-		t.Fatalf("a legacy anchor at the same generation must not re-card: blocks=%+v gen=%+v", fp.blocks, fs.gateSetGen)
+	n := NewNotifier(fs, fp, fixedBase, nil)
+	n.handle(context.Background(), stateEvent{runID: rc.ID, status: "awaiting_approval"})
+	if len(fs.gateSetGen) != 1 {
+		t.Fatalf("a legacy anchor must be re-carded once at the first revision: gen writes=%+v", fs.gateSetGen)
+	}
+	w := fs.gateSetGen[0]
+	if w.GateGeneration.Int32 != 1 || !w.GateRevision.Valid || w.GateRevision.Int64 != 1 {
+		t.Fatalf("re-card must stay at generation 1 stamped revision 1, got %+v", w)
+	}
+	cards := len(fp.blocks)
+
+	// The store applied the write: the anchor is now stamped with revision 1.
+	fs.msg.GateTs, fs.msg.GateState, fs.msg.GateGeneration, fs.msg.GateRevision = w.GateTs, w.GateState, w.GateGeneration, w.GateRevision
+	n.handle(context.Background(), stateEvent{runID: rc.ID, status: "awaiting_approval"})
+	if len(fs.gateSetGen) != 1 || len(fp.blocks) != cards {
+		t.Fatalf("a repeat event for the same revision must not re-card: gen writes=%d blocks %d->%d", len(fs.gateSetGen), cards, len(fp.blocks))
 	}
 }
 
@@ -2711,5 +2732,33 @@ func TestNotifierCrossCheckGateReasonDiffRefusal(t *testing.T) {
 				t.Fatalf("sub-code leaked: %q", section)
 			}
 		})
+	}
+}
+
+// PublishQuestionCard is non-blocking and its handler (module 2) only reads the receipt for the
+// anchored question: nothing is posted or edited.
+func TestNotifierPublishQuestionCardReadsReceiptOnly(t *testing.T) {
+	runID := uuid.New()
+	fs := &fakeNotifStore{
+		msg:     store.SlackRunMessage{RunID: runID, ChannelID: "D1", RootTs: "r", QuestionID: txt("q-1"), QuestionTs: txt("1.2")},
+		receipt: store.AnswerSubmissionReceipt{RunID: runID, QuestionID: "q-1"},
+	}
+	fp := &fakePoster{dmChannel: "D1"}
+	n := NewNotifier(fs, fp, fixedBase, nil)
+	n.PublishQuestionCard(runID)
+	select {
+	case id := <-n.qcardCh:
+		n.handleQuestionCardUpdate(context.Background(), id)
+	default:
+		t.Fatal("PublishQuestionCard must enqueue the run")
+	}
+	if len(fs.receiptAsked) != 1 || fs.receiptAsked[0].QuestionID != "q-1" || fs.receiptAsked[0].RunID != runID {
+		t.Fatalf("handler must read the receipt of the anchored question: %+v", fs.receiptAsked)
+	}
+	if len(fp.blocks) != 0 || len(fs.gateSetGen) != 0 {
+		t.Fatalf("module 2 must post nothing: blocks=%+v", fp.blocks)
+	}
+	for i := 0; i < notifierQueue+5; i++ {
+		n.PublishQuestionCard(runID) // a full queue drops; it must never block
 	}
 }

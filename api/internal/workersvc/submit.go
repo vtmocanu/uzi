@@ -1075,6 +1075,18 @@ type AnswerBody struct {
 //     inbound path already scrubbed; web and CLI did not. Doing it here means every
 //     surface inherits it.
 func (s *Service) submitAnswer(ctx context.Context, run store.Run, body string) (SubmitInputResult, error) {
+	return submitAnswerOn(ctx, s.q, run, body)
+}
+
+// answerInputWriter is the one query submitAnswerOn needs: the pool-bound Store for the
+// web and CLI path, a transaction-bound *store.Queries for SubmitAnswers.
+type answerInputWriter interface {
+	CreateRunAnswerInput(ctx context.Context, arg store.CreateRunAnswerInputParams) (store.RunUserInput, error)
+}
+
+// submitAnswerOn is submitAnswer's body over a caller-chosen query handle. See submitAnswer
+// for the contract; the validation, scrubbing and write are identical whichever handle runs it.
+func submitAnswerOn(ctx context.Context, q answerInputWriter, run store.Run, body string) (SubmitInputResult, error) {
 	if run.Status != "awaiting_input" {
 		return SubmitInputResult{}, ErrRunNotAwaitingInput
 	}
@@ -1124,7 +1136,7 @@ func (s *Service) submitAnswer(ctx context.Context, run store.Run, body string) 
 	if err != nil {
 		return SubmitInputResult{}, fmt.Errorf("encode answer: %w", err)
 	}
-	row, err := s.q.CreateRunAnswerInput(ctx, store.CreateRunAnswerInputParams{
+	row, err := q.CreateRunAnswerInput(ctx, store.CreateRunAnswerInputParams{
 		RunID: run.ID, Body: pgconv.TextOrNull(string(encoded)), QuestionID: pgconv.TextOrNull(qid),
 	})
 	if err != nil {

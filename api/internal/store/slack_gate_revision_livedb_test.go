@@ -163,14 +163,19 @@ func TestSetSlackRunGateGenRevisionLiveDB(t *testing.T) {
 		sgrWantAnchor(t, sgrStored(t, fx, id), "g", 2, 3)
 	})
 
-	t.Run("a legacy anchor keeps the generation-only guard", func(t *testing.T) {
+	t.Run("a legacy anchor reads as revision zero", func(t *testing.T) {
 		fx := newWPFixture(t)
 		id := sgrAnchor(t, fx, 4)
 		if _, err := sgrWrite(fx, id, "legacy", 2, 0); err != nil {
 			t.Fatalf("seed write: %v", err)
 		}
-		_, err := sgrWrite(fx, id, "rev", 2, 4)
-		sgrWantRefused(t, err, "an equal-generation write over a NULL-revision anchor")
-		sgrWantAnchor(t, sgrStored(t, fx, id), "legacy", 2, 0)
+		_, err := sgrWrite(fx, id, "null", 2, 0)
+		sgrWantRefused(t, err, "a NULL-revision write over a NULL-revision anchor at the same generation")
+		if _, err := sgrWrite(fx, id, "rev", 2, 4); err != nil {
+			t.Fatalf("a real revision at the same generation must replace a legacy anchor: %v", err)
+		}
+		sgrWantAnchor(t, sgrStored(t, fx, id), "rev", 2, 4)
+		_, err = sgrWrite(fx, id, "dup", 2, 4)
+		sgrWantRefused(t, err, "a repeat of the same revision")
 	})
 }

@@ -599,10 +599,16 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 // state event in that window reads the run at plan N / revision N while the plan-message count
 // is already N+1, and posts a card for plan N at generation N+1. The real N+1 gate then arrives
 // at the same count; without this check it is dropped as a re-broadcast, and every verdict on
-// the stale card is refused with no newer card to turn to. A legacy anchor (NULL revision)
-// keeps the generation-only behaviour.
+// the stale card is refused with no newer card to turn to. A legacy anchor (NULL revision) reads
+// as revision 0, so the first real revision at the same generation re-cards it once; the re-card
+// stamps that revision, so a repeat event no longer advances. SQL twin: the equal-generation
+// branch of SetSlackRunGateGen (COALESCE on both sides); keep them equivalent.
 func gateRevisionAdvanced(rc store.GetSlackRunContextRow, anchor store.SlackRunMessage) bool {
-	return anchor.GateRevision.Valid && anchor.GateRevision.Int64 > 0 && rc.GateRevision > anchor.GateRevision.Int64
+	var stored int64
+	if anchor.GateRevision.Valid {
+		stored = anchor.GateRevision.Int64
+	}
+	return rc.GateRevision > stored
 }
 
 // cardGateRevision is the plan-gate revision a freshly posted gate card is stamped with (PRD
@@ -1427,4 +1433,30 @@ func iterationStateDetail(rc store.GetSlackRunContextRow) string {
 		}
 	}
 	return detail
+}
+
+// handleQuestionCardUpdate is PublishQuestionCard's drain-side handler. Module 2 only reads
+// the receipt for the anchored question and logs; the card re-render lands with module 3,
+// so nothing is posted or edited here.
+func (n *Notifier) handleQuestionCardUpdate(ctx context.Context, runID uuid.UUID) {
+	anchor, err := n.store.GetSlackRunMessage(ctx, runID)
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			n.logf("question card anchor", err)
+		}
+		return
+	}
+	if !anchor.QuestionID.Valid || anchor.QuestionID.String == "" {
+		return
+	}
+	receipt, err := n.store.GetAnswerSubmissionReceipt(ctx, store.GetAnswerSubmissionReceiptParams{
+		RunID: runID, QuestionID: anchor.QuestionID.String,
+	})
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			n.logf("question card receipt", err)
+		}
+		return
+	}
+	n.logger.Debug("slack: question card refresh requested", "run", runID.String(), "question", receipt.QuestionID)
 }

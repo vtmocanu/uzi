@@ -266,15 +266,17 @@ RETURNING *;
 -- An EQUAL generation is also admitted when it carries a higher revision than the stamped one
 -- (PRD #1795 M5 review): a state event read between the worker saving plan N+1's message and
 -- reporting the N+1 gate stamps a plan-N card at generation N+1, and the real N+1 gate re-cards
--- at that same generation. A NULL stamped revision (legacy card) keeps the generation-only guard,
--- and an older or equal revision at an equal generation is still refused.
+-- at that same generation. A NULL stamped revision (legacy card) reads as revision 0, and a NULL
+-- incoming revision reads as 0 too, so a legacy anchor is re-carded by the first real revision
+-- at the same generation, and an older or equal revision at an equal generation is still refused.
+-- The Go twin is gateRevisionAdvanced in slacksvc/notifier_state.go; keep them equivalent.
 UPDATE slack_run_messages
 SET gate_ts = @gate_ts, gate_state = @gate_state, gate_generation = @gate_generation,
     gate_revision = sqlc.narg(gate_revision)::bigint, updated_at = now()
 WHERE run_id = @run_id
   AND (gate_generation IS NULL OR gate_generation < @gate_generation
-       OR (gate_generation = @gate_generation AND gate_revision IS NOT NULL
-           AND sqlc.narg(gate_revision)::bigint > gate_revision))
+       OR (gate_generation = @gate_generation
+           AND COALESCE(sqlc.narg(gate_revision)::bigint, 0) > COALESCE(gate_revision, 0)))
 RETURNING *;
 
 -- name: SetSlackRunMilestoneNotified :one

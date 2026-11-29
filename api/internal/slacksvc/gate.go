@@ -156,6 +156,41 @@ var (
 	ErrNotAwaitingInput = errors.New("slack: the run is no longer waiting for an answer")
 )
 
+// Answer-submission outcomes beyond stale / not-awaiting (PRD #4847 module 2), translated by
+// the adapter in main from workersvc's sentinels.
+var (
+	// ErrAnswerInvalid is a rejected answer body (workersvc.ErrInvalidAnswer).
+	ErrAnswerInvalid = errors.New("slack: the answer was rejected as invalid")
+	// ErrAnswerAlreadySubmitted: a Required-mode answer found an existing receipt.
+	ErrAnswerAlreadySubmitted = errors.New("slack: this question was already answered")
+	// ErrAnswerUncertain: COMMIT failed, so the answer may or may not have been recorded.
+	ErrAnswerUncertain = errors.New("slack: the answer may not have been recorded")
+	// ErrAnswerCardReplaced: the anchor no longer names the question card the answer came from.
+	ErrAnswerCardReplaced = errors.New("slack: the question card was replaced")
+)
+
+// AnswerMode selects how SubmitAnswers treats an existing receipt.
+type AnswerMode int
+
+const (
+	// AnswerRequired accepts only the first answer for a question.
+	AnswerRequired AnswerMode = iota
+	// AnswerRecordOnly records the receipt but never refuses on one (threaded replies).
+	AnswerRecordOnly
+)
+
+// AnswerOptions carries what SubmitAnswers needs beyond the answer itself: the anchor
+// coordinates the submit must still match once the anchor row is locked, the receipt
+// mode and the receipt label.
+type AnswerOptions struct {
+	ChannelID  string
+	RootTS     string
+	QuestionTS string
+	QuestionID string
+	Mode       AnswerMode
+	Label      string
+}
+
 // maxGateAgentNames bounds how many repo agent names the gate lists (Slack's
 // section text caps at 3000 chars; the roster caps at 16). Extra names collapse to
 // "+N more" so the message stays scannable.

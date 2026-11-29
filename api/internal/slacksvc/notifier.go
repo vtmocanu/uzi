@@ -43,6 +43,8 @@ type NotifierStore interface {
 	// (issue #1675): called once the DM is posted, or when the owner has no Slack link.
 	MarkNotificationSlackDelivered(ctx context.Context, id uuid.UUID) error
 	GetSlackRunMessage(ctx context.Context, runID uuid.UUID) (store.SlackRunMessage, error)
+	// GetAnswerSubmissionReceipt backs PublishQuestionCard's receipt read (PRD #4847).
+	GetAnswerSubmissionReceipt(ctx context.Context, arg store.GetAnswerSubmissionReceiptParams) (store.AnswerSubmissionReceipt, error)
 	UpsertSlackRunMessage(ctx context.Context, arg store.UpsertSlackRunMessageParams) (store.SlackRunMessage, error)
 	// SetSlackRunGate records/clears the open-gate anchor (PRD #25 M4): the notifier
 	// sets it when a run enters awaiting_approval and clears it when the run is
@@ -158,6 +160,9 @@ type Notifier struct {
 	// and their consumer is a parallel path (chatpost.go) that never touches the
 	// repo-ful renderer.
 	msgCh chan chatMsgEvent
+	// qcardCh carries PublishQuestionCard requests (PRD #4847): a run's open question was
+	// just answered by a surface that is not the question card itself.
+	qcardCh chan uuid.UUID
 	// chatConvos holds per-chat-run turn-coalescing state, OWNED BY the drain goroutine
 	// (single-threaded, no lock). A present-but-nil value is the "known non-chat / no
 	// anchor — skip" marker, set once so later frames for that run drop in O(1).
@@ -287,6 +292,7 @@ func NewNotifier(s NotifierStore, poster Poster, baseURL func(context.Context) (
 		notifyCh:            make(chan notifyEvent, notifierQueue),
 		healthCh:            make(chan healthEvent, notifierQueue),
 		msgCh:               make(chan chatMsgEvent, notifierMsgQueue),
+		qcardCh:             make(chan uuid.UUID, notifierQueue),
 		chatConvos:          make(map[uuid.UUID]*chatConvo),
 	}
 	for _, o := range opts {
@@ -324,6 +330,17 @@ func (n *Notifier) PublishState(runID uuid.UUID, status string) {
 	case n.ch <- stateEvent{runID: runID, status: status}:
 	default:
 		n.logger.Warn("slack: notifier queue full, dropping transition", "run", runID.String(), "status", status)
+	}
+}
+
+// PublishQuestionCard asks the notifier to refresh the run's question card after an answer
+// was accepted from another surface (PRD #4847). It MUST NOT block: it enqueues and
+// returns, dropping the request if the queue is full (the card is best-effort).
+func (n *Notifier) PublishQuestionCard(runID uuid.UUID) {
+	select {
+	case n.qcardCh <- runID:
+	default:
+		n.logger.Warn("slack: notifier queue full, dropping question card refresh", "run", runID.String())
 	}
 }
 
@@ -383,6 +400,8 @@ func (n *Notifier) Run(ctx context.Context) {
 			n.handleHealth(ctx, hev)
 		case mev := <-n.msgCh:
 			n.handleChatMsg(ctx, mev)
+		case runID := <-n.qcardCh:
+			n.handleQuestionCardUpdate(ctx, runID)
 		}
 	}
 }
