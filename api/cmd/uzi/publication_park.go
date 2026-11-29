@@ -107,6 +107,9 @@ func publicationWaitClause(r apitypes.RunDTO, now time.Time) string {
 	return "waiting " + elapsed + " of " + limit
 }
 
+// pubForgeAuthRejectedCopy is the owner-facing blocker for a forge-auth-rejected publication hold.
+const pubForgeAuthRejectedCopy = "The forge rejected this run's credentials. Check or update the token in Settings → Forge, then Resume."
+
 // publicationBlocker is the fixed wording per hold reason; an unknown or missing reason is shown
 // honestly as a generic hold.
 func publicationBlocker(r apitypes.RunDTO) string {
@@ -127,7 +130,7 @@ func publicationBlocker(r apitypes.RunDTO) string {
 	case pubHoldIntentMismatch:
 		return "the publication record did not match"
 	case pubHoldForgeAuthRejected:
-		return "The forge rejected this run's credentials. Check or update the token in Settings → Forge, then Resume."
+		return pubForgeAuthRejectedCopy
 	case "":
 		return "reason not reported"
 	}

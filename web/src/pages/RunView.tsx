@@ -1915,7 +1915,7 @@ function PublicationParkBody({ run, mode, retryAt, ownerProof, busy, onResume, o
       )}
       {held && limitText && <p className="mt-1.5 text-xs text-muted">Wait limit: {limitText}.</p>}
       {target && <p className="mt-1.5 text-xs text-muted">Publishing to: {target}.</p>}
-      {/* True only for a timed wait and a retry-exhausted hold. The source-unavailable,
+      {/* True only for a timed wait, a retry-exhausted hold and a forge-auth-rejected hold. The source-unavailable,
           custodian-unavailable and model-required holds contradict it, and an unknown or
           absent reason cannot establish it. */}
       {(mode === "timed" || reason === "publication_retry_exhausted" || reason === "publication_forge_auth_rejected") && (
