@@ -231,6 +231,9 @@ func checkAnalyticsPrecomputeSchedulerAST(t *testing.T) {
 	}
 
 	isStop := func(n ast.Node) bool {
+		if e, ok := n.(ast.Expr); ok {
+			n = ast.Unparen(e) // a parenthesised statement `(x.Stop())` is still a Stop call
+		}
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return false
@@ -256,8 +259,8 @@ func checkAnalyticsPrecomputeSchedulerAST(t *testing.T) {
 		if !ok || cond.Op != token.NEQ {
 			return true
 		}
-		l, lok := cond.X.(*ast.Ident)
-		r, rok := cond.Y.(*ast.Ident)
+		l, lok := ast.Unparen(cond.X).(*ast.Ident)
+		r, rok := ast.Unparen(cond.Y).(*ast.Ident)
 		if lok && rok && l.Name == x && r.Name == "nil" {
 			for _, st := range ifs.Body.List {
 				guarded[st] = true
