@@ -464,27 +464,36 @@ func TestReconcileSlackGateClaimLiveDB(t *testing.T) {
 		}
 	})
 
-	t.Run("a young reject claim on a server-side-rejected run waits for its writer", func(t *testing.T) {
-		// A server-side reject writes no input: the run goes terminal at the claimed revision.
-		// The writer settles right after COMMIT; a notifier reconcile in between must not clear
-		// the claim under it (the card would read "no longer open", not "Plan rejected").
+	t.Run("a reject claim on a server-side-rejected run settles as rejected", func(t *testing.T) {
+		// A server-side reject writes no input: the run goes failed/plan_rejected at the claimed
+		// revision. Reconcile (the notifier's terminal event, racing the writer's settle, or after
+		// a lost COMMIT result) settles the claim as a reject, at any age, so the card says
+		// "Plan rejected", never "no longer open".
 		run, claim := setup(t, "reject", "open")
-		f.exec(`UPDATE runs SET status = 'failed' WHERE id = $1`, run)
-		if r := reconcile(t, run, claim); r.Outcome != GateReconcilePending {
-			t.Fatalf("young reject claim on a failed run = %+v, want pending", r)
+		f.exec(`UPDATE runs SET status = 'failed', stop_kind = 'plan_rejected', fail_origin = 'plan_rejected' WHERE id = $1`, run)
+		r := reconcile(t, run, claim)
+		if r.Outcome != GateReconcileSettled || r.InputKind != "reject_plan" || r.ClaimKind != "reject" {
+			t.Fatalf("young reject claim on a plan_rejected run = %+v, want settled as reject_plan", r)
 		}
-		if m := f.gcAnchorRow(run); m.GateState.String != "submitting" || uuid.UUID(m.GateClaimID.Bytes) != claim {
+		if m := f.gcAnchorRow(run); m.GateTs.Valid || m.GateState.Valid || m.GateClaimID.Valid || !m.GateDecidedRevision.Valid || m.GateDecidedRevision.Int64 != 1 {
 			t.Fatalf("anchor = %+v", m)
 		}
-		f.gcBackdate(run)
-		if r := reconcile(t, run, claim); r.Outcome != GateReconcileCleared {
-			t.Fatalf("old reject claim on a failed run = %+v, want cleared", r)
+		// Any other terminal run is a gate that moved on: cleared at once, young or not.
+		for _, upd := range []string{
+			`UPDATE runs SET status = 'cancelled' WHERE id = $1`,
+			`UPDATE runs SET status = 'failed' WHERE id = $1`,
+		} {
+			run, claim := setup(t, "reject", "open")
+			f.exec(upd, run)
+			if r := reconcile(t, run, claim); r.Outcome != GateReconcileCleared {
+				t.Fatalf("%s: young reject claim = %+v, want cleared", upd, r)
+			}
 		}
-		// Only a reject claim waits: a young approve claim on a terminal run clears at once.
+		// A plan_rejected run settles only a reject claim: an approve claim is cleared.
 		run, claim = setup(t, "approve", "open")
-		f.exec(`UPDATE runs SET status = 'failed' WHERE id = $1`, run)
+		f.exec(`UPDATE runs SET status = 'failed', stop_kind = 'plan_rejected', fail_origin = 'plan_rejected' WHERE id = $1`, run)
 		if r := reconcile(t, run, claim); r.Outcome != GateReconcileCleared {
-			t.Fatalf("young approve claim on a failed run = %+v, want cleared", r)
+			t.Fatalf("approve claim on a plan_rejected run = %+v, want cleared", r)
 		}
 	})
 
