@@ -188,3 +188,26 @@ SELECT e.max_trials, e.trial_wall_seconds, e.trial_settings, c.label
 FROM evals e JOIN eval_trials t ON t.eval_id = e.id
 JOIN eval_candidates c ON c.id = t.candidate_id AND c.eval_id = e.id
 WHERE t.run_id = @run_id AND e.owner_user_id = @owner_user_id AND e.status = 'running';
+
+-- name: ListEvalSkillAllocations :many
+-- Bound the draft snapshot before transferring user-owned skill bodies to the API.
+WITH chosen AS MATERIALIZED (
+    SELECT at.name AS template_name, s.id AS skill_id, s.name AS skill_name, s.scope,
+           octet_length(s.body) + octet_length(s.description) AS body_bytes
+    FROM agent_skill_allocations a
+    JOIN agent_templates at ON at.id = a.template_id
+    JOIN skills s ON s.id = a.skill_id
+    WHERE (a.user_id IS NULL AND s.scope IN ('builtin', 'global'))
+       OR (a.user_id = @user_id AND (s.scope IN ('builtin', 'global') OR (s.scope = 'user' AND s.user_id = @user_id)))
+    ORDER BY at.name, s.name, s.id
+    LIMIT 257
+), quota AS (
+    SELECT (count(*) <= 256 AND COALESCE(sum(body_bytes), 0) <= 2097152)::boolean AS within_limit
+    FROM chosen
+)
+SELECT chosen.template_name, chosen.skill_id, chosen.skill_name, chosen.scope,
+       CASE WHEN quota.within_limit THEN s.description ELSE '' END::text AS description,
+       CASE WHEN quota.within_limit THEN s.body ELSE '' END::text AS body,
+       quota.within_limit
+FROM chosen CROSS JOIN quota JOIN skills s ON s.id = chosen.skill_id
+ORDER BY chosen.template_name, chosen.skill_name, chosen.skill_id;

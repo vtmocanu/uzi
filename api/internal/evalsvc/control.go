@@ -124,6 +124,10 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 		if count != 1 {
 			return ErrStateConflict
 		}
+		if _, err := tx.Exec(ctx, `UPDATE runs SET finished_at=$2, status_since=$2, updated_at=$2
+			WHERE id=$1`, run.ID, finished); err != nil {
+			return err
+		}
 		if workerID.Valid {
 			tag, err := tx.Exec(ctx, `UPDATE runs SET claim_released_at=clock_timestamp(),
 				released_worker_id=$2,released_worker_nonce=$3,codex_cap_hash=NULL,

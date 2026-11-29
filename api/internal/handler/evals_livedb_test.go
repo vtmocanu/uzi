@@ -129,3 +129,41 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 	assertStatus(t, bearerReq(router, http.MethodGet, evalPath, ownerToken), http.StatusNotFound)
 
 }
+
+func TestEvalRetentionCapOnCancelLiveDB(t *testing.T) {
+	fixture, _, pool := cliLiveDB(t)
+	h := New(pool, fixture.q, fixture.cfg, fixture.box, forgesvc.New(fixture.q, fixture.box, time.Second, nil),
+		fixture.wsvc, nil, fixture.hub, fixture.settings)
+	owner := cliSeedUser(t, pool, false)
+	repo := cliSeedOwnedRepo(t, pool, owner)
+	active := uuid.New()
+	cliMustExec(t, pool, `INSERT INTO evals (id, owner_user_id, repo_id, idempotency_key,
+		issue_iid, issue_title, issue_body, issue_digest, base_sha, max_trials, admission_summary,
+		status, confirmed_at, finished_at)
+		SELECT gen_random_uuid(), $1, $2, 'retained-'||n, 42, 'issue','',repeat('a',64),repeat('b',40),1,
+		'{}','completed',now(),now()-make_interval(secs=>n)
+		FROM generate_series(1,50) n`, owner, repo)
+	cliMustExec(t, pool, `INSERT INTO evals (id, owner_user_id, repo_id, idempotency_key,
+		issue_iid, issue_title, issue_body, issue_digest, base_sha, max_trials, admission_summary, status, confirmed_at)
+		VALUES ($1,$2,$3,'cancel-at-cap',42,'issue','',repeat('a',64),repeat('b',40),1,'{}','running',now())`, active, owner, repo)
+	cliMustExec(t, pool, `INSERT INTO eval_candidates (eval_id,label,harness,model,effort,trials)
+		SELECT id,'a','claude','sonnet','',1 FROM evals WHERE owner_user_id=$1`, owner)
+	cliMustExec(t, pool, `INSERT INTO eval_trials (eval_id,candidate_id,ordinal,base_sha,status,finished_at,
+		artifact_receipt_id,artifact_worker_id,artifact_claim_generation,artifact_digest,patch,patch_sha256,patch_size,neutral_pack)
+		SELECT e.id,c.id,1,e.base_sha,'completed',COALESCE(e.finished_at,now()),gen_random_uuid(),gen_random_uuid(),
+		1,repeat('c',64),repeat('x',2097152)::bytea,repeat('c',64),2097152,repeat('x',2097152)::bytea
+		FROM evals e JOIN eval_candidates c ON c.eval_id=e.id WHERE e.owner_user_id=$1`, owner)
+	if view, err := h.evalSvc.Cancel(t.Context(), owner, active); err != nil || view.Status != "cancelled" {
+		t.Fatalf("cancel at cap: %s, %v", view.Status, err)
+	}
+	var bytes int64
+	var evicted bool
+	if err := pool.QueryRow(t.Context(), `SELECT
+		sum(COALESCE(octet_length(t.patch),0)+COALESCE(octet_length(t.neutral_pack),0)),
+		bool_or(e.idempotency_key='retained-50' AND t.patch IS NULL AND t.neutral_pack IS NULL
+			AND t.artifacts_purged_at IS NOT NULL AND t.artifact_receipt_id IS NOT NULL AND t.patch_size=2097152)
+		FROM evals e JOIN eval_trials t ON t.eval_id=e.id WHERE e.owner_user_id=$1`, owner).
+		Scan(&bytes, &evicted); err != nil || bytes != 200*1024*1024 || !evicted {
+		t.Fatalf("retention cap = %d bytes, oldest evicted=%t, err=%v", bytes, evicted, err)
+	}
+}

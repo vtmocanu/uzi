@@ -79,9 +79,19 @@ func (s *Service) FreezeEvalTrialSettings(ctx context.Context, q *store.Queries,
 	if err != nil {
 		return out, err
 	}
-	skillRows, err := q.ListRunSkillAllocations(ctx, pgconv.UUID(ownerID))
+	allocations, err := q.ListEvalSkillAllocations(ctx, pgconv.UUID(ownerID))
 	if err != nil {
 		return out, err
+	}
+	skillRows := make([]store.ListRunSkillAllocationsRow, 0, len(allocations))
+	for _, row := range allocations {
+		if !row.WithinLimit {
+			return out, fmt.Errorf("%w: skill allocations exceed the eval snapshot limit", ErrEvalConfigurationInvalidated)
+		}
+		skillRows = append(skillRows, store.ListRunSkillAllocationsRow{
+			TemplateName: row.TemplateName, SkillID: row.SkillID, SkillName: row.SkillName,
+			Description: row.Description, Body: row.Body, Scope: row.Scope,
+		})
 	}
 	skills := assembleRunSkills(skillRows, out.SkillsMaxPerRun)
 	out.Skills, out.SkillsDropped = skills.union, skills.dropped

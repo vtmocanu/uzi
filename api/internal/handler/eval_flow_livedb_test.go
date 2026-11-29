@@ -357,8 +357,11 @@ func proveEvalUsageBeforeCancel(t *testing.T, pool *pgxpool.Pool, router http.Ha
 	select {
 	case rec := <-cancelled:
 		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &view) != nil || view.Status != "cancelled" ||
-			view.Trials[0].CostUSD == nil || view.Trials[0].CostUSD.String() != "3" {
+			len(view.Trials) == 0 || view.Trials[0].CostUSD == nil {
 			t.Fatalf("cancellation omitted committed fold: %d, %s", rec.Code, rec.Body.String())
+		}
+		if cost, err := view.Trials[0].CostUSD.Float64(); err != nil || cost != 3 {
+			t.Fatalf("cancellation froze cost %v, %v; want 3", cost, err)
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())

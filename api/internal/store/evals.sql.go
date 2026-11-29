@@ -677,6 +677,68 @@ func (q *Queries) ListEvalCandidates(ctx context.Context, evalID uuid.UUID) ([]E
 	return items, nil
 }
 
+const listEvalSkillAllocations = `-- name: ListEvalSkillAllocations :many
+WITH chosen AS MATERIALIZED (
+    SELECT at.name AS template_name, s.id AS skill_id, s.name AS skill_name, s.scope,
+           octet_length(s.body) + octet_length(s.description) AS body_bytes
+    FROM agent_skill_allocations a
+    JOIN agent_templates at ON at.id = a.template_id
+    JOIN skills s ON s.id = a.skill_id
+    WHERE (a.user_id IS NULL AND s.scope IN ('builtin', 'global'))
+       OR (a.user_id = $1 AND (s.scope IN ('builtin', 'global') OR (s.scope = 'user' AND s.user_id = $1)))
+    ORDER BY at.name, s.name, s.id
+    LIMIT 257
+), quota AS (
+    SELECT (count(*) <= 256 AND COALESCE(sum(body_bytes), 0) <= 2097152)::boolean AS within_limit
+    FROM chosen
+)
+SELECT chosen.template_name, chosen.skill_id, chosen.skill_name, chosen.scope,
+       CASE WHEN quota.within_limit THEN s.description ELSE '' END::text AS description,
+       CASE WHEN quota.within_limit THEN s.body ELSE '' END::text AS body,
+       quota.within_limit
+FROM chosen CROSS JOIN quota JOIN skills s ON s.id = chosen.skill_id
+ORDER BY chosen.template_name, chosen.skill_name, chosen.skill_id
+`
+
+type ListEvalSkillAllocationsRow struct {
+	TemplateName string    `json:"template_name"`
+	SkillID      uuid.UUID `json:"skill_id"`
+	SkillName    string    `json:"skill_name"`
+	Scope        string    `json:"scope"`
+	Description  string    `json:"description"`
+	Body         string    `json:"body"`
+	WithinLimit  bool      `json:"within_limit"`
+}
+
+// Bound the draft snapshot before transferring user-owned skill bodies to the API.
+func (q *Queries) ListEvalSkillAllocations(ctx context.Context, userID pgtype.UUID) ([]ListEvalSkillAllocationsRow, error) {
+	rows, err := q.db.Query(ctx, listEvalSkillAllocations, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListEvalSkillAllocationsRow{}
+	for rows.Next() {
+		var i ListEvalSkillAllocationsRow
+		if err := rows.Scan(
+			&i.TemplateName,
+			&i.SkillID,
+			&i.SkillName,
+			&i.Scope,
+			&i.Description,
+			&i.Body,
+			&i.WithinLimit,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockEvalForOwner = `-- name: LockEvalForOwner :one
 SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at FROM evals WHERE id = $1 AND owner_user_id = $2 FOR UPDATE
 `
