@@ -312,6 +312,36 @@ func TestAllTimeCapacityLiveGaugesLiveDB(t *testing.T) {
 		}
 	})
 
+	t.Run("every stored response uses the request-start clock", func(t *testing.T) {
+		origNow := f.h.now
+		defer func() { f.h.now = origNow }()
+		// Each clock read is 10h after the previous one, so a read after the first is past three
+		// Anthropic poll intervals and past twice the 4h snapshot interval.
+		const step = 10 * time.Hour
+		var reads int
+		var first time.Time
+		f.h.now = func() time.Time {
+			at := f.now.Add(time.Duration(reads) * step)
+			if reads == 0 {
+				first = at
+			}
+			reads++
+			return at
+		}
+		rec := f.cookie(admin, path)
+		if reads == 0 || !first.Equal(f.now) {
+			t.Fatalf("clock reads %d, first %v, want the request clock to be the first read at %v", reads, first, f.now)
+		}
+		got, snap := scDecodeCapacity(t, rec)
+		if snap.Stale {
+			t.Fatal("snapshot.stale is true: staleness used a later clock read than the request start")
+		}
+		a, ok := capAnthropicBySecret(got.Gauges.Anthropic, tok)
+		if !ok || a.Limits.Stale == nil || *a.Limits.Stale {
+			t.Fatalf("anthropic identity %+v (found %v): stale must be judged at the request start", a, ok)
+		}
+	})
+
 	t.Run("vault budget exhausted is vault_status_unavailable", func(t *testing.T) {
 		deps.vaultBudget = time.Nanosecond
 		defer func() { deps.vaultBudget = 0 }()

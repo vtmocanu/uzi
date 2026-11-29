@@ -893,6 +893,30 @@ func TestABusySectionDoesNotStopALaterSectionInTheSamePass(t *testing.T) {
 	}
 }
 
+// A builder error followed by a joined rollback error records one failure and logs the observed
+// error plus the returned (joined) error as returned_error on the ERROR line.
+func TestBuildErrorWithJoinedRollbackErrorLogsReturnedError(t *testing.T) {
+	e, s := newEnv(t)
+	logs := captureLogs(t)
+	e.build = func(context.Context) error { return errors.New("builder boom") }
+	e.sess.rollbackErr = errors.New("rollback boom")
+	if !cycle(t, s, e) {
+		t.Fatal("no build started")
+	}
+	if len(e.recorded) != 1 {
+		t.Fatalf("recorded %v, want one failure", e.recorded)
+	}
+	var line string
+	for _, l := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(l, "build failed") {
+			line = l
+		}
+	}
+	if !strings.Contains(line, "level=ERROR") || !strings.Contains(line, "returned_error=") || !strings.Contains(line, "rollback boom") {
+		t.Fatalf("failure line lacks returned_error with the rollback error: %q in %s", line, logs)
+	}
+}
+
 func TestBackoffCountsFromObservedFailureTime(t *testing.T) {
 	e, s := newEnv(t)
 	logs := captureLogs(t)

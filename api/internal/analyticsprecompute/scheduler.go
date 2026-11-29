@@ -392,7 +392,7 @@ type phaseFailure struct {
 	at         time.Time
 	unobserved bool // no phase observer saw it: a session refusal, or a rollback failure after the builder succeeded
 	panicked   bool
-	returned   error // the error the session call returned when it differs from err (e.g. a joined rollback failure)
+	returned   error // the error the session call returned when it differs from err (e.g. a joined rollback failure); logged on the recorded-failure path only
 }
 
 // runSection works one section. passCtx is base bounded by the shared pass budget; earlierBuilt

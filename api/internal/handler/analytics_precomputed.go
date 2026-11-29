@@ -167,8 +167,8 @@ func (h *Handler) loadStored(w http.ResponseWriter, r *http.Request, section, ke
 
 // writeStored writes the stored document with, when gauges is non-nil, the live gauges member and
 // then the snapshot member appended. doc is a non-empty JSON object.
-func (h *Handler) writeStored(w http.ResponseWriter, doc []byte, generatedAt time.Time, gauges []byte) {
-	stale := analyticsSnapshotStale(h.clock().UTC(), generatedAt, h.cfg.AnalyticsSnapshotInterval)
+func (h *Handler) writeStored(w http.ResponseWriter, doc []byte, generatedAt time.Time, gauges []byte, now time.Time) {
+	stale := analyticsSnapshotStale(now.UTC(), generatedAt, h.cfg.AnalyticsSnapshotInterval)
 	meta, err := json.Marshal(apitypes.AnalyticsSnapshotMetaDTO{GeneratedAt: generatedAt.UTC(), Stale: stale})
 	if err != nil {
 		slog.Error("analytics: encode snapshot member", "error", err)
@@ -203,7 +203,7 @@ func (h *Handler) serveStored(w http.ResponseWriter, r *http.Request, userID uui
 		h.serveStoredCapacity(w, r, userID, req, doc, generatedAt, now)
 		return
 	}
-	h.writeStored(w, doc, generatedAt, nil)
+	h.writeStored(w, doc, generatedAt, nil, now)
 }
 
 // serveStoredCapacity completes a stored Capacity document with the live provider gauges. The
@@ -244,7 +244,7 @@ func (h *Handler) serveStoredCapacity(w http.ResponseWriter, r *http.Request, us
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	h.writeStored(w, doc, generatedAt, enc)
+	h.writeStored(w, doc, generatedAt, enc, now)
 }
 
 // Test-only hooks of BuildAllTimeSpendDocs (nil in production). The index is 1-based: variant i of
