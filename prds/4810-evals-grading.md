@@ -1,6 +1,6 @@
 # PRD #4810: Evals grading, a blind lead and cross reviewer panel
 
-**Status**: Draft  
+**Status**: Implementation in validation
 **Priority**: Normal  
 **Umbrella**: #4808  
 **Blocked by**: #4809
@@ -74,4 +74,5 @@ Acceptance: example 3.
 - **Rubric scores plus a verdict.** Scores give the per-criterion view; the verdict gives a pass count. Rejected: a single 0 to 100 score (hides why).
 - **Unknown is allowed and never counted as fail.** A forced guess on a truncated or unreadable diff is worse than a gap.
 - **Same-model reviewers are flagged, not refused.** The owner may deliberately grade with the strongest model even when it is a candidate; the flag keeps the bias visible.
+- **Pairwise evidence is ordinal and order-specific.** The report preserves each X/Y answer and combines the two only after mapping them to candidate labels. Each order uses the same frozen rubric and independently verifies both trees before model dispatch.
 - **Disagreement is shown, not averaged.** Two reviewers agreeing is consistency, not correctness.

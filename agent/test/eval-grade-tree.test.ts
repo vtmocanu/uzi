@@ -329,6 +329,8 @@ for (const engine of ["claude", "codex"] as const) test(`pairwise ${engine} uses
   let calls = 0;
   const results: unknown[] = [];
   let ordered = artifacts;
+  let omitTerminal = false;
+  let failUsage = false;
   const queryFn = (async function* (request) {
     assert.equal(engine, "claude");
     calls++;
@@ -341,7 +343,8 @@ for (const engine of ["claude", "codex"] as const) test(`pairwise ${engine} uses
     assert.equal(request.options!.env!.ANTHROPIC_BASE_URL, endpoint);
     assert.equal(request.options!.env!.ANTHROPIC_AUTH_TOKEN, credential);
     yield { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: resultText }] } };
-    yield { type: "result", subtype: "success", is_error: false };
+    if (!omitTerminal) yield { type: "result", subtype: "success", is_error: false,
+      modelUsage: { "test-sonnet": { inputTokens: 42, costUSD: 0.01 } } };
   }) as SdkQueryFn;
   const run = () => runEvalGrade(claim, {
     client: {
@@ -372,7 +375,9 @@ for (const engine of ["claude", "codex"] as const) test(`pairwise ${engine} uses
     claude: { runGrade: async () => assert.fail("pairwise must not launch the single-grade checker") },
     codex: { runGrade: async () => assert.fail("pairwise must not launch the single-grade checker") },
     git: cache, log: nullLogger(), homeRoot: directory, signal: new AbortController().signal,
-    deadline: Date.now() + 15_000, postUsage: async () => {},
+    deadline: Date.now() + 15_000, postUsage: async () => {
+      if (failUsage) throw new Error("fixture usage delivery failure");
+    },
   });
   await run();
   assert.equal(calls, 1, JSON.stringify(results));
@@ -384,6 +389,17 @@ for (const engine of ["claude", "codex"] as const) test(`pairwise ${engine} uses
     await run();
     assert.equal(calls, 1, "a mismatch on either side must suppress the model call");
     assert.deepEqual(results.at(-1), { rubric_version: 1, preference: "unknown", reason: "artifact_mismatch" });
+  }
+  if (engine === "claude") {
+    ordered = artifacts;
+    omitTerminal = true;
+    await run();
+    assert.deepEqual(results.at(-1), { rubric_version: 1, preference: "unknown", reason: "reviewer_unavailable" });
+    omitTerminal = false;
+    failUsage = true;
+    const settled = results.length;
+    await assert.rejects(run(), /usage delivery failed/);
+    assert.equal(results.length, settled, "must not settle after unsuccessful usage upload");
   }
   assert.deepEqual(await fs.readdir(directory), []);
   assert.deepEqual(execFileSync("git", ["-C", bare, "count-objects", "-v"]), before);

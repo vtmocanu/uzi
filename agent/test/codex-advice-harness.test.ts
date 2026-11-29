@@ -1894,7 +1894,7 @@ it("M3 advice inventory names every worker send sink and model-pass caller", asy
     if (/\b(?:await|return) runReadOnlyModelPass\(/.test(source)) callers.push(path);
   }
   assert.deepEqual(sinks.sort(), ["codex/codex-advice-harness.ts", "codex/codex-executor.ts", "codex/codex-harness.ts", "codex/cross-check.ts"]);
-  assert.deepEqual(callers.sort(), ["judge-runner.ts", "plan-contract-review.ts", "pr-description-eval-cli.ts", "review-runner.ts", "summary-runner.ts"]);
+  assert.deepEqual(callers.sort(), ["eval-grade.ts", "judge-runner.ts", "plan-contract-review.ts", "pr-description-eval-cli.ts", "review-runner.ts", "summary-runner.ts"]);
   const inventory = await fs.readFile(new URL("codex-operation-scope.ts", src), "utf8");
   for (const family of ["JudgeRunner", "ReviewRunner", "SummaryRunner", "NowSummaryController", "CrossCheckRunner", "coverage", "replay", "evaluator", "compaction", "continuations", "retries"]) {
     assert.ok(inventory.includes(family), `inventory omits ${family}`);

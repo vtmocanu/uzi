@@ -166,8 +166,18 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO eval_preferences
 		(eval_id, ordinal, reviewer, comparison_order, x_trial_id, y_trial_id, skip_reason)
-		SELECT eval_id, ordinal, reviewer, comparison_order, x_trial_id, y_trial_id, 'cancelled'
-		FROM eval_expected_preferences WHERE eval_id=$1
+		SELECT p.eval_id, p.ordinal, p.reviewer, p.comparison_order, p.x_trial_id, p.y_trial_id,
+		    CASE
+		        WHEN x.id IS NULL OR y.id IS NULL THEN 'missing_trial'
+		        WHEN x.status <> 'completed' OR y.status <> 'completed'
+		            OR COALESCE(x.patch_size, 0) = 0 OR COALESCE(y.patch_size, 0) = 0 THEN 'trial_failed'
+		        WHEN EXISTS (SELECT 1 FROM eval_gradings g WHERE g.eval_id=p.eval_id AND g.mode='single'
+		            AND g.trial_id IN (x.id,y.id) AND g.result->>'verdict'='unknown') THEN 'trial_ungraded'
+		        ELSE 'cancelled'
+		    END
+		FROM eval_expected_preferences p
+		LEFT JOIN eval_trials x ON x.id=p.x_trial_id
+		LEFT JOIN eval_trials y ON y.id=p.y_trial_id WHERE p.eval_id=$1
 		ON CONFLICT (eval_id, ordinal, reviewer, comparison_order) DO NOTHING`, id); err != nil {
 		return err
 	}

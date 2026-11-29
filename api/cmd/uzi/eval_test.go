@@ -141,6 +141,34 @@ func TestEvalConfirmPreviewsBothReviewerDestinations(t *testing.T) {
 	}
 }
 
+func TestEvalConfirmPreviewsThePairwiseMaximumBeforeConsent(t *testing.T) {
+	for _, accept := range []bool{false, true} {
+		t.Run(fmt.Sprint(accept), func(t *testing.T) {
+			args := []string{"confirm", evalTestID, "--revision", "7", "--confirm-grading"}
+			if accept {
+				args = append(args, "--confirm-pairwise-grading")
+			}
+			posted := false
+			code, _, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					_, _ = io.WriteString(w, `{"revision":7,"admission_summary":{"grading":{"endpoint":"https://lead.example.test","max_runs":6,"max_pairwise_runs":6}}}`)
+					return
+				}
+				posted = true
+				body, err := io.ReadAll(r.Body)
+				if err != nil || string(body) != `{"revision":7,"confirm_grading":true,"confirm_pairwise_grading":true}` {
+					t.Errorf("pairwise confirmation = %q (%v)", body, err)
+				}
+				_, _ = io.WriteString(w, `{}`)
+			}, false, args...)
+			if posted != accept || (code == uzicli.ExitOK) != accept ||
+				!strings.Contains(stderr, "up to 6 pairwise grading runs sending both paired diffs to https://lead.example.test") {
+				t.Fatalf("posted=%v code=%d preview=%q", posted, code, stderr)
+			}
+		})
+	}
+}
+
 func TestEvalGetFormats(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

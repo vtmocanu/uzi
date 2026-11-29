@@ -106,7 +106,7 @@ func TestEvalGradeMigrationRolloutLiveDB(t *testing.T) {
 		VALUES ($1,$2,$3,'eval_grade','Eval grade','','cancelled',true,'claude',now())`, run, ids.user, ids.repo)
 	refuseDown()
 	mustExec(ctx, t, pool, "DELETE FROM runs WHERE id=$1", run)
-	for _, suffix := range []string{"eval_grade_resolved_model", "eval_grade_provider_protocol"} {
+	for _, suffix := range []string{"eval_grade_resolved_model", "eval_grade_provider_protocol", "eval_preferences"} {
 		files, err := filepath.Glob("migrations/*_" + suffix + ".sql")
 		if err != nil || len(files) != 1 {
 			t.Fatalf("grading migration %s: %v %v", suffix, files, err)

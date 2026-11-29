@@ -316,7 +316,7 @@ uzi job list [--limit <n>] [--cursor <cursor>]
 uzi job files <job-id>
 uzi job file get <file-id> [-o <path>]
 uzi eval create --repo <repo-id> --issue <n> --candidate a=<harness>:<model> --candidate b=<harness>:<model> --lead-reviewer <harness>:<model> [--trials <n>] [--effort <label=value>] [--provider-id <label=uuid>] [--base <sha>] [--spend-threshold <usd>] [--idempotency-key <key>]
-uzi eval confirm <eval-id> --revision <n> --confirm-grading
+uzi eval confirm <eval-id> --revision <n> --confirm-grading --confirm-pairwise-grading
 uzi eval get <eval-id>
 uzi eval list [--cursor <cursor>]
 uzi eval report <eval-id>
@@ -2234,10 +2234,10 @@ choices.
   `--provider-id` take `label=value` per candidate; `--base <sha>` pins the base commit;
   `--spend-threshold <usd>` stops admitting trials once finalized metered cost reaches it;
   `--idempotency-key` makes a retried create return the same draft.
-- `uzi eval confirm <eval-id> --revision <n> --confirm-grading` starts the trials, one at a time, bound to that
+- `uzi eval confirm <eval-id> --revision <n> --confirm-grading --confirm-pairwise-grading` starts the trials, one at a time, bound to that
   draft revision. Trials never write to the forge.
 - `uzi eval get <eval-id>`, `uzi eval list [--cursor <cursor>]`, `uzi eval report <eval-id>`
-  (per-trial outcome, failure reason, timing and cost, plus per-candidate pass counts) and
+  (per-trial outcome, failure reason, timing and cost, per-candidate pass counts, and pairwise reviewer preferences) and
   `uzi eval patch <eval-id> <trial-id>` (the frozen patch on stdout; `--json` gives
   `patch_base64`). `uzi eval cancel <eval-id>` stops admission and cancels the active trial;
   `uzi eval delete <eval-id>` removes a draft or finished eval. Details: `uzi docs show evals`.

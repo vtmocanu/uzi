@@ -1955,7 +1955,23 @@ it("provider Codex grade uses the frozen gateway without a vendor release and re
   criteria: Object.fromEntries(["solves_issue", "acceptance_criteria", "correctness", "tests", "scope_discipline",
    "maintainability"].map(name => [name, { score: null, evidence: "No evidence in the diff" }])),
  });
- const r = rig({ notes: emit => r.terminal(emit, text) });
+ const calls = [
+  { tool: "uzi_read", arguments: { path: "anchor.ts" } },
+  { tool: "uzi_read", arguments: { path: ".git/marker" } },
+  { tool: "uzi_read", arguments: { path: "../sibling/marker" } },
+  { tool: "Write", arguments: { path: "anchor.ts", content: "changed" } },
+ ];
+ const replies = new Map<number | string | undefined, Frame>();
+ const r = rig({
+  notes: emit => calls.forEach((call, index) => emit({
+   id: 100 + index, method: "item/tool/call",
+   params: { threadId: "thread", turnId: "turn", callId: String(index), ...call },
+  })),
+  onToolReply: (frame, emit) => {
+   replies.set(frame.id, frame);
+   if (replies.size === calls.length) r.terminal(emit, text);
+  },
+ });
  const grade = {
   ...claim(), kind: "eval_grade", config: { default_model: "default" },
   eval_grade: { mode: "single", harness: "codex", wall_deadline_at: new Date(Date.now() + 10_000).toISOString() },
@@ -1974,6 +1990,18 @@ it("provider Codex grade uses the frozen gateway without a vendor release and re
  assert.equal(launch.providerBinding?.base_url, grade.secrets.provider.base_url);
  const turn = r.requests.find(frame => frame.method === "turn/start")!.params!;
  assert.equal(turn.model, "gateway/reviewer");
+ const thread = r.requests.find(frame => frame.method === "thread/start")!.params!;
+ assert.deepEqual(thread.dynamicTools.map((tool: { name: string }) => tool.name).sort(), ["uzi_read", "uzi_search"]);
+ assert.equal(thread.config.shell_tool, false);
+ assert.deepEqual(thread.environments, []);
+ assert.equal(launch.crossCheckReadOnly, true);
+ assert.ok((r.specs[0] as CodexEffectLaunchSpec).args.includes("--cross-check"));
+ assert.deepEqual(r.ops, ["stat", "read"], "only the allowed callback reaches fileop");
+ assert.deepEqual(calls.map((_, index) => replies.get(100 + index)?.result?.success), [true, false, false, false]);
+ assert.match(replies.get(100)!.result.contentItems[0].text, /export const anchor = true/);
+ assert.match(replies.get(101)!.result.contentItems[0].text, /\.git directory/);
+ assert.match(replies.get(102)!.result.contentItems[0].text, /outside/);
+ assert.match(replies.get(103)!.result.contentItems[0].text, /not granted/);
  const refused = rig();
  let cleaned = false;
  await assert.rejects(refused.checker.runGrade({

@@ -193,6 +193,25 @@ been deleted. Roll forward within that floor. The migration Down guard
 refuses reversal while reviewer configuration or grade run history remains.
 Use Down only before first use.
 
+Pairwise grading starts only after all single grades settle. A new pairwise
+draft requires revision-specific consent and a database acknowledgement
+before the API can confirm it. Pairwise claims require `eval_grade_pairwise_v1`
+in addition to the single-grade and corresponding provider capabilities.
+Verify this capability on the provisioned worker image before activation.
+
+Record the full-release floor in deployment history as soon as the first
+reviewer-bearing draft is persisted. A rollback rehearsal must refuse binaries
+from before M1, M1 and M2 when that draft exists with zero grade runs. Repeat
+after activation, after switching admission off and deleting the eval. The
+recorded floor still applies. Drain or fence each old maintenance process,
+including replicas with no eval listener, before reopening eval ingress.
+
+Each paired claim verifies both artifacts in independently disposable trees
+before releasing a native Codex credential or calling the reviewer. Its
+model pass has no repository or worker tools. Native Codex refresh is
+disabled. The owner's report reads both orders, grades, and eval status in
+one snapshot.
+
 Grade work reuses the worker-owned exact-SHA cache. Artifact input,
 reconstruction, tree export and rendered prompts have their own size limits.
 An in-flight cold fetch has no hard byte ceiling. Worker admission headroom,

@@ -19,6 +19,15 @@ import { rmHomeTree } from "./rmtree.js";
 import { uidSplitActive } from "./runner-uid.js";
 
 const MAX_GRADE_MS = 10 * 60_000;
+const liveGradeWorkspaces = new Set<string>();
+
+export function isLiveEvalGradeWorkspace(directory: string): boolean {
+  return liveGradeWorkspaces.has(directory);
+}
+
+class PairwiseUsageDeliveryError extends Error {
+  constructor() { super("eval pairwise usage delivery failed"); }
+}
 
 type GradeFailure = "artifact_mismatch" | "reviewer_unavailable";
 
@@ -72,10 +81,26 @@ export async function runEvalGrade(claim: EvalGradeClaim, options: EvalGradeOpti
   if ((input.mode ?? "single") !== mode) throw new Error("eval grade input mode mismatch");
   await fs.mkdir(options.homeRoot, { recursive: true });
   const directory = await fs.mkdtemp(path.resolve(options.homeRoot, "uzi-eval-grade-"));
-  if (input.mode === "pairwise") {
-    await runPairwiseGrade(claim, options, input, directory, repoUrl, generation, deadline, signal);
-    return;
+  liveGradeWorkspaces.add(directory);
+  try {
+    if (input.mode === "pairwise") {
+      await runPairwiseGrade(claim, options, input, directory, repoUrl, generation, deadline, signal);
+    } else {
+      await runSingleGrade(claim, options, input, checker, directory, repoUrl, generation, deadline, signal);
+    }
+  } finally {
+    liveGradeWorkspaces.delete(directory);
   }
+}
+
+type GradeInput = Awaited<ReturnType<WorkerClient["fetchEvalGradeInput"]>>;
+type SingleInput = Extract<GradeInput, { mode: undefined }>;
+type PairwiseInput = Extract<GradeInput, { mode: "pairwise" }>;
+
+async function runSingleGrade(claim: EvalGradeClaim, options: EvalGradeOptions, input: SingleInput,
+  checker: Pick<ClaudeCrossCheck, "runGrade"> | Pick<CodexCrossCheck, "runGrade">,
+  directory: string, repoUrl: string, generation: number, deadline: number, signal: AbortSignal): Promise<void> {
+  const { run_id: id, secrets } = claim;
   let safeToRemove = true;
   let result: string;
   try {
@@ -117,8 +142,6 @@ export async function runEvalGrade(claim: EvalGradeClaim, options: EvalGradeOpti
 }
 
 
-type PairwiseInput = Extract<Awaited<ReturnType<WorkerClient["fetchEvalGradeInput"]>>, { mode: "pairwise" }>;
-
 async function runPairwiseGrade(claim: EvalGradeClaim, options: EvalGradeOptions, input: PairwiseInput,
   directory: string, repoUrl: string, generation: number, deadline: number, signal: AbortSignal): Promise<void> {
   let result: string;
@@ -136,7 +159,7 @@ async function runPairwiseGrade(claim: EvalGradeClaim, options: EvalGradeOptions
     result = await compareVerifiedPair(claim, options, input.prompt, generation, deadline, signal);
   } catch (error) {
     signal.throwIfAborted();
-    if (error instanceof RunResidueBlockedError) throw error;
+    if (error instanceof RunResidueBlockedError || error instanceof PairwiseUsageDeliveryError) throw error;
     result = error instanceof EvalGradeArtifactMismatch ? unknown("artifact_mismatch", "pairwise")
       : error instanceof InvalidEvalGradeResult ? "{}" : unknown("reviewer_unavailable", "pairwise");
   } finally {
@@ -184,25 +207,32 @@ async function compareVerifiedPair(claim: EvalGradeClaim, options: EvalGradeOpti
 
   const scrub = makeTextRedactor([token, nativeToken, grade.codex_capability]);
   let usage: AdviceUsageSnapshot | undefined;
-  let succeeded = false;
+  let outcome: { result: string } | { error: unknown };
   try {
     signal.throwIfAborted();
     assertResidueQuarantineOpen("provider_turn");
     const result = await runReadOnlyModelPass({
       token, provider, model, effort: claim.config?.default_effort, codex,
-      systemPrompt: EVAL_PAIRWISE_BRIEF, prompt, homeRoot: options.homeRoot, homePrefix: "uzi-eval-grade-",
+      systemPrompt: EVAL_PAIRWISE_BRIEF, prompt, homeRoot: options.homeRoot, homePrefix: "uzi-review-",
       label: "eval_grade", timeoutMs: Math.max(1, deadline - Date.now()), maxOutputTokens: 512, signal,
       denyReason: "Pairwise eval grading uses no tools", log: options.log, queryFn,
       onUsage: snapshot => { usage = redactStrings(snapshot, scrub); },
     });
     if (result !== scrub(result)) throw new InvalidEvalGradeResult();
-    const validated = validatePairwiseResult(result);
-    succeeded = true;
-    return validated;
-  } finally {
-    if (usage) {
+    outcome = { result: validatePairwiseResult(result) };
+  } catch (error) {
+    outcome = { error };
+  }
+  if (usage) {
+    try {
       await options.postUsage({ event: "init", model: scrub(model), harness: grade.harness });
-      await options.postUsage({ event: "result", subtype: "eval_grade", is_error: !succeeded, modelUsage: usage });
+      await options.postUsage({ event: "result", subtype: "eval_grade", is_error: "error" in outcome, modelUsage: usage });
+    } catch {
+      // Keep result settlement behind the usage fence. The API can still reconcile
+      // the claim and retain any already accepted usage when it expires.
+      throw new PairwiseUsageDeliveryError();
     }
   }
+  if ("error" in outcome) throw outcome.error;
+  return outcome.result;
 }

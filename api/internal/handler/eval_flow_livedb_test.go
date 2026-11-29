@@ -59,7 +59,7 @@ func TestEvalWorkerFlowLiveDB(t *testing.T) {
 }
 
 func TestEvalGradeWorkerFlowLiveDB(t *testing.T) {
-	for _, scenario := range []string{"grade_provider_claude", "grade_provider_codex", "grade_provider_revoked", "grade_provider_key_busy"} {
+	for _, scenario := range []string{"grade_pairwise", "grade_provider_claude", "grade_provider_codex", "grade_provider_revoked", "grade_provider_key_busy"} {
 		t.Run(scenario, func(t *testing.T) { testEvalWorkerFlow(t, scenario, "completed", "") })
 	}
 	t.Run("result", func(t *testing.T) {
@@ -75,7 +75,8 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 	fixture, _, pool := cliLiveDB(t)
 	ctx := t.Context()
 	providerGrade := strings.HasPrefix(scenario, "grade_provider_")
-	grading := providerGrade || scenario == "grade_claim" || scenario == "grade_cancel"
+	pairwise := scenario == "grade_pairwise"
+	grading := providerGrade || pairwise || scenario == "grade_claim" || scenario == "grade_cancel"
 	const reviewerEndpoint = "https://reviewer.example.test"
 	forgeCalls := forgetest.NewRecorder(&evalFlowForge{})
 	// Each create reads the issue and the base commit; confirm rechecks the issue before admitting.
@@ -214,15 +215,25 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 	// Keep the existing #4809 fixture scenarios on the legacy trial-only lifecycle.
 	if !grading {
 		cliMustExec(t, pool, `UPDATE evals SET grade_config=NULL, admission_summary=admission_summary-'grading' WHERE id=$1`, draft.ID)
-	} else {
+	} else if !pairwise {
 		// These worker scenarios exercise the existing single-grade protocol.
 		cliMustExec(t, pool, `UPDATE evals SET grade_config=grade_config-'max_pairwise_runs',
 			admission_summary=admission_summary #- '{grading,max_pairwise_runs}' WHERE id=$1`, draft.ID)
 	}
 	evalPath := "/api/evals/" + draft.ID.String()
 	wantForgeCalls = append(wantForgeCalls, "GetIssue(1, 42)")
-	confirmed := readEval(bearerReqBody(router, http.MethodPost, evalPath+"/confirm", ownerToken,
-		fmt.Sprintf(`{"revision":%d,"confirm_grading":true}`, draft.Revision)), http.StatusOK)
+	confirmation := fmt.Sprintf(`{"revision":%d,"confirm_grading":true}`, draft.Revision)
+	if pairwise {
+		// The pre-pairwise API issues this update without recording pairwise consent.
+		_, legacyErr := fixture.q.ConfirmEval(ctx, store.ConfirmEvalParams{ID: draft.ID, OwnerUserID: owner, Revision: draft.Revision})
+		if legacyErr == nil || !strings.Contains(legacyErr.Error(), "eval_pairwise_confirmed_check") {
+			t.Fatalf("legacy confirmation bypassed pairwise consent: %v", legacyErr)
+		}
+		assertStatus(bearerReqBody(router, http.MethodPost, evalPath+"/confirm", ownerToken, confirmation), http.StatusBadRequest)
+		wantForgeCalls = append(wantForgeCalls, "GetIssue(1, 42)")
+		confirmation = fmt.Sprintf(`{"revision":%d,"confirm_grading":true,"confirm_pairwise_grading":true}`, draft.Revision)
+	}
+	confirmed := readEval(bearerReqBody(router, http.MethodPost, evalPath+"/confirm", ownerToken, confirmation), http.StatusOK)
 	if confirmed.ID != draft.ID || confirmed.Status != "running" || len(confirmed.Trials) != 3 {
 		t.Fatalf("unexpected confirmed eval: %+v", confirmed)
 	}
@@ -364,6 +375,19 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 			}
 			return
 		}
+		if pairwise {
+			// Seed the second terminal artifact and already settled single grades.
+			// The pairwise grade itself must use the real claim and result routes.
+			cliMustExec(t, pool, `UPDATE eval_trials t SET status='completed', failure_reason=NULL,
+				finished_at=clock_timestamp(), usage_finalized_at=clock_timestamp(), usage_snapshot='{}',
+				cost_status='unreported', tree_sha=a.tree_sha, patch=a.patch || convert_to('b marker','UTF8'),
+				patch_size=a.patch_size+8, patch_sha256=encode(sha256(a.patch || convert_to('b marker','UTF8')),'hex')
+				FROM eval_trials a, eval_candidates c
+				WHERE a.run_id=$2 AND c.eval_id=$1 AND c.label='b' AND t.candidate_id=c.id AND t.ordinal=1`, draft.ID, runID)
+			cliMustExec(t, pool, `INSERT INTO eval_gradings (eval_id,trial_id,reviewer,result,finished_at)
+				SELECT eval_id,id,'lead','{"rubric_version":1,"verdict":"pass"}',now()
+				FROM eval_trials WHERE eval_id=$1 AND status='completed'`, draft.ID)
+		}
 		h.evalSvc.SetGradeAdmission(true)
 		if err := h.evalSvc.Advance(ctx, owner, draft.ID); err != nil {
 			t.Fatal(err)
@@ -381,6 +405,16 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 			register(gradeCaps + "]")
 			workerPost("/runs/claim", "", http.StatusNoContent) // M1 reported the engine bits already.
 			gradeCaps += `,"eval_grade_provider_v1"`
+		}
+		if pairwise {
+			register(gradeCaps + "]")
+			workerPost("/runs/claim", "", http.StatusNoContent)
+			var generation int
+			if err := pool.QueryRow(ctx, `SELECT r.claim_generation FROM runs r JOIN eval_gradings g ON g.run_id=r.id
+				WHERE g.eval_id=$1 AND g.mode='pairwise'`, draft.ID).Scan(&generation); err != nil || generation != 0 {
+				t.Fatalf("single-only worker claimed a pairwise run: generation=%d err=%v", generation, err)
+			}
+			gradeCaps += `,"eval_grade_pairwise_v1"`
 		}
 		register(gradeCaps + "]")
 		claimed := workerPost("/runs/claim", "", http.StatusOK)
@@ -405,6 +439,28 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 			router.ServeHTTP(rec, req)
 			assertStatus(rec, want)
 			return rec
+		}
+		if pairwise {
+			if grade.EvalGrade.Mode != "pairwise" {
+				t.Fatalf("grade mode %q", grade.EvalGrade.Mode)
+			}
+			makeRequest(http.MethodGet, "/eval-grade-input", "", grade.ClaimGeneration+1, http.StatusConflict)
+			rec := makeRequest(http.MethodGet, "/eval-grade-input", "", grade.ClaimGeneration, http.StatusOK)
+			var input evalsvc.GradeInput
+			if err := json.Unmarshal(rec.Body.Bytes(), &input); err != nil || input.Mode != "pairwise" ||
+				len(input.Artifacts) != 2 || !bytes.Equal(input.Artifacts[0].Patch, []byte(patch)) ||
+				!bytes.HasSuffix(input.Artifacts[1].Patch, []byte("b marker")) || input.BaseSHA != "" {
+				t.Fatalf("wrong first pairwise input (mode %q, artifacts %d): %v", input.Mode, len(input.Artifacts), err)
+			}
+			pref := `{"rubric_version":1,"preference":"X"}`
+			makeRequest(http.MethodPost, "/eval-grade-result", pref, grade.ClaimGeneration, http.StatusNoContent)
+			makeRequest(http.MethodPost, "/eval-grade-result", pref, grade.ClaimGeneration, http.StatusConflict)
+			report := readReport()
+			if len(report.Preferences) != 2 || report.Preferences[0].Orders[0].Result == nil ||
+				report.Preferences[0].Orders[0].Result.Preference != "X" {
+				t.Fatalf("pairwise result missing: %+v", report.Preferences)
+			}
+			return
 		}
 		if scenario == "grade_provider_revoked" || scenario == "grade_provider_key_busy" {
 			if scenario == "grade_provider_revoked" {

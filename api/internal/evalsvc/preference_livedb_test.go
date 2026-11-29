@@ -42,7 +42,7 @@ func newPairwiseFixture(t *testing.T) artifactFixture {
 }
 
 func TestOrdinalPairwiseLifecycleLiveDB(t *testing.T) {
-	for _, scenario := range []string{"ordered", "artifact mismatch", "deadline recovery", "spend stop"} {
+	for _, scenario := range []string{"ordered", "artifact mismatch", "deadline recovery", "spend stop", "wrapped result", "cancel before pairs"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newPairwiseFixture(t)
 			ctx, owner := t.Context(), f.worker.UserID
@@ -64,6 +64,17 @@ func TestOrdinalPairwiseLifecycleLiveDB(t *testing.T) {
 			if r := report(); r.Status != "grading" || len(r.Preferences) != 3 || r.Preferences[0].Orders[0].RunID != nil {
 				t.Fatalf("closed gate state %+v", r.Preferences)
 			}
+			if scenario == "cancel before pairs" {
+				if _, err := f.svc.Cancel(ctx, owner, f.evalID); err != nil {
+					t.Fatal(err)
+				}
+				r := report()
+				if r.Status != "cancelled" || r.PreferenceTallies[0].Requested != 3 ||
+					r.PreferenceTallies[0].Outcomes["one_sided"] != 2 {
+					t.Fatalf("cancelled uneven comparison: %+v", r.PreferenceTallies)
+				}
+				return
+			}
 			f.svc.SetGradeAdmission(true)
 			advance()
 			r := report()
@@ -80,6 +91,8 @@ func TestOrdinalPairwiseLifecycleLiveDB(t *testing.T) {
 			}
 			raw := []byte(`{"rubric_version":1,"preference":"X"}`)
 			switch scenario {
+			case "wrapped result":
+				raw = []byte(`{"result":{"rubric_version":1,"preference":"X"}}`)
 			case "artifact mismatch":
 				raw = []byte(`{"rubric_version":1,"preference":"unknown","reason":"artifact_mismatch"}`)
 			case "spend stop":
@@ -135,6 +148,9 @@ func TestOrdinalPairwiseLifecycleLiveDB(t *testing.T) {
 			}
 			if scenario == "ordered" && (r.Preferences[0].Outcome != "a" || r.PreferenceTallies[0].Compared != 1) {
 				t.Fatalf("fold=%q tally=%+v", r.Preferences[0].Outcome, r.PreferenceTallies[0])
+			}
+			if scenario == "wrapped result" && r.Preferences[0].Orders[0].Result.Reason != "malformed_result" {
+				t.Fatalf("wrapped result not rejected: %+v", r.Preferences[0].Orders[0])
 			}
 			if scenario == "deadline recovery" && r.Preferences[0].Orders[0].Result.Reason != "deadline_exceeded" {
 				t.Fatalf("recovered order %+v", r.Preferences[0].Orders[0])
