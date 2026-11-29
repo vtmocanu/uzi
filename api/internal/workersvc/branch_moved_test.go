@@ -34,6 +34,13 @@ func TestSetStateFailedBranchMovedKindRegistry(t *testing.T) {
 				}
 				return
 			}
+			if kind == runkind.EvalTrial {
+				// Eval-trial reports are generation-fenced and never supersede a branch.
+				if !errors.Is(err, ErrClaimGenerationRequired) || fs.supersededByWorker != nil || fs.setFailed != nil {
+					t.Fatalf("eval trial protocol guard: %v", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}

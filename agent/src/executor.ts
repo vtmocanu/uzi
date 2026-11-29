@@ -142,6 +142,11 @@ export interface EmittedMessage {
   /** Issue #4201: the credential epoch this frame belongs to. Copied to the wire only when > 0
    *  (the base epoch is the absent field), so an older api never receives it. */
   credentialEpochOrdinal?: number;
+  /** Issue #4842: worker-internal, never on the wire and never journaled to the outbox. Marks a frame
+   *  whose delivery failure must not trip the MessageBatcher's breaker or change a run's verdict.
+   *  Worker-internal; intended to be set only by the cross-check runner for usage checkpoints; absent
+   *  for every other frame. */
+  optional?: true;
 }
 
 /** Issue #4201: where an executor reached the in-place credential switch hook from. */
@@ -207,6 +212,8 @@ export type PlanRevisionRetryOutcome = "wall" | void;
  * compatible. The runner populates them from the claim.
  */
 export interface RunContext {
+  /** Eval only. Wait within the current claim, then retry the same provider turn. */
+  waitForEvalLimit?: (error: LimitReachedError) => Promise<void>;
   semanticPlanning?: import("./semantic-plan.js").SemanticPlanning;
   /** Called after harness-specific home preparation, before any model invocation. */
   prepareCIEvidence?: () => Promise<import("./ci-evidence.js").PreparedCIEvidence>;

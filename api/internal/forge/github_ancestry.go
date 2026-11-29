@@ -1,6 +1,7 @@
 package forge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -51,17 +52,23 @@ func (g *github) githubGetBounded(ctx context.Context, op, path string, limit in
 	if err != nil {
 		return 0, nil, g.wrapErr(op, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	// CheckResponse can replace resp.Body when classifying an HTTP error.
+	originalBody := resp.Body
+	defer func() { _ = originalBody.Close() }()
 	if resp.StatusCode/100 == 3 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 		return resp.StatusCode, nil, g.wrapErr(op, fmt.Errorf("refusing to follow a redirect (status %d)", resp.StatusCode))
 	}
-	if err := gh.CheckResponse(resp); err != nil {
-		return resp.StatusCode, nil, g.wrapErr(op, err)
-	}
 	body, err := readBounded(resp.Body, limit)
 	if err != nil {
 		return resp.StatusCode, nil, g.wrapErr(op, err)
+	}
+	if resp.StatusCode/100 != 2 {
+		// The SDK classifier reads the error body in full.
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		if err := gh.CheckResponse(resp); err != nil {
+			return resp.StatusCode, nil, g.wrapErr(op, err)
+		}
 	}
 	return resp.StatusCode, body, nil
 }
@@ -79,7 +86,11 @@ func (g *github) BranchHead(ctx context.Context, projectID int64, branch string)
 	if err != nil {
 		return "", err
 	}
-	path := fmt.Sprintf("repos/%s/%s/branches/%s", url.PathEscape(slug.owner), url.PathEscape(slug.repo), url.PathEscape(branch))
+	return g.branchHeadAt(ctx, fmt.Sprintf("repos/%s/%s", url.PathEscape(slug.owner), url.PathEscape(slug.repo)), branch)
+}
+
+func (g *github) branchHeadAt(ctx context.Context, repoPath, branch string) (string, error) {
+	path := repoPath + "/branches/" + url.PathEscape(branch)
 	status, body, err := g.githubGetBounded(ctx, "branch head", path, ancestryBodyLimit)
 	if err != nil {
 		if status == http.StatusNotFound {

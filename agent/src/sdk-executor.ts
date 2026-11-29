@@ -5800,6 +5800,9 @@ export class SdkExecutor implements Executor {
             onFirstEvent,
             dispatchHook,
           );
+          if (ctx.waitForEvalLimit && isPositivelyEmpty(turn) && turn.rateLimit?.status === "rejected") {
+            throw new LimitReachedError({ resetsAtMs: turn.rateLimit.resetsAtMs, rateLimitType: turn.rateLimit.window });
+          }
           lastProviderErr = undefined;
           lastEventFree = undefined;
           replayAfterEventFree = false;
@@ -5809,8 +5812,14 @@ export class SdkExecutor implements Executor {
           if (state.tripReason) throw this.tripError(state);
           // PRD #3252 D8: ahead of every retry arm below (event-free, signal death, resume refusal).
           if (err instanceof PhaseSwitchUnverifiedError) throw err;
-          // A usage-limit death routes to the usage-limit wait path, unchanged.
-          if (err instanceof LimitReachedError) throw err;
+          if (err instanceof LimitReachedError) {
+            if (!ctx.waitForEvalLimit) throw err;
+            await ctx.waitForEvalLimit(err);
+            if (state.tripReason) throw this.tripError(state);
+            resumeId = state.lastTurnSessionId ?? resumeId;
+            replayAfterEventFree = hookConsulted;
+            continue;
+          }
           if (err instanceof EventFreeStreamError) {
             // issue #3179: retry like an empty turn, resuming the session driveTurn resolved.
             lastEventFree = err;

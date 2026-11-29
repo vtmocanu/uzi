@@ -13,7 +13,7 @@ import type { GitCache, CodeSnapshotBootCandidate } from "./git.js";
 import type { Logger } from "./log.js";
 import type { ActiveRunRegistry } from "./active-run-registry.js";
 import type { Outbox } from "./outbox.js";
-import { CodexCrossCheck, CrossCheckMalformedError, validateCodeVerdict } from "./codex/cross-check.js";
+import { CODEX_USAGE_CHECKPOINT_EVENT, CodexCrossCheck, CrossCheckMalformedError, validateCodeVerdict } from "./codex/cross-check.js";
 import type { SdkQueryFn } from "./sdk-executor.js";
 import { ClaudeCrossCheck } from "./claude-cross-check.js";
 import { SECRET_PATH_PREFIXES } from "./guardrails.js";
@@ -59,6 +59,10 @@ interface CrossCheckRunnerOptions {
   claudeQueryFn?: SdkQueryFn;
   /** Debounce window of the per-execute message batcher (config.messageBatchMs). Default 500. */
   batchMs?: number;
+  /** Test seam: the batcher's transient-failure trip window (default: the batcher's own). */
+  transientTripMs?: number;
+  /** Test seam: how often a pending (not yet eligible) usage checkpoint is retried. Default 300. */
+  checkpointRetryMs?: number;
   /** Registry of live runs' batcher rearm() hooks, shared with the other runners. */
   rearm?: Map<string, () => void>;
   /** Validated private-CA bundle (config.codexExtraCa); reaches only a provider-bound Codex checker's launch. */
@@ -174,9 +178,19 @@ export class CrossCheckRunner {
     let familyName = "unknown";
     let stageName = "unknown";
     const usageSeqs: number[] = [];
+    const checkpointSeqs = new Set<number>();
+    // Latest checkpoint offer not yet emitted, and the unref'd timer that retries it.
+    let pendingCheckpoint: Record<string, unknown> | undefined;
+    let retryTimer: NodeJS.Timeout | undefined;
+    const clearPending = (): void => {
+      pendingCheckpoint = undefined;
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = undefined;
+    };
     // Summary first (idempotent), then the one close: the terminal fence is batcher.currentSeq().
     let sessionEnded = false;
     const finishTelemetry = async (): Promise<void> => {
+      clearPending();
       // Capture is whole only when the checker reported crossing into the model
       // (CheckActivityRecorder.modelStarted) and its session then ended: a check that failed
       // before the model started reports incomplete, never "0 reads, complete".
@@ -254,6 +268,7 @@ export class CrossCheckRunner {
         makeRedactor(secrets), makeTextRedactor(secrets), {
           ...(this.opts.outbox ? { outbox: this.opts.outbox } : {}),
           generation,
+          ...(this.opts.transientTripMs !== undefined ? { transientTripMs: this.opts.transientTripMs } : {}),
         });
       batcher = b;
       rearmFn = () => b.rearm();
@@ -334,10 +349,45 @@ export class CrossCheckRunner {
       if (!checkout) throw new Error("checker checkout unavailable");
       modelInvoked = true;
       rec.attach(checkout, home);
+      let initSeq: number | undefined;
+      const attemptPending = (): void => {
+        if (!pendingCheckpoint) return;
+        if (batcherClosed || b.isTripped() || b.hasEverSpilled()) { clearPending(); return; }
+        const delivered = b.deliveredThroughSeq();
+        if (initSeq !== undefined && (b.tombstonedSeqs().seqs.has(initSeq) || b.optionalTombstonedSeqs().seqs.has(initSeq)
+          || b.journalOnlySeqs().seqs.has(initSeq))) { clearPending(); return; }
+        const eligible = initSeq !== undefined && delivered >= initSeq && delivered === b.currentSeq()
+          && !b.isSpilled() && b.undeliveredFromSeq() === undefined;
+        if (!eligible) {
+          if (!retryTimer) {
+            retryTimer = setTimeout(() => { retryTimer = undefined; attemptPending(); }, this.opts.checkpointRetryMs ?? 300);
+            retryTimer.unref?.();
+          }
+          return;
+        }
+        const payload = pendingCheckpoint;
+        clearPending();
+        b.emit({ kind: "status", agent: "cross-checker", payload, optional: true });
+        // emit() drops an over-size or second-outstanding optional frame without assigning a seq.
+        if (b.currentSeq() > delivered) checkpointSeqs.add(b.currentSeq());
+      };
       const text = await checker!.run(claim, checkout, home, cancel.signal, async (payload) => {
+        if (payload.event === CODEX_USAGE_CHECKPOINT_EVENT) {
+          // Issue #4842: a checkpoint is best-effort and cumulative, so the latest offer wins. An
+          // offer that is not yet eligible (init still in flight, channel busy) is kept pending and
+          // retried until it is emitted, superseded, or dropped for good; it never joins usageSeqs,
+          // so its loss cannot fail the check.
+          pendingCheckpoint = payload;
+          attemptPending();
+          return;
+        }
+        // The final result carries the totals: a still-pending checkpoint is stale and must not
+        // follow it.
+        if (payload.event === "result") clearPending();
         b.emit({ kind: "status", agent: "cross-checker", payload });
         usageSeqs.push(b.currentSeq());
-      }, code ? () => { nativeCleanupConfirmed = true; } : undefined, rec).finally(() => { sessionEnded = true; });
+        if (payload.event === "init") initSeq = b.currentSeq();
+      }, code ?() => { nativeCleanupConfirmed = true; } : undefined, rec).finally(() => { sessionEnded = true; });
       cancel.signal.throwIfAborted();
       // Summary, then the one close: every row is delivered (or journaled) before the verdict and the
       // fence. The model timer is paused across the close so a slow post cannot turn a finished
@@ -358,9 +408,12 @@ export class CrossCheckRunner {
         const verdict = validateCodeVerdict(text);
         const findings = verdict.findings;
         const activity = rec.coverageEvidence();
-        const captureDelivered = !b.isTripped() && b.undeliveredFromSeq() === undefined
+        // Best-effort checkpoint seqs never count against capture; a journal-only checkpoint is ignored,
+        // and optional tombstones never appear in tombstonedSeqs().
+        const journaled = b.journalOnlySeqs();
+        const captureDelivered = !b.isTripped() && b.undeliveredRequiredFromSeq() === undefined
           && !b.tombstonedSeqs().overflow && b.tombstonedSeqs().seqs.size === 0
-          && !b.journalOnlySeqs().overflow && b.journalOnlySeqs().seqs.size === 0;
+          && !journaled.overflow && [...journaled.seqs].every((s) => checkpointSeqs.has(s));
         const coverage = normalizeCodeCoverage(inventory ?? { paths: [], inventory_incomplete: true, omitted_paths: 0,
           omitted_count_exact: false, reasons: ["inventory_failed"] }, verdict.coverage, captureDelivered ? activity.reads : new Set(), activity.complete && captureDelivered);
         const probe = await this.client.reportState(runId, { status: "running", claim_generation: claim.claim_generation }, cancel.signal);
@@ -456,6 +509,7 @@ export class CrossCheckRunner {
       }
     } finally {
       if (timer) clearTimeout(timer);
+      clearPending();
       // A stale-claim return reports no terminal state; its batcher is still closed exactly once.
       await finishTelemetry();
       if (rearmFn && this.opts.rearm?.get(runId) === rearmFn) this.opts.rearm.delete(runId);

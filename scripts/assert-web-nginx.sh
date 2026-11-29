@@ -253,6 +253,11 @@ server {
         client_max_body_size 18m;
         return 200 '{"input":"STUB-SEMANTIC-INPUT"}';
     }
+    location = /api/worker/runs/12345678-1234-4123-8123-123456789012/eval-artifact {
+        client_max_body_size 5m;
+        add_header X-Eval-Stub reached;
+        return 200;
+    }
     include /usr/share/nginx/stub/cookie-proof.conf;
     include /usr/share/nginx/stub/mod-locations.conf;
     location = /api/identity {
@@ -385,6 +390,9 @@ cp "$W/approval-exact.bin" "$W/approval-over.bin"
 printf x >> "$W/approval-over.bin"
 dd if=/dev/zero of="$W/ordinary-over.bin" bs=1048576 count=1 2>/dev/null
 printf x >> "$W/ordinary-over.bin"
+dd if=/dev/zero of="$W/eval-exact.bin" bs=1048576 count=4 2>/dev/null
+cp "$W/eval-exact.bin" "$W/eval-over.bin"
+printf x >> "$W/eval-over.bin"
 find "$W" -type d -exec chmod 755 {} +
 find "$W" -type f -exec chmod 644 {} +
 
@@ -697,6 +705,12 @@ for v in $VARIANTS; do
     check "ordinary API: 1 MiB plus one byte rejected (got $STATUS)" has_status 413
     fetch "$v-worker-over" "$port" "/api/worker/runs/12345678-1234-4123-8123-123456789012/inputs" -X POST --data-binary "@$W/ordinary-over.bin"
     check "worker inputs: larger owner limit is not inherited (got $STATUS)" has_status 413
+    artifact_path=/api/worker/runs/12345678-1234-4123-8123-123456789012/eval-artifact
+    fetch "$v-eval-exact" "$port" "$artifact_path" -X POST --data-binary "@$W/eval-exact.bin"
+    check "eval artifact: exact 4 MiB accepted (got $STATUS)" has_status 200
+    check "eval artifact: reaches upstream" hhas "$v-eval-exact" x-eval-stub reached
+    fetch "$v-eval-over" "$port" "$artifact_path" -X POST --data-binary "@$W/eval-over.bin"
+    check "eval artifact: 4 MiB plus one byte rejected (got $STATUS)" has_status 413
   fi
 
   # --- runtime web modules ---------------------------------------------------------------

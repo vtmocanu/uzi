@@ -1,6 +1,6 @@
 # PRD #4809: Evals core, compare two run configurations on one open issue
 
-**Status**: Draft  
+**Status**: Done (2026-11-29)
 **Priority**: Normal  
 **Umbrella**: #4808  
 **Blocked by**: none
@@ -17,7 +17,7 @@ Acceptance examples:
 
 1. `uzi eval create --repo <id> --issue 42 --candidate a=claude:<model> --candidate b=codex:<model> --trials 2` returns a draft with its revision and an admission summary (frozen issue digest, base SHA, four planned trials, estimated spend or "no estimate", the capacity notice) and starts nothing. `uzi eval confirm <eval> --revision 1` starts the trials one at a time. Issue 42 gains no label, comment, branch or merge request, and no checkpoint, held, terminal or salvage ref appears on the forge.
 2. `uzi eval report <eval>` shows, per trial, `completed` or the failure reason, `active_ms`, `elapsed_ms`, `queue_ms`, `limit_wait_count`, cost with the folded `cost_status` (never shown as zero), and `uzi eval patch <eval> <trial>` downloads the frozen patch. A candidate on a custom provider carries a note that its duration reflects the provider endpoint.
-3. An eval created with `--spend-threshold 5` whose first two trials have an estimated spend of 6 USD admits no third trial; the eval ends `completed` with the remaining trials `not_started: spend_threshold`.
+3. An eval created with `--spend-threshold 5` whose first two trials have finalized metered cost of 6 USD admits no third trial; the eval ends `completed` with the remaining trials `not_started: spend_threshold`.
 
 ## Out of scope
 
@@ -52,6 +52,7 @@ Acceptance examples:
 - Run kind: `runkind_migration_test.go` drift test, the Delivery/Supporting partition test, a table test asserting every predicate's value for `eval_trial`, the agent profile exhaustiveness check, the web mirror test.
 - Capability: claim tests that a worker without `eval_trial_v1` never claims a trial and that health names the reason.
 - Forge silence: a route-table test of every worker route (refused or allowed for `eval_trial`); an agent test that a trial reaching delivery with an empty `forge_pat` throws before any network call, including the park and shutdown paths, using the existing fake-forge and fake-git fixtures.
+- Guard mutation results at `6f25eaa86`: in a disposable export, removing the worker claim check for a non-empty `forge_pat` made the focused agent test fail with `Missing expected exception`. With the API guard intact, the API route-table and refusal tests passed. Removing the API guard from `POST /runs/{id}/publish` then made the route-table test fail for both routers. The original tests passed with both guards present.
 - Sequential admission, spend threshold and no-human endings: evalsvc unit tests with a fake clock and fake usage.
 - E2E: `e2e/forge-fake/` gains no route; a phase asserting zero forge writes for an eval is listed as owed in the PR, not run in-run.
 
@@ -60,7 +61,7 @@ Acceptance examples:
 ### M1: One trial runs forge-silent and freezes its diff
 **Blocked by**: none
 Migration and tables; `eval_trial` kind with every predicate stated across api, fixtures, agent and web mirrors; `eval_trial_v1` capability; evalsvc create/confirm/get for one candidate and one trial; claim without `forge_pat`; worker profile (run-id branch at base, eval-artifact delivery); api refusals; unattended settlement (no-human endings, own wall, no requeue); artifact route with freeze and idempotent same-digest retry; CLI `create|confirm|get|patch`; the ADR recording I1 to I7 as they apply to the core (named by this issue number); docs page and changelog fragment.
-Acceptance: example 1 with one trial; the route-table and empty-credential tests pass and fail on a build that only skips the worker side.
+Acceptance: example 1 with one trial; both guards pass their positive checks. Removing the worker guard (or including a write credential on an eval-trial claim) fails the agent empty-credential test while the API still returns `eval_forge_write_refused`. Removing the API refusal mount separately fails the route-table test.
 
 ### M2: Two candidates, repeated trials, report, caps and cancel
 **Blocked by**: M1
@@ -69,7 +70,17 @@ Acceptance: examples 2 and 3; cancel stops admission and cancels the active tria
 
 ### Landing obligations
 - `full agent suite: exact-head PR CI`.
-- Full `test:api`, `test:web`, `gate:repo` pending exact-head PR CI.
+- Verify the strict packaged Codex conformance proof on the exact PR head. In the worker build environment, `task test:codex-m4` stopped while building the private-CA worker image. The root-directory group was `10001`, while the existing build assertion requires `0`. The failure reproduced with the unchanged base Dockerfile at `9b01869db`. Record the tested SHA and evidence that the packaged tests ran and passed. If PR path filters skip this leg, use the existing workflow dispatch or a compatible maintainer environment.
+- Full `test:api`, `test:web` and `gate:repo` remain pending exact-head PR CI, along with executed evidence from both `test-api-store-it` producers.
+
+## Implementation evidence
+
+- PostgreSQL 18 coverage exercises competing admission, finalized spend stopping a third trial, cancellation with no claim, cancellation racing a committed usage fold, frozen model and settings after service restart, and owner-scoped reports and artifact downloads.
+- Retention tests cover the storage ceiling, oldest-first eviction across finished evals, expiry before cleanup, and paginated cleanup that progresses past a locked owner. The independent worker and API forge-guard negative controls failed as expected when their respective guards were removed.
+- The bound legacy ephemeral worker could not claim. Reaping freed the slot, and the capable replacement claimed the trial.
+- The local `TestEvalWorkerFlowLiveDB` runtime was 4.42 seconds on the one-trial foundation and 6.10 seconds with the repeated-trial and restart cases on PostgreSQL 18. The expanded test covers two additional scenarios. CI critical-path, queue, rerun and cache effects remain unmeasured.
+- The PostgreSQL 18 repair checks also cover receipt replay after expiry and cap eviction, safe trial reasons, the spend-stop capacity release, progress past a contended owner, claim refusal after tool policy changes, and both cancel/delete orderings. A locally built CLI exercised control and human and JSON reports through the LiveDB-backed HTTP API.
+- The zero-forge-writes E2E phase remains owed as specified in Testing decisions. Exact-head CI and packaged Codex evidence remain landing checks. The local private-CA build stopped at the same Dockerfile step on the merged candidate and the pinned default-branch base.
 
 ## Decision Log
 
@@ -84,5 +95,6 @@ Acceptance: examples 2 and 3; cancel stops admission and cancels the active tria
 - **Two candidates.** The owner's question is A versus B; more candidates multiply cost and reviewer work.
 - **In-run cross-check off.** Plan cross-check can force a human gate, and the code-check child does not attach to this kind; turning it on per candidate would change what is compared.
 - **Limit waits reported by count, not subtracted.** Banking limit-wait seconds would be new accounting on every run kind. Rejected: failing a trial on a usage limit (noise unrelated to the configuration).
+- **Owner accepted the residual disk risk of plain Git fetch.** A cold cache requests the pinned commit, which can still bring a large pack and expand into a large checkout. The per-owner and per-eval admission limits and artifact caps leave aggregate worker load across owners and ordinary runs subject to the available worker slots and shared storage. No hard per-trial disk quota or aggregate eval disk budget is part of core. See [ADR-4809](../../adr/4809-evals-core.md#owner-decision-on-cold-git-disk-use).
 - **No feature switch; only the web UI waits.** The owner decided docs, CLI and API ship with each PRD and only the Evals tab waits for #4814. Rejected: an instance-wide off-by-default switch.
 - **"Pass" before grading is completion plus a non-empty diff,** stated as provisional; #4810 replaces it.

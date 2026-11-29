@@ -483,8 +483,8 @@ type Config struct {
 	WorkerTaskIdleTimeout      time.Duration // PRD #517 M5: interactive-task park idle cap (worker-side); rides the claim
 	RunMaxIterations           int           // implement⇄review loop cap (worker-side)
 
-	// AnalyticsSnapshotInterval is the cadence of the stored admin all-time Spend documents
-	// (issue #4771); 0 turns the feature off. UZI_ANALYTICS_SNAPSHOT_INTERVAL, default 4h.
+	// AnalyticsSnapshotInterval is the cadence of the stored admin all-users all-time documents
+	// (Spend, issue #4771; Reliability, Capacity, Quality and Flow, issue #4837); 0 turns the feature off. UZI_ANALYTICS_SNAPSHOT_INTERVAL, default 4h.
 	AnalyticsSnapshotInterval time.Duration
 	// HandoffRunTimeout / HandoffRunMaxIterations (issue #785) are the dedicated default
 	// wall-clock budget and iteration cap for a NON-interactive `uzi handoff` task run.

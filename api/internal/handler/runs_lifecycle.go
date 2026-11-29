@@ -1232,6 +1232,8 @@ func (h *Handler) CreateRunInput(w http.ResponseWriter, r *http.Request) {
 			// pause, extend, answer or other guarded owner write is a 409, never a 500.
 		case errors.Is(err, workersvc.ErrReviseCapReached):
 			httpx.Error(w, http.StatusConflict, "plan revision limit reached")
+		case errors.Is(err, workersvc.ErrEvalInputNotAllowed):
+			httpx.ErrorReason(w, http.StatusConflict, err.Error(), "eval_input_not_allowed")
 		case errors.Is(err, workersvc.ErrChatInputNotAllowed):
 			// 409: a chat run must steer through the chat message endpoint, which
 			// enforces the turn cap. The generic /inputs follow_up path would bypass it.

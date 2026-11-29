@@ -165,6 +165,15 @@ func TestFilterProtocol_KeepsCrossCheckV1(t *testing.T) {
 	}
 }
 
+func TestFilterProtocolKeepsEvalTrialV1(t *testing.T) {
+	if got := FilterProtocol([]string{EvalTrialV1}); !reflect.DeepEqual(got, []string{EvalTrialV1}) {
+		t.Fatalf("FilterProtocol(eval trial) = %v, want [%s]", got, EvalTrialV1)
+	}
+	if got := Filter([]string{EvalTrialV1}); len(got) != 0 {
+		t.Fatalf("eval trial protocol leaked into scheduler capabilities: %v", got)
+	}
+}
+
 func TestFilterProtocol_SeparateFromSchedulerVocabulary(t *testing.T) {
 	if got := FilterProtocol(Vocabulary()); len(got) != 0 {
 		t.Errorf("FilterProtocol(scheduler vocabulary) = %v, want empty (vocabularies must not overlap)", got)

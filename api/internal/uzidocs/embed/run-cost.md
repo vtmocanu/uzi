@@ -64,6 +64,12 @@ reconstruct the missing spend. Delivered frames retain the existing
 idempotent, additive per-leg fold. This is not an fsync or storage-crash
 recovery guarantee. See [ADR-2555](../adr/2555-run-usage-attribution.md).
 
+A Codex cross-check checker that is expired, superseded or cancelled keeps the
+usage its `codex_usage_checkpoint` events recorded (a lower bound). That usage
+counts in Spend and analytics, but the checker's own run page does not fold
+checkpoint events, so it can show no usage panel. See
+[Cross-check](./cross-check.md#rolling-out-activity).
+
 ## Rejected runs and failure accounting
 
 Usage outcomes count finished run rows, including runs with no usage. They

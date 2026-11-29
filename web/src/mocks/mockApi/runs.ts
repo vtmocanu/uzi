@@ -21,6 +21,7 @@ import { ApiError } from "../../lib/apiError";
 import { isCredentialSwitchRefusedLane } from "../../lib/credentialOverride";
 import { credentialSwitchHold } from "../../lib/credentialSwitchHold";
 import { diskWaitMode } from "../../lib/diskRecovery";
+import { isListedRunKind } from "../../lib/runKind";
 import { isTerminalRun } from "../../lib/runStatus";
 import { CODEX_CURATED_MODELS, CODEX_ROLE_MODELS } from "../../lib/codexModels";
 import {
@@ -430,10 +431,7 @@ function mockListRuns(params?: {
   view?: "summary";
 }): Promise<{ runs: RunListItem[] | RunSummaryItem[] }> {
   const items = listRunsFor()
-    // Chat conversations ride runs but have their own page (PRD #39), and judge
-    // is a repo-less meta-run — both are excluded here exactly as the real
-    // ListRunsForUser excludes them (`kind NOT IN ('chat', 'judge', 'cross_check')`, PRD #239 D4).
-    .filter((r) => r.kind !== "chat" && r.kind !== "judge" && r.kind !== "cross_check")
+    .filter((r) => isListedRunKind(r.kind))
     // Caller-scoped, like the real ListRunsForUser: other demo users' runs
     // (mockOtherRunOwners) belong to the admin all-users list only.
     .filter((r) => !(r.id in mockOtherRunOwners))
@@ -449,8 +447,7 @@ function mockAdminListRuns(params?: {
   view?: "summary";
 }): Promise<{ runs: RunListItem[] | RunSummaryItem[] }> {
   const items = listRunsFor()
-    // Like the real ListActiveRunsAll: no chat, judge or cross-check runs (#3987).
-    .filter((r) => !["chat", "judge", "cross_check"].includes(r.kind))
+    .filter((r) => isListedRunKind(r.kind))
     .filter((r) => !["completed", "failed", "cancelled"].includes(r.status))
     // Owner attribution: the mock's owner column is mockOtherRunOwners; every
     // other run belongs to the session admin. Before this map existed, EVERY
@@ -508,18 +505,14 @@ function runStartModelRefusal(harness: Harness, model: string): string {
 export const runsApi = {
   // ── Runs ────────────────────────────────────────────────────────────────────
   // Runs-in-progress count for the Runs nav badge (PRD #239). Counted LIVE from the
-  // fixtures the same way the real endpoint counts rows: non-terminal runs, excluding
-  // chat/judge kinds (Decision 1 + Decision 4), so the demo build shows a real number
-  // that moves as runs start and finish rather than a hardcoded constant. (It lived in
-  // the retired notifications mock module beside the bell's poll until PRD #1650.)
+  // fixtures the same way the real endpoint counts rows: listed, non-terminal runs.
   runsInProgressCount: async () => {
     // Other users' runs are excluded exactly as the real /me/runs/in-progress-count
     // is caller-scoped — the badge counts YOUR queue, not the factory's.
     const count = [...state.runs.values()].filter(
       (r) =>
         !isTerminalRun(r.status) &&
-        r.kind !== "chat" &&
-        r.kind !== "judge" &&
+        isListedRunKind(r.kind) &&
         !(r.id in mockOtherRunOwners),
     ).length;
     return delay({ count }, 40);

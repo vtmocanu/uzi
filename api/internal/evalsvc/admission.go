@@ -1,0 +1,399 @@
+package evalsvc
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
+
+	"github.com/vtmocanu/uzi/api/internal/store"
+	"github.com/vtmocanu/uzi/api/internal/workersvc"
+)
+
+func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateRequest) (View, error) {
+	req, err := normalize(req)
+	if err != nil {
+		return View{}, err
+	}
+	requestDigest, err := digestJSON(req)
+	if err != nil {
+		return View{}, err
+	}
+	key := store.GetEvalByIdempotencyKeyParams{OwnerUserID: ownerID, IdempotencyKey: req.IdempotencyKey}
+	if view, err := replayCreate(ctx, s.db, s.q, key, requestDigest); !errors.Is(err, pgx.ErrNoRows) {
+		return view, err
+	}
+	repo, err := getOwnedRepo(ctx, s.q, ownerID, req.RepoID)
+	if err != nil {
+		return View{}, err
+	}
+	if len(req.Candidates) != 2 {
+		return View{}, fmt.Errorf("%w: new evals require candidates a and b", ErrInvalidRequest)
+	}
+	issue, base, err := s.freezeSource(ctx, ownerID, repo, req)
+	if err != nil {
+		return View{}, err
+	}
+	issueDigest, err := digestJSON([2]string{issue.Title, issue.Description})
+	if err != nil {
+		return View{}, err
+	}
+	threshold, err := numericThreshold(req.SpendThresholdUSD)
+	if err != nil {
+		return View{}, err
+	}
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return View{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		return View{}, err
+	}
+	if err := store.LockSecretMutationShared(ctx, tx, ownerID); err != nil {
+		return View{}, err
+	}
+	q := s.q.WithTx(tx)
+	if err := q.LockEvalOwner(ctx, ownerID); err != nil {
+		return View{}, err
+	}
+	if view, err := replayCreate(ctx, tx, q, key, requestDigest); !errors.Is(err, pgx.ErrNoRows) {
+		return view, err
+	}
+	nonterminal, err := q.CountNonTerminalEvalsForOwner(ctx, ownerID)
+	if err != nil {
+		return View{}, err
+	}
+	if nonterminal >= 2 {
+		return View{}, fmt.Errorf("%w: owner already has two non-terminal evals", ErrInvalidRequest)
+	}
+	if _, err := getOwnedRepo(ctx, q, ownerID, repo.ID); err != nil {
+		return View{}, err
+	}
+	hasEnv, err := hasRepoEnv(ctx, tx, ownerID, repo.ID)
+	if err != nil {
+		return View{}, err
+	}
+	summary := AdmissionSummary{
+		IssueDigest: issueDigest, BaseSHA: base, TrialWallSeconds: trialWallSeconds,
+		SpendThresholdUSD: req.SpendThresholdUSD, HasRepoEnv: hasEnv,
+		CapacityNotice: "Each trial uses an ordinary run slot at normal priority.",
+		SpendNotice:    "Only metered costs from prior trials count. Subscription and unreported costs are unknown. The threshold provides no hard cost ceiling.",
+	}
+	frozen := make([]store.CreateEvalCandidateParams, 0, len(req.Candidates))
+	for _, candidate := range req.Candidates {
+		binding, err := s.freezeCandidate(ctx, q, ownerID, candidate)
+		if err != nil {
+			return View{}, err
+		}
+		frozen = append(frozen, binding)
+		candidate.Model = binding.Model
+		var revision *int32
+		if binding.ProviderID.Valid {
+			id := uuid.UUID(binding.ProviderID.Bytes)
+			candidate.ProviderID = &id
+			revision = &binding.ProviderRevision.Int32
+		}
+		summary.Candidates = append(summary.Candidates, AdmissionCandidate{Candidate: candidate, ProviderRevision: revision})
+		summary.MaxTrials += candidate.Trials
+	}
+	freezer, ok := s.harness.(evalSettingsFreezer)
+	if !ok {
+		return View{}, ErrCredentialBinding
+	}
+	settings, err := freezer.FreezeEvalTrialSettings(ctx, q, ownerID, repo.ID, trialWallSeconds, frozen)
+	if err != nil {
+		if errors.Is(err, workersvc.ErrEvalConfigurationInvalidated) {
+			return View{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+		}
+		return View{}, err
+	}
+	rawSettings, err := json.Marshal(settings)
+	if err != nil {
+		return View{}, err
+	}
+	summary.MaxIterations = &settings.MaxIterations
+	summary.PlanMaxRevisions = &settings.PlanMaxRevisions
+	summary.RepoDevboxOptIn = &settings.RepoDevbox
+	summary.ToolPackages = settings.ToolPackages
+	summary.EstimatedSpendUSD, err = estimateSpend(ctx, q, ownerID, repo.ID, settings, frozen)
+	if err != nil {
+		return View{}, err
+	}
+	raw, err := json.Marshal(storedAdmission{AdmissionSummary: summary, RequestDigest: requestDigest})
+	if err != nil {
+		return View{}, err
+	}
+	row, err := q.CreateEval(ctx, store.CreateEvalParams{
+		OwnerUserID: ownerID, RepoID: repo.ID, IdempotencyKey: req.IdempotencyKey,
+		IssueIid: req.IssueIID, IssueTitle: issue.Title, IssueBody: issue.Description,
+		IssueDigest: issueDigest, BaseSha: base, MaxTrials: summary.MaxTrials, TrialWallSeconds: trialWallSeconds,
+		SpendThresholdUsd: threshold, AdmissionSummary: raw, TrialSettings: rawSettings,
+	})
+	if err != nil {
+		return View{}, mapNotFound(err)
+	}
+	for _, candidate := range frozen {
+		candidate.EvalID = row.ID
+		inserted, err := q.CreateEvalCandidate(ctx, candidate)
+		if err != nil {
+			return View{}, err
+		}
+		for ordinal := int32(1); ordinal <= inserted.Trials; ordinal++ {
+			if _, err := q.CreateEvalTrial(ctx, store.CreateEvalTrialParams{CandidateID: inserted.ID, Ordinal: ordinal}); err != nil {
+				return View{}, err
+			}
+		}
+	}
+	view, err := loadView(ctx, tx, row)
+	if err != nil {
+		return View{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return View{}, err
+	}
+	return view, nil
+}
+
+type evalSettingsFreezer interface {
+	FreezeEvalTrialSettings(context.Context, *store.Queries, uuid.UUID, uuid.UUID, int32, []store.CreateEvalCandidateParams) (workersvc.EvalTrialSettings, error)
+}
+
+func estimateSpend(ctx context.Context, q *store.Queries, ownerID, repoID uuid.UUID, settings workersvc.EvalTrialSettings, candidates []store.CreateEvalCandidateParams) (*float64, error) {
+	var total float64
+	for _, candidate := range candidates {
+		effective := settings.Candidates[candidate.Label]
+		value, err := q.EstimateEvalCandidateCost(ctx, store.EstimateEvalCandidateCostParams{
+			OwnerUserID: ownerID, RepoID: pgconv.UUID(repoID), Harness: candidate.Harness,
+			Model: pgconv.TextPtr(effective.Model), Effort: pgconv.TextOrNull(candidate.Effort),
+			ProviderID: candidate.ProviderID, ProviderRevision: candidate.ProviderRevision,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !value.Valid {
+			return nil, nil
+		}
+		cost, err := value.Float64Value()
+		if err != nil {
+			return nil, err
+		}
+		total += cost.Float64 * float64(candidate.Trials)
+	}
+	return &total, nil
+}
+
+func replayCreate(ctx context.Context, db store.DBTX, q *store.Queries, key store.GetEvalByIdempotencyKeyParams, requestDigest string) (View, error) {
+	row, err := q.GetEvalByIdempotencyKey(ctx, key)
+	if err != nil {
+		return View{}, err
+	}
+	var summary storedAdmission
+	if err := json.Unmarshal(row.AdmissionSummary, &summary); err != nil {
+		return View{}, err
+	}
+	if summary.RequestDigest != requestDigest {
+		return View{}, ErrIdempotencyConflict
+	}
+	return loadView(ctx, db, row)
+}
+
+func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision int32) (View, error) {
+	if revision <= 0 {
+		return View{}, ErrInvalidRequest
+	}
+	// Recheck the issue on the forge before taking any lock: the forge call must not run
+	// inside the transaction. Only a draft at the requested revision is checked; an
+	// already-confirmed eval keeps returning its existing result below.
+	pre, err := s.q.GetEvalForOwner(ctx, store.GetEvalForOwnerParams{ID: id, OwnerUserID: ownerID})
+	if err != nil {
+		return View{}, mapNotFound(err)
+	}
+	if pre.Status == "draft" && pre.Revision == revision {
+		repo, err := getOwnedRepo(ctx, s.q, ownerID, pre.RepoID)
+		if err != nil {
+			return View{}, err
+		}
+		if _, err := s.openIssue(ctx, ownerID, repo, pre.IssueIid); err != nil {
+			return View{}, err
+		}
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return View{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		return View{}, err
+	}
+	q := s.q.WithTx(tx)
+	if err := store.LockSecretMutationShared(ctx, tx, ownerID); err != nil {
+		return View{}, err
+	}
+	if err := q.LockEvalOwner(ctx, ownerID); err != nil {
+		return View{}, err
+	}
+	row, err := q.LockEvalForOwner(ctx, store.LockEvalForOwnerParams{ID: id, OwnerUserID: ownerID})
+	if err != nil {
+		return View{}, mapNotFound(err)
+	}
+	if row.Revision != revision {
+		return View{}, ErrRevisionConflict
+	}
+	if row.Status != "draft" {
+		if !row.ConfirmedAt.Valid {
+			return View{}, ErrRevisionConflict
+		}
+		return loadView(ctx, tx, row)
+	}
+	var admission AdmissionSummary
+	if err := json.Unmarshal(row.AdmissionSummary, &admission); err != nil {
+		return View{}, err
+	}
+	if _, err := getOwnedRepo(ctx, q, ownerID, row.RepoID); err != nil {
+		return View{}, err
+	}
+	hasEnv, err := hasRepoEnv(ctx, tx, ownerID, row.RepoID)
+	if err != nil {
+		return View{}, err
+	}
+	if hasEnv != admission.HasRepoEnv {
+		return View{}, ErrAdmissionChanged
+	}
+	candidates, err := q.ListEvalCandidates(ctx, row.ID)
+	if err != nil {
+		return View{}, err
+	}
+	if !validTrialPlan(row.MaxTrials, candidates) {
+		return View{}, ErrRevisionConflict
+	}
+	settings, err := workersvc.DecodeEvalTrialSettings(row.TrialSettings, row.MaxTrials, row.TrialWallSeconds)
+	if err != nil {
+		return View{}, ErrAdmissionChanged
+	}
+	for _, candidate := range candidates {
+		if settings != nil {
+			if !matchesCandidateSettings(settings, candidate) {
+				return View{}, ErrAdmissionChanged
+			}
+			if !candidate.ProviderID.Valid {
+				continue
+			}
+		}
+		if err := s.validateFrozenCredential(ctx, q, ownerID, candidate); err != nil {
+			return View{}, err
+		}
+	}
+	row, err = q.ConfirmEval(ctx, store.ConfirmEvalParams{ID: id, OwnerUserID: ownerID, Revision: revision})
+	if err != nil {
+		return View{}, err
+	}
+	if row.MaxTrials == 1 {
+		if _, err := q.CreateEvalTrial(ctx, store.CreateEvalTrialParams{CandidateID: candidates[0].ID, Ordinal: 1}); err != nil {
+			return View{}, err
+		}
+	}
+	if err := s.advanceLocked(ctx, q, row); err != nil {
+		return View{}, err
+	}
+	view, err := s.getView(ctx, tx, q, ownerID, id)
+	if err != nil {
+		return View{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return View{}, err
+	}
+	return view, nil
+}
+
+func validTrialPlan(maxTrials int32, candidates []store.EvalCandidate) bool {
+	if maxTrials == 1 {
+		return len(candidates) == 1 && candidates[0].Trials == 1
+	}
+	return len(candidates) == 2 && candidates[0].Label == "a" && candidates[1].Label == "b" &&
+		candidates[0].Trials+candidates[1].Trials == maxTrials
+}
+
+// admitTrial attaches the run and its candidate binding in the same transaction.
+func (s *Service) admitTrial(ctx context.Context, q *store.Queries, ownerID, trialID uuid.UUID, candidate store.EvalCandidate, iterations pgtype.Int4, model pgtype.Text) (store.EvalTrial, error) {
+	trial, err := q.AdmitEvalTrial(ctx, store.AdmitEvalTrialParams{TrialID: trialID, OwnerUserID: ownerID, BudgetMaxIterations: iterations, EffectiveModel: model})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.EvalTrial{}, ErrAdmissionChanged
+	}
+	if err != nil {
+		return store.EvalTrial{}, err
+	}
+	if !trial.RunID.Valid {
+		return store.EvalTrial{}, errors.New("eval admission did not attach a run")
+	}
+	if !candidate.ProviderID.Valid {
+		if s.harness == nil {
+			return store.EvalTrial{}, ErrCredentialBinding
+		}
+		if err := s.harness.BindEvalVendorCredential(ctx, q, ownerID, uuid.UUID(trial.RunID.Bytes), candidate); err != nil {
+			if errors.Is(err, workersvc.ErrNoCredentialForHarness) {
+				return store.EvalTrial{}, ErrAdmissionChanged
+			}
+			return store.EvalTrial{}, err
+		}
+	}
+	return trial, nil
+}
+
+func (s *Service) Get(ctx context.Context, ownerID, id uuid.UUID) (View, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return View{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"); err != nil {
+		return View{}, err
+	}
+	return s.getView(ctx, tx, s.q.WithTx(tx), ownerID, id)
+}
+
+func (s *Service) getView(ctx context.Context, db store.DBTX, q *store.Queries, ownerID, id uuid.UUID) (View, error) {
+	row, err := q.GetEvalForOwner(ctx, store.GetEvalForOwnerParams{ID: id, OwnerUserID: ownerID})
+	if err != nil {
+		return View{}, mapNotFound(err)
+	}
+	return loadView(ctx, db, row)
+}
+
+func loadView(ctx context.Context, db store.DBTX, row store.Eval) (View, error) {
+	view := View{ID: row.ID, Revision: row.Revision, Status: row.Status, FailureReason: row.FailureReason.String}
+	if err := json.Unmarshal(row.AdmissionSummary, &view.AdmissionSummary); err != nil {
+		return View{}, fmt.Errorf("read eval admission summary: %w", err)
+	}
+	trials, err := listTrialViews(ctx, db, row)
+	if err != nil {
+		return View{}, err
+	}
+	view.Trials = trials
+	if row.ConfirmedAt.Valid && row.MaxTrials == 1 {
+		if len(trials) != 1 {
+			return View{}, ErrNotFound
+		}
+		view.TrialID = &trials[0].ID
+	}
+	return view, nil
+}
+
+func (s *Service) Patch(ctx context.Context, ownerID, evalID, trialID uuid.UUID) ([]byte, error) {
+	const query = `SELECT t.patch FROM eval_trials t JOIN evals e ON e.id = t.eval_id
+		WHERE e.owner_user_id = $1 AND e.id = $2 AND t.id = $3
+		  AND t.artifact_receipt_id IS NOT NULL AND t.patch IS NOT NULL
+		  AND (e.finished_at IS NULL OR e.finished_at > statement_timestamp() - interval '30 days')`
+	var patch []byte
+	if err := s.db.QueryRow(ctx, query, ownerID, evalID, trialID).Scan(&patch); err != nil {
+		return nil, mapNotFound(err)
+	}
+	return patch, nil
+}
