@@ -1253,7 +1253,7 @@ func TestOperatorFinalDecisionAgainstAdminDeleteLiveDB(t *testing.T) {
 // collides with a row of the other credential table never opens it. Each shape refuses at claim as
 // provider_binding_stale with zero opens of either table's key.
 func TestOperatorCollidingIdentityIsStaleLiveDB(t *testing.T) {
-	const userSecretOpen = "-- name: GetUserSecretCiphertextByID"
+	const perUserSealedReadMarker = "-- name: GetUserSecretCiphertextByID"
 	t.Run("operator_key run whose key id is a real user_secrets row of the same user", func(t *testing.T) {
 		f := newOpClaim(t)
 		f.d.grant()
@@ -1266,7 +1266,7 @@ func TestOperatorCollidingIdentityIsStaleLiveDB(t *testing.T) {
 		if n := sinkReads(f.trace); n != 0 {
 			t.Fatalf("custody key reads = %d, want zero", n)
 		}
-		if f.trace.anyMentions(userSecretOpen) {
+		if f.trace.anyMentions(perUserSealedReadMarker) {
 			t.Fatal("the user_secrets key was opened for an organization binding")
 		}
 	})
@@ -1282,7 +1282,7 @@ func TestOperatorCollidingIdentityIsStaleLiveDB(t *testing.T) {
 		if n := sinkReads(f.trace); n != 0 {
 			t.Fatalf("custody key reads = %d, want zero", n)
 		}
-		if f.trace.anyMentions(userSecretOpen) {
+		if f.trace.anyMentions(perUserSealedReadMarker) {
 			t.Fatal("a user_secrets key was opened for a colliding custody id")
 		}
 	})
@@ -1298,7 +1298,7 @@ func TestOperatorCollidingIdentityIsStaleLiveDB(t *testing.T) {
 		if n := sinkReads(f.trace); n != 0 {
 			t.Fatalf("custody key reads = %d, want zero", n)
 		}
-		if f.trace.anyMentions(userSecretOpen) {
+		if f.trace.anyMentions(perUserSealedReadMarker) {
 			t.Fatal("the per-user key was opened for an operator_key binding")
 		}
 	})
