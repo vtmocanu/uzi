@@ -170,7 +170,7 @@ func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	const definition = `SELECT pg_get_functiondef('fn_placement_admitting_workers(runs,text,timestamptz,timestamptz,interval,boolean,text[])'::regprocedure)`
-	// liveHead is the live definition, read before any Down is applied. It is the 00560 definition
+	// liveHead is the live definition, read before any Down is applied. It is the 00561 definition
 	// (the run_env_v2 clause over fn_run_env_capability_ok); the user-scope Down lands on the
 	// checker migration's definition, which is the head the rest of the chain steps back from.
 	var liveHead string
@@ -190,7 +190,7 @@ func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 	if head == liveHead || !strings.Contains(head, "'run_env_v1' = ANY(w.protocol_capabilities)") || strings.Contains(head, "fn_run_env_capability_ok") {
 		t.Fatal("user-scope Down did not restore the run_env_v1 claim clause")
 	}
-	// The helpers the 00560 Up created are gone after its Down, and a retried Up recreates them.
+	// The helpers the 00561 Up created are gone after its Down, and a retried Up recreates them.
 	var helpers int
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM pg_proc WHERE proname IN ('fn_run_env_capability_ok', 'fn_run_env_effective_versions')`).Scan(&helpers); err != nil || helpers != 0 {
 		t.Fatalf("helper functions left after the user-scope Down: %d (%v)", helpers, err)

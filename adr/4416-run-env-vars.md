@@ -858,7 +858,7 @@ pending deletion, and Disable never refused for budget.
 Decisions:
 
 - **One definition of the effective set.** `fn_run_env_effective_versions(user, repo)` (migration
-  `00560_run_env_user_scope.sql`, a draft number renumbered at merge) returns the enabled live
+  `00561_run_env_user_scope.sql`, renumbered from draft 00560 at merge) returns the enabled live
   versions of the repo plus the enabled live user versions whose name no live repo variable of that
   repo holds. A repo variable of the same name wins; a **disabled** repo variable still hides the
   user one for that repo; one pending deletion or retired does not. Claim, placement, run health

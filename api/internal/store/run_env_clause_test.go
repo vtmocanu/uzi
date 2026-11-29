@@ -12,7 +12,7 @@ import (
 // demand arm of ListUnplaceableQueuedRunsForEphemeral. Every site decides the run's lane with
 // fn_run_env_lane and inlines no kind list, so the lane has one definition (the function, pinned
 // to leadcfg.LeadLane by TestRunEnvLaneFunctionLiveDB), and decides the rest with
-// fn_run_env_capability_ok, so the effective-set rule has one definition too (migration 00560).
+// fn_run_env_capability_ok, so the effective-set rule has one definition too (migration 00561).
 
 // runEnvClauseRE is the whole capability-first claim clause. The aliases and the capability array
 // are captured so every reference in one clause must use the same run alias and the same array.

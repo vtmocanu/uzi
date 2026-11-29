@@ -3,7 +3,7 @@
 
 -- name: ListRunEnvEffectiveForRun :many
 -- The versions a claim of this run delivers: the (var_id, rev) list of
--- fn_run_env_effective_versions (migration 00560): the enabled, live repo-scope rows of the run's
+-- fn_run_env_effective_versions (migration 00561): the enabled, live repo-scope rows of the run's
 -- repo, plus the enabled, live user-scope rows of its owner whose name no live repo row holds. The
 -- user-scope arm is empty for a run with no repo. The ciphertext and the columns its AAD is rebuilt from come back
 -- with each row; the caller opens them (a locked vault withholds the claim, never a value).
