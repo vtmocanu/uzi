@@ -801,6 +801,65 @@ WHERE p.id = $1
 FOR SHARE OF p`
 )
 
+// The statements the M1 image (base aaaa7123c, the image PRD #4540 M2 rolls back to) runs against the
+// shared catalogue and the recipient-visibility reads, copied verbatim from its generated queries (the sqlc
+// name header dropped, bind order as generated). They predate the grants table and the all-users column, so
+// an image-only rollback keeps those M2 rows and these statements never read them: the recipient-visible
+// reads still admit only per-user-key definitions, while the admin catalogue and the cap count still see
+// the organization-funded ones.
+const (
+	m1CountSharedModelProviders = `SELECT count(*) FROM model_providers WHERE owner_user_id IS NULL AND credential_mode IN ('per_user_key', 'operator_key')`
+	m1ListVisibleProviders      = `SELECT p.id, p.name, p.engine, p.current_revision, p.retired_at, p.created_at,
+       p.credential_mode, p.owner_user_id,
+       r.protocol, r.base_url, r.auth_style, r.model_map,
+       k.id AS key_secret_id, k.disabled_at AS key_disabled_at, k.enablement_rev AS key_enablement_rev,
+       t.auth_result AS probe_auth_result, t.tool_result AS probe_tool_result, t.probed_at AS probed_at
+FROM model_providers p
+JOIN model_provider_revisions r ON r.provider_id = p.id AND r.revision = p.current_revision
+LEFT JOIN user_secrets k ON k.user_id = $1::uuid AND k.provider_id = p.id
+     AND k.kind = CASE p.engine WHEN 'claude' THEN 'anthropic_compatible_key' WHEN 'codex' THEN 'openai_compatible_key' END
+LEFT JOIN model_provider_key_test_results t ON t.provider_id = p.id AND t.user_id = $1::uuid
+     AND t.revision = p.current_revision AND t.key_secret_id = k.id AND t.key_enablement_rev = k.enablement_rev
+WHERE (p.owner_user_id = $1::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+ORDER BY lower(p.name), p.id`
+	m1GetVisibleProviderForUse = `SELECT p.id, p.name, p.engine, p.current_revision, p.retired_at, p.created_at,
+       p.credential_mode, p.owner_user_id,
+       r.protocol, r.base_url, r.auth_style, r.model_map,
+       k.id AS key_secret_id, k.disabled_at AS key_disabled_at, k.enablement_rev AS key_enablement_rev,
+       t.auth_result AS probe_auth_result, t.tool_result AS probe_tool_result, t.probed_at AS probed_at
+FROM model_providers p
+JOIN model_provider_revisions r ON r.provider_id = p.id AND r.revision = p.current_revision
+LEFT JOIN user_secrets k ON k.user_id = $1::uuid AND k.provider_id = p.id
+     AND k.kind = CASE p.engine WHEN 'claude' THEN 'anthropic_compatible_key' WHEN 'codex' THEN 'openai_compatible_key' END
+LEFT JOIN model_provider_key_test_results t ON t.provider_id = p.id AND t.user_id = $1::uuid
+     AND t.revision = p.current_revision AND t.key_secret_id = k.id AND t.key_enablement_rev = k.enablement_rev
+WHERE p.id = $2
+  AND (p.owner_user_id = $1::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))`
+	m1LockModelProviderForShare = `SELECT p.id, p.current_revision, p.retired_at FROM model_providers p
+WHERE p.id = $1
+  AND (p.owner_user_id = $2::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+FOR SHARE OF p`
+	m1LockVisibleProviderForKeyMutation = `SELECT p.id, p.engine, p.current_revision, p.retired_at, p.credential_mode, p.owner_user_id
+FROM model_providers p
+WHERE p.id = $1
+  AND (p.owner_user_id = $2::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+FOR KEY SHARE OF p`
+	m1LockSharedModelProviderForEdit = `SELECT p.id, p.name, p.engine, p.current_revision, p.retired_at, p.credential_mode FROM model_providers p
+WHERE p.id = $1 AND p.owner_user_id IS NULL AND p.credential_mode IN ('per_user_key', 'operator_key')
+FOR NO KEY UPDATE OF p`
+	m1GetUserProviderSource = `SELECT u.claude_provider_id AS provider_id,
+       p.engine, r.protocol, p.current_revision, p.retired_at,
+       r.base_url, r.auth_style, r.model_map,
+       k.id AS key_secret_id, k.kind AS key_kind, k.provider_id AS key_provider_id,
+       k.disabled_at AS key_disabled_at, k.enablement_rev AS key_enablement_rev
+FROM users u
+LEFT JOIN model_providers p ON p.id = u.claude_provider_id
+ AND (p.owner_user_id = u.id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')) AND p.engine = $1
+LEFT JOIN model_provider_revisions r ON r.provider_id = p.id AND r.revision = p.current_revision
+LEFT JOIN user_secrets k ON k.user_id = u.id AND k.provider_id = p.id AND k.kind = CASE p.engine WHEN 'claude' THEN 'anthropic_compatible_key' WHEN 'codex' THEN 'openai_compatible_key' END
+WHERE u.id = $2 AND $1::text = 'claude'`
+)
+
 // TestSharedScopeImageOnlyRollbackLiveDB: with the new schema and the previous API image, the writes that
 // cannot fill the scope columns fail (provider insert, key insert, Claude source set and clear, and since
 // 00538 a Codex source set from a cleared state and a Codex clear), while the stop levers keep working:
@@ -1031,6 +1090,151 @@ func TestSharedScopeImageOnlyRollbackLiveDB(t *testing.T) {
 	}
 	if newCount != oldCount+1 {
 		t.Errorf("shared count: the current statement = %d, the pre-M1 statement = %d; want the current one to include the single organization-funded definition", newCount, oldCount)
+	}
+
+	// PRD #4540 M2 R14: the rolled-back image keeps the M2 schema WITH grants rows and the all-users flag
+	// set on the organization-funded definition. The M1 image's statements (copied above) never read
+	// either: no recipient-visible read shows the definition to a granted user, and the admin catalogue
+	// and the cap count see it exactly as they did under M1.
+	granted, _ := newProductUser(ctx, t, pool)
+	for _, u := range []uuid.UUID{granted, a} {
+		if n, err := q.InsertModelProviderGrant(ctx, store.InsertModelProviderGrantParams{ProviderID: op.ID, UserID: u}); err != nil || n != 1 {
+			t.Fatalf("granting the organization-funded definition: %d rows, %v", n, err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `UPDATE model_providers SET operator_all_users = true WHERE id = $1`, op.ID); err != nil {
+		t.Fatalf("setting the all-users flag: %v", err)
+	}
+	rowIDs := func(sql string, args ...any) map[uuid.UUID]bool {
+		t.Helper()
+		rows, err := pool.Query(ctx, sql, args...)
+		if err != nil {
+			t.Fatalf("M1 statement: %v", err)
+		}
+		defer rows.Close()
+		ids := map[uuid.UUID]bool{}
+		for rows.Next() {
+			vals, err := rows.Values()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids[uuid.UUID(vals[0].([16]byte))] = true
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	for _, u := range []uuid.UUID{granted, a} {
+		listed := rowIDs(m1ListVisibleProviders, u)
+		if listed[op.ID] || !listed[sh.ID] {
+			t.Errorf("the M1 recipient list for a granted user shows organization-funded=%t per-user-key=%t, want false and true", listed[op.ID], listed[sh.ID])
+		}
+		for _, c := range []struct {
+			name, sql string
+			args      func(id uuid.UUID) []any
+		}{
+			{"recipient read for use", m1GetVisibleProviderForUse, func(id uuid.UUID) []any { return []any{u, id} }},
+			{"freeze share lock", m1LockModelProviderForShare, func(id uuid.UUID) []any { return []any{id, u} }},
+			{"key mutation lock", m1LockVisibleProviderForKeyMutation, func(id uuid.UUID) []any { return []any{id, u} }},
+		} {
+			if got := rowCount(c.sql, c.args(sh.ID)...); got != 1 {
+				t.Errorf("control: the M1 %s on a per-user-key definition returned %d rows, want 1", c.name, got)
+			}
+			if got := rowCount(c.sql, c.args(op.ID)...); got != 0 {
+				t.Errorf("the M1 %s on a granted organization-funded definition returned %d rows, want 0", c.name, got)
+			}
+		}
+	}
+	// A selection forced onto the definition reads, through the M1 source reader, as a selected source whose
+	// definition is invisible: provider_missing, so the old image fails closed with no vendor fallback.
+	if _, err := pool.Exec(ctx, `UPDATE users SET claude_provider_id = $2, claude_provider_scope_id = '00000000-0000-0000-0000-000000000000' WHERE id = $1`, granted, op.ID); err != nil {
+		t.Fatalf("forcing the selection: %v", err)
+	}
+	var m1Src store.GetUserProviderSourceRow
+	if err := pool.QueryRow(ctx, m1GetUserProviderSource, "claude", granted).Scan(&m1Src.ProviderID, &m1Src.Engine, &m1Src.Protocol,
+		&m1Src.CurrentRevision, &m1Src.RetiredAt, &m1Src.BaseUrl, &m1Src.AuthStyle, &m1Src.ModelMap, &m1Src.KeySecretID, &m1Src.KeyKind,
+		&m1Src.KeyProviderID, &m1Src.KeyDisabledAt, &m1Src.KeyEnablementRev); err != nil {
+		t.Fatalf("the M1 image reading the Claude source: %v", err)
+	}
+	if got := workersvc.EvaluateProviderSource("claude", m1Src, allowAll); got.State != workersvc.ProviderSourceUnusable ||
+		got.Reason != workersvc.SourceUnusableProviderMissing || got.ProviderID != op.ID {
+		t.Errorf("the M1 image reading a granted organization selection = %+v, want unusable %s for %s", got, workersvc.SourceUnusableProviderMissing, op.ID)
+	}
+	// The admin side: the M1 admin lock still reaches the definition (admin-only by construction) and the
+	// M1 cap count equals the current one, so the cap is not overshot by an M1 image.
+	if got := rowCount(m1LockSharedModelProviderForEdit, op.ID); got != 1 {
+		t.Errorf("the M1 shared edit lock on the organization-funded definition returned %d rows, want 1", got)
+	}
+	var m1Count int64
+	if err := pool.QueryRow(ctx, m1CountSharedModelProviders).Scan(&m1Count); err != nil {
+		t.Fatal(err)
+	}
+	if m1Count != newCount || m1Count != oldCount+1 {
+		t.Errorf("shared count: M1 statement = %d, current = %d, pre-M1 = %d; want M1 == current == pre-M1 + 1", m1Count, newCount, oldCount)
+	}
+
+	// PRD #4540 R14 re-upgrade: an old image settles an organization-bound claim as stale (it cannot open
+	// an operator_key binding), leaving a paused provider_binding_stale issue, task and chat and a failed
+	// judge and job, each still carrying the operator binding. After the upgrade back the promoter's
+	// worklist excludes the holds, and an owner Resume refuses them (the next claim would refuse again).
+	// The promoter itself and real claimed runs are covered in the workersvc LiveDB tests.
+	resUser, _ := newProductUser(ctx, t, pool)
+	conn, repo := uuid.New(), uuid.New()
+	mustExec(ctx, t, pool, `INSERT INTO forge_connections(id,user_id,forge_type,base_url,bot_username,bot_forge_user_id,token_ciphertext) VALUES($1,$2,'github','https://example.com','bot',1,'x')`, conn, resUser)
+	mustExec(ctx, t, pool, `INSERT INTO repos(id,connection_id,forge_project_id,path_with_namespace,web_url,default_branch) VALUES($1,$2,1,'example/rollback','https://example.com/rollback','main')`, repo, conn)
+	const bindCols = `model_provider_id,model_provider_revision,model_provider_key_mode,model_provider_key_secret_id,model_provider_key_rev`
+	paused := map[string]uuid.UUID{"issue": uuid.New(), "task": uuid.New(), "chat": uuid.New()}
+	mustExec(ctx, t, pool, `INSERT INTO runs(id,user_id,repo_id,kind,issue_iid,issue_title,issue_description,harness,status,hold_reason,`+bindCols+`)
+		VALUES($1,$2,$3,'issue',7,'t','d','claude','paused','provider_binding_stale',$4,1,'operator_key',$5,$6)`, paused["issue"], resUser, repo, op.ID, custody.ID, custody.KeyRev)
+	mustExec(ctx, t, pool, `INSERT INTO runs(id,user_id,repo_id,kind,branch,issue_title,issue_description,harness,status,hold_reason,`+bindCols+`)
+		VALUES($1,$2,$3,'task','uzi/task/rollback','t','d','claude','paused','provider_binding_stale',$4,1,'operator_key',$5,$6)`, paused["task"], resUser, repo, op.ID, custody.ID, custody.KeyRev)
+	mustExec(ctx, t, pool, `INSERT INTO runs(id,user_id,kind,issue_title,issue_description,title,trigger_source,harness,status,hold_reason,`+bindCols+`)
+		VALUES($1,$2,'chat','hi','hi','hi','chat','claude','paused','provider_binding_stale',$3,1,'operator_key',$4,$5)`, paused["chat"], resUser, op.ID, custody.ID, custody.KeyRev)
+	failed := map[string]uuid.UUID{"judge": uuid.New(), "job": uuid.New()}
+	mustExec(ctx, t, pool, `INSERT INTO runs(id,user_id,kind,target_run_id,issue_title,issue_description,harness,status,fail_origin,failure_reason,`+bindCols+`)
+		VALUES($1,$2,'judge',$3,'t','d','claude','failed','credential_unavailable','provider_binding_stale',$4,1,'operator_key',$5,$6)`, failed["judge"], resUser, paused["issue"], op.ID, custody.ID, custody.KeyRev)
+	mustExec(ctx, t, pool, `INSERT INTO runs(id,user_id,kind,job_type,issue_title,issue_description,harness,status,fail_origin,failure_reason,`+bindCols+`)
+		VALUES($1,$2,'job','research','t','d','claude','failed','credential_unavailable','provider_binding_stale',$3,1,'operator_key',$4,$5)`, failed["job"], resUser, op.ID, custody.ID, custody.KeyRev)
+	listedRuns, err := q.ListCredentialDisabledRuns(ctx, store.ListCredentialDisabledRunsParams{UserID: resUser, PageSize: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listedRuns) != 0 {
+		t.Errorf("the promoter worklist lists %d of the stale operator-bound runs, want 0", len(listedRuns))
+	}
+	owners, err := q.ListCredentialDisabledUsers(ctx, store.ListCredentialDisabledUsersParams{PageSize: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range owners {
+		if o == resUser {
+			t.Errorf("the sweep worklist lists the owner of the stale operator-bound runs")
+		}
+	}
+	// Control: the same shape of run paused by its owner (no hold reason) resumes, so the refusals below are
+	// the stale hold's and not an artifact of the seeded row.
+	control := uuid.New()
+	mustExec(ctx, t, pool, `INSERT INTO runs(id,user_id,repo_id,kind,issue_iid,issue_title,issue_description,harness,status,`+bindCols+`)
+		VALUES($1,$2,$3,'issue',8,'t','d','claude','paused',$4,1,'operator_key',$5,$6)`, control, resUser, repo, op.ID, custody.ID, custody.KeyRev)
+	if _, err := q.ResumePausedRun(ctx, store.ResumePausedRunParams{ID: control, UserID: resUser, GlobalTimeoutSeconds: 3600}); err != nil {
+		t.Fatalf("control: Resume of an owner-paused operator-bound run = %v, want it resumed", err)
+	}
+	for kind, id := range paused {
+		if _, err := q.ResumePausedRun(ctx, store.ResumePausedRunParams{ID: id, UserID: resUser, GlobalTimeoutSeconds: 3600}); !errors.Is(err, pgx.ErrNoRows) {
+			t.Errorf("Resume of the paused stale %s run = %v, want it refused (no row)", kind, err)
+		}
+	}
+	for _, id := range []uuid.UUID{paused["issue"], paused["task"], paused["chat"], failed["judge"], failed["job"]} {
+		var status, mode string
+		var bound uuid.UUID
+		var rev int64
+		if err := pool.QueryRow(ctx, `SELECT status, model_provider_key_mode, model_provider_id, model_provider_key_rev FROM runs WHERE id = $1`, id).Scan(&status, &mode, &bound, &rev); err != nil {
+			t.Fatal(err)
+		}
+		if (status != "paused" && status != "failed") || mode != "operator_key" || bound != op.ID || rev != custody.KeyRev {
+			t.Errorf("run %s after the re-upgrade reads = %s/%s/%s/%d, want its parked or failed state and operator binding preserved", id, status, mode, bound, rev)
+		}
 	}
 }
 
