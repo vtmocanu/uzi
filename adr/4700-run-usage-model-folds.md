@@ -165,7 +165,7 @@ failure or power loss.
   (existing ids first, capped at `LaneLimit`). Accepted trade-off: when retries use up a
   lane, that tick's fresh ids are queued unattempted and come back as single-run retries
   (correct, at lower throughput under sustained load).
-- A batch that hit a lane deadline is retried run by run on subsequent passes, subject to the
+- A batch that hit a lane deadline is retried run by run on subsequent ticks, subject to the
   per-tick retry allowance; a run that fails
   alone is skipped for 10 minutes. A single run cut short by the deadline is skipped only when
   at least half a lane budget remained after it acquired the semaphore; one whose ctx ended before
