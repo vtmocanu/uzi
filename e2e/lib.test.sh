@@ -3829,6 +3829,10 @@ fwl_expect "unhandled POST"                "$FWL_TS unhandled POST /api/v4/proje
 fwl_expect "unhandled PUT"                 "$FWL_DC unhandled PUT /api/v4/projects/1/anything" match
 fwl_expect "unhandled PATCH"               "$FWL_TS unhandled PATCH /x" match
 fwl_expect "unhandled DELETE"              "$FWL_TS unhandled DELETE /x" match
+fwl_expect "unhandled OPTIONS (any non-GET)"  "$FWL_TS unhandled OPTIONS /x" match
+fwl_expect "unhandled HEAD (any non-GET)"     "$FWL_TS unhandled HEAD /x" match
+fwl_expect "unhandled /api/v3 PATCH"         "$FWL_TS unhandled /api/v3 PATCH /api/v3/repos/o/r" match
+fwl_expect "unhandled GETX is not GET"       "$FWL_TS unhandled GETX /x" match
 fwl_expect "unhandled /api/v3 POST"        "$FWL_TS unhandled /api/v3 POST /api/v3/repos/o/r/issues" match
 fwl_expect "unhandled GET is a read"       "$FWL_TS unhandled GET /api/v4/projects/1/other" nomatch
 fwl_expect "window start marker (GET)"     "$FWL_TS unhandled GET /_e2e-window-start-abc123" nomatch

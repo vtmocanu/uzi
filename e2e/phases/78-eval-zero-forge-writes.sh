@@ -74,7 +74,7 @@ if [ "$1" != prepared ]; then
   exit 0
 fi
 while read -r old new ref; do
-  printf "%s %s %s\n" "$old" "$new" "$ref" >> e2e-ref-updates.log || exit 1
+  printf "%s %s %s\n" "$old" "$new" "$ref" >> e2e-ref-updates.log || { echo "e2e78-journal-append-failed" >&2; exit 1; }
 done
 exit 0
 '
@@ -109,7 +109,7 @@ ez_git() { local g="$1"; shift; seed_git -C "$g" "$@"; }
 # Runs on every exit (fail() exits). Records each cleanup error and appends it to the first
 # failure; the exit status stays non-zero when the body failed or a cleanup step failed.
 ez_cleanup() {
-  local rc="$1" errs=() g n s deadline msg
+  local rc="$1" errs=() g n s deadline msg canaries
   trap - EXIT
   set +e
   # 1. the eval: cancel while non-terminal, wait until terminal, delete.
@@ -141,10 +141,14 @@ ez_cleanup() {
         || errs+=("could not restore the displaced journal in $g")
       rm -f "$g/e2e-ref-updates.log.e2e78-displaced"
     fi
-    while read -r n; do
-      [ -n "$n" ] || continue
-      ez_git "$g" update-ref -d --no-deref "$n" 2>/dev/null || errs+=("could not remove canary ref $n in $g")
-    done < <(ez_git "$g" for-each-ref --format='%(refname)' refs/e2e-canary 2>/dev/null)
+    if canaries="$(ez_git "$g" for-each-ref --format='%(refname)' refs/e2e-canary 2>&1)"; then
+      while read -r n; do
+        [ -n "$n" ] || continue
+        ez_git "$g" update-ref -d --no-deref "$n" 2>/dev/null || errs+=("could not remove canary ref $n in $g")
+      done <<<"$canaries"
+    else
+      errs+=("could not list canary refs in $g: $(printf '%s' "$canaries" | head -c 200)")
+    fi
     rmdir "$g/refs/e2e-canary" 2>/dev/null
   done
   "${COMPOSE[@]}" exec -T agent rm -rf "$EZ_AGENT_SRC" >/dev/null 2>&1 \
@@ -159,7 +163,7 @@ ez_cleanup() {
         errs+=("hooks/reference-transaction in $g is not this phase's hook; left in place")
       fi
     fi
-    rm -f "$g/e2e-ref-updates.log" || errs+=("could not remove the journal in $g")
+    rm -f "$g/e2e-ref-updates.log" "$g/hooks/.reference-transaction.e2e78-tmp" || errs+=("could not remove the journal in $g")
   done
   for g in "${EZ_BACKED_UP[@]+"${EZ_BACKED_UP[@]}"}"; do
     if [ -e "$g/hooks/reference-transaction" ] || [ -L "$g/hooks/reference-transaction" ]; then
@@ -213,6 +217,30 @@ ez_leg_a() {
   }'
 }
 
+# ez_git_stats - the fake's smart-HTTP receive-pack counter; fails unless it is a number.
+ez_git_stats() {
+  local v
+  v="$(fake_state | jq -r '.gitStats.receivePackPosts')" || return 1
+  [[ "$v" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$v"
+}
+
+# ez_journal_saw BARE FROM_LINE REF create|delete [SHA] - true when a journal line after FROM_LINE
+# records REF created at SHA (new value SHA) or deleted (new value all zeros).
+ez_journal_saw() {
+  local want z=0000000000000000000000000000000000000000
+  if [ "$4" = create ]; then want="$5"; else want="$z"; fi
+  tail -n +"$(($2 + 1))" "$1/e2e-ref-updates.log" | awk -v r="$3" -v w="$want" '$3 == r && $2 == w { f = 1 } END { exit !f }'
+}
+
+# ez_differ X Y - prints "differ" only when diff exits 1 (a real difference); "same" for 0 and
+# "error" for any other status, so a comparison error never passes as a detected write.
+ez_differ() {
+  local rc=0
+  diff -r "$1" "$2" >/dev/null 2>&1 || rc=$?
+  case "$rc" in 0) echo same ;; 1) echo differ ;; *) echo error ;; esac
+}
+
 # ez_instance - leg (e): the forge-fake container identity.
 ez_instance() {
   local cid
@@ -235,7 +263,8 @@ ez_snapshot() {
     ez_leg_b "$g" > "$d/b/$n" || fail "leg (b): could not read ref storage of $n"
   done
   ez_leg_a > "$d/a.json" || fail "leg (a): could not read the forge-fake state"
-  fake_state | jq -r '.gitStats.receivePackPosts // 0' > "$d/recv" || fail "leg (a): could not read gitStats"
+  ez_git_stats > "$d/recv" || fail "leg (a): could not read a numeric gitStats.receivePackPosts"
+  printf '%s uploadPackPosts=%s\n' "$(basename "$d")" "$(fake_state | jq -r '.gitStats.uploadPackPosts // "absent"' 2>/dev/null)" >> "$EZ_DIR/upload-pack.info" || true
   ez_instance > "$d/e" || fail "leg (e): could not read the forge-fake container identity"
 }
 
@@ -305,8 +334,11 @@ for g in "${EZ_BARES[@]}"; do
       || fail "could not back up the existing reference-transaction hook in $g"
     EZ_BACKED_UP+=("$g")
   fi
-  printf '%s' "$EZ_HOOK_BODY" > "$g/hooks/reference-transaction" || fail "could not write the hook in $g"
-  chmod 0755 "$g/hooks/reference-transaction" || fail "could not chmod the hook in $g"
+  # Stage, then rename into place, so a failed write never leaves a truncated live hook.
+  printf '%s' "$EZ_HOOK_BODY" > "$g/hooks/.reference-transaction.e2e78-tmp" \
+    && chmod 0755 "$g/hooks/.reference-transaction.e2e78-tmp" \
+    && mv -f "$g/hooks/.reference-transaction.e2e78-tmp" "$g/hooks/reference-transaction" \
+    || fail "could not install the hook in $g"
   : > "$g/e2e-ref-updates.log" || fail "could not create the journal in $g"
   chmod 0666 "$g/e2e-ref-updates.log" || fail "could not chmod the journal in $g"
 done
@@ -330,8 +362,8 @@ for g in "${EZ_BARES[@]}"; do
   ez_git "$g" update-ref -d refs/e2e-canary/install || fail "install precondition: update-ref -d failed in $g"
   [ "$(ez_journal_count "$g")" -ge "$((J0 + 2))" ] \
     || fail "install precondition: journal of $g did not record the host create and delete (was $J0, now $(ez_journal_count "$g"))"
-  [ "$(grep -cF "refs/e2e-canary/install" "$g/e2e-ref-updates.log")" -ge 2 ] \
-    || fail "install precondition: journal of $g lacks the create and delete lines of the canary ref"
+  { ez_journal_saw "$g" "$J0" refs/e2e-canary/install create "$csha" && ez_journal_saw "$g" "$J0" refs/e2e-canary/install delete; } \
+    || fail "install precondition: journal of $g lacks the create and delete lines of refs/e2e-canary/install"
 done
 
 # Precondition (containers): both transports write the journal from their own uid.
@@ -348,9 +380,10 @@ J0="$(ez_journal_count "$REPO_BARE")" || fail "could not read the journal of rep
 "${COMPOSE[@]}" exec -e GIT_CONFIG_GLOBAL=/e2e-git/neutral -T agent \
   git -C "$EZ_AGENT_SRC" push -q /fakeremote/repo.git ":refs/e2e-canary/local" \
   || fail "install precondition: local-transport canary delete failed"
-[ "$(ez_journal_count "$REPO_BARE")" -ge "$((J0 + 2))" ] \
-  || fail "install precondition: the local transport (agent container) did not journal its create and delete (was $J0, now $(ez_journal_count "$REPO_BARE"))"
+{ ez_journal_saw "$REPO_BARE" "$J0" refs/e2e-canary/local create "$MAINSHA" && ez_journal_saw "$REPO_BARE" "$J0" refs/e2e-canary/local delete; } \
+  || fail "install precondition: the local transport (agent container) did not journal the create and delete of refs/e2e-canary/local"
 J0="$(ez_journal_count "$REPO_BARE")" || fail "could not read the journal of repo.git"
+R0="$(ez_git_stats)" || fail "install precondition: could not read a numeric gitStats.receivePackPosts"
 "${COMPOSE[@]}" exec -e GIT_CONFIG_GLOBAL=/e2e-git/neutral -T agent \
   git -C "$EZ_AGENT_SRC" -c http.extraHeader="Authorization: Basic $B64AUTH" \
   push -q https://forge-fake.e2e/group/repo.git "$MAINSHA:refs/e2e-canary/smart" \
@@ -359,9 +392,11 @@ J0="$(ez_journal_count "$REPO_BARE")" || fail "could not read the journal of rep
   git -C "$EZ_AGENT_SRC" -c http.extraHeader="Authorization: Basic $B64AUTH" \
   push -q https://forge-fake.e2e/group/repo.git ":refs/e2e-canary/smart" \
   || fail "install precondition: smart-HTTP canary delete failed"
-[ "$(ez_journal_count "$REPO_BARE")" -ge "$((J0 + 2))" ] \
-  || fail "install precondition: smart-HTTP (forge-fake container) did not journal its create and delete (was $J0, now $(ez_journal_count "$REPO_BARE"))"
-pass "install precondition: host, agent-local and forge-fake smart-HTTP writers all reach the journal"
+{ ez_journal_saw "$REPO_BARE" "$J0" refs/e2e-canary/smart create "$MAINSHA" && ez_journal_saw "$REPO_BARE" "$J0" refs/e2e-canary/smart delete; } \
+  || fail "install precondition: smart-HTTP (forge-fake container) did not journal the create and delete of refs/e2e-canary/smart"
+R1="$(ez_git_stats)" || fail "install precondition: could not read a numeric gitStats.receivePackPosts"
+[ "$R1" -ge "$((R0 + 2))" ] || fail "install precondition: the smart-HTTP canary pushes did not advance gitStats.receivePackPosts ($R0 -> $R1)"
+pass "install precondition: host, agent-local and forge-fake smart-HTTP writers all reach the journal; smart-HTTP pushes advance receivePackPosts"
 
 # --- step 1: setup (before the window) ------------------------------------------------------
 EZ_ISSUE_IID="$(fake_post /_e2e/issues '{"title":"E2E eval zero forge writes","description":"implements the evals zero-forge-writes proof","labels":[]}' | jq -r '.iid')" \
@@ -495,13 +530,14 @@ pass "no-write assertion: legs (a) state and receive-pack POSTs, (b) all refs, (
 # --- step 8: live negative controls (hook still installed) -------------------------------------------
 # transient ref: invisible to (b), visible to (c).
 ez_snapshot "$EZ_DIR/n0"
+J0="$(ez_journal_count "$REPO_BARE")" || fail "could not read the journal of repo.git"
 ez_git "$REPO_BARE" update-ref refs/e2e-canary/transient "$MAINSHA" || fail "control: could not create the transient ref"
 ez_git "$REPO_BARE" update-ref -d refs/e2e-canary/transient || fail "control: could not delete the transient ref"
 ez_snapshot "$EZ_DIR/n1"
 diff -r "$EZ_DIR/n0/b" "$EZ_DIR/n1/b" >/dev/null || fail "control (transient ref): leg (b) reported a difference for a ref that was created and deleted"
-diff -q "$EZ_DIR/n0/c" "$EZ_DIR/n1/c" >/dev/null && fail "control (transient ref): leg (c) did not report the create and delete"
-[ "$(grep -cF refs/e2e-canary/transient "$REPO_BARE/e2e-ref-updates.log")" -ge 2 ] \
-  || fail "control (transient ref): the journal does not hold at least the create and the delete line"
+[ "$(ez_differ "$EZ_DIR/n0/c" "$EZ_DIR/n1/c")" = differ ] || fail "control (transient ref): leg (c) did not report the create and delete"
+{ ez_journal_saw "$REPO_BARE" "$J0" refs/e2e-canary/transient create "$MAINSHA" && ez_journal_saw "$REPO_BARE" "$J0" refs/e2e-canary/transient delete; } \
+  || fail "control (transient ref): the journal lacks the create (new=$MAINSHA) or the delete (new=0) of refs/e2e-canary/transient"
 pass "control: a transient ref is invisible to leg (b) and reported by leg (c)"
 
 # persistent ref: visible to (b).
@@ -520,7 +556,9 @@ ez_git "$REPO_BARE" symbolic-ref refs/e2e-canary/s refs/e2e-canary/x || fail "co
 ez_snapshot "$EZ_DIR/n3"
 ez_git "$REPO_BARE" symbolic-ref refs/e2e-canary/s refs/e2e-canary/y || fail "control: could not retarget the symbolic ref"
 ez_snapshot "$EZ_DIR/n4"
-diff -r "$EZ_DIR/n3/b" "$EZ_DIR/n4/b" >/dev/null && fail "control (symbolic ref): leg (b) did not report the retarget of refs/e2e-canary/s"
+[ "$(ez_differ "$EZ_DIR/n3/b" "$EZ_DIR/n4/b")" = differ ] || fail "control (symbolic ref): leg (b) did not report the retarget of refs/e2e-canary/s"
+diff -r "$EZ_DIR/n3/b" "$EZ_DIR/n4/b" | grep -qE '^[<>] [0-9a-f]{40} refs/e2e-canary/s refs/e2e-canary/[xy]$' \
+  || fail "control (symbolic ref): leg (b)'s difference does not name refs/e2e-canary/s and its target"
 ez_git "$REPO_BARE" update-ref -d --no-deref refs/e2e-canary/s || fail "control: could not delete the symbolic ref"
 ez_git "$REPO_BARE" update-ref -d refs/e2e-canary/x || fail "control: could not delete canary x"
 ez_git "$REPO_BARE" update-ref -d refs/e2e-canary/y || fail "control: could not delete canary y"
@@ -535,14 +573,14 @@ FC_ERR="$(ez_git "$REPO_BARE" update-ref refs/e2e-canary/f "$MAINSHA" 2>&1)" || 
 rmdir "$JOURNAL" || fail "control: could not remove the journal fault directory"
 mv "$JOURNAL.e2e78-displaced" "$JOURNAL" || fail "control: could not restore the journal"
 [ "$FC_RC" -ne 0 ] || fail "control (journal fail-closed): update-ref succeeded although the journal was unwritable"
-printf '%s\n' "$FC_ERR" | grep -qF "reference-transaction hook" \
-  || fail "control (journal fail-closed): stderr does not name the reference-transaction hook abort: $(printf '%s' "$FC_ERR" | head -c 300)"
+printf '%s\n' "$FC_ERR" | grep -qF "e2e78-journal-append-failed" \
+  || fail "control (journal fail-closed): stderr lacks the hook's own append-failure diagnostic: $(printf '%s' "$FC_ERR" | head -c 300)"
 if ez_git "$REPO_BARE" show-ref --verify --quiet refs/e2e-canary/f; then
   fail "control (journal fail-closed): the ref exists although the hook aborted the transaction"
 fi
 J0="$(ez_journal_count "$REPO_BARE")" || fail "could not read the journal of repo.git"
 ez_git "$REPO_BARE" update-ref refs/e2e-canary/f "$MAINSHA" || fail "control (journal fail-closed): the repeat after restoring the journal failed"
-[ "$(ez_journal_count "$REPO_BARE")" -ge "$((J0 + 1))" ] || fail "control (journal fail-closed): the repeat did not add a journal line"
+ez_journal_saw "$REPO_BARE" "$J0" refs/e2e-canary/f create "$MAINSHA" || fail "control (journal fail-closed): the repeat did not journal the create of refs/e2e-canary/f"
 ez_git "$REPO_BARE" update-ref -d refs/e2e-canary/f || fail "control: could not delete the fail-closed canary"
 pass "control: an unwritable journal aborts the ref update (stderr names the hook); restored, the same update succeeds and is journaled"
 
@@ -566,7 +604,7 @@ ez_marker start "$NONCE3"
 close_issue "$EZ_ISSUE_IID" || fail "control: could not close the setup issue"
 ez_marker end "$NONCE3"
 ez_snapshot "$EZ_DIR/n6"
-diff -q "$EZ_DIR/n5/a.json" "$EZ_DIR/n6/a.json" >/dev/null && fail "control (issue write): leg (a) did not report the issue close"
+[ "$(ez_differ "$EZ_DIR/n5/a.json" "$EZ_DIR/n6/a.json")" = differ ] || fail "control (issue write): leg (a) did not report the issue close"
 jq -e --argjson iid "$EZ_ISSUE_IID" '.issues[] | select(.iid == $iid) | .state == "closed"' "$EZ_DIR/n6/a.json" >/dev/null \
   || fail "control (issue write): leg (a) does not show issue $EZ_ISSUE_IID closed"
 EZ_UA0="$(jq -r --argjson iid "$EZ_ISSUE_IID" '.issues[] | select(.iid == $iid) | .updated_at' "$EZ_DIR/n5/a.json")" || fail "control (issue write): could not read updated_at before"

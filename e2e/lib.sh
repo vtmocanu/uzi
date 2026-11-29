@@ -2031,7 +2031,7 @@ fake_write_lines() {
     /\[forge-fake\] (fj |gh )?(issue [0-9]+ labels ->|issue [0-9]+ state ->|note on issue|issue created)/ { print; next }
     /\[forge-fake\] (MR updated|MR created|MR [0-9]+ state ->|MR discussion note)/ { print; next }
     /\[forge-fake\] (_e2e issue created|_e2e comment on issue|_e2e label event|pipeline set|label created)/ { print; next }
-    /\[forge-fake\] unhandled (\/api\/v3 )?(POST|PUT|PATCH|DELETE)( |$)/ { print }
+    /\[forge-fake\] unhandled (\/api\/v3 )?[A-Z]+( |$)/ && !/\[forge-fake\] unhandled (\/api\/v3 )?GET( |$)/ { print }
   '
 }
 

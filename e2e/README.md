@@ -394,8 +394,9 @@ headers, not the rows.
 
 <!-- registry:end -->
 
-Phase 78 (`eval-zero-forge-writes`) proves an eval never writes to the forge. It runs a
-two-candidate stub eval, requires both trials to complete with a patch, and then compares
+Phase 78 (`eval-zero-forge-writes`) checks that one two-candidate stub eval (one trial per
+candidate) makes no forge write that the fake forge, the fakeremote bares or the forge-fake log
+can observe during a bounded window. It requires both trials to complete with a patch, and compares
 five legs across a window bracketed by two `GET /_e2e-window-*` markers: (a) the fake forge's
 recorded state plus its `receivePackPosts` counter, (b) every ref in every fakeremote bare,
 (c) a ref-update journal, (d) the forge-fake log between the markers scanned with
