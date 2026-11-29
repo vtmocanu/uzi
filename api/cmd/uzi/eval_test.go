@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -260,6 +262,50 @@ func TestEvalControlAndReportCommands(t *testing.T) {
 			}, false, args...)
 			if code != uzicli.ExitOK || !strings.Contains(out, tc.want) {
 				t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
+			}
+		})
+	}
+}
+
+type evalPreviewErrorWriter struct {
+	n      int
+	failAt int
+	err    error
+}
+
+func (w *evalPreviewErrorWriter) Write(p []byte) (int, error) {
+	w.n++
+	if w.n == w.failAt {
+		return 0, w.err
+	}
+	return len(p), nil
+}
+
+func TestEvalConfirmCannotProceedWhenConsentPreviewCannotBeWritten(t *testing.T) {
+	for _, failAt := range []int{1, 2} {
+		t.Run(fmt.Sprint(failAt), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/api/evals/"+evalTestID {
+					t.Errorf("unexpected request after preview failure: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, _ = io.WriteString(w, `{"revision":7,"admission_summary":{"grading":{"endpoint":"https://example.test","max_runs":3,"admission_notice":"Reviewer work can wait."}}}`)
+			}))
+			t.Cleanup(server.Close)
+			env := httpEnv(server)
+			writeErr := errors.New("could not write preview")
+			answers := strings.NewReader("yes\n")
+			env.Stdin, env.StdinTTY = answers, true
+			env.Stderr = &evalPreviewErrorWriter{failAt: failAt, err: writeErr}
+			cmd := newEvalConfirmCmd(env, &globalFlags{})
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
+			cmd.SetArgs([]string{evalTestID, "--revision", "7"})
+			if err := cmd.Execute(); !errors.Is(err, writeErr) {
+				t.Fatalf("confirm error = %v, want %v", err, writeErr)
+			}
+			if answers.Len() != len("yes\n") {
+				t.Fatal("consent was read despite the failed preview")
 			}
 		})
 	}
