@@ -11,6 +11,21 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const advanceAnalyticsPrecomputeSectionRevision = `-- name: AdvanceAnalyticsPrecomputeSectionRevision :exec
+INSERT INTO analytics_precomputed_section_state (section, failure_count, last_failure_at, publish_revision)
+VALUES ($1, 0, NULL, 1)
+ON CONFLICT (section) DO UPDATE
+SET publish_revision = analytics_precomputed_section_state.publish_revision + 1,
+    failure_count = 0, last_failure_at = NULL
+`
+
+// A publish's last statement: advances the section's publish revision and clears its failure state in
+// place (count 0, NULL), instead of deleting the row, so a stale failure write can be fenced.
+func (q *Queries) AdvanceAnalyticsPrecomputeSectionRevision(ctx context.Context, section string) error {
+	_, err := q.db.Exec(ctx, advanceAnalyticsPrecomputeSectionRevision, section)
+	return err
+}
+
 const analyticsPrecomputeStatus = `-- name: AnalyticsPrecomputeStatus :one
 SELECT
     (SELECT count(*) FROM analytics_precomputed_docs d
@@ -20,7 +35,9 @@ SELECT
     COALESCE((SELECT f.failure_count FROM analytics_precomputed_section_state f
       WHERE f.section = $1::text), 0)::int AS failure_count,
     (SELECT f.last_failure_at FROM analytics_precomputed_section_state f
-      WHERE f.section = $1::text)::timestamptz AS last_failure_at
+      WHERE f.section = $1::text)::timestamptz AS last_failure_at,
+    COALESCE((SELECT f.publish_revision FROM analytics_precomputed_section_state f
+      WHERE f.section = $1::text), 0)::bigint AS publish_revision
 FROM analytics_precomputed_state s
 WHERE s.id
 `
@@ -35,10 +52,12 @@ type AnalyticsPrecomputeStatusRow struct {
 	OldestGeneratedAt pgtype.Timestamptz `json:"oldest_generated_at"`
 	FailureCount      int32              `json:"failure_count"`
 	LastFailureAt     pgtype.Timestamptz `json:"last_failure_at"`
+	PublishRevision   int64              `json:"publish_revision"`
 }
 
 // Present-key count and oldest generated_at among the requested keys of a section, plus the
-// section's own failure status (analytics_precomputed_section_state; no row means 0 and NULL),
+// section's own failure status and publish revision (analytics_precomputed_section_state; no row, or a
+// count-0 row, means failure 0 and NULL; no row means revision 0),
 // in one statement. The state row gates it so a missing state row is still reported.
 func (q *Queries) AnalyticsPrecomputeStatus(ctx context.Context, arg AnalyticsPrecomputeStatusParams) (AnalyticsPrecomputeStatusRow, error) {
 	row := q.db.QueryRow(ctx, analyticsPrecomputeStatus, arg.Section, arg.Keys)
@@ -48,6 +67,7 @@ func (q *Queries) AnalyticsPrecomputeStatus(ctx context.Context, arg AnalyticsPr
 		&i.OldestGeneratedAt,
 		&i.FailureCount,
 		&i.LastFailureAt,
+		&i.PublishRevision,
 	)
 	return i, err
 }
@@ -185,36 +205,65 @@ func (q *Queries) ReadAnalyticsPrecomputeCounter(ctx context.Context) (int64, er
 	return invalidation, err
 }
 
-const recordAnalyticsPrecomputeFailure = `-- name: RecordAnalyticsPrecomputeFailure :execrows
-INSERT INTO analytics_precomputed_section_state (section, failure_count, last_failure_at)
-SELECT $1::text, 1, $2::timestamptz
-WHERE EXISTS (SELECT 1 FROM analytics_precomputed_state WHERE id)
-ON CONFLICT (section) DO UPDATE
-SET failure_count = analytics_precomputed_section_state.failure_count + 1,
-    last_failure_at = EXCLUDED.last_failure_at
+const recordAnalyticsPrecomputeFailure = `-- name: RecordAnalyticsPrecomputeFailure :one
+WITH upd AS (
+    UPDATE analytics_precomputed_section_state f
+    SET failure_count = f.failure_count + 1, last_failure_at = $1::timestamptz
+    WHERE f.section = $2::text
+      AND $3::bigint <> 0
+      AND f.publish_revision = $3::bigint
+      AND EXISTS (SELECT 1 FROM analytics_precomputed_state WHERE id)
+    RETURNING 1),
+ins AS (
+    INSERT INTO analytics_precomputed_section_state (section, failure_count, last_failure_at)
+    SELECT $2::text, 1, $1::timestamptz
+    WHERE EXISTS (SELECT 1 FROM analytics_precomputed_state WHERE id)
+      AND ($3::bigint IS NULL OR $3::bigint = 0)
+    ON CONFLICT (section) DO UPDATE
+    SET failure_count = analytics_precomputed_section_state.failure_count + 1,
+        last_failure_at = EXCLUDED.last_failure_at
+    WHERE $3::bigint IS NULL
+       OR analytics_precomputed_section_state.publish_revision = 0
+    RETURNING 1)
+SELECT EXISTS (SELECT 1 FROM analytics_precomputed_state WHERE id) AS state_present,
+       EXISTS (SELECT 1 FROM upd UNION ALL SELECT 1 FROM ins) AS recorded
 `
 
 type RecordAnalyticsPrecomputeFailureParams struct {
-	Section string             `json:"section"`
-	At      pgtype.Timestamptz `json:"at"`
+	At               pgtype.Timestamptz `json:"at"`
+	Section          string             `json:"section"`
+	ExpectedRevision pgtype.Int8        `json:"expected_revision"`
 }
 
-// Counts one failed build on the section's own row. The state row is only read (EXISTS), never
-// written, so a failure record does not conflict with a deleter's state row update. Zero rows
-// means the state row is missing.
-func (q *Queries) RecordAnalyticsPrecomputeFailure(ctx context.Context, arg RecordAnalyticsPrecomputeFailureParams) (int64, error) {
-	result, err := q.db.Exec(ctx, recordAnalyticsPrecomputeFailure, arg.Section, arg.At)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+type RecordAnalyticsPrecomputeFailureRow struct {
+	StatePresent bool `json:"state_present"`
+	Recorded     bool `json:"recorded"`
 }
 
-const resetAnalyticsPrecomputeSectionFailures = `-- name: ResetAnalyticsPrecomputeSectionFailures :exec
-DELETE FROM analytics_precomputed_section_state WHERE section = $1
-`
-
-func (q *Queries) ResetAnalyticsPrecomputeSectionFailures(ctx context.Context, section string) error {
-	_, err := q.db.Exec(ctx, resetAnalyticsPrecomputeSectionFailures, section)
-	return err
+// Counts one failed build on the section's own row, fenced by the publish revision the attempt
+// read (issue #4865). The state row is only read (EXISTS), never written, so a failure record does
+// not conflict with a deleter's state row update. state_present = false means the state row is
+// missing. recorded reports whether a row was written.
+//
+// expected_revision selects one of three arms:
+//
+//	NULL      unfenced upsert (callers that hold no lock and read no revision).
+//	0         the row was absent (or at revision 0) when read: insert, or update only while the row
+//	          is still at revision 0.
+//	nonzero   update-only, and only while the row's publish_revision still equals it. An absent row
+//	          is never inserted (absent means revision 0, which is not the expected one).
+//
+// The arms are MUTUALLY EXCLUSIVE and that is load-bearing: both are data-modifying CTEs on the same
+// table, and if both acted on one row PostgreSQL would raise "ON CONFLICT DO UPDATE command cannot
+// affect row a second time".
+//
+// The statement MUST run under READ COMMITTED: when it waits behind a concurrent publish's row lock,
+// READ COMMITTED re-checks the WHERE against the newest committed version and skips. Under REPEATABLE
+// READ the same race raises SQLSTATE 40001 instead. The Go wrapper pins READ COMMITTED.
+// recorded is EXISTS (... UNION ALL ...) so sqlc generates a plain bool.
+func (q *Queries) RecordAnalyticsPrecomputeFailure(ctx context.Context, arg RecordAnalyticsPrecomputeFailureParams) (RecordAnalyticsPrecomputeFailureRow, error) {
+	row := q.db.QueryRow(ctx, recordAnalyticsPrecomputeFailure, arg.At, arg.Section, arg.ExpectedRevision)
+	var i RecordAnalyticsPrecomputeFailureRow
+	err := row.Scan(&i.StatePresent, &i.Recorded)
+	return i, err
 }

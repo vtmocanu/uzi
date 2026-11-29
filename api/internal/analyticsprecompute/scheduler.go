@@ -151,7 +151,9 @@ func NewWithClock(pool *pgxpool.Pool, interval time.Duration, sections []Section
 			return store.ReadAnalyticsPrecomputeStatus(ctx, pool, section, keys)
 		},
 		recordFailure: func(ctx context.Context, section string, at time.Time) error {
-			return store.RecordAnalyticsPrecomputeFailure(ctx, pool, section, at)
+			// Unfenced for now; the recorded result is discarded.
+			_, err := store.RecordAnalyticsPrecomputeFailure(ctx, pool, section, at, nil)
+			return err
 		},
 		clock: clock,
 	})
