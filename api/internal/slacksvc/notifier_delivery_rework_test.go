@@ -139,18 +139,29 @@ func (h *hookPoster) UpdateBlocks(ctx context.Context, ch, ts, fallback string, 
 // The notifier's close of a gate the run left is bound to that gate: it clears it, and a newer
 // card stamped while the close edit was in flight survives.
 func TestNotifierGateCloseIsBoundToTheClosedGate(t *testing.T) {
-	for _, newer := range []bool{false, true} {
-		t.Run(fmt.Sprintf("newer=%v", newer), func(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		newer bool
+		mut   func(e *liveEnv)
+	}{
+		{"same gate clears", false, nil},
+		{"newer card at another ts survives", true, func(e *liveEnv) {
+			e.ls.row.GateTs = txt("newer-gate")
+			e.ls.row.GateGeneration = pgtype.Int4{Int32: 2, Valid: true}
+		}},
+		{"same ts, newer generation survives", true, func(e *liveEnv) {
+			e.ls.row.GateGeneration = pgtype.Int4{Int32: 2, Valid: true}
+		}},
+	} {
+		newer := tc.newer
+		t.Run(tc.name, func(t *testing.T) {
 			e := newLiveEnv(t, "awaiting_approval")
 			e.withPlan()
 			e.state("awaiting_approval")
 			ts := e.ls.row.GateTs.String
 			hp := &hookPoster{fakePoster: e.fp, atTs: ts}
-			if newer {
-				hp.onUpdate = func() {
-					e.ls.row.GateTs = txt("newer-gate")
-					e.ls.row.GateGeneration = pgtype.Int4{Int32: 2, Valid: true}
-				}
+			if tc.mut != nil {
+				hp.onUpdate = func() { tc.mut(e) }
 			}
 			e.n = NewNotifier(e.ls, hp, fixedBase, nil)
 			e.state("running")
@@ -254,6 +265,146 @@ func TestFencedMissEndsTheEvent(t *testing.T) {
 	}
 	if !posted {
 		t.Fatalf("control: the question must post once the write lands: %+v", e.fp.blocks[m.blocks:])
+	}
+}
+
+func (e *liveEnv) setMilestonesDone(t *testing.T, done int) {
+	t.Helper()
+	e.ls.rc.MilestonesFrozen = mjson(t, []map[string]string{{"id": "m1", "title": "One"}, {"id": "m2", "title": "Two"}})
+	ids := []string{"m1", "m2"}[:done]
+	e.ls.rc.MilestonesCompleted = mjson(t, ids)
+}
+
+func (e *liveEnv) milestonePosts(from int) int {
+	n := 0
+	for _, p := range e.fp.posts[from:] {
+		if strings.Contains(p.text, "🧩") {
+			n++
+		}
+	}
+	return n
+}
+
+// The limit-pause marker writes are fenced: a miss ends the event before the milestone line, and a
+// later event (the control) posts it once the write lands.
+func TestFencedLimitPauseMissEndsTheEvent(t *testing.T) {
+	cases := []struct {
+		name, miss string
+		arrange    func(e *liveEnv) // runs after the anchor exists; leaves the event to fire
+		fire       string
+	}{
+		{"record on a park", "SetSlackRunLimitPause", func(e *liveEnv) { e.setMilestonesDone(t, 1) }, "paused"},
+		{"clear on resume", "ClearSlackRunLimitPause", func(e *liveEnv) {
+			e.state("paused")
+			e.setMilestonesDone(t, 1)
+		}, "running"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newLiveEnv(t, "running")
+			e.state("running")
+			tc.arrange(e)
+			e.ls.forceMiss = tc.miss
+			m := e.mark()
+			e.state(tc.fire)
+			if got := e.milestonePosts(m.posts); got != 0 {
+				t.Fatalf("%d milestone line(s) posted after the fenced %s miss", got, tc.miss)
+			}
+			e.ls.forceMiss = ""
+			e.state(tc.fire)
+			if got := e.milestonePosts(m.posts); got != 1 {
+				t.Fatalf("control: want the milestone line once the write lands, got %d: %+v", got, e.fp.posts[m.posts:])
+			}
+		})
+	}
+}
+
+// Leaving a park into a decision clears the marker silently; a fenced miss there ends the event
+// before the question posts.
+func TestFencedSilentClearMissEndsTheEvent(t *testing.T) {
+	e := newLiveEnv(t, "running")
+	e.state("running")
+	e.state("paused")
+	e.ls.question = questionJSON(t, "q-1", runquestion.Item{Header: "Store", Question: "Which store?"})
+	e.ls.forceMiss = "ClearSlackRunLimitPause"
+	m := e.mark()
+	e.state("awaiting_input")
+	for _, c := range e.fp.blocks[m.blocks:] {
+		if c.fallback == "The run needs your answer" {
+			t.Fatalf("the question was posted after the fenced clear miss: %+v", c)
+		}
+	}
+	e.ls.forceMiss = ""
+	e.state("awaiting_input")
+	var posted bool
+	for _, c := range e.fp.blocks[m.blocks:] {
+		posted = posted || c.fallback == "The run needs your answer"
+	}
+	if !posted {
+		t.Fatalf("control: the question must post once the write lands: %+v", e.fp.blocks[m.blocks:])
+	}
+}
+
+// On the health path the decision re-post after a replacement ends the event on a fenced miss:
+// no nudge follows. (On a state event the question and gate writes are the last step, so a stop
+// and a continue there are indistinguishable; the health nudge is what follows them.)
+func TestHealthRedriveFencedMissSkipsTheNudge(t *testing.T) {
+	for _, tc := range []struct{ name, status, miss string }{
+		{"question record", "awaiting_input", "SetSlackRunQuestion"},
+		{"gate record", "awaiting_approval", "SetSlackRunGateGen"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, miss := range []bool{true, false} {
+				e := newLiveEnv(t, tc.status)
+				e.ls.question = questionJSON(t, "q-1", runquestion.Item{Header: "Store", Question: "Which store?"})
+				e.withPlan()
+				e.state(tc.status)
+				e.relink("U2")
+				if miss {
+					e.ls.forceMiss = tc.miss
+				}
+				m := e.mark()
+				e.health("stalled", true)
+				var nudge bool
+				for _, c := range e.fp.blocks[m.blocks:] {
+					if c.channel == "D2" && c.thread != "" && c.fallback != "" && c.fallback != "The run needs your answer" &&
+						!strings.HasPrefix(c.fallback, "Plan ready for review") {
+						nudge = true
+					}
+				}
+				if nudge == miss {
+					t.Fatalf("miss=%v: nudge posted = %v: %+v", miss, nudge, e.fp.blocks[m.blocks:])
+				}
+			}
+		})
+	}
+}
+
+// A relink noticed only by the nudge's own send (the owner moved after the root edit verified)
+// moves the anchor there; the pending gate is then re-posted into the new root before the nudge.
+func TestHealthNudgeMovedAnchorRepostsTheGate(t *testing.T) {
+	e := newLiveEnv(t, "awaiting_approval")
+	e.withPlan()
+	e.state("awaiting_approval")
+	hp := &hookPoster{fakePoster: e.fp, atTs: e.ls.row.RootTs, onUpdate: func() { e.relink("U2") }}
+	e.n = NewNotifier(e.ls, hp, fixedBase, nil)
+	m := e.mark()
+	e.health("stalled", true)
+
+	row := e.assertMovedTo("D2")
+	var gate, nudge bool
+	for _, c := range e.fp.blocks[m.blocks:] {
+		if c.channel != "D2" || c.thread != row.RootTs {
+			continue
+		}
+		if c.fallback == "Plan ready for review in uzi" {
+			gate = true
+		} else if c.fallback != "" && !strings.HasPrefix(c.fallback, "Plan ready for review") {
+			nudge = true
+		}
+	}
+	if !gate || !nudge || !row.GateTs.Valid {
+		t.Fatalf("gate=%v nudge=%v under the new root: row=%+v calls=%+v", gate, nudge, row, e.fp.blocks[m.blocks:])
 	}
 }
 

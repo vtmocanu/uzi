@@ -136,6 +136,7 @@ func (n *Notifier) redriveDecisions(ctx context.Context, rc store.GetSlackRunCon
 			return anchor, stepOK
 		}
 	}
+	n.logger.Warn("slack notifier: anchor kept moving, leaving the rest to the next event", "run", rc.ID.String())
 	return anchor, stepOK
 }
 

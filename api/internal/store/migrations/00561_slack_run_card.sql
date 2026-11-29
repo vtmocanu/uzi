@@ -25,6 +25,7 @@ ALTER TABLE slack_run_messages
     ADD COLUMN gate_close_pending      boolean NOT NULL DEFAULT false;
 
 -- +goose Down
+SET LOCAL lock_timeout = '5s';
 ALTER TABLE slack_run_messages
     DROP COLUMN IF EXISTS gate_close_pending,
     DROP COLUMN IF EXISTS delivery_invalidated_at,
