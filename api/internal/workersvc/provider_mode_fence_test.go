@@ -100,8 +100,8 @@ func TestUnusableBindingShapesAreStaleAtEveryClaimFence(t *testing.T) {
 				t.Errorf("locked re-check made %d lock reads, want 0", locker.calls)
 			}
 
-			// The promoter's decision reads nothing for these shapes either: m3c owns its operator arm, until
-			// then it refuses them as stale (the nil queries would panic on any read).
+			// The promoter's decision reads nothing for these shapes either: its operator arm applies the same
+			// shape fence before any read (the nil queries would panic on any read).
 			if got, err := svc.providerHoldRefusal(context.Background(), nil, run); err != nil || got != holdProviderBindingStale {
 				t.Errorf("providerHoldRefusal = (%q, %v), want (%q, nil)", got, err, holdProviderBindingStale)
 			}
