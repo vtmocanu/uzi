@@ -110,6 +110,8 @@ fi
 # (CS_MODE alert|broken), issue comments (COMMENTS_FILE) and reviews (none). Default: clear.
 if [ "\${1:-}" = api ]; then
   case "\$*" in
+    # The repository's automatic head-branch deletion: AUTO_DELETE (default false), AUTO_DELETE_FAIL=1 = unreadable.
+    *'--jq .delete_branch_on_merge'*) [ "\${AUTO_DELETE_FAIL:-0}" = 1 ] && exit 1; echo "\${AUTO_DELETE:-false}"; exit 0 ;;
     *'/commits/deadbee '*) [ "\${EXPECT_AMBIGUOUS:-0}" = 1 ] && exit 1; echo '$HEAD'; exit 0 ;;
     *'/commits/abcdef0 '*) echo 'abcdef0123456789abcdef0123456789abcdef01'; exit 0 ;;
     *'/contents/.github/workflows/'*)
@@ -188,6 +190,12 @@ if [ "\${1:-}" = run ] && [ "\${2:-}" = list ]; then
     printf '%s' "\${MAIN_RUNS_JSON:-[]}" | jq -c --argjson n "\$lim" '.[:\$n]|map({status,displayTitle:.display_title,headSha:.head_sha,name,databaseId:.id})'
   fi
   exit 0
+fi
+# Open PRs stacked on the head branch: STACKED_JSON (default none), STACKED_FAIL=1 = unreadable.
+if [ "\${1:-}" = pr ] && [ "\${2:-}" = list ]; then
+  echo "\$*" >> "$WORK/list.log"
+  [ "\${STACKED_FAIL:-0}" != 1 ] || exit 1
+  printf '%s\n' "\${STACKED_JSON:-[]}"; exit 0
 fi
 if [ "\${1:-}" = pr ] && [ "\${2:-}" = merge ]; then echo "\$*" >> "$WORK/merge.log"; exit 0; fi
 echo "unexpected gh call: \$*" >&2
@@ -432,6 +440,34 @@ grep -q -- '--match-head-commit' "$WORK/merge.log" 2>/dev/null || fail "pass+ski
 CHECKS_JSON='[{"name":"ci","bucket":"pass"}]' CHECKS_RC=0
 merge_run green
 grep -q -- '--match-head-commit' "$WORK/merge.log" 2>/dev/null || fail "a green required-checks list did not reach the merge: $(cat "$WORK/m.green")"
+grep -qF -- '--base agent/issue-42' "$WORK/list.log" || fail "merge did not look for PRs stacked on the head branch"
+# Deleting a branch that open PRs use as their base closes them (#4825): refuse with 16 and
+# name them; an unreadable list refuses with 2; --no-delete-branch skips the lookup.
+export STACKED_JSON='[{"number":7},{"number":9}]'
+merge_run stacked
+[ "$rc" -eq 16 ] || fail "stacked base returned rc=$rc, want 16: $(cat "$WORK/m.stacked")"
+grep -q 'STACKED_BASE: open PR(s) based on agent/issue-42: 7 9' "$WORK/m.stacked" || fail "stacked PRs not named: $(cat "$WORK/m.stacked")"
+[ ! -e "$WORK/merge.log" ] || fail "merged while deleting a stacked base"
+MERGE_ARGS=(--expect-head deadbee --no-delete-branch); rm -f "$WORK/list.log"
+merge_run stacked_keep
+grep -q -- '--match-head-commit' "$WORK/merge.log" 2>/dev/null || fail "--no-delete-branch did not merge: $(cat "$WORK/m.stacked_keep")"
+! grep -q -- '--delete-branch' "$WORK/merge.log" || fail "--no-delete-branch still deleted the branch"
+[ ! -e "$WORK/list.log" ] || fail "--no-delete-branch still listed stacked PRs"
+# Automatic deletion on (or unreadable) still deletes the branch: --no-delete-branch keeps the guard.
+for mode in on unreadable; do
+  if [ "$mode" = on ]; then export AUTO_DELETE=true; else export AUTO_DELETE_FAIL=1; fi
+  rm -f "$WORK/merge.log"
+  merge_run "stacked_auto_$mode"
+  [ "$rc" -eq 16 ] || fail "--no-delete-branch with automatic deletion $mode returned rc=$rc, want 16: $(cat "$WORK/m.stacked_auto_$mode")"
+  [ ! -e "$WORK/merge.log" ] || fail "--no-delete-branch with automatic deletion $mode merged over a stacked base"
+  unset AUTO_DELETE AUTO_DELETE_FAIL
+done
+MERGE_ARGS=(--expect-head deadbee); unset STACKED_JSON; STACKED_FAIL=1; export STACKED_FAIL
+merge_run stacked_unknown
+[ "$rc" -eq 2 ] || fail "unreadable stacked list returned rc=$rc, want 2: $(cat "$WORK/m.stacked_unknown")"
+grep -q 'STACKED_BASE_UNKNOWN' "$WORK/m.stacked_unknown" || fail "unreadable stacked list not named"
+[ ! -e "$WORK/merge.log" ] || fail "merged with an unreadable stacked list"
+unset STACKED_FAIL
 # A green head is still owned by an active helper. The second lookup models a
 # helper appearing while the other merge preflights run; no real factory is used.
 export HELPER_CALLS="$WORK/helper.calls" WRITERS_CALLS="$WORK/writers.calls" WRITERS_ARGS="$WORK/writers.args" CONFIRM_AFTER_MERGE=1
