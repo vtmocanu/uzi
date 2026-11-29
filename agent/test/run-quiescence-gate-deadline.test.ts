@@ -77,10 +77,36 @@ describe("issue #3980: reapProcesses with a gate deadline", () => {
     const r = await reapProcesses(fakeReq(), { table, selfPid: SELF, now: () => clock, sleep: async (ms) => { clock += ms; },
       kill: (pid) => { killed.push(pid); }, deadlineAt });
     assert.equal(r.state, "unverified");
-    assert.match(r.detail, /process proof deadline/);
+    assert.equal(r.detail, "process proof deadline");
     assert.equal(lists, 1, "no second pass was admitted");
     assert.equal(readsAfterExpiry, 0, "no read reached the table after expiry");
     assert.deepEqual(killed, [], "and nothing was signalled");
+  });
+
+  it("expiry before the admitted scan can list PIDs returns the deadline detail", async () => {
+    const deadlineAt = 500;
+    let checks = 0;
+    let reads = 0;
+    const table = fakeTable({}, () => { reads++; });
+    const r = await reapProcesses(fakeReq(), {
+      table, selfPid: SELF, deadlineAt,
+      // The first two clock reads set up the loop and admit the scan.
+      now: () => ++checks >= 3 ? deadlineAt : 0,
+    });
+    assert.equal(r.state, "unverified");
+    assert.equal(reads, 0, "the expired listPids read never reached the table");
+    assert.deepEqual(r.killed, []);
+    assert.equal(r.detail, "process proof deadline");
+  });
+
+  it("an unrelated listPids failure retains its table diagnostic", async () => {
+    const table: ProcTable = {
+      ...fakeTable({}),
+      listPids: () => { throw errno("EACCES"); },
+    };
+    const r = await reapProcesses(fakeReq(), { table, selfPid: SELF, deadlineAt: 500, now: () => 0 });
+    assert.equal(r.state, "unverified");
+    assert.equal(r.detail, "process table unreadable: EACCES");
   });
 
   it("a deadline that has already passed admits no read at all", async () => {
