@@ -4,6 +4,8 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -92,9 +94,37 @@ func pcEnvInt(name string, def int) int {
 	return def
 }
 
+// rowQuerier is the slice of *pgx.Conn the preflight needs, so it can run against a scripted fake.
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// pcPreflightCheck verifies, in order, the throwaway marker row, the retained seed size and the
+// retained evidence owner. It returns the seed's run count and the owner's id.
+func pcPreflightCheck(ctx context.Context, q rowQuerier) (seedRuns int64, owner uuid.UUID, err error) {
+	var markers int
+	if err := q.QueryRow(ctx,
+		`SELECT count(*)::int FROM uzi_test_harness.database_marker WHERE marker = 'recovery-reset-v1'`).Scan(&markers); err != nil {
+		return 0, uuid.Nil, fmt.Errorf("refusing to run: uzi_test_harness.database_marker unreadable: %w; initialise a throwaway database with e2e/test-database-marker.sql", err)
+	}
+	if markers != 1 {
+		return 0, uuid.Nil, fmt.Errorf("refusing to run: uzi_test_harness.database_marker lacks recovery-reset-v1 (count %d)", markers)
+	}
+	if err := q.QueryRow(ctx, `SELECT count(*) FROM runs`).Scan(&seedRuns); err != nil {
+		return 0, uuid.Nil, fmt.Errorf("count seed: %w", err)
+	}
+	if seedRuns < 100000 {
+		return 0, uuid.Nil, fmt.Errorf("the evidence seed is absent (runs=%d); run the store harness first with UZI_EVIDENCE_KEEP=1", seedRuns)
+	}
+	if err := q.QueryRow(ctx, `SELECT id FROM users WHERE email = 'evid-0001@e2e'`).Scan(&owner); err != nil {
+		return 0, uuid.Nil, fmt.Errorf("the retained evidence owner evid-0001@e2e is absent; run the store harness with UZI_EVIDENCE_KEEP=1: %w", err)
+	}
+	return seedRuns, owner, nil
+}
+
 // pcPreflight runs on a plain connection before anything is written: it fails, never skips,
-// unless the database carries the throwaway marker row and the retained seed.
-func pcPreflight(t *testing.T, dsn string) int64 {
+// unless the database carries the throwaway marker row, the retained seed and its largest owner.
+func pcPreflight(t *testing.T, dsn string) (int64, uuid.UUID) {
 	t.Helper()
 	if dsn == "" {
 		t.Fatal("UZI_TEST_DATABASE_URL not set; the evidence harness needs the retained throwaway database")
@@ -105,22 +135,188 @@ func pcPreflight(t *testing.T, dsn string) int64 {
 		t.Fatalf("preflight connect: %v", err)
 	}
 	defer func() { _ = c.Close(ctx) }()
-	var markers int
-	if err := c.QueryRow(ctx,
-		`SELECT count(*)::int FROM uzi_test_harness.database_marker WHERE marker = 'recovery-reset-v1'`).Scan(&markers); err != nil {
-		t.Fatalf("refusing to run: uzi_test_harness.database_marker unreadable: %v; initialise a throwaway database with e2e/test-database-marker.sql", err)
+	seedRuns, owner, err := pcPreflightCheck(ctx, c)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if markers != 1 {
-		t.Fatalf("refusing to run: uzi_test_harness.database_marker lacks recovery-reset-v1 (count %d)", markers)
+	return seedRuns, owner
+}
+
+// pcSnapshotMeta checks a stored-document read: a non-null snapshot object whose stale is present
+// and false and whose generated_at parses and equals want. A missing member and an explicit null
+// are both refused.
+func pcSnapshotMeta(body string, want time.Time) error {
+	// encoding/json matches struct field names case-insensitively, so decode to raw maps and look
+	// the exact-case keys up by hand.
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(body), &top); err != nil {
+		return fmt.Errorf("decode body: %w", err)
 	}
-	var runs int64
-	if err := c.QueryRow(ctx, `SELECT count(*) FROM runs`).Scan(&runs); err != nil {
-		t.Fatalf("count seed: %v", err)
+	rawSnap, ok := top["snapshot"]
+	if !ok || string(rawSnap) == "null" {
+		return errors.New("200 without a snapshot member")
 	}
-	if runs < 100000 {
-		t.Fatalf("the evidence seed is absent (runs=%d); run the store harness first with UZI_EVIDENCE_KEEP=1", runs)
+	var snap map[string]json.RawMessage
+	if err := json.Unmarshal(rawSnap, &snap); err != nil || snap == nil {
+		return fmt.Errorf("snapshot is not an object: %v", err)
 	}
-	return runs
+	rawStale, ok := snap["stale"]
+	if !ok || string(rawStale) == "null" {
+		return errors.New("snapshot.stale missing or null")
+	}
+	var stale bool
+	if err := json.Unmarshal(rawStale, &stale); err != nil {
+		return fmt.Errorf("snapshot.stale: %w", err)
+	}
+	if stale {
+		return errors.New("snapshot.stale is true")
+	}
+	rawGen, ok := snap["generated_at"]
+	if !ok || string(rawGen) == "null" {
+		return errors.New("snapshot.generated_at missing or null")
+	}
+	var genAt string
+	if err := json.Unmarshal(rawGen, &genAt); err != nil {
+		return fmt.Errorf("snapshot.generated_at: %w", err)
+	}
+	got, err := time.Parse(time.RFC3339, genAt)
+	if err != nil {
+		return fmt.Errorf("snapshot.generated_at %q: %w", genAt, err)
+	}
+	if !got.Equal(want) {
+		return fmt.Errorf("snapshot.generated_at = %s, want %s", got.Format(time.RFC3339), want.Format(time.RFC3339))
+	}
+	return nil
+}
+
+// pcSnapRead is the outcome of n stored-document reads. durs and size cover only the reads whose
+// 200 body passed pcSnapshotMeta; errs holds every rejected body.
+type pcSnapRead struct {
+	durs   []time.Duration
+	counts map[string]int
+	size   int
+	errs   []error
+}
+
+func pcSnapshotReads(do func() pcReq, n int, want time.Time) pcSnapRead {
+	res := pcSnapRead{counts: map[string]int{}}
+	for i := 0; i < n; i++ {
+		r := do()
+		res.counts[pcClass(r)]++
+		if r.status != http.StatusOK {
+			continue
+		}
+		if err := pcSnapshotMeta(r.body, want); err != nil {
+			res.errs = append(res.errs, fmt.Errorf("request %d: %w", i+1, err))
+			continue
+		}
+		res.durs = append(res.durs, r.dur)
+		res.size = len(r.body)
+	}
+	return res
+}
+
+// pcBuildDeps are the seams of pcBuildOnce; a nil func takes the production behaviour.
+type pcBuildDeps struct {
+	sessionPID    func(ctx context.Context, snap *store.AnalyticsSnapshot) (int64, error)
+	publish       func(ctx context.Context, s *store.AnalyticsPrecomputeSession, section string, counter int64, at time.Time, docs []store.AnalyticsPrecomputedDoc) error
+	before, after func(i int, key string)
+	onPID         func(pid int64)
+}
+
+type pcBuildResult struct {
+	total, open, run, publish time.Duration
+	perVariant                []time.Duration
+	docs                      []store.AnalyticsPrecomputedDoc
+	pid                       int64
+	err                       error
+}
+
+// pcSessionPID returns the backend pid of the connection the snapshot runs on, read inside the
+// snapshot itself. A gauge-style failure and a fatal one are both errors here.
+func pcSessionPID(ctx context.Context, snap *store.AnalyticsSnapshot) (int64, error) {
+	var pid int64
+	gaugeErr, err := snap.Savepoint(ctx, func(ctx context.Context, _ *store.Queries, db store.DBTX) error {
+		return db.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid)
+	})
+	if jerr := errors.Join(gaugeErr, err); jerr != nil {
+		return 0, fmt.Errorf("session pid: %w", jerr)
+	}
+	if pid == 0 {
+		return 0, errors.New("session pid: backend pid is 0")
+	}
+	return pid, nil
+}
+
+// pcBuildOnce runs one full generation on a fresh session: open, RunBuild, Publish, Close.
+func pcBuildOnce(ctx context.Context, pool *pgxpool.Pool, now time.Time, d pcBuildDeps) pcBuildResult {
+	keys := AllTimeSpendKeys()
+	var res pcBuildResult
+	res.perVariant = make([]time.Duration, len(keys))
+	starts := make([]time.Time, len(keys))
+	allTimeSpendBeforeVariant = func(i int, key string) error {
+		starts[i-1] = time.Now()
+		if d.before != nil {
+			d.before(i, key)
+		}
+		return nil
+	}
+	allTimeSpendAfterVariant = func(i int, key string) error {
+		res.perVariant[i-1] = time.Since(starts[i-1])
+		if d.after != nil {
+			d.after(i, key)
+		}
+		return nil
+	}
+	defer func() { allTimeSpendBeforeVariant, allTimeSpendAfterVariant = nil, nil }()
+	sessionPID := d.sessionPID
+	if sessionPID == nil {
+		sessionPID = pcSessionPID
+	}
+	// Open, RunBuild and Publish share one 10 minute bound, matching the scheduler's
+	// defaultBuildBound (internal/analyticsprecompute, unexported, so mirrored here).
+	bctx0, bcancel := context.WithTimeout(ctx, pcBuildBound)
+	defer bcancel()
+	t0 := time.Now()
+	s, ok, oerr := store.OpenAnalyticsPrecomputeSession(bctx0, pool)
+	res.open = time.Since(t0)
+	if oerr != nil || !ok {
+		res.err = fmt.Errorf("open session ok=%v err=%v", ok, oerr)
+		return res
+	}
+	var counter int64
+	t1 := time.Now()
+	res.err = s.RunBuild(bctx0, func(bctx context.Context, snap *store.AnalyticsSnapshot, c int64) error {
+		pid, perr := sessionPID(bctx, snap)
+		if perr != nil {
+			return perr
+		}
+		res.pid = pid
+		if d.onPID != nil {
+			d.onPID(pid)
+		}
+		counter = c
+		var berr error
+		res.docs, berr = BuildAllTimeSpendDocs(bctx, snap, now)
+		return berr
+	})
+	res.run = time.Since(t1)
+	if res.err == nil {
+		publish := d.publish
+		if publish == nil {
+			publish = func(ctx context.Context, s *store.AnalyticsPrecomputeSession, section string, counter int64, at time.Time, docs []store.AnalyticsPrecomputedDoc) error {
+				return s.Publish(ctx, section, counter, at, docs)
+			}
+		}
+		t2 := time.Now()
+		res.err = publish(bctx0, s, AllTimeSpendSection, counter, now, res.docs)
+		res.publish = time.Since(t2)
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	_, _ = s.Close(cctx)
+	cancel()
+	res.total = time.Since(t0)
+	return res
 }
 
 // pcCoverage returns the run counts by fold state of the folder-eligible runs.
@@ -172,7 +368,7 @@ func TestAnalyticsPrecomputeEvidenceLiveDB(t *testing.T) {
 		t.Skip("UZI_ANALYTICS_PRECOMPUTE_EVIDENCE=1 not set; this is a measurement harness, not a gate")
 	}
 	dsn := os.Getenv("UZI_TEST_DATABASE_URL")
-	seedRuns := pcPreflight(t, dsn)
+	seedRuns, top := pcPreflight(t, dsn)
 	h, router, pool := cliLiveDB(t)
 	ctx := context.Background()
 	prod, err := store.OpenPool(ctx, dsn, store.WithMaxConns(20))
@@ -204,10 +400,6 @@ func TestAnalyticsPrecomputeEvidenceLiveDB(t *testing.T) {
 		t.Log(line)
 	}
 
-	var top uuid.UUID
-	if err := pool.QueryRow(ctx, `SELECT id FROM users WHERE email = 'evid-0001@e2e'`).Scan(&top); err != nil {
-		t.Fatalf("largest evidence owner: %v", err)
-	}
 	var topRuns int64
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM runs WHERE user_id = $1`, top).Scan(&topRuns); err != nil {
 		t.Fatal(err)
@@ -278,77 +470,12 @@ func TestAnalyticsPrecomputeEvidenceLiveDB(t *testing.T) {
 		}
 	}
 
-	// buildOnce runs one full generation on a fresh session: open, RunBuild, Publish, Close.
-	// hooks, when non-nil, replace the per-variant hooks.
+	// buildOnce runs one full generation (pcBuildOnce) and publishes the build backend's pid, read
+	// inside the build's own snapshot, for the during-build probe. The pid is reset before each build.
 	var buildPID atomic.Int64
-	lockPID := func() int64 {
-		var pid int64
-		if qerr := prod.QueryRow(ctx, `SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted AND classid::bigint = $1 AND objid = 0 LIMIT 1`,
-			int64(store.AnalyticsPrecomputeLockClass)).Scan(&pid); qerr != nil {
-			return 0
-		}
-		return pid
-	}
-	type buildResult struct {
-		total, open, run, publish time.Duration
-		perVariant                []time.Duration
-		docs                      []store.AnalyticsPrecomputedDoc
-		pid                       int64
-		err                       error
-	}
-	buildOnce := func(before, after func(i int, key string)) buildResult {
-		var res buildResult
-		res.perVariant = make([]time.Duration, len(keys))
-		starts := make([]time.Time, len(keys))
-		allTimeSpendBeforeVariant = func(i int, key string) error {
-			if i == 1 {
-				res.pid = lockPID()
-				buildPID.Store(res.pid)
-			}
-			starts[i-1] = time.Now()
-			if before != nil {
-				before(i, key)
-			}
-			return nil
-		}
-		allTimeSpendAfterVariant = func(i int, key string) error {
-			res.perVariant[i-1] = time.Since(starts[i-1])
-			if after != nil {
-				after(i, key)
-			}
-			return nil
-		}
-		defer func() { allTimeSpendBeforeVariant, allTimeSpendAfterVariant = nil, nil }()
-		// Open, RunBuild and Publish share one 10 minute bound, matching the scheduler's
-		// defaultBuildBound (internal/analyticsprecompute, unexported, so mirrored here).
-		bctx0, bcancel := context.WithTimeout(ctx, pcBuildBound)
-		defer bcancel()
-		t0 := time.Now()
-		s, ok, oerr := store.OpenAnalyticsPrecomputeSession(bctx0, prod)
-		res.open = time.Since(t0)
-		if oerr != nil || !ok {
-			res.err = fmt.Errorf("open session ok=%v err=%v", ok, oerr)
-			return res
-		}
-		var counter int64
-		t1 := time.Now()
-		res.err = s.RunBuild(bctx0, func(bctx context.Context, snap *store.AnalyticsSnapshot, c int64) error {
-			counter = c
-			var berr error
-			res.docs, berr = BuildAllTimeSpendDocs(bctx, snap, now)
-			return berr
-		})
-		res.run = time.Since(t1)
-		if res.err == nil {
-			t2 := time.Now()
-			res.err = s.Publish(bctx0, AllTimeSpendSection, counter, now, res.docs)
-			res.publish = time.Since(t2)
-		}
-		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		_, _ = s.Close(cctx)
-		cancel()
-		res.total = time.Since(t0)
-		return res
+	buildOnce := func(before, after func(i int, key string)) pcBuildResult {
+		buildPID.Store(0)
+		return pcBuildOnce(ctx, prod, now, pcBuildDeps{before: before, after: after, onPID: func(p int64) { buildPID.Store(p) }})
 	}
 
 	// Step 2: full build time.
@@ -387,23 +514,13 @@ func TestAnalyticsPrecomputeEvidenceLiveDB(t *testing.T) {
 	}
 	for _, p := range snapPaths {
 		do(p, adminJWT) // warm-up, not reported
-		counts := map[string]int{}
-		var durs []time.Duration
-		var size int
-		for i := 0; i < snapN; i++ {
-			r := do(p, adminJWT)
-			counts[pcClass(r)]++
-			if r.status == http.StatusOK {
-				durs = append(durs, r.dur)
-				size = len(r.body)
-				if !strings.Contains(r.body, `"snapshot"`) {
-					t.Errorf("snapshot read %s: 200 without a snapshot member", p)
-				}
-			}
+		res := pcSnapshotReads(func() pcReq { return do(p, adminJWT) }, snapN, now)
+		logf("SNAPSHOT-READ path=%s statuses[%s] bytes=%d %s", p, pcCounts(res.counts), res.size, pcStats(res.durs))
+		for _, err := range res.errs {
+			t.Errorf("snapshot read %s: %v", p, err)
 		}
-		logf("SNAPSHOT-READ path=%s statuses[%s] bytes=%d %s", p, pcCounts(counts), size, pcStats(durs))
-		if counts["200"] != snapN {
-			t.Errorf("snapshot read %s: %d of %d answered 200", p, counts["200"], snapN)
+		if res.counts["200"] != snapN {
+			t.Errorf("snapshot read %s: %d of %d answered 200", p, res.counts["200"], snapN)
 		}
 	}
 
@@ -439,7 +556,7 @@ func TestAnalyticsPrecomputeEvidenceLiveDB(t *testing.T) {
 	}
 	started, stop := make(chan struct{}), make(chan struct{})
 	var startedOnce, stopOnce atomic.Bool
-	done := make(chan buildResult, 1)
+	done := make(chan pcBuildResult, 1)
 	go func() {
 		done <- buildOnce(func(i int, _ string) {
 			if i == 2 && startedOnce.CompareAndSwap(false, true) {
@@ -452,7 +569,7 @@ func TestAnalyticsPrecomputeEvidenceLiveDB(t *testing.T) {
 		})
 	}()
 	var samples []duringSample
-	var build buildResult
+	var build pcBuildResult
 	finished := false
 	skipped := map[string]int{}
 	// Wait for the window to open (or the build to end first).
