@@ -297,6 +297,14 @@ var visibilityTable = map[string]visEntry{
 		callers: []string{"workersvc/cross_check_gate_reason.go", "workersvc/harness_resolver.go"}},
 	"GetUserJudgeLanePolicy": {class: classIdentity, must: []string{"WHERE id = $1"},
 		callers: []string{"workersvc/harness_resolver.go"}},
+	// The freeze lock (PRD #4540 R6): FOR SHARE on the definition the caller has SELECTED for the frozen engine,
+	// by identity (id and scope pair from the users row) with no grant term. The grant and key facts are re-read
+	// by GetUserProviderSource in a separate statement once the lock is held (a locking statement's own
+	// predicate sees its pre-wait snapshot); the only caller is the freeze, after the per-user secret lock.
+	"LockSelectedProviderForFreeze": {class: classIdentity, must: []string{
+		"FOR SHARE OF p", "p.id = CASE @engine::text WHEN 'claude' THEN u.claude_provider_id WHEN 'codex' THEN u.codex_provider_id END",
+		"p.scope_owner_id = CASE @engine::text WHEN 'claude' THEN u.claude_provider_scope_id WHEN 'codex' THEN u.codex_provider_scope_id END",
+		"WHERE u.id = @user_id::uuid"}, callers: []string{"workersvc/provider_source.go"}},
 	// The grantee's user row, locked after the definition (grantCallOrderPins): no row is 404 user_not_found.
 	"LockUserForGrant": {class: classIdentity, must: []string{"FROM users WHERE id = @user_id FOR KEY SHARE"},
 		callers: []string{handlerGrants}},
@@ -1262,6 +1270,7 @@ func TestOperatorCustodyPinFiresOnItsCanaries(t *testing.T) {
 		{"GetVisibleProviderForUse drops the grant term", "GetVisibleProviderForUse", repl(" OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid)", ""), "lacks the exact R5 (a) predicate"},
 		{"ListVisibleProviders drops the grant term", "ListVisibleProviders", repl(" OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid)", ""), "lacks the exact R5 (a) predicate"},
 		{"the select lock drops the grant term", "LockProviderForSelect", repl(" OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid)", ""), "lacks the exact R5 (a) predicate"},
+		{"the freeze lock weakens to FOR KEY SHARE", "LockSelectedProviderForFreeze", repl("FOR SHARE OF p", "FOR KEY SHARE OF p"), "lacks required text FOR SHARE OF p"},
 		{"the select lock weakens to FOR KEY SHARE", "LockProviderForSelect", repl("FOR SHARE OF p", "FOR KEY SHARE OF p"), "lacks required text FOR SHARE OF p"},
 		{"run names compare the grant to the provider owner", "ListRunProviderNames", repl("g.user_id = r.user_id", "g.user_id = p.owner_user_id"), "lacks the exact R5 (a) predicate"},
 		{"SetUserProviderSource Claude part drops the grant term", "SetUserProviderSource", repl(" OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = u.id)", ""), "claude part lacks the exact R5 (a) predicate"},

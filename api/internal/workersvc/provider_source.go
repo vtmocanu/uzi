@@ -264,19 +264,35 @@ const (
 	providerKeyModeOperator = "operator_key"
 )
 
-// bindingOf is the binding a resolution freezes: all NULL without a provider source.
+// bindingOf is the binding a resolution freezes: all NULL without a provider source. A per-user-key
+// source freezes mode user_key with its key secret id and enablement revision; an organization-funded
+// source freezes mode operator_key with the custody row id (model_provider_key_secret_id, a tagged
+// identity and not a foreign key) and its key_rev (PRD #4540 R8). A source whose identity does not match
+// its mode (an operator source without custody identity, or a user-key source without a key id) is
+// never written as the other mode: its binding is all NULL, which verifyRunBinding then refuses against
+// the run row as errProviderBindingMismatch, so nothing is inserted bound to the wrong authority.
 func bindingOf(res resolvedHarness) bindingParams {
 	if res.ProviderSource == nil {
 		return bindingParams{}
 	}
 	src := res.ProviderSource
-	return bindingParams{
+	b := bindingParams{
 		ProviderID: pgconv.UUID(src.ProviderID),
 		Revision:   pgtype.Int4{Int32: src.Revision, Valid: true},
-		KeyMode:    pgtype.Text{String: providerKeyModeUser, Valid: true},
-		KeySecret:  pgconv.UUID(src.KeySecretID),
-		KeyRev:     pgtype.Int8{Int64: src.KeyRev, Valid: true},
 	}
+	switch {
+	case src.Operator && src.OperatorKeyID != uuid.Nil && src.KeySecretID == uuid.Nil:
+		b.KeyMode = pgtype.Text{String: providerKeyModeOperator, Valid: true}
+		b.KeySecret = pgconv.UUID(src.OperatorKeyID)
+		b.KeyRev = pgtype.Int8{Int64: src.OperatorKeyRev, Valid: true}
+	case !src.Operator && src.KeySecretID != uuid.Nil && src.OperatorKeyID == uuid.Nil:
+		b.KeyMode = pgtype.Text{String: providerKeyModeUser, Valid: true}
+		b.KeySecret = pgconv.UUID(src.KeySecretID)
+		b.KeyRev = pgtype.Int8{Int64: src.KeyRev, Valid: true}
+	default:
+		return bindingParams{}
+	}
+	return b
 }
 
 // bindingOfRun is the binding columns of an existing run row, copied verbatim (inherited mode).
@@ -296,10 +312,11 @@ func (b bindingParams) equalsRun(r store.Run) bool { return b == bindingOfRun(r)
 func providerBoundRun(r store.Run) bool { return r.ModelProviderID.Valid }
 
 // freezeProviderSource re-reads and re-validates the owner's source under the freeze locks: the
-// per-user secret-mutation lock (shared) first, THEN the provider row's share lock, the order every
-// edit takes (edits hold the secret lock, then the provider row), so the two never cycle. A source
-// that turned unusable, or changed, since the pre-lock read is refused or replaced by what is
-// committed now.
+// per-user secret-mutation lock (shared) first, THEN the selected definition's row share lock
+// (LockSelectedProviderForFreeze), the order every edit takes (edits hold the secret lock, then the
+// definition row), so the two never cycle. A source that turned unusable, ungranted or changed since
+// the pre-lock read is refused or replaced by what is committed now; a denied organization-funded
+// selection is ProviderSourceUnusableError with reason not_granted.
 func (s *Service) freezeProviderSource(ctx context.Context, tx store.DBTX, q *store.Queries, userID uuid.UUID, engines ...Harness) (providerSource, error) {
 	engine := providers.EngineClaude
 	if len(engines) > 0 {
@@ -317,13 +334,21 @@ func (s *Service) freezeProviderSource(ctx context.Context, tx store.DBTX, q *st
 		// freeze a binding the owner just removed or silently turn this into a vendor run.
 		return providerSource{}, &ProviderSourceUnusableError{Reason: SourceUnusableProviderMissing}
 	}
-	if _, err := q.LockModelProviderForShare(ctx, store.LockModelProviderForShareParams{ID: uuid.UUID(pre.ProviderID.Bytes), OwnerUserID: userID}); err != nil {
+	if s.freezeAfterReadHook != nil {
+		s.freezeAfterReadHook(ctx)
+	}
+	// The freeze lock reads by the selection's identity with no grant term (PRD #4540 R6): a revoke that
+	// committed before this statement still locks the row, and the re-read below refuses it as not_granted.
+	if _, err := q.LockSelectedProviderForFreeze(ctx, store.LockSelectedProviderForFreezeParams{UserID: userID, Engine: engine}); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return providerSource{}, &ProviderSourceUnusableError{ProviderID: uuid.UUID(pre.ProviderID.Bytes), Reason: SourceUnusableProviderMissing}
 		}
 		return providerSource{}, fmt.Errorf("provider freeze: lock provider: %w", err)
 	}
-	// Re-read under the lock: the provider row cannot change from here to the end of the tx.
+	// Re-read under the lock, in a separate statement: the definition row cannot be edited, revoked or
+	// retired from here to the end of the tx, and the grant and key facts read now are the committed ones
+	// (a revoke the lock waited for is seen by this statement under READ COMMITTED, which createRunAtomic
+	// and createChatRunBound begin explicitly).
 	row, err := q.GetUserProviderSource(ctx, store.GetUserProviderSourceParams{ID: userID, Engine: engine})
 	if err != nil {
 		return providerSource{}, fmt.Errorf("provider freeze: re-read source: %w", err)

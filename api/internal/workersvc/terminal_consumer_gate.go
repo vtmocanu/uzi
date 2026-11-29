@@ -41,7 +41,10 @@ func (s *Service) consumerGateWaitFor() time.Duration {
 
 // takeConsumerGate is the ONLY place the production gate wait is passed. It runs as the first
 // statements of the create transaction: READ COMMITTED (the helper refuses anything else), then the
-// shared gate. A busy gate returns ErrTerminalConsumerGateBusy.
+// shared gate. createRunAtomic now begins its transaction READ COMMITTED itself (beginReadCommitted,
+// PRD #4540 D25) for the grant read of the provider freeze, so this SET is a harmless repeat there: no
+// query has run yet, and it still forces the level for every other gated caller.
+// A busy gate returns ErrTerminalConsumerGateBusy.
 func (s *Service) takeConsumerGate(ctx context.Context, tx pgx.Tx, repo uuid.UUID) error {
 	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
 		if ctx.Err() != nil {

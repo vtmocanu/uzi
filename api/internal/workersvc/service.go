@@ -2287,6 +2287,11 @@ type Service struct {
 	codexSelectHook            func(ctx context.Context)
 	codexSelectLockedHook      func(ctx context.Context)
 	codexSelectBeforeFenceHook func(ctx context.Context, picked uuid.UUID)
+	// freezeAfterReadHook is a test-only seam in freezeProviderSource (PRD #4540 D25): it runs after the
+	// freeze's first source read, so the transaction already has its snapshot, and before the definition-row
+	// lock and the grant re-read. A test commits a named-grant revoke here to prove the freeze reads the
+	// grant on a fresh READ COMMITTED snapshot.
+	freezeAfterReadHook func(ctx context.Context)
 	// createBeforeCommitHook is a test-only seam in createRunAtomic: it runs with the created run
 	// inserted in the open transaction, right before that transaction's COMMIT, on every
 	// transactional create path. Nil in production.
