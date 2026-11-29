@@ -24,7 +24,7 @@ package workersvc
 //	# 1. candidate: seed real operator_key-bound runs (claimed issue, task, chat, judge and job; queued
 //	#    issue and chat), write their ids. The seeder ends the process with syscall.Exit(0) so the fixtures'
 //	#    cleanups do not delete the rows the old image needs.
-//	(cd api && go test -p 1 -count=1 -tags rollbackevidence -run TestRollbackEvidenceSeedLiveDB ./internal/workersvc/)
+//	(cd api && UZI_ROLLBACK_EVIDENCE_SEED=1 go test -p 1 -count=1 -tags rollbackevidence -run TestRollbackEvidenceSeedLiveDB ./internal/workersvc/)
 //
 //	# 2. OLD image, once per image, from a fresh export of that commit (never run git inside the export):
 //	#    git archive <sha> | tar -x -C <snap>; copy THIS file into <snap>/api/internal/workersvc/; delete the

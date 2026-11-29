@@ -803,7 +803,9 @@ FOR SHARE OF p`
 
 // The statements the M1 image (base aaaa7123c, the image PRD #4540 M2 rolls back to) runs against the
 // shared catalogue and the recipient-visibility reads, copied verbatim from its generated queries (the sqlc
-// name header dropped, bind order as generated). They predate the grants table and the all-users column, so
+// name header dropped, bind order as generated), except m1GetUserProviderSource, which keeps only the
+// Claude branch of the original UNION ALL (the test reads the Claude engine; the Codex branch returns no
+// row for it). They predate the grants table and the all-users column, so
 // an image-only rollback keeps those M2 rows and these statements never read them: the recipient-visible
 // reads still admit only per-user-key definitions, while the admin catalogue and the cap count still see
 // the organization-funded ones.
@@ -1203,14 +1205,22 @@ func TestSharedScopeImageOnlyRollbackLiveDB(t *testing.T) {
 	if len(listedRuns) != 0 {
 		t.Errorf("the promoter worklist lists %d of the stale operator-bound runs, want 0", len(listedRuns))
 	}
-	owners, err := q.ListCredentialDisabledUsers(ctx, store.ListCredentialDisabledUsersParams{PageSize: 100})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, o := range owners {
-		if o == resUser {
-			t.Errorf("the sweep worklist lists the owner of the stale operator-bound runs")
+	// Page through the whole sweep worklist: on a shared database the owner could sit past one page.
+	var afterOwner pgtype.UUID
+	for {
+		owners, err := q.ListCredentialDisabledUsers(ctx, store.ListCredentialDisabledUsersParams{AfterUserID: afterOwner, PageSize: 200})
+		if err != nil {
+			t.Fatal(err)
 		}
+		for _, o := range owners {
+			if o == resUser {
+				t.Errorf("the sweep worklist lists the owner of the stale operator-bound runs")
+			}
+		}
+		if len(owners) < 200 {
+			break
+		}
+		afterOwner = pgtype.UUID{Bytes: owners[len(owners)-1], Valid: true}
 	}
 	// Control: the same shape of run paused by its owner (no hold reason) resumes, so the refusals below are
 	// the stale hold's and not an artifact of the seeded row.

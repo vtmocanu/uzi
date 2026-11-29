@@ -25,8 +25,10 @@ import (
 // these rows, and the older image needs them.
 func TestRollbackEvidenceSeedLiveDB(t *testing.T) {
 	idsPath := os.Getenv("UZI_ROLLBACK_EVIDENCE_IDS")
-	if idsPath == "" {
-		t.Skip("UZI_ROLLBACK_EVIDENCE_IDS not set; see the command sequence in rollback_evidence_livedb_test.go")
+	if idsPath == "" || os.Getenv("UZI_ROLLBACK_EVIDENCE_SEED") != "1" {
+		// The seeder ends the process: it runs only when asked for explicitly, never as part of a broader
+		// tagged run (which it would otherwise end before the verifier ran).
+		t.Skip("UZI_ROLLBACK_EVIDENCE_IDS and UZI_ROLLBACK_EVIDENCE_SEED=1 not set; see the command sequence in rollback_evidence_livedb_test.go")
 	}
 	var ids rollbackEvidenceIDs
 	add := func(lane, kind string, run, worker, user uuid.UUID) {
@@ -117,6 +119,22 @@ func TestRollbackEvidenceVerifyLiveDB(t *testing.T) {
 	}
 	if len(res.Rows) != len(ids.Runs) || len(ids.Runs) == 0 {
 		t.Fatalf("the old image recorded %d rows for %d seeded runs", len(res.Rows), len(ids.Runs))
+	}
+	if res.Image == "" {
+		t.Fatal("the result file names no image (UZI_ROLLBACK_EVIDENCE_IMAGE was unset)")
+	}
+	seeded := make(map[string]bool, len(ids.Runs))
+	for _, r := range ids.Runs {
+		seeded[r.RunID] = true
+	}
+	for _, row := range res.Rows {
+		if !seeded[row.RunID] {
+			t.Fatalf("the result file records run %s, which this seed did not create", row.RunID)
+		}
+		delete(seeded, row.RunID)
+	}
+	if len(seeded) != 0 {
+		t.Fatalf("the result file misses %d seeded runs", len(seeded))
 	}
 	env := setupCodexLiveDB(t)
 	svc := New(env.q, env.box, testParams())
