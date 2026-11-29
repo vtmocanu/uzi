@@ -431,12 +431,6 @@ func TestQuestionPressIndexMismatchOrOutOfRangeIsRefused(t *testing.T) {
 	}
 }
 
-func (a BlockAction) runIDFromValue() string {
-	var v questionButtonValue
-	_ = json.Unmarshal([]byte(a.Value), &v)
-	return v.RunID
-}
-
 // Two presses of the one-click buttons with both handlers past their receipt read: the first is
 // accepted, the second reaches the submit and is refused by its single-shot insert, so exactly
 // one answer is recorded and the loser reads "Already submitted".
