@@ -46,8 +46,8 @@ func newEvalCmd(env Env, gf *globalFlags) *cobra.Command {
 
 func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 	var req evalCreateRequest
-	var specs []string
-	var candidate evalCandidateRequest
+	var specs, efforts, providers []string
+	var trials int
 	var threshold float64
 	cmd := &cobra.Command{
 		Use:   "create",
@@ -55,7 +55,7 @@ func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			req := req
-			if err := req.prepare(specs, candidate, cmd.Flags().Changed("spend-threshold"), threshold); err != nil {
+			if err := req.prepare(specs, efforts, providers, trials, cmd.Flags().Changed("spend-threshold"), threshold); err != nil {
 				return err
 			}
 			return requestEval(cmd, env, gf, http.MethodPost, evalPath, req)
@@ -66,15 +66,15 @@ func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 	f.Int64Var(&req.IssueIID, "issue", 0, "open issue number")
 	f.StringVar(&req.BaseSHA, "base", "", "base commit SHA (defaults to the default branch head)")
 	f.StringArrayVar(&specs, "candidate", nil, "candidate as label=harness:model")
-	f.IntVar(&candidate.Trials, "trials", 1, "trials per candidate (currently one)")
-	f.StringVar(&candidate.Effort, "effort", "", "candidate reasoning effort")
-	f.StringVar(&candidate.ProviderID, "provider-id", "", "candidate custom provider UUID")
+	f.IntVar(&trials, "trials", 1, "trials per candidate (1–3)")
+	f.StringArrayVar(&efforts, "effort", nil, "candidate reasoning effort as label=value")
+	f.StringArrayVar(&providers, "provider-id", nil, "candidate custom provider as label=UUID")
 	f.StringVar(&req.IdempotencyKey, "idempotency-key", "", "reuse this key to retry draft creation (defaults to a generated UUID)")
 	f.Float64Var(&threshold, "spend-threshold", 0, "optional spend threshold in USD")
 	return cmd
 }
 
-func (req *evalCreateRequest) prepare(specs []string, candidate evalCandidateRequest, hasThreshold bool, threshold float64) error {
+func (req *evalCreateRequest) prepare(specs, efforts, providers []string, trials int, hasThreshold bool, threshold float64) error {
 	repo, err := evalUUID(req.RepoID, "--repo")
 	if err != nil {
 		return err
@@ -83,21 +83,38 @@ func (req *evalCreateRequest) prepare(specs []string, candidate evalCandidateReq
 	if req.IssueIID <= 0 {
 		return uzicli.Exitf(uzicli.ExitUsage, "--issue must be a positive issue number")
 	}
-	if len(specs) != 1 || candidate.Trials != 1 {
-		return uzicli.Exitf(uzicli.ExitUsage, "eval create requires one --candidate and --trials 1")
+	legacy := len(specs) == 1 && trials == 1 && strings.TrimSpace(req.IdempotencyKey) != ""
+	if (!legacy && len(specs) != 2) || trials < 1 || trials > 3 {
+		return uzicli.Exitf(uzicli.ExitUsage, "eval create requires candidates a and b and 1–3 trials each")
 	}
-	label, config, hasLabel := strings.Cut(specs[0], "=")
-	harness, model, hasModel := strings.Cut(config, ":")
-	candidate.Label = strings.TrimSpace(label)
-	candidate.Harness = strings.TrimSpace(harness)
-	candidate.Model = strings.TrimSpace(model)
-	if !hasLabel || !hasModel || candidate.Label == "" || candidate.Harness == "" || candidate.Model == "" {
-		return uzicli.Exitf(uzicli.ExitUsage, "--candidate must be label=harness:model")
+	indices := make(map[string]int, len(specs))
+	req.Candidates = make([]evalCandidateRequest, 0, len(specs))
+	for _, spec := range specs {
+		label, config, hasLabel := strings.Cut(spec, "=")
+		harness, model, hasModel := strings.Cut(config, ":")
+		label, harness, model = strings.TrimSpace(label), strings.TrimSpace(harness), strings.TrimSpace(model)
+		_, duplicate := indices[label]
+		if !hasLabel || !hasModel || (label != "a" && label != "b") || duplicate || harness == "" || model == "" {
+			return uzicli.Exitf(uzicli.ExitUsage, "--candidate requires a distinct a or b label in label=harness:model format")
+		}
+		indices[label] = len(req.Candidates)
+		req.Candidates = append(req.Candidates, evalCandidateRequest{Label: label, Harness: harness, Model: model, Trials: trials})
 	}
-	if candidate.ProviderID != "" {
-		candidate.ProviderID, err = evalUUID(candidate.ProviderID, "--provider-id")
-		if err != nil {
-			return err
+	effort, err := evalCandidateOverrides(efforts, indices, req.Candidates[0].Label, legacy, "--effort")
+	if err != nil {
+		return err
+	}
+	provider, err := evalCandidateOverrides(providers, indices, req.Candidates[0].Label, legacy, "--provider-id")
+	if err != nil {
+		return err
+	}
+	for i := range req.Candidates {
+		req.Candidates[i].Effort = effort[i]
+		if provider[i] != "" {
+			req.Candidates[i].ProviderID, err = evalUUID(provider[i], "--provider-id")
+			if err != nil {
+				return err
+			}
 		}
 	}
 	if hasThreshold {
@@ -106,7 +123,6 @@ func (req *evalCreateRequest) prepare(specs []string, candidate evalCandidateReq
 		}
 		req.SpendThresholdUSD = &threshold
 	}
-	req.Candidates = []evalCandidateRequest{candidate}
 	if req.IdempotencyKey == "" {
 		key, err := uuid.NewRandom()
 		if err != nil {
@@ -115,6 +131,23 @@ func (req *evalCreateRequest) prepare(specs []string, candidate evalCandidateReq
 		req.IdempotencyKey = key.String()
 	}
 	return nil
+}
+
+func evalCandidateOverrides(values []string, indices map[string]int, firstLabel string, legacy bool, flag string) (map[int]string, error) {
+	out := make(map[int]string, len(values))
+	for _, raw := range values {
+		label, value, keyed := strings.Cut(raw, "=")
+		if !keyed && legacy {
+			label, value = firstLabel, raw
+		}
+		index, known := indices[label]
+		_, duplicate := out[index]
+		if !known || duplicate || strings.TrimSpace(value) == "" {
+			return nil, uzicli.Exitf(uzicli.ExitUsage, "%s requires one label=value override per configured candidate", flag)
+		}
+		out[index] = value
+	}
+	return out, nil
 }
 
 func newEvalConfirmCmd(env Env, gf *globalFlags) *cobra.Command {

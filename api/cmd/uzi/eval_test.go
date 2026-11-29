@@ -36,9 +36,14 @@ func TestEvalCreate(t *testing.T) {
 	for _, key := range []string{"", "retry-key"} {
 		t.Run("key="+key, func(t *testing.T) {
 			args := []string{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex:provider:model",
-				"--trials", "1", "--base", strings.Repeat("a", 40), "--effort", "high", "--provider-id", evalTestTrial, "--spend-threshold", "0"}
+				"--base", strings.Repeat("a", 40), "--spend-threshold", "0"}
+			trials := 1
 			if key != "" {
-				args = append(args, "--idempotency-key", key)
+				args = append(args, "--idempotency-key", key, "--effort", "high", "--provider-id", evalTestTrial)
+			} else {
+				trials = 3
+				args = append(args, "--candidate", "b=claude:model", "--trials", "3",
+					"--effort", "a=high", "--provider-id", "a="+evalTestTrial, "--effort", "b=low")
 			}
 			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodPost || r.URL.Path != "/api/evals" || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Authorization") != "Bearer uzc_test" {
@@ -59,8 +64,13 @@ func TestEvalCreate(t *testing.T) {
 				want := map[string]any{
 					"repo_id": evalTestRepo, "issue_iid": float64(42), "base_sha": strings.Repeat("a", 40), "spend_threshold_usd": float64(0),
 					"candidates": []any{map[string]any{
-						"label": "a", "harness": "codex", "model": "provider:model", "effort": "high", "provider_id": evalTestTrial, "trials": float64(1),
+						"label": "a", "harness": "codex", "model": "provider:model", "effort": "high", "provider_id": evalTestTrial, "trials": float64(trials),
 					}},
+				}
+				if key == "" {
+					want["candidates"] = append(want["candidates"].([]any), map[string]any{
+						"label": "b", "harness": "claude", "model": "model", "effort": "low", "trials": float64(3),
+					})
 				}
 				if !reflect.DeepEqual(got, want) {
 					t.Errorf("create payload = %#v, want %#v", got, want)
@@ -188,7 +198,8 @@ func TestEvalRejectsInvalidArgumentsBeforeRequest(t *testing.T) {
 		{"patch", evalTestID, "not-a-trial-id"},
 		{"create", "--repo", evalTestRepo, "--issue", "0", "--candidate", "a=codex:model"},
 		{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex:model", "--trials", "2"},
-		{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex:model", "--candidate", "b=claude:model"},
+		{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex:model", "--candidate", "a=claude:model"},
+		{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex:model", "--candidate", "b=claude:model", "--effort", "c=high"},
 		{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex"},
 	} {
 		code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, _ *http.Request) {
