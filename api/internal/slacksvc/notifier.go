@@ -44,10 +44,16 @@ type NotifierStore interface {
 	MarkNotificationSlackDelivered(ctx context.Context, id uuid.UUID) error
 	GetSlackRunMessage(ctx context.Context, runID uuid.UUID) (store.SlackRunMessage, error)
 	InsertSlackRunAnchor(ctx context.Context, arg store.InsertSlackRunAnchorParams) (store.SlackRunMessage, error)
-	// SetSlackRunGate records/clears the open-gate anchor (PRD #25 M4): the notifier
-	// sets it when a run enters awaiting_approval and clears it when the run is
-	// resolved from EITHER surface (cross-surface idempotency).
-	SetSlackRunGate(ctx context.Context, arg store.SetSlackRunGateParams) (store.SlackRunMessage, error)
+	// ClearSlackRunGateIf closes the gate anchor only while it still shows the gate the caller
+	// closed (PRD #4845): gate_ts and gate_generation must match, fenced to the caller's anchor.
+	// pgx.ErrNoRows = the gate moved on, the anchor moved, or delivery is invalidated.
+	ClearSlackRunGateIf(ctx context.Context, arg store.ClearSlackRunGateIfParams) (store.SlackRunMessage, error)
+	// InvalidateSlackRunDelivery marks the run's anchor undeliverable (PRD #4845), idempotently;
+	// pgx.ErrNoRows = the anchor is no longer at the caller's coordinates.
+	InvalidateSlackRunDelivery(ctx context.Context, arg store.InvalidateSlackRunDeliveryParams) (store.SlackRunMessage, error)
+	// SwapSlackRunAnchor installs a replacement root over an INVALIDATED anchor (PRD #4845), a
+	// compare-and-swap on the old coordinates; pgx.ErrNoRows = another writer got there first.
+	SwapSlackRunAnchor(ctx context.Context, arg store.SwapSlackRunAnchorParams) (store.SlackRunMessage, error)
 	// SetSlackRunGateGen records a FRESH gate anchor together with its plan generation
 	// (PRD #41 Decision 10d), generation-guarded so a slow drain can't clobber a newer
 	// gate. No row = the write was refused (a newer generation already posted).
@@ -115,6 +121,10 @@ type Poster interface {
 	// AddReaction adds an emoji reaction to a message — the ✅ ack on an accepted
 	// inbound thread reply (PRD #25 M5). Best-effort.
 	AddReaction(ctx context.Context, channelID, ts, emoji string) error
+	// DeleteMessage deletes a message the bot posted (chat.delete). Used only to retire a root
+	// the notifier posted and then lost the right to keep (a lost anchor insert or swap race);
+	// best-effort, the caller logs a failure.
+	DeleteMessage(ctx context.Context, channelID, ts string) error
 	// LookupUserByEmail resolves a workspace member's email to their Slack user id
 	// (users.lookupByEmail), for the email auto-match pass. A not-found or any other
 	// Slack error is returned to the caller, which treats it as "no match".
@@ -187,6 +197,10 @@ type Notifier struct {
 	// weeklyLimit returns the weekly-limit block of a run (PRD #4123), nil when it has none. nil
 	// until wired via WithWeeklyLimit; unwired parks render exactly as before.
 	weeklyLimit func(ctx context.Context, runID uuid.UUID) *apitypes.WeeklyLimitDTO
+	// verifier gates every outbound run call on the owner's current verified DM (PRD #4845).
+	verifier *DeliveryVerifier
+	// anchorMoved are the OnAnchorMoved listeners, called from the drain after a swap.
+	anchorMoved []func(runID uuid.UUID, old, replacement store.SlackRunMessage)
 }
 
 // NotifierOption configures retention and optional near-timeout health DM
@@ -221,6 +235,19 @@ func WithRunWallCeiling(d time.Duration) NotifierOption {
 // suggests a duration within the maximum.
 func WithExtensionCap(fn func(context.Context) (int, error)) NotifierOption {
 	return func(n *Notifier) { n.extensionCap = fn }
+}
+
+// WithDeliveryVerifier injects the verifier shared with the gatekeeper and replier, so all
+// three use one DM cache. Without it the notifier builds one from its own store and poster.
+func WithDeliveryVerifier(v *DeliveryVerifier) NotifierOption {
+	return func(n *Notifier) { n.verifier = v }
+}
+
+// OnAnchorMoved registers a listener called, from the drain goroutine, after a run's anchor was
+// swapped to a replacement root (PRD #4845): old is the invalidated anchor, replacement the
+// installed one. Register before Run; listeners must not block.
+func (n *Notifier) OnAnchorMoved(fn func(runID uuid.UUID, old, replacement store.SlackRunMessage)) {
+	n.anchorMoved = append(n.anchorMoved, fn)
 }
 
 // WithWeeklyLimit wires the weekly-limit source: the seven_day limit_wait park and the weekly-reserve
@@ -291,6 +318,9 @@ func NewNotifier(s NotifierStore, poster Poster, baseURL func(context.Context) (
 	}
 	for _, o := range opts {
 		o(n)
+	}
+	if n.verifier == nil {
+		n.verifier = NewDeliveryVerifier(s, poster, logger)
 	}
 	return n
 }

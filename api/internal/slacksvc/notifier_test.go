@@ -32,19 +32,26 @@ type fakeNotifStore struct {
 	ccSummaryErr   error
 	ccSummaryAsked []store.GetLatestPlanCrossCheckSummaryParams
 	// Code cross-check summary (issue #3813): nil + nil error models no row.
-	codeCC       *store.CrossCheck
-	codeCCErr    error
-	codeCCAsked  []store.GetCodeCrossCheckForOwnerParams
-	pubSide      *store.RunPublicationResume
-	pubSideErr   error
-	runErr       error
-	rcErr        error
-	delivery     pgtype.Text
-	deliveryErr  error
-	msg          store.SlackRunMessage
-	msgErr       error
-	upserted     []store.InsertSlackRunAnchorParams
-	gateSet      []store.SetSlackRunGateParams
+	codeCC      *store.CrossCheck
+	codeCCErr   error
+	codeCCAsked []store.GetCodeCrossCheckForOwnerParams
+	pubSide     *store.RunPublicationResume
+	pubSideErr  error
+	runErr      error
+	rcErr       error
+	delivery    pgtype.Text
+	deliveryErr error
+	msg         store.SlackRunMessage
+	msgErr      error
+	upserted    []store.InsertSlackRunAnchorParams
+	// gateSet records every gate CLEAR (ClearSlackRunGateIf) as the NULL gate write it makes, so
+	// the older assertions about "the gate was cleared" read unchanged; gateCleared keeps the
+	// bound the clear was made with (PRD #4845).
+	gateSet      []gateClearRec
+	gateCleared  []store.ClearSlackRunGateIfParams
+	insertErr    error
+	invalidated  []store.InvalidateSlackRunDeliveryParams
+	swapped      []store.SwapSlackRunAnchorParams
 	gateSetGen   []store.SetSlackRunGateGenParams
 	planCount    int64
 	planCountErr error
@@ -181,11 +188,25 @@ func (f *fakeNotifStore) GetSlackRunMessage(context.Context, uuid.UUID) (store.S
 }
 func (f *fakeNotifStore) InsertSlackRunAnchor(_ context.Context, arg store.InsertSlackRunAnchorParams) (store.SlackRunMessage, error) {
 	f.upserted = append(f.upserted, arg)
+	if f.insertErr != nil {
+		return store.SlackRunMessage{}, f.insertErr
+	}
 	return store.SlackRunMessage{RunID: arg.RunID, ChannelID: arg.ChannelID, RootTs: arg.RootTs}, nil
 }
-func (f *fakeNotifStore) SetSlackRunGate(_ context.Context, arg store.SetSlackRunGateParams) (store.SlackRunMessage, error) {
-	f.gateSet = append(f.gateSet, arg)
-	return store.SlackRunMessage{RunID: arg.RunID, GateTs: arg.GateTs, GateState: arg.GateState}, nil
+func (f *fakeNotifStore) ClearSlackRunGateIf(_ context.Context, arg store.ClearSlackRunGateIfParams) (store.SlackRunMessage, error) {
+	f.gateCleared = append(f.gateCleared, arg)
+	f.gateSet = append(f.gateSet, gateClearRec{RunID: arg.RunID, ChannelID: arg.ChannelID, RootTs: arg.RootTs})
+	return store.SlackRunMessage{RunID: arg.RunID}, nil
+}
+func (f *fakeNotifStore) InvalidateSlackRunDelivery(_ context.Context, arg store.InvalidateSlackRunDeliveryParams) (store.SlackRunMessage, error) {
+	f.invalidated = append(f.invalidated, arg)
+	f.msg.DeliveryInvalidatedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+	return f.msg, nil
+}
+func (f *fakeNotifStore) SwapSlackRunAnchor(_ context.Context, arg store.SwapSlackRunAnchorParams) (store.SlackRunMessage, error) {
+	f.swapped = append(f.swapped, arg)
+	f.msg = store.SlackRunMessage{RunID: arg.RunID, ChannelID: arg.NewChannelID, RootTs: arg.NewRootTs}
+	return f.msg, nil
 }
 func (f *fakeNotifStore) SetSlackRunGateGen(_ context.Context, arg store.SetSlackRunGateGenParams) (store.SlackRunMessage, error) {
 	f.gateSetGen = append(f.gateSetGen, arg)
@@ -258,6 +279,7 @@ type updateBlockCall struct {
 }
 type ephemeralCall struct{ channel, user, text string }
 type reactionCall struct{ channel, ts, emoji string }
+type deleteCall struct{ channel, ts string }
 
 type fakePoster struct {
 	dmChannel    string
@@ -267,9 +289,19 @@ type fakePoster struct {
 	updateBlocks []updateBlockCall
 	ephemerals   []ephemeralCall
 	reactions    []reactionCall
-	openErr      error
-	postErr      error
-	tsSeq        int
+	deletes      []deleteCall
+	deleteErr    error
+	// updateErr fails only UpdateBlocks (after recording it), unlike postErr which fails every call.
+	updateErr error
+	// dmFor maps a Slack user id to its DM channel; an id with no entry opens dmChannel.
+	dmFor     map[string]string
+	openCalls int
+	// blocksErr, when set, decides per PostBlocks call whether it fails (after being
+	// recorded, like postErr).
+	blocksErr func(c blockCall) error
+	openErr   error
+	postErr   error
+	tsSeq     int
 	// emailToID maps an email to a Slack id for LookupUserByEmail; a miss returns
 	// lookupErr (defaulting to a not-found-style error).
 	emailToID map[string]string
@@ -313,11 +345,19 @@ func findUpdateBlock(calls []updateBlockCall, ts string) (updateBlockCall, bool)
 	return updateBlockCall{}, false
 }
 
-func (p *fakePoster) OpenDM(context.Context, string) (string, error) {
+func (p *fakePoster) OpenDM(_ context.Context, slackUserID string) (string, error) {
+	p.openCalls++
+	if ch, ok := p.dmFor[slackUserID]; ok {
+		return ch, p.openErr
+	}
 	if p.dmChannel == "" {
 		p.dmChannel = "D1"
 	}
 	return p.dmChannel, p.openErr
+}
+func (p *fakePoster) DeleteMessage(_ context.Context, ch, ts string) error {
+	p.deletes = append(p.deletes, deleteCall{ch, ts})
+	return p.deleteErr
 }
 func (p *fakePoster) Post(_ context.Context, ch, thread, text string) (string, error) {
 	p.posts = append(p.posts, postCall{ch, thread, text})
@@ -330,13 +370,22 @@ func (p *fakePoster) Update(_ context.Context, ch, ts, text string) error {
 }
 func (p *fakePoster) PostBlocks(_ context.Context, ch, thread, fallback string, blks []slack.Block) (string, error) {
 	ids, sectionText := blockSummary(blks)
-	p.blocks = append(p.blocks, blockCall{channel: ch, thread: thread, fallback: fallback, sectionText: sectionText, contextText: contextText(blks), actionIDs: ids})
+	call := blockCall{channel: ch, thread: thread, fallback: fallback, sectionText: sectionText, contextText: contextText(blks), actionIDs: ids}
+	p.blocks = append(p.blocks, call)
 	p.tsSeq++
+	if p.blocksErr != nil {
+		if err := p.blocksErr(call); err != nil {
+			return fmt.Sprintf("ts%d", p.tsSeq), err
+		}
+	}
 	return fmt.Sprintf("ts%d", p.tsSeq), p.postErr
 }
 func (p *fakePoster) UpdateBlocks(_ context.Context, ch, ts, fallback string, blks []slack.Block) error {
 	ids, sectionText := blockSummary(blks)
 	p.updateBlocks = append(p.updateBlocks, updateBlockCall{channel: ch, ts: ts, fallback: fallback, sectionText: sectionText, contextText: contextText(blks), actionIDs: ids})
+	if p.updateErr != nil {
+		return p.updateErr
+	}
 	return p.postErr
 }
 func (p *fakePoster) PostEphemeral(_ context.Context, ch, user, text string) error {
@@ -1273,8 +1322,15 @@ func testNotifierHealthM2OwnerRouting(t *testing.T, reason string) {
 				fp := &m2OwnerPoster{fakePoster: &fakePoster{}, channels: map[string]string{"UA": "DA", "UB": "DB"}}
 				n := NewNotifier(fs, fp, fixedBase, nil)
 				n.handleHealth(context.Background(), healthEvent{runID: rc.ID, health: "waiting_worker", reason: reason, nudge: true})
-				if len(fs.requested) != 1 || fs.requested[0] != owner.id {
-					t.Fatalf("lookup UUIDs=%v want [%s]", fs.requested, owner.id)
+				// The delivery target is re-read before each outbound call (PRD #4845), so there is
+				// more than one lookup; every one of them is for the run's owner.
+				if len(fs.requested) == 0 {
+					t.Fatal("no delivery lookup")
+				}
+				for _, got := range fs.requested {
+					if got != owner.id {
+						t.Fatalf("lookup UUIDs=%v want only %s", fs.requested, owner.id)
+					}
 				}
 				if len(fp.recipients) != 1 || fp.recipients[0] != owner.recipient {
 					t.Fatalf("OpenDM recipients=%v", fp.recipients)

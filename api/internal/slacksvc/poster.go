@@ -122,6 +122,15 @@ func (p *slackPoster) AddReaction(ctx context.Context, channelID, ts, emoji stri
 	return c.AddReactionContext(ctx, emoji, slack.NewRefToMessage(channelID, ts))
 }
 
+func (p *slackPoster) DeleteMessage(ctx context.Context, channelID, ts string) error {
+	c, err := p.api(ctx)
+	if err != nil {
+		return err
+	}
+	_, _, err = c.DeleteMessageContext(ctx, channelID, ts)
+	return err
+}
+
 func (p *slackPoster) LookupUserByEmail(ctx context.Context, email string) (string, error) {
 	c, err := p.api(ctx)
 	if err != nil {

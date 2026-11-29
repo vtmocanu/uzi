@@ -69,26 +69,24 @@ func (n *Notifier) handle(ctx context.Context, ev stateEvent) {
 	if rc.Kind == runkind.Judge || rc.Kind == runkind.SelfImprove {
 		return
 	}
-	target, err := n.store.GetSlackDeliveryForUser(ctx, rc.UserID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return // unlinked, opted out, or unconfirmed → drop silently
-	}
-	if err != nil {
-		n.logf("resolve delivery target", err)
-		return
-	}
-	if !target.Valid || target.String == "" {
-		return
-	}
-	slackID := target.String
-
-	channel, err := n.poster.OpenDM(ctx, slackID)
-	if err != nil {
-		n.logf("open dm", err)
-		return
+	if !n.deliverable(ctx, rc.UserID) {
+		return // unlinked, opted out, deactivated, unconfirmed or unproven → drop
 	}
 
 	base, _ := n.baseURL(ctx)
+	for pass := 0; pass < maxAnchorPasses; pass++ {
+		if n.handlePass(ctx, rc, base) != stepMoved {
+			return
+		}
+	}
+	n.logger.Warn("slack notifier: anchor kept moving, leaving the rest to the next event", "run", rc.ID.String())
+}
+
+// handlePass drives one state event against the run's anchor as stored now. It reports stepMoved
+// when the anchor was replaced mid-event: the swap reset the gate and question, so the caller
+// drives the event again from the stored state and the gate and question re-post into the new
+// root's thread.
+func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRow, base string) step {
 	// Issue #1324: a publication-phase forge park announces and stamps like a provider hold
 	// (post first, stamp only after a delivered post), under its own park kind.
 	pp := n.publicationParkOf(ctx, rc)
@@ -97,24 +95,15 @@ func (n *Notifier) handle(ctx context.Context, ev stateEvent) {
 		blocks, fallback = rootBlocksLabelled(rc, base, "⚠️", "Needs your attention · publishing held")
 	}
 	announced := providerHold(rc) || pp != nil
+	render := func() (string, []slack.Block) { return fallback, blocks }
 
-	existing, err := n.store.GetSlackRunMessage(ctx, ev.runID)
+	existing, err := n.store.GetSlackRunMessage(ctx, rc.ID)
 	var anchor store.SlackRunMessage
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		ts, perr := n.poster.PostBlocks(ctx, channel, "", fallback, blocks)
-		if perr != nil {
-			n.logf("post root", perr)
-			return
-		}
-		n.rememberRoot(rc, channel, ts, fallback, blocks)
-		saved, uerr := n.store.InsertSlackRunAnchor(ctx, store.InsertSlackRunAnchorParams{
-			RunID: rc.ID, ChannelID: channel, RootTs: ts,
-		})
-		if uerr != nil {
-			n.logf("record anchor", uerr)
-			// Fall back to a synthetic anchor so the gate step can still run.
-			saved = store.SlackRunMessage{RunID: rc.ID, ChannelID: channel, RootTs: ts}
+		saved, recorded, st := n.postFirstRoot(ctx, rc, fallback, blocks, "")
+		if st != stepOK {
+			return st
 		}
 		anchor = saved
 		// The first root announces the park (PRD #1116). Provider holds require a
@@ -125,20 +114,29 @@ func (n *Notifier) handle(ctx context.Context, ev stateEvent) {
 			// A publication park also carries its own thread line (the hold's reason), posted
 			// to the fresh root; the marker is stamped only after it is delivered.
 			tblocks, tfallback, _ := publicationThreadBlocks(rc, *pp, base)
-			if _, perr := n.poster.PostBlocks(ctx, channel, ts, tfallback, tblocks); perr != nil {
-				n.logf("post thread event", perr)
-			} else if uerr == nil {
-				n.recordLimitPause(ctx, rc, channel, ts, pp)
+			st, perr := n.sendAnchored(ctx, rc, &anchor, render, func(ch string) error {
+				_, e := n.poster.PostBlocks(ctx, ch, anchor.RootTs, tfallback, tblocks)
+				return e
+			})
+			if st != stepOK {
+				return st
 			}
-		case !announced || uerr == nil:
-			n.recordLimitPause(ctx, rc, channel, ts, nil)
+			if perr != nil {
+				n.logf("post thread event", perr)
+			} else if recorded {
+				n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, pp)
+			}
+		case !announced || recorded:
+			n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, nil)
 		}
 	case err != nil:
 		n.logf("load anchor", err)
-		return
+		return stepStop
 	default:
 		anchor = existing
-		n.updateRoot(ctx, rc, existing, fallback, blocks)
+		if st := n.updateRoot(ctx, rc, &anchor, render); st != stepOK {
+			return st
+		}
 		// State events are serial, but can be late or repeated. The fetched hold and
 		// its status_since identify the announcement, rather than ev.status.
 		// A publication park is identified by its owner episode (pp.at), not status_since:
@@ -169,26 +167,39 @@ func (n *Notifier) handle(ctx context.Context, ev stateEvent) {
 			}
 		}
 		if tok && !holdAnnounced {
-			if _, perr := n.poster.PostBlocks(ctx, existing.ChannelID, existing.RootTs, tfallback, tblocks); perr != nil {
+			st, perr := n.sendAnchored(ctx, rc, &anchor, render, func(ch string) error {
+				_, e := n.poster.PostBlocks(ctx, ch, anchor.RootTs, tfallback, tblocks)
+				return e
+			})
+			if st != stepOK {
+				return st
+			}
+			if perr != nil {
 				n.logf("post thread event", perr)
 			} else if announced {
 				// For provider holds and publication parks, replace the prior marker only
 				// after delivery; a failed post stays retryable and a duplicate needs no write.
-				n.recordLimitPause(ctx, rc, existing.ChannelID, existing.RootTs, pp)
+				n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, pp)
 			}
 		}
 		// Resume-then-progress: consume a PRIOR park's marker before the milestone
 		// line (PRD #1116). Nonprovider parks retain the legacy recordLimitPause
 		// call after handleLimitResume, including when their thread post fails.
-		n.handleLimitResume(ctx, rc, existing, base)
-		if !announced {
-			n.recordLimitPause(ctx, rc, existing.ChannelID, existing.RootTs, nil)
+		if st := n.handleLimitResume(ctx, rc, &anchor, render, base); st != stepOK {
+			return st
 		}
-		n.handleMilestone(ctx, rc, existing)
+		if !announced {
+			n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, nil)
+		}
+		if st := n.handleMilestone(ctx, rc, &anchor, render); st != stepOK {
+			return st
+		}
 	}
 
-	n.handleGate(ctx, rc, anchor, base)
-	n.handleQuestion(ctx, rc, anchor, base)
+	if st := n.handleGate(ctx, rc, &anchor, render, base); st != stepOK {
+		return st
+	}
+	return n.handleQuestion(ctx, rc, &anchor, render, base)
 }
 
 // recordLimitPause stamps the pending park's start onto the run's anchor when this
@@ -244,9 +255,9 @@ func (n *Notifier) recordLimitPause(ctx context.Context, rc store.GetSlackRunCon
 // re-park, pool_wait) it leaves the marker (D3).
 //
 // All best-effort: a failure is logged (redacted) and never affects the run.
-func (n *Notifier) handleLimitResume(ctx context.Context, rc store.GetSlackRunContextRow, anchor store.SlackRunMessage, base string) {
+func (n *Notifier) handleLimitResume(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block), base string) step {
 	if !anchor.LimitPausedAt.Valid {
-		return
+		return stepOK
 	}
 	switch rc.Status {
 	case "running":
@@ -254,7 +265,7 @@ func (n *Notifier) handleLimitResume(ctx context.Context, rc store.GetSlackRunCo
 		// (so a re-park of the same episode is not re-announced) and post nothing. Only an owner
 		// hold's Resume, recorded under the hold kind, posts the resume line.
 		if anchor.ParkKind.String == parkKindForgePublication {
-			return
+			return stepOK
 		}
 		waited := time.Since(anchor.LimitPausedAt.Time)
 		hasWait := waited >= 0 && waited <= maxPlausibleWait
@@ -267,9 +278,16 @@ func (n *Notifier) handleLimitResume(ctx context.Context, rc store.GetSlackRunCo
 		// legacy row written before the column existed reads as a usage-limit park, keeping
 		// the exact #1116 wording.
 		blocks, fallback := resumeThreadBlocks(rc, waited, hasWait, base, anchor.ParkKind.String, switchedTo)
-		if _, perr := n.poster.PostBlocks(ctx, anchor.ChannelID, anchor.RootTs, fallback, blocks); perr != nil {
+		st, perr := n.sendAnchored(ctx, rc, anchor, render, func(ch string) error {
+			_, e := n.poster.PostBlocks(ctx, ch, anchor.RootTs, fallback, blocks)
+			return e
+		})
+		if st != stepOK {
+			return st
+		}
+		if perr != nil {
 			n.logf("post resume", perr)
-			return // leave the marker set; the next running report retries
+			return stepOK // leave the marker set; the next running report retries
 		}
 		if _, err := n.store.ClearSlackRunLimitPause(ctx, store.ClearSlackRunLimitPauseParams{RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs, At: anchor.LimitPausedAt}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			n.logf("clear limit pause", err)
@@ -285,6 +303,7 @@ func (n *Notifier) handleLimitResume(ctx context.Context, rc store.GetSlackRunCo
 		// queued, claimed, limit_wait, pool_wait, recovery_wait, paused: eligible again or
 		// re-parked, but not working; leave the marker for the eventual running (D3).
 	}
+	return stepOK
 }
 
 // maxPlausibleWait bounds the rendered "waited" duration. A value above it (or negative)
@@ -421,9 +440,9 @@ func humanWait(d time.Duration) string {
 // the requeue by construction. A genuinely new question carries a new id and posts.
 //
 // All best-effort: a failure is logged (redacted) and never affects the run.
-func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunContextRow, anchor store.SlackRunMessage, base string) {
+func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block), base string) step {
 	if rc.Status != "awaiting_input" {
-		return
+		return stepOK
 	}
 	raw, err := n.store.GetLatestRunQuestion(ctx, rc.ID)
 	if err != nil {
@@ -433,21 +452,29 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 		if !errors.Is(err, pgx.ErrNoRows) {
 			n.logf("load question", err)
 		}
-		return
+		return stepOK
 	}
 	q, ok := runquestion.Parse(raw)
 	if !ok {
 		n.logf("parse question payload", fmt.Errorf("run %s: unusable question payload", rc.ID))
-		return
+		return stepOK
 	}
 	if anchor.QuestionID.Valid && anchor.QuestionID.String == q.QuestionID {
-		return // already on screen in this thread — a re-park, not a new question
+		return stepOK // already on screen in this thread — a re-park, not a new question
 	}
-	ts, err := n.poster.PostBlocks(ctx, anchor.ChannelID, anchor.RootTs,
-		"The run needs your answer", questionThreadBlocks(rc.ID, q, base))
+	var ts string
+	st, err := n.sendAnchored(ctx, rc, anchor, render, func(ch string) error {
+		var e error
+		ts, e = n.poster.PostBlocks(ctx, ch, anchor.RootTs,
+			"The run needs your answer", questionThreadBlocks(rc.ID, q, base))
+		return e
+	})
+	if st != stepOK {
+		return st
+	}
 	if err != nil {
 		n.logf("post question in thread", err)
-		return // do not record it as posted; a later event retries
+		return stepOK // do not record it as posted; a later event retries
 	}
 	// The ts is recorded with the id because the replier orders inbound replies against
 	// it — a reply before this card answers a superseded question. A post whose ts came
@@ -455,13 +482,14 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 	// notifier's dedupe (never re-posting) while leaving every reply unbindable.
 	if ts == "" {
 		n.logf("record question", fmt.Errorf("run %s: question posted with no ts", rc.ID))
-		return
+		return stepOK
 	}
 	if _, err := n.store.SetSlackRunQuestion(ctx, store.SetSlackRunQuestionParams{
 		RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs, QuestionID: pgconv.Text(q.QuestionID), QuestionTs: pgconv.Text(ts),
 	}); err != nil {
 		n.logf("record question", err)
 	}
+	return stepOK
 }
 
 // handleGate manages the approval-gate message's lifecycle on the notifier's
@@ -482,7 +510,7 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 //     (cross-surface idempotency).
 //
 // All best-effort: a failure is logged (redacted) and never affects the run.
-func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRow, anchor store.SlackRunMessage, base string) {
+func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block), base string) step {
 	gateOpen := anchor.GateTs.Valid && anchor.GateTs.String != ""
 
 	if rc.Status == "awaiting_approval" {
@@ -501,25 +529,32 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 			// unaffected (Slack is best-effort, the web gate is canonical) and a subsequent
 			// state event re-drives handleGate with a working count.
 			n.logf("count plan messages", err)
-			return
+			return stepOK
 		}
 		if currentGen == 0 {
 			// The worker flushes the `plan` run_message BEFORE it re-reports awaiting_approval
 			// (§343), so a correctly-ordered gate always has currentGen>=1; a 0 means the plan
 			// isn't flushed yet, so waiting (no gate with no plan) is correct, not a drop.
-			return
+			return stepOK
 		}
-		if currentGen <= storedGen && !gateRevisionAdvanced(rc, anchor) {
+		if currentGen <= storedGen && !gateRevisionAdvanced(rc, *anchor) {
 			// Redundant re-broadcast of a plan version already gated — never spam.
-			return
+			return stepOK
 		}
 
 		// A genuinely new plan version. Supersede a still-open prior gate button-free so
 		// no stale card lingers (the pure-Slack revise flow already cleared gate_ts, so
 		// this fires mainly for a web-UI-driven or timed-out revise).
 		if gateOpen {
-			if err := n.poster.UpdateBlocks(ctx, anchor.ChannelID, anchor.GateTs.String, "Plan gate superseded",
-				gateResolvedBlocks(gateRecardSupersededText)); err != nil {
+			priorGateTs := anchor.GateTs.String
+			st, err := n.sendAnchored(ctx, rc, anchor, render, func(ch string) error {
+				return n.poster.UpdateBlocks(ctx, ch, priorGateTs, "Plan gate superseded",
+					gateResolvedBlocks(gateRecardSupersededText))
+			})
+			if st != stepOK {
+				return st
+			}
+			if err != nil {
 				n.logf("supersede prior gate", err)
 			}
 		}
@@ -527,10 +562,21 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 		// Slack gate parity (Decision 10): the plan itself now rides the thread, posted
 		// FIRST so it reads above the gate buttons. Bound to THIS fresh-gate branch and
 		// keyed by the same generation, so it is never posted on a redundant broadcast.
-		// Skipped when the plan is empty (nothing to show).
+		// Skipped when the plan is empty (nothing to show). A failed plan post stops the
+		// event before the gate card: a card without the plan above it asks the owner to
+		// approve a plan they cannot see, and stamping the generation would swallow the
+		// retry. Nothing is stamped, so the next event posts the plan, then the card.
 		if plan := strings.TrimSpace(rc.PlanMd.String); rc.PlanMd.Valid && plan != "" {
-			if _, err := n.poster.PostBlocks(ctx, anchor.ChannelID, anchor.RootTs, "Plan ready for review", planThreadBlocks(rc.ID, plan, base)); err != nil {
+			st, err := n.sendAnchored(ctx, rc, anchor, render, func(ch string) error {
+				_, e := n.poster.PostBlocks(ctx, ch, anchor.RootTs, "Plan ready for review", planThreadBlocks(rc.ID, plan, base))
+				return e
+			})
+			if st != stepOK {
+				return st
+			}
+			if err != nil {
 				n.logf("post plan in thread", err)
+				return stepOK
 			}
 		}
 		// Only the persisted reason describes this gate; a cleared reason after
@@ -555,10 +601,18 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 				crossCheckReason = n.gatedCrossCheckLine(ctx, run)
 			}
 		}
-		ts, err := n.poster.PostBlocks(ctx, anchor.ChannelID, anchor.RootTs, "Plan ready for review in uzi", gateBlocks(rc.ID, base, rc.RepoAgentNames, rc.RepoAgentFolder, requestedSource, crossCheckReason))
+		var ts string
+		st, err := n.sendAnchored(ctx, rc, anchor, render, func(ch string) error {
+			var e error
+			ts, e = n.poster.PostBlocks(ctx, ch, anchor.RootTs, "Plan ready for review in uzi", gateBlocks(rc.ID, base, rc.RepoAgentNames, rc.RepoAgentFolder, requestedSource, crossCheckReason))
+			return e
+		})
+		if st != stepOK {
+			return st
+		}
 		if err != nil {
 			n.logf("post gate", err)
-			return
+			return stepOK
 		}
 		// currentGen is a per-run plan-message count (small in practice); clamp before
 		// narrowing so an implausibly large count saturates rather than wrapping to a
@@ -579,18 +633,31 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 		}); err != nil {
 			n.logf("record gate", err)
 		}
-		return
+		return stepOK
 	}
 
 	if gateOpen {
-		if err := n.poster.UpdateBlocks(ctx, anchor.ChannelID, anchor.GateTs.String, "Plan gate closed",
-			gateResolvedBlocks("Plan already handled — this gate is closed.")); err != nil {
+		// The clear is bound to the gate this event closes (ts and generation), so a newer card
+		// stamped meanwhile survives it; it runs whether or not the edit landed.
+		closedTs, closedGen := anchor.GateTs, anchor.GateGeneration
+		st, err := n.sendAnchored(ctx, rc, anchor, render, func(ch string) error {
+			return n.poster.UpdateBlocks(ctx, ch, closedTs.String, "Plan gate closed",
+				gateResolvedBlocks("Plan already handled — this gate is closed."))
+		})
+		if st != stepOK {
+			return st
+		}
+		if err != nil {
 			n.logf("close gate", err)
 		}
-		if _, err := n.store.SetSlackRunGate(ctx, store.SetSlackRunGateParams{RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs}); err != nil {
+		if _, err := n.store.ClearSlackRunGateIf(ctx, store.ClearSlackRunGateIfParams{
+			RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
+			ExpectedGateTs: closedTs, ExpectedGateGeneration: closedGen,
+		}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			n.logf("clear gate", err)
 		}
 	}
+	return stepOK
 }
 
 // gateRevisionAdvanced reports whether the run is now gated at a higher plan-gate revision than
@@ -854,32 +921,40 @@ func milestoneCounts(rc store.GetSlackRunContextRow) (done, total int, ok bool) 
 // regressing/equal write, so a slow drain can never re-spam.
 //
 // All best-effort: a failure is logged (redacted) and never affects the run.
-func (n *Notifier) handleMilestone(ctx context.Context, rc store.GetSlackRunContextRow, anchor store.SlackRunMessage) {
+func (n *Notifier) handleMilestone(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block)) step {
 	done, total, ok := milestoneCounts(rc)
 	if !ok {
-		return
+		return stepOK
 	}
 	notified := 0
 	if anchor.MilestonesNotifiedCompleted.Valid {
 		notified = int(anchor.MilestonesNotifiedCompleted.Int32)
 	}
 	if done <= notified {
-		return // no advance since the last line — a redelivered report, not new progress
+		return stepOK // no advance since the last line — a redelivered report, not new progress
 	}
 
 	line := fmt.Sprintf("🧩 %d/%d", done, total)
 	if title := inProgressTitle(rc); title != "" {
 		line += " · working " + EscapeMrkdwn(title)
 	}
-	if _, perr := n.poster.Post(ctx, anchor.ChannelID, anchor.RootTs, ScrubSecrets(line)); perr != nil {
+	st, perr := n.sendAnchored(ctx, rc, anchor, render, func(ch string) error {
+		_, e := n.poster.Post(ctx, ch, anchor.RootTs, ScrubSecrets(line))
+		return e
+	})
+	if st != stepOK {
+		return st
+	}
+	if perr != nil {
 		n.logf("post milestone progress", perr)
-		return // do not advance the notified count; a later event retries
+		return stepOK // do not advance the notified count; a later event retries
 	}
 	if _, err := n.store.SetSlackRunMilestoneNotified(ctx, store.SetSlackRunMilestoneNotifiedParams{
 		RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs, Count: pgtype.Int4{Int32: int32(done), Valid: true}, //nolint:gosec // G115: done is a per-run milestone count, a small bounded value, never near int32 range
 	}); err != nil {
 		n.logf("record milestone notified", err)
 	}
+	return stepOK
 }
 
 // inProgressTitle returns the human title of the first in-progress milestone that HAS a

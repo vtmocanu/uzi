@@ -483,13 +483,18 @@ func run() error {
 	// Reject-without-reason buttons. It rides workersvc's ownership-checked
 	// SubmitInput (via the gateSubmitter adapter, which keeps slacksvc free of a
 	// workersvc import) and reads run status itself for stale-click handling.
+	// One delivery verifier (PRD #4845) shared by the notifier, gatekeeper and replier: every
+	// outbound run call re-resolves the owner's DM right before it is made, through one cache.
+	slackDelivery := slacksvc.NewDeliveryVerifier(q, slackPoster, slog.Default())
 	slackGate := slacksvc.NewGatekeeper(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
+	slackGate.SetDeliveryVerifier(slackDelivery)
 
 	// Reply-from-Slack handler (PRD #25 M5): inbound message.im thread replies →
 	// reasoned reject during a reject-pending gate, follow_up on a live run, a nudge
 	// during an open gate, or a coalesced ephemeral otherwise. Same ownership-checked
 	// submitter as the gatekeeper.
 	slackReplier := slacksvc.NewReplier(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
+	slackReplier.SetDeliveryVerifier(slackDelivery)
 
 	// Per-user chat budget (PRD #39): a spend guard on chat create + message posts.
 	// Created here (ahead of the other route limiters) because the Slack chat opener
@@ -739,6 +744,7 @@ func run() error {
 		// PRD #4123: the seven_day / weekly-reserve park lines append the next-claim switch
 		// reason and the fix command, computed by the same weeklylimit function the run DTO uses.
 		slacksvc.WithWeeklyLimit(weeklyLimits.ForRunID),
+		slacksvc.WithDeliveryVerifier(slackDelivery),
 	)
 	// Notifications write seam (PRD #46 M2): the one place that creates notification
 	// rows. It persists the row first, then delivers best-effort through slackNotifier

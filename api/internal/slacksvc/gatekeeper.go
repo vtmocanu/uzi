@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/slack-go/slack"
 
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -27,9 +28,13 @@ type GateStore interface {
 	// longer matches the anchor is superseded and refused server-side, independent of
 	// the best-effort message edit.
 	GetSlackRunMessage(ctx context.Context, runID uuid.UUID) (store.SlackRunMessage, error)
-	// SetSlackRunGate clears the gate anchor (a terminal resolve). The reject/revise-pending
-	// TRANSITION writes use the compare-and-swap SetSlackRunGateIf instead.
-	SetSlackRunGate(ctx context.Context, arg store.SetSlackRunGateParams) (store.SlackRunMessage, error)
+	// ClearSlackRunGateIf clears the gate anchor (a terminal resolve) only while it still shows
+	// the gate the press acted on (gate_ts and gate_generation), fenced to the anchor (PRD #4845),
+	// so a newer card stamped meanwhile survives. The reject/revise-pending TRANSITION writes use
+	// the compare-and-swap SetSlackRunGateIf instead.
+	ClearSlackRunGateIf(ctx context.Context, arg store.ClearSlackRunGateIfParams) (store.SlackRunMessage, error)
+	// GetSlackDeliveryForUser backs the delivery verifier: the owner's current DM target.
+	GetSlackDeliveryForUser(ctx context.Context, id uuid.UUID) (pgtype.Text, error)
 	// SetSlackRunGateIf is the compare-and-swap transition write (PRD #41 Decision 10d):
 	// enter reject/revise-pending ONLY if the anchor still shows the gate the click acted
 	// on (gate_ts == the clicked message, still open). A concurrent cross-surface re-gate
@@ -117,14 +122,21 @@ type Gatekeeper struct {
 	svc    PlanGateSubmitter
 	poster Poster
 	logger *slog.Logger
+	// verifier re-resolves the owner's DM before every card edit (PRD #4845).
+	verifier *DeliveryVerifier
 }
+
+// SetDeliveryVerifier shares the process-wide verifier (and its DM cache) with the notifier and
+// replier. Call once at startup; without it the gatekeeper uses one built from its own store and
+// poster.
+func (g *Gatekeeper) SetDeliveryVerifier(v *DeliveryVerifier) { g.verifier = v }
 
 // NewGatekeeper builds a Gatekeeper. poster is the shared bot-token Slack surface.
 func NewGatekeeper(s GateStore, svc PlanGateSubmitter, poster Poster, logger *slog.Logger) *Gatekeeper {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Gatekeeper{store: s, svc: svc, poster: poster, logger: logger}
+	return &Gatekeeper{store: s, svc: svc, poster: poster, logger: logger, verifier: NewDeliveryVerifier(s, poster, logger)}
 }
 
 // HandleBlockAction routes a gate button press. It ACK-relies on the socket loop
@@ -187,6 +199,32 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 		g.ephemeral(ctx, a, gateSupersededText)
 		return
 	}
+	// PRD #4845: the press must be on the anchor's own DM, and the anchor must still be live. A
+	// card in an old DM (the owner relinked) or on an invalidated anchor is a superseded gate
+	// whatever its ts says.
+	if anchor.ChannelID != a.ChannelID || anchor.DeliveryInvalidatedAt.Valid {
+		g.ephemeral(ctx, a, gateSupersededText)
+		return
+	}
+	// Every gate verdict acts on an OPEN gate. A card whose instruction edit never landed still
+	// shows its buttons while the gate waits for a reply, so a stale Approve is refused with that
+	// state's instruction rather than accepted. The one button that belongs to a pending gate is
+	// Reject-without-reason, which lives on the reject-pending card (and is also accepted on an
+	// open gate, as before); every other state refuses it like the rest.
+	state := anchor.GateState.String
+	switch {
+	case a.ActionID == ActionGateRejectNoReason && (state == gateStateOpen || state == gateStateRejectPending):
+	case state == gateStateOpen:
+	case state == gateStateRejectPending:
+		g.ephemeral(ctx, a, gateRejectReplyText+".")
+		return
+	case state == gateStateRevisePending:
+		g.ephemeral(ctx, a, gateReviseReplyText+".")
+		return
+	default:
+		g.ephemeral(ctx, a, gateSupersededText)
+		return
+	}
 
 	switch a.ActionID {
 	// The approve id encodes the agent source (PRD #37 M7), from a CLOSED set — the
@@ -219,10 +257,7 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 			g.logf("set reject-pending", err)
 			return
 		}
-		if err := g.poster.UpdateBlocks(ctx, a.ChannelID, a.MessageTS,
-			"Reply with a rejection reason", rejectPendingBlocks(runID)); err != nil {
-			g.logf("edit gate to reject-pending", err)
-		}
+		g.editGate(ctx, user.ID, a, anchor, "Reply with a rejection reason", rejectPendingBlocks(runID), gateRejectReplyText+".")
 
 	case ActionGateRequestChanges:
 		// Enter revise-pending (PRD #41) via the same compare-and-swap as reject-pending:
@@ -245,10 +280,7 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 			g.logf("set revise-pending", err)
 			return
 		}
-		if err := g.poster.UpdateBlocks(ctx, a.ChannelID, a.MessageTS,
-			"Reply with what should change", revisePendingBlocks(runID)); err != nil {
-			g.logf("edit gate to revise-pending", err)
-		}
+		g.editGate(ctx, user.ID, a, anchor, "Reply with what should change", revisePendingBlocks(runID), gateReviseReplyText+".")
 
 	case ActionGateRejectNoReason:
 		if err := g.svc.SubmitInput(ctx, user.ID, runID, "reject_plan", "", anchorGateRevision(anchor)); err != nil {
@@ -260,7 +292,7 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 			g.ephemeral(ctx, a, "Couldn't record the rejection — try again from uzi.")
 			return
 		}
-		g.resolveGate(ctx, a, anchor, "❌ Plan rejected.")
+		g.resolveGate(ctx, user.ID, a, anchor, "❌ Plan rejected.")
 	}
 }
 
@@ -292,19 +324,39 @@ func (g *Gatekeeper) approve(ctx context.Context, a BlockAction, userID uuid.UUI
 		g.ephemeral(ctx, a, "Couldn't record the approval — try again from uzi.")
 		return
 	}
-	g.resolveGate(ctx, a, anchor, "✅ Plan approved — the run is continuing.")
+	g.resolveGate(ctx, userID, a, anchor, "✅ Plan approved — the run is continuing.")
 }
 
-// resolveGate edits the gate message to a terminal (button-free) state and clears
-// the gate anchor, so a later stale click (or the notifier consuming the run's
-// transition) is a no-op. Best-effort.
-func (g *Gatekeeper) resolveGate(ctx context.Context, a BlockAction, anchor store.SlackRunMessage, text string) {
-	if err := g.poster.UpdateBlocks(ctx, a.ChannelID, a.MessageTS, text, gateResolvedBlocks(text)); err != nil {
-		g.logf("edit gate to resolved", err)
-	}
-	if _, err := g.store.SetSlackRunGate(ctx, store.SetSlackRunGateParams{RunID: anchor.RunID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs}); err != nil {
+// resolveGate edits the gate message to a terminal (button-free) state and clears the gate
+// anchor, so a later stale click (or the notifier consuming the run's transition) is a no-op.
+// The DB transition already happened, so a card edit that cannot be delivered falls back to an
+// ephemeral carrying the same text. The clear always runs after the edit attempt and is bound to
+// the gate this press resolved: a newer gate card stamped meanwhile survives it. Best-effort.
+func (g *Gatekeeper) resolveGate(ctx context.Context, ownerID uuid.UUID, a BlockAction, anchor store.SlackRunMessage, text string) {
+	g.editGate(ctx, ownerID, a, anchor, text, gateResolvedBlocks(text), text)
+	if _, err := g.store.ClearSlackRunGateIf(ctx, store.ClearSlackRunGateIfParams{
+		RunID: anchor.RunID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
+		ExpectedGateTs: anchor.GateTs, ExpectedGateGeneration: anchor.GateGeneration,
+	}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		g.logf("clear gate", err)
 	}
+}
+
+// editGate edits the pressed gate card through the delivery verifier (PRD #4845): the owner's DM
+// is re-resolved immediately before the edit and must be the anchor's. When the edit is not made
+// or fails, the presser gets notice as an ephemeral instead, because the transition it describes
+// has already been recorded.
+func (g *Gatekeeper) editGate(ctx context.Context, ownerID uuid.UUID, a BlockAction, anchor store.SlackRunMessage, fallback string, blocks []slack.Block, notice string) {
+	res := g.verifier.sendRun(ctx, ownerID, ToAnchor(anchor), func(ch string) error {
+		return g.poster.UpdateBlocks(ctx, ch, a.MessageTS, fallback, blocks)
+	})
+	if res.Verdict == VerdictMatch && res.Err == nil {
+		return
+	}
+	if res.Err != nil {
+		g.logf("edit gate", res.Err)
+	}
+	g.ephemeral(ctx, a, notice)
 }
 
 // ephemeral posts a notice only the presser sees, for stale clicks and unlinked

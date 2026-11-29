@@ -244,20 +244,6 @@ SELECT * FROM slack_run_messages WHERE run_id = $1;
 -- Scoped by channel too so a ts collision across DM channels can't cross runs.
 SELECT * FROM slack_run_messages WHERE channel_id = $1 AND root_ts = $2;
 
--- name: SetSlackRunGate :one
--- Set/clear the open-gate anchor (M4 approval flow): gate_ts + gate_state. NULLs
--- clear it. Deliberately does NOT touch gate_generation, so a reject/revise-pending
--- transition (or a clear during the revise round) preserves the plan generation the
--- notifier compares against — only a fresh-gate post (SetSlackRunGateGen) advances it
--- (PRD #41 Decision 10). Kept here so the anchor table has one owner.
--- FENCED (PRD #4845): the write lands only on the anchor the caller holds (@channel_id +
--- @root_ts) and only while its delivery is not invalidated; no row = the anchor moved or died.
-UPDATE slack_run_messages
-SET gate_ts = @gate_ts, gate_state = @gate_state, updated_at = now()
-WHERE run_id = @run_id
-  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
-RETURNING *;
-
 -- name: SetSlackRunGateGen :one
 -- Generation-guarded fresh-gate anchor write (PRD #41 Decision 10d): stamp gate_ts +
 -- gate_state AND the plan generation, but ONLY when this generation is newer than
@@ -313,7 +299,7 @@ RETURNING *;
 -- Compare-and-swap gate-anchor write (PRD #41 Decision 10c): update ONLY when the
 -- anchor still shows the expected gate_ts + gate_state the caller read. Exactly one
 -- concurrent caller wins (RETURNING a row); losers match nothing and get no row, so
--- they back off. gate_generation is preserved (see SetSlackRunGate). Used by the
+-- they back off. gate_generation is preserved (as by ClearSlackRunGateIf). Used by the
 -- replier to make a revise-feedback reply a single-winner accept even though the run
 -- stays awaiting_approval (so a plain status guard cannot dedupe two replies).
 -- FENCED (PRD #4845): the CAS additionally requires the caller's anchor and a live delivery.

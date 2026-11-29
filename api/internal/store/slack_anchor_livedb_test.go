@@ -121,10 +121,6 @@ func TestSlackAnchorFencesLiveDB(t *testing.T) {
 		call func(id uuid.UUID, ch, root string) error
 	}
 	cases := []fenced{
-		{"SetSlackRunGate", ``, func(id uuid.UUID, ch, root string) error {
-			_, err := fx.q.SetSlackRunGate(fx.ctx, store.SetSlackRunGateParams{RunID: id, ChannelID: ch, RootTs: root})
-			return err
-		}},
 		{"SetSlackRunGateGen", ``, func(id uuid.UUID, ch, root string) error {
 			_, err := fx.q.SetSlackRunGateGen(fx.ctx, store.SetSlackRunGateGenParams{RunID: id, ChannelID: ch, RootTs: root,
 				GateTs: saTxt("g1"), GateState: saTxt("open"), GateGeneration: pgtype.Int4{Int32: 1, Valid: true}})

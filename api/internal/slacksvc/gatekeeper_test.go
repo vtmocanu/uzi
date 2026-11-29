@@ -19,8 +19,17 @@ type fakeGateStore struct {
 	userErr   error
 	anchor    store.SlackRunMessage
 	anchorErr error
-	gateSet   []store.SetSlackRunGateParams
-	gateSetIf []store.SetSlackRunGateIfParams
+	// gateSet records every gate CLEAR (ClearSlackRunGateIf) as the NULL gate write it makes, so
+	// the older assertions about "the gate was cleared" read unchanged; gateCleared keeps the
+	// bound the clear was made with (PRD #4845).
+	gateSet     []gateClearRec
+	gateCleared []store.ClearSlackRunGateIfParams
+	gateSetIf   []store.SetSlackRunGateIfParams
+	// delivery/noDelivery model the owner's current DM target (GetSlackDeliveryForUser); the
+	// default is a linked owner whose DM is the fakePoster default "D1".
+	delivery   pgtype.Text
+	noDelivery bool
+	deliveryFn func() (pgtype.Text, error)
 	// casFail simulates a concurrent cross-surface re-gate advancing the anchor between
 	// the supersede read and the CAS write (PRD #41 Decision 10d), so SetSlackRunGateIf
 	// finds no matching row and the stale click loses instead of reverting the anchor.
@@ -33,9 +42,22 @@ func (f *fakeGateStore) GetConfirmedUserBySlackID(context.Context, pgtype.Text) 
 func (f *fakeGateStore) GetSlackRunMessage(context.Context, uuid.UUID) (store.SlackRunMessage, error) {
 	return f.anchor, f.anchorErr
 }
-func (f *fakeGateStore) SetSlackRunGate(_ context.Context, arg store.SetSlackRunGateParams) (store.SlackRunMessage, error) {
-	f.gateSet = append(f.gateSet, arg)
+func (f *fakeGateStore) ClearSlackRunGateIf(_ context.Context, arg store.ClearSlackRunGateIfParams) (store.SlackRunMessage, error) {
+	f.gateCleared = append(f.gateCleared, arg)
+	f.gateSet = append(f.gateSet, gateClearRec{RunID: arg.RunID, ChannelID: arg.ChannelID, RootTs: arg.RootTs})
 	return store.SlackRunMessage{}, nil
+}
+func (f *fakeGateStore) GetSlackDeliveryForUser(context.Context, uuid.UUID) (pgtype.Text, error) {
+	if f.deliveryFn != nil {
+		return f.deliveryFn()
+	}
+	if f.noDelivery {
+		return pgtype.Text{}, pgx.ErrNoRows
+	}
+	if f.delivery.Valid {
+		return f.delivery, nil
+	}
+	return pgtype.Text{String: "Uowner", Valid: true}, nil
 }
 func (f *fakeGateStore) SetSlackRunGateIf(_ context.Context, arg store.SetSlackRunGateIfParams) (store.SlackRunMessage, error) {
 	f.gateSetIf = append(f.gateSetIf, arg)
@@ -101,6 +123,10 @@ type fakeSubmitter struct {
 	// verdict whose expected revision is set and differs from it is refused with
 	// ErrGateRevisionMismatch (the call is still recorded, like any refused submit).
 	currentGateRevision int64
+
+	// onSubmit runs inside SubmitApproval/SubmitInput, to model another writer acting while
+	// the press is in flight.
+	onSubmit func()
 }
 
 func (f *fakeSubmitter) revisionRefused(expected *int64) bool {
@@ -137,6 +163,9 @@ func (f *fakeSubmitter) GetRun(context.Context, uuid.UUID, uuid.UUID) (store.Run
 }
 func (f *fakeSubmitter) SubmitInput(_ context.Context, userID, runID uuid.UUID, kind, body string, expected *int64) error {
 	f.submitted = append(f.submitted, submittedInput{userID, runID, kind, body, expected})
+	if f.onSubmit != nil {
+		f.onSubmit()
+	}
 	if f.revisionRefused(expected) {
 		return ErrGateRevisionMismatch
 	}
@@ -144,6 +173,9 @@ func (f *fakeSubmitter) SubmitInput(_ context.Context, userID, runID uuid.UUID, 
 }
 func (f *fakeSubmitter) SubmitApproval(_ context.Context, userID, runID uuid.UUID, source string, expected *int64) error {
 	f.approvals = append(f.approvals, submittedApproval{userID, runID, source, expected})
+	if f.onSubmit != nil {
+		f.onSubmit()
+	}
 	if f.revisionRefused(expected) {
 		return ErrGateRevisionMismatch
 	}
@@ -301,7 +333,7 @@ func TestGatekeeperRejectEntersRejectPending(t *testing.T) {
 		t.Fatalf("Reject must CAS to reject_pending expecting the open gate: %+v", gs.gateSetIf)
 	}
 	if len(gs.gateSet) != 0 {
-		t.Fatalf("Reject transition must not use the unconditional SetSlackRunGate: %+v", gs.gateSet)
+		t.Fatalf("Reject transition must not use the unconditional gate clear: %+v", gs.gateSet)
 	}
 	if len(fp.updateBlocks) != 1 || !containsID(fp.updateBlocks[0].actionIDs, ActionGateRejectNoReason) {
 		t.Fatalf("Reject must edit the gate to offer 'Reject without reason': %+v", fp.updateBlocks)
@@ -349,7 +381,7 @@ func TestGatekeeperRequestChangesEntersRevisePending(t *testing.T) {
 		t.Fatalf("Request changes must CAS to revise_pending expecting the open gate: %+v", gs.gateSetIf)
 	}
 	if len(gs.gateSet) != 0 {
-		t.Fatalf("Request changes transition must not use the unconditional SetSlackRunGate: %+v", gs.gateSet)
+		t.Fatalf("Request changes transition must not use the unconditional gate clear: %+v", gs.gateSet)
 	}
 	if len(fp.updateBlocks) != 1 || len(fp.updateBlocks[0].actionIDs) != 0 ||
 		!strings.Contains(strings.ToLower(fp.updateBlocks[0].sectionText), "what should change") {
@@ -627,4 +659,11 @@ func TestGatekeeperRevisionMismatchAnswersSuperseded(t *testing.T) {
 			}
 		})
 	}
+}
+
+// gateClearRec is the NULL gate write a ClearSlackRunGateIf makes, recorded by the fake.
+type gateClearRec struct {
+	RunID             uuid.UUID
+	ChannelID, RootTs string
+	GateTs, GateState pgtype.Text
 }

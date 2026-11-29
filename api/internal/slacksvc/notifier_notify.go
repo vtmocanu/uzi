@@ -44,9 +44,9 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 		return
 	}
 
-	channel, err := n.poster.OpenDM(ctx, target.String)
-	if err != nil {
-		n.logf("open dm", err)
+	// Opening the DM is an outbound operation, so the fences below run after it: authority revoked
+	// while it was in flight must still stop the post.
+	if !n.verifiedForNotify(ctx, ev) {
 		return
 	}
 
@@ -54,11 +54,32 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 	if !n.notifyCodexCurrent(ctx, ev) || !n.notifyCredentialCurrent(ctx, ev) {
 		return
 	}
+	// The DM is resolved again immediately before the post (PRD #4845): the lookup above and the
+	// fences can be a Slack round trip or a queue dwell old, and an owner who opted out or was
+	// deactivated since must get nothing. No link settles a durable notification, as above; a
+	// transient failure leaves it pending for the Redeliverer.
+	channel, _, verdict := n.verifier.VerifiedDM(ctx, ev.userID)
+	if verdict != VerdictMatch {
+		if verdict == VerdictUndeliverable {
+			n.markDelivered(ctx, ev)
+		}
+		return
+	}
 	if _, err := n.poster.PostBlocks(ctx, channel, "", fallback, blocks); err != nil {
 		n.logf("post notification", err)
 		return
 	}
 	n.markDelivered(ctx, ev)
+}
+
+// verifiedForNotify resolves (and opens) the owner's DM before the fences run. No deliverable
+// link settles a durable notification; a transient failure leaves it pending.
+func (n *Notifier) verifiedForNotify(ctx context.Context, ev notifyEvent) bool {
+	_, _, verdict := n.verifier.VerifiedDM(ctx, ev.userID)
+	if verdict == VerdictUndeliverable {
+		n.markDelivered(ctx, ev)
+	}
+	return verdict == VerdictMatch
 }
 
 // markDelivered settles a durable notification (issue #1675); a zero deliveryID is a

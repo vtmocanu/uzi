@@ -24,7 +24,16 @@ type fakeReplierStore struct {
 	userErr   error
 	anchor    store.SlackRunMessage
 	anchorErr error
-	gateSet   []store.SetSlackRunGateParams
+	// gateSet records every gate CLEAR (ClearSlackRunGateIf) as the NULL gate write it makes, so
+	// the older assertions about "the gate was cleared" read unchanged; gateCleared keeps the
+	// bound the clear was made with (PRD #4845).
+	gateSet     []gateClearRec
+	gateCleared []store.ClearSlackRunGateIfParams
+	// delivery/noDelivery model the owner's current DM target; the default is a linked owner
+	// whose DM is the fakePoster default "D1".
+	delivery   pgtype.Text
+	noDelivery bool
+	deliveryFn func() (pgtype.Text, error)
 
 	// CAS state (PRD #41 Decision 10c): SetSlackRunGateIf models an atomic
 	// compare-and-swap — the FIRST caller finding the expected state wins (returns a
@@ -46,9 +55,22 @@ func (f *fakeReplierStore) GetConfirmedUserBySlackID(context.Context, pgtype.Tex
 func (f *fakeReplierStore) GetSlackRunMessageByRoot(context.Context, store.GetSlackRunMessageByRootParams) (store.SlackRunMessage, error) {
 	return f.anchor, f.anchorErr
 }
-func (f *fakeReplierStore) SetSlackRunGate(_ context.Context, arg store.SetSlackRunGateParams) (store.SlackRunMessage, error) {
-	f.gateSet = append(f.gateSet, arg)
+func (f *fakeReplierStore) ClearSlackRunGateIf(_ context.Context, arg store.ClearSlackRunGateIfParams) (store.SlackRunMessage, error) {
+	f.gateCleared = append(f.gateCleared, arg)
+	f.gateSet = append(f.gateSet, gateClearRec{RunID: arg.RunID, ChannelID: arg.ChannelID, RootTs: arg.RootTs})
 	return store.SlackRunMessage{}, nil
+}
+func (f *fakeReplierStore) GetSlackDeliveryForUser(context.Context, uuid.UUID) (pgtype.Text, error) {
+	if f.deliveryFn != nil {
+		return f.deliveryFn()
+	}
+	if f.noDelivery {
+		return pgtype.Text{}, pgx.ErrNoRows
+	}
+	if f.delivery.Valid {
+		return f.delivery, nil
+	}
+	return pgtype.Text{String: "Uowner", Valid: true}, nil
 }
 func (f *fakeReplierStore) InsertSlackChatAnchor(_ context.Context, arg store.InsertSlackChatAnchorParams) (store.SlackRunMessage, error) {
 	f.mu.Lock()

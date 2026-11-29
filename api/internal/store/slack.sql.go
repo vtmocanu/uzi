@@ -1090,64 +1090,6 @@ func (q *Queries) SetSlackGateClosePendingIf(ctx context.Context, arg SetSlackGa
 	return i, err
 }
 
-const setSlackRunGate = `-- name: SetSlackRunGate :one
-UPDATE slack_run_messages
-SET gate_ts = $1, gate_state = $2, updated_at = now()
-WHERE run_id = $3
-  AND channel_id = $4 AND root_ts = $5 AND delivery_invalidated_at IS NULL
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
-`
-
-type SetSlackRunGateParams struct {
-	GateTs    pgtype.Text `json:"gate_ts"`
-	GateState pgtype.Text `json:"gate_state"`
-	RunID     uuid.UUID   `json:"run_id"`
-	ChannelID string      `json:"channel_id"`
-	RootTs    string      `json:"root_ts"`
-}
-
-// Set/clear the open-gate anchor (M4 approval flow): gate_ts + gate_state. NULLs
-// clear it. Deliberately does NOT touch gate_generation, so a reject/revise-pending
-// transition (or a clear during the revise round) preserves the plan generation the
-// notifier compares against — only a fresh-gate post (SetSlackRunGateGen) advances it
-// (PRD #41 Decision 10). Kept here so the anchor table has one owner.
-// FENCED (PRD #4845): the write lands only on the anchor the caller holds (@channel_id +
-// @root_ts) and only while its delivery is not invalidated; no row = the anchor moved or died.
-func (q *Queries) SetSlackRunGate(ctx context.Context, arg SetSlackRunGateParams) (SlackRunMessage, error) {
-	row := q.db.QueryRow(ctx, setSlackRunGate,
-		arg.GateTs,
-		arg.GateState,
-		arg.RunID,
-		arg.ChannelID,
-		arg.RootTs,
-	)
-	var i SlackRunMessage
-	err := row.Scan(
-		&i.RunID,
-		&i.ChannelID,
-		&i.RootTs,
-		&i.GateTs,
-		&i.GateState,
-		&i.UpdatedAt,
-		&i.GateGeneration,
-		&i.QuestionID,
-		&i.QuestionTs,
-		&i.MilestonesNotifiedCompleted,
-		&i.StatusTs,
-		&i.LimitPausedAt,
-		&i.ParkKind,
-		&i.GateRevision,
-		&i.CardFingerprint,
-		&i.CardSeq,
-		&i.CardRenderedStatus,
-		&i.CardCheckedAt,
-		&i.CardFinalAt,
-		&i.DeliveryInvalidatedAt,
-		&i.GateClosePending,
-	)
-	return i, err
-}
-
 const setSlackRunGateGen = `-- name: SetSlackRunGateGen :one
 UPDATE slack_run_messages
 SET gate_ts = $1, gate_state = $2, gate_generation = $3,
@@ -1249,7 +1191,7 @@ type SetSlackRunGateIfParams struct {
 // Compare-and-swap gate-anchor write (PRD #41 Decision 10c): update ONLY when the
 // anchor still shows the expected gate_ts + gate_state the caller read. Exactly one
 // concurrent caller wins (RETURNING a row); losers match nothing and get no row, so
-// they back off. gate_generation is preserved (see SetSlackRunGate). Used by the
+// they back off. gate_generation is preserved (as by ClearSlackRunGateIf). Used by the
 // replier to make a revise-feedback reply a single-winner accept even though the run
 // stays awaiting_approval (so a plain status guard cannot dedupe two replies).
 // FENCED (PRD #4845): the CAS additionally requires the caller's anchor and a live delivery.

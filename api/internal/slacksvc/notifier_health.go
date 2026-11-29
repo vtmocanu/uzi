@@ -39,29 +39,15 @@ func (n *Notifier) handleHealth(ctx context.Context, ev healthEvent) {
 	if isTerminalStatus(rc.Status) {
 		defer func() { delete(n.rootRenders, rc.ID) }()
 	}
-	target, err := n.store.GetSlackDeliveryForUser(ctx, rc.UserID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return // unlinked, opted out mid-run, or unconfirmed → drop silently
-	}
-	if err != nil {
-		n.logf("resolve delivery target (health)", err)
-		return
-	}
-	if !target.Valid || target.String == "" {
-		return
-	}
-
-	channel, err := n.poster.OpenDM(ctx, target.String)
-	if err != nil {
-		n.logf("open dm (health)", err)
-		return
+	if !n.deliverable(ctx, rc.UserID) {
+		return // unlinked, opted out mid-run, deactivated, unconfirmed or unproven → drop
 	}
 	base, _ := n.baseURL(ctx)
 
 	// Re-render the root so the ⚠️ flag reflects the current health (create it if a
 	// stuck queued run never got a state DM). rootBlocks carries the flag as a
 	// context element, keyed off the run context's current health.
-	anchor, ok := n.ensureRoot(ctx, rc, channel, base)
+	anchor, ok := n.ensureRoot(ctx, rc, base)
 	if !ok {
 		return
 	}
@@ -73,10 +59,6 @@ func (n *Notifier) handleHealth(ctx context.Context, ev healthEvent) {
 	// Approve / Reject buttons are one scroll away (Decision 7); every other flag
 	// threads under the root. The reason is server-authored; the whole message still
 	// passes ScrubSecrets as a last line of defense.
-	threadTS := anchor.RootTs
-	if ev.health == healthApprovalIdle && anchor.GateTs.Valid && anchor.GateTs.String != "" {
-		threadTS = anchor.GateTs.String
-	}
 	// PRD #1189 (M4): the near-timeout (`slow`) nudge names the run's wall-clock deadline
 	// and, unless extending is exhausted/disabled, the exact `uzi run extend` command.
 	// RunDeadline is the same server-side helper the sweep and the run page share (D9), so
@@ -96,8 +78,28 @@ func (n *Notifier) handleHealth(ctx context.Context, ev healthEvent) {
 			rc.BudgetExtensionSeconds, rc.BudgetFinalizeSeconds, n.runTimeout, n.runWallCeiling))
 	}
 	hblocks, hfallback := healthNudgeBlocks(ev.health, ev.reason, base, rc, deadline, maxExtend, time.Now())
-	if _, perr := n.poster.PostBlocks(ctx, channel, threadTS, hfallback, hblocks); perr != nil {
-		n.logf("post health nudge", perr)
+	rootRender := func() (string, []slack.Block) {
+		blocks, fallback := rootBlocks(rc, base)
+		return fallback, blocks
+	}
+	// A replacement root resets the gate, so the nudge is composed again against the new
+	// anchor; one retry is the bound.
+	for attempt := 0; attempt < maxAnchorPasses; attempt++ {
+		threadTS := anchor.RootTs
+		if ev.health == healthApprovalIdle && anchor.GateTs.Valid && anchor.GateTs.String != "" {
+			threadTS = anchor.GateTs.String
+		}
+		st, perr := n.sendAnchored(ctx, rc, &anchor, rootRender, func(ch string) error {
+			_, e := n.poster.PostBlocks(ctx, ch, threadTS, hfallback, hblocks)
+			return e
+		})
+		if st == stepMoved {
+			continue
+		}
+		if perr != nil {
+			n.logf("post health nudge", perr)
+		}
+		return
 	}
 }
 
@@ -106,31 +108,24 @@ func (n *Notifier) handleHealth(ctx context.Context, ev healthEvent) {
 // editing the existing one to the current health-aware render. ok is false on an
 // unrecoverable error. It is the health path's counterpart to handle's inline anchor
 // flow (which also threads terminal outcome events, so the two are not merged).
-func (n *Notifier) ensureRoot(ctx context.Context, rc store.GetSlackRunContextRow, channel, base string) (store.SlackRunMessage, bool) {
+func (n *Notifier) ensureRoot(ctx context.Context, rc store.GetSlackRunContextRow, base string) (store.SlackRunMessage, bool) {
 	blocks, fallback := rootBlocks(rc, base)
+	render := func() (string, []slack.Block) { return fallback, blocks }
 	existing, err := n.store.GetSlackRunMessage(ctx, rc.ID)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		ts, perr := n.poster.PostBlocks(ctx, channel, "", fallback, blocks)
-		if perr != nil {
-			n.logf("post root (health)", perr)
-			return store.SlackRunMessage{}, false
-		}
-		n.rememberRoot(rc, channel, ts, fallback, blocks)
-		saved, uerr := n.store.InsertSlackRunAnchor(ctx, store.InsertSlackRunAnchorParams{
-			RunID: rc.ID, ChannelID: channel, RootTs: ts,
-		})
-		if uerr != nil {
-			n.logf("record anchor (health)", uerr)
-			return store.SlackRunMessage{RunID: rc.ID, ChannelID: channel, RootTs: ts}, true
-		}
-		return saved, true
+		// A lost insert race deletes the orphan and reports !ok, so the caller threads nothing.
+		saved, _, st := n.postFirstRoot(ctx, rc, fallback, blocks, " (health)")
+		return saved, st == stepOK
 	case err != nil:
 		n.logf("load anchor (health)", err)
 		return store.SlackRunMessage{}, false
 	default:
-		n.updateRoot(ctx, rc, existing, fallback, blocks)
-		return existing, true
+		anchor := existing
+		// A replacement (stepMoved) already posted the current render, and nothing has been
+		// sent from the old anchor yet, so the caller simply continues on the new one.
+		st := n.updateRoot(ctx, rc, &anchor, render)
+		return anchor, st != stepStop
 	}
 }
 
@@ -156,19 +151,26 @@ func (n *Notifier) rememberRoot(rc store.GetSlackRunContextRow, channel, ts, fal
 	n.rootRenders[rc.ID] = rootRender{channel, ts, rc.Health, fallback, blocks}
 }
 
-func (n *Notifier) updateRoot(ctx context.Context, rc store.GetSlackRunContextRow, anchor store.SlackRunMessage, fallback string, blocks []slack.Block) {
-	prior, known := n.rootRenders[rc.ID]
-	cooldown := rc.Health == "waiting_account_cooldown" || prior.health == "waiting_account_cooldown"
-	if known && cooldown && prior.channel == anchor.ChannelID && prior.ts == anchor.RootTs &&
-		prior.fallback == fallback && reflect.DeepEqual(prior.blocks, blocks) {
-		n.rememberRoot(rc, anchor.ChannelID, anchor.RootTs, fallback, blocks)
-		return
-	}
-	if err := n.poster.UpdateBlocks(ctx, anchor.ChannelID, anchor.RootTs, fallback, blocks); err != nil {
-		// An ambiguous failed write cannot prove what Slack currently displays.
-		delete(n.rootRenders, rc.ID)
+func (n *Notifier) updateRoot(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block)) step {
+	fallback, blocks := render()
+	st, err := n.sendAnchored(ctx, rc, anchor, render, func(ch string) error {
+		prior, known := n.rootRenders[rc.ID]
+		cooldown := rc.Health == "waiting_account_cooldown" || prior.health == "waiting_account_cooldown"
+		if known && cooldown && prior.channel == ch && prior.ts == anchor.RootTs &&
+			prior.fallback == fallback && reflect.DeepEqual(prior.blocks, blocks) {
+			n.rememberRoot(rc, ch, anchor.RootTs, fallback, blocks)
+			return nil
+		}
+		if err := n.poster.UpdateBlocks(ctx, ch, anchor.RootTs, fallback, blocks); err != nil {
+			// An ambiguous failed write cannot prove what Slack currently displays.
+			delete(n.rootRenders, rc.ID)
+			return err
+		}
+		n.rememberRoot(rc, ch, anchor.RootTs, fallback, blocks)
+		return nil
+	})
+	if err != nil {
 		n.logf("update root", err)
-		return
 	}
-	n.rememberRoot(rc, anchor.ChannelID, anchor.RootTs, fallback, blocks)
+	return st
 }

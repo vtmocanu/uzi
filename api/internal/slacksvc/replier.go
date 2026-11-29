@@ -43,7 +43,11 @@ type MessageHandler interface {
 type ReplierStore interface {
 	GetConfirmedUserBySlackID(ctx context.Context, slackResolvedID pgtype.Text) (store.User, error)
 	GetSlackRunMessageByRoot(ctx context.Context, arg store.GetSlackRunMessageByRootParams) (store.SlackRunMessage, error)
-	SetSlackRunGate(ctx context.Context, arg store.SetSlackRunGateParams) (store.SlackRunMessage, error)
+	// ClearSlackRunGateIf clears the gate anchor after a resolve, bound to the gate the reply
+	// resolved and fenced to its anchor (PRD #4845): a newer gate card survives the clear.
+	ClearSlackRunGateIf(ctx context.Context, arg store.ClearSlackRunGateIfParams) (store.SlackRunMessage, error)
+	// GetSlackDeliveryForUser backs the delivery verifier: the owner's current DM target.
+	GetSlackDeliveryForUser(ctx context.Context, id uuid.UUID) (pgtype.Text, error)
 	// SetSlackRunGateIf is the compare-and-swap accept for a revise-feedback reply
 	// (PRD #41 Decision 10c): a revision keeps the run awaiting_approval, so two
 	// replies both pass the status guard — the CAS clears revise_pending only if the
@@ -107,7 +111,15 @@ type Replier struct {
 	// the chat thread routes its reply to a different run. Nil (tests, or a deployment
 	// that never wires it) means no steer interception; replies fall through unchanged.
 	steer *SteerPendings
+
+	// verifier re-resolves the owner's DM before every gate-card edit (PRD #4845).
+	verifier *DeliveryVerifier
 }
+
+// SetDeliveryVerifier shares the process-wide verifier (and its DM cache) with the notifier and
+// gatekeeper. Call once at startup; without it the replier uses one built from its own store
+// and poster.
+func (r *Replier) SetDeliveryVerifier(v *DeliveryVerifier) { r.verifier = v }
 
 // SetChatSpendGuard wires the per-user chat spend guard for the top-level-DM opener
 // (PRD #191 M2, Decision 9). Call once at startup, before the socket manager serves;
@@ -134,6 +146,7 @@ func NewReplier(s ReplierStore, svc PlanGateSubmitter, poster Poster, logger *sl
 	return &Replier{
 		store: s, svc: svc, poster: poster, logger: logger,
 		inbound: make(map[string]*floodWindow), told: make(map[string]time.Time),
+		verifier: NewDeliveryVerifier(s, poster, logger),
 	}
 }
 
@@ -209,6 +222,11 @@ func (r *Replier) HandleMessage(ctx context.Context, m MessageReply) {
 		r.logf("resolve run by thread", err)
 		return
 	}
+	// PRD #4845: a thread under an invalidated anchor is a stale root (the owner relinked and the
+	// run moved to a new one): ignore it like a thread that is not under a run.
+	if anchor.DeliveryInvalidatedAt.Valid {
+		return
+	}
 
 	// Ownership: the confirmed author must OWN the anchored run — never trust the
 	// anchor (or gate_state) alone. GetRun is user-scoped, so a foreign run (e.g.
@@ -261,12 +279,12 @@ func (r *Replier) HandleMessage(ctx context.Context, m MessageReply) {
 				// Nothing was written and the CAS already cleared this card's anchor, so the
 				// notifier will not touch it again: retire it button-free here. The refusal
 				// cannot tell a newer plan from a run that left the gate, so the copy names neither.
-				r.editGateMessage(ctx, anchor, gateNoLongerOpenText)
+				r.editGateMessage(ctx, user.ID, m, anchor, gateNoLongerOpenText)
 				r.ephemeral(ctx, m, gateSupersededText)
 				return
 			}
 			if errors.Is(err, ErrReviseCapReached) {
-				r.editGateMessage(ctx, anchor, "🔁 Revision limit reached — approve or reject this plan in uzi.")
+				r.editGateMessage(ctx, user.ID, m, anchor, "🔁 Revision limit reached — approve or reject this plan in uzi.")
 				r.ephemeral(ctx, m, "You've hit the plan-revision limit for this run — approve or reject the current plan instead.")
 				return
 			}
@@ -278,7 +296,7 @@ func (r *Replier) HandleMessage(ctx context.Context, m MessageReply) {
 			r.ephemeral(ctx, m, "Couldn't record your feedback — press Request changes again, or open the run in uzi.")
 			return
 		}
-		r.editGateMessage(ctx, anchor, "🔁 Revising the plan with your feedback…")
+		r.editGateMessage(ctx, user.ID, m, anchor, "🔁 Revising the plan with your feedback…")
 		r.ack(ctx, m)
 
 	case run.Status == "awaiting_approval" && anchor.GateState.Valid && anchor.GateState.String == gateStateRejectPending:
@@ -303,7 +321,7 @@ func (r *Replier) HandleMessage(ctx context.Context, m MessageReply) {
 			r.logf("submit reasoned reject", err)
 			return
 		}
-		r.resolveGate(ctx, anchor, "❌ Plan rejected.")
+		r.resolveGate(ctx, user.ID, m, anchor, "❌ Plan rejected.")
 		r.ack(ctx, m)
 
 	case run.Status == "awaiting_approval":
@@ -483,29 +501,40 @@ func parseSlackTS(ts string) (float64, bool) {
 	return v, true
 }
 
-// resolveGate edits the gate message button-free and clears the anchor, so a later
-// stale click / the notifier's transition consumer is a no-op. Best-effort.
-func (r *Replier) resolveGate(ctx context.Context, anchor store.SlackRunMessage, text string) {
-	if anchor.GateTs.Valid && anchor.GateTs.String != "" {
-		if err := r.poster.UpdateBlocks(ctx, anchor.ChannelID, anchor.GateTs.String, text, gateResolvedBlocks(text)); err != nil {
-			r.logf("edit gate to resolved", err)
-		}
-	}
-	if _, err := r.store.SetSlackRunGate(ctx, store.SetSlackRunGateParams{RunID: anchor.RunID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs}); err != nil {
+// resolveGate edits the gate message button-free and clears the anchor, so a later stale click /
+// the notifier's transition consumer is a no-op. The clear is bound to the gate this reply
+// resolved (ts and generation), so a newer card survives it, and always runs after the edit
+// attempt. Best-effort.
+func (r *Replier) resolveGate(ctx context.Context, ownerID uuid.UUID, m MessageReply, anchor store.SlackRunMessage, text string) {
+	r.editGateMessage(ctx, ownerID, m, anchor, text)
+	if _, err := r.store.ClearSlackRunGateIf(ctx, store.ClearSlackRunGateIfParams{
+		RunID: anchor.RunID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
+		ExpectedGateTs: anchor.GateTs, ExpectedGateGeneration: anchor.GateGeneration,
+	}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		r.logf("clear gate", err)
 	}
 }
 
-// editGateMessage edits the gate message to a neutral, button-free state WITHOUT
-// clearing the anchor — used by the revise-accept path, where the CAS already
-// transitioned the anchor and the run stays parked for the next plan version (PRD
-// #41). Best-effort; a NULL gate_ts is a no-op.
-func (r *Replier) editGateMessage(ctx context.Context, anchor store.SlackRunMessage, text string) {
-	if anchor.GateTs.Valid && anchor.GateTs.String != "" {
-		if err := r.poster.UpdateBlocks(ctx, anchor.ChannelID, anchor.GateTs.String, text, gateResolvedBlocks(text)); err != nil {
-			r.logf("edit gate message", err)
-		}
+// editGateMessage edits the gate message to a neutral, button-free state WITHOUT clearing the
+// anchor — used by the revise-accept path, where the CAS already transitioned the anchor and the
+// run stays parked for the next plan version (PRD #41). The owner's DM is re-resolved right
+// before the edit and must be the anchor's (PRD #4845); a card edit that is not made or fails
+// falls back to an ephemeral with the same text, since the transition already happened.
+// Best-effort; a NULL gate_ts is a no-op.
+func (r *Replier) editGateMessage(ctx context.Context, ownerID uuid.UUID, m MessageReply, anchor store.SlackRunMessage, text string) {
+	if !anchor.GateTs.Valid || anchor.GateTs.String == "" {
+		return
 	}
+	res := r.verifier.sendRun(ctx, ownerID, ToAnchor(anchor), func(ch string) error {
+		return r.poster.UpdateBlocks(ctx, ch, anchor.GateTs.String, text, gateResolvedBlocks(text))
+	})
+	if res.Verdict == VerdictMatch && res.Err == nil {
+		return
+	}
+	if res.Err != nil {
+		r.logf("edit gate message", res.Err)
+	}
+	r.ephemeral(ctx, m, text)
 }
 
 // ack adds the ✅ reaction to an accepted reply. Best-effort.
