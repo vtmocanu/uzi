@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -297,6 +298,9 @@ func symbolOf(fn any) string { return runtime.FuncForPC(reflect.ValueOf(fn).Poin
 // the runtime and sync packages, within the bound.
 func awaitParkedAt(h *harness, id, method, state string) bool {
 	h.t.Helper()
+	if id == "" {
+		return false // spawnTracked already reported why
+	}
 	var want string
 	switch method {
 	case "Stop":
@@ -356,15 +360,7 @@ func awaitParkedAt(h *harness, id, method, state string) bool {
 
 // sameTimes compares two timestamp lists element-wise with Equal.
 func sameTimes(got, want []time.Time) bool {
-	if len(got) != len(want) {
-		return false
-	}
-	for i := range got {
-		if !got[i].Equal(want[i]) {
-			return false
-		}
-	}
-	return true
+	return slices.EqualFunc(got, want, time.Time.Equal)
 }
 
 func closed(ch <-chan struct{}) bool {
@@ -434,7 +430,8 @@ func TestStopWaitsForARunningBuild(t *testing.T) {
 	}
 	stopDone := make(chan struct{})
 	stopID := spawnTracked(h, func() { s.Stop(); close(stopDone) })
-	// Stop sets the flag before it blocks on the build: once it is visible, Stop is waiting.
+	// Stop sets the flag before it joins the build; the flag alone does not show it is waiting, the
+	// awaitParkedAt check below does.
 	deadline := time.Now().Add(bound)
 	for {
 		// TryLock, so a regression that holds the mutex cannot hang the poll past its deadline.
@@ -611,13 +608,12 @@ func TestWaitIgnoresABuildStartedAfterItSelectedTheActiveOne(t *testing.T) {
 	if !h.await(waitDone, "Wait to return while build B is still running") {
 		return
 	}
-	if s.Checks() != 2 {
-		t.Fatalf("build B must still be running: checks %d", s.Checks())
-	}
-	select {
-	case <-b.release[1].ch:
-		t.Fatal("release[1] was opened: build B is not held")
-	default:
+	// Wait returned while build B (the second check) is still running and its done is still open.
+	s.mu.Lock()
+	running, checks, doneB := s.running, s.checks, s.done
+	s.mu.Unlock()
+	if checks != 2 || !running || closed(doneB) {
+		t.Fatalf("build B must still be running when Wait returns: checks %d running %v done closed %v", checks, running, closed(doneB))
 	}
 }
 
