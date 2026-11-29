@@ -304,7 +304,7 @@ func parseCanonicalUUID(v string) (uuid.UUID, bool) {
 }
 
 // optionWindows are the windows the options response lists: the all-time window is offered to
-// an admin response spanning every user only while the stored all-time Spend is on.
+// an admin response spanning every user only while the stored all-time snapshot (all five sections) is on.
 func (r analyticsRequest) optionWindows() []string {
 	w := slices.Clone(analyticsWindows)
 	if r.allUsers && !r.snapshotOn {

@@ -44,6 +44,27 @@ func TestResumeAtAfterEachKindOfPass(t *testing.T) {
 			t.Fatalf("resumeAt %d, want 1 (B, budget spent)", got)
 		}
 	})
+	t.Run("budget spent between sections: the first section that did not complete, not the one after the first build", func(t *testing.T) {
+		e, s := newMulti(t, "A", "B", "C")
+		tight(s)
+		newHarness(t, s)
+		*e.states["B"] = *freshPtr(t0)
+		// B's status read returns only once the pass budget is gone, and reports it fresh: B is
+		// skipped without error, so the expiry is seen at the top of the loop before C starts.
+		e.statusFn = func(ctx context.Context, section string) error {
+			if section == "B" {
+				<-ctx.Done()
+			}
+			return nil
+		}
+		cycle(t, s, e) // A publishes, B is fresh, the budget ends before C
+		if e.count("publish:A") != 1 || e.count("open:C") != 0 {
+			t.Fatalf("log %v, want A published and C never started", e.log)
+		}
+		if got := resumeOf(s); got != 2 {
+			t.Fatalf("resumeAt %d, want 2 (C, the first section that did not complete; 1 would be first-began+1)", got)
+		}
+	})
 	t.Run("no budget stop: after the first section that began building", func(t *testing.T) {
 		e, s := newMulti(t, "A", "B", "C")
 		newHarness(t, s)
@@ -69,7 +90,8 @@ func TestResumeAtAfterEachKindOfPass(t *testing.T) {
 
 // A busy section keeps a longer delay it already has: its next attempt is the later of that and a
 // minute from the observation. The longer delay is planted from inside the lock attempt, the only
-// way to give an eligible section one.
+// way to give an eligible section one. That is synthetic: production writes section state only
+// from run, never inside a lock attempt, so the laterOf branch is defensive.
 func TestBusyKeepsALongerExistingDelay(t *testing.T) {
 	e, s := newEnv(t)
 	newHarness(t, s)

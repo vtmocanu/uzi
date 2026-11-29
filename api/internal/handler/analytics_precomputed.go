@@ -185,8 +185,9 @@ func (h *Handler) writeStored(w http.ResponseWriter, doc []byte, generatedAt tim
 	body = append(body, meta...)
 	body = append(body, "}\n"...)
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
+	_, _ = w.Write(body) //nolint:gosec // G705: application/json built from a json.Valid stored object plus server-encoded members, with nosniff set above; not HTML
 }
 
 // serveStored answers an admin all-users all-time request from the stored document of its

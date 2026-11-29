@@ -49,7 +49,7 @@ func scSeed(f *anFixture) {
 	anSeedFlowRun(f.t, f.pool, anFlowRun{user: u1, repo: r1, status: "completed", at: f.now.Add(-30 * time.Hour), finished: f.now.Add(-29 * time.Hour)})
 }
 
-// scRun wraps the pieces a scenario needs.
+// scReset wraps the pieces a scenario needs.
 func scReset(t *testing.T, f *anFixture) {
 	t.Helper()
 	apSchedResetState(t, f.pool)
@@ -590,8 +590,9 @@ func scBuild(t *testing.T, sess *store.AnalyticsPrecomputeSession, f *anFixture,
 
 // Deletion guarantee for the four new sections with their real builders. Order A: a delete commits
 // between the build and the publish, so the publish is refused and nothing is stored. Order B: the
-// delete's statements ran before the publish but its deferred trigger fires at its COMMIT, after
-// the publish committed; a READ COMMITTED deleter then removes what was published, and a
+// delete statement runs before the publish and the delete commits after it (no hook and no lock
+// wait here; the lock-wait ordering is covered in the store tests), and its deferred trigger fires
+// at that COMMIT, after the publish committed; a READ COMMITTED deleter then removes what was published, and a
 // REPEATABLE READ one fails with 40001 (the published set stays) and clears it on retry.
 func TestAllTimeDeletionOrdersPerSectionLiveDB(t *testing.T) {
 	f := newAnFixture(t, scYear)

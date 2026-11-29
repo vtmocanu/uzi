@@ -133,13 +133,8 @@ type env struct {
 	// state is the stored status of every section when states is nil (single-section tests). A
 	// multi-section test sets states, which models the database per section: recordFailure(section)
 	// and a publish update that section's row, and the status read returns it.
-	state  store.AnalyticsPrecomputeState
-	states map[string]*store.AnalyticsPrecomputeState
-	// sharedFailures is the base model, kept only as red evidence: one failure row for every section,
-	// so a section's recorded failure shows up in every other section's status.
-	sharedFailures bool
-	shared         store.AnalyticsPrecomputeState
-
+	state    store.AnalyticsPrecomputeState
+	states   map[string]*store.AnalyticsPrecomputeState
 	statusEr error
 	openErr  error
 	busy     bool
@@ -178,11 +173,7 @@ func (e *env) dbState(section string) store.AnalyticsPrecomputeState {
 	if e.states == nil {
 		return e.state
 	}
-	st := *e.states[section]
-	if e.sharedFailures {
-		st.FailureCount, st.LastFailureAt = e.shared.FailureCount, e.shared.LastFailureAt
-	}
-	return st
+	return *e.states[section]
 }
 
 func (e *env) applyPublish(section string, generatedAt time.Time, docs int) {
@@ -190,9 +181,6 @@ func (e *env) applyPublish(section string, generatedAt time.Time, docs int) {
 		return
 	}
 	*e.states[section] = store.AnalyticsPrecomputeState{Present: int64(docs), OldestGeneratedAt: generatedAt}
-	if e.sharedFailures {
-		e.shared = store.AnalyticsPrecomputeState{}
-	}
 }
 
 var keys = []string{"a", "b"}
@@ -283,8 +271,6 @@ func newEnvSections(t *testing.T, perSection bool, names ...string) (*env, *Sche
 				st := e.states[section]
 				st.FailureCount++
 				st.LastFailureAt = at
-				e.shared.FailureCount++
-				e.shared.LastFailureAt = at
 			}
 			return e.recErr
 		},
@@ -502,11 +488,6 @@ func awaitParkedAt(h *harness, id, method, state string) bool {
 		}
 		time.Sleep(time.Millisecond)
 	}
-}
-
-// sameTimes compares two timestamp lists element-wise with Equal.
-func sameTimes(got, want []time.Time) bool {
-	return slices.EqualFunc(got, want, time.Time.Equal)
 }
 
 func closed(ch <-chan struct{}) bool {
@@ -1811,7 +1792,6 @@ func TestASectionsStoredBackoffDoesNotDeferAnother(t *testing.T) {
 	newHarness(t, s)
 	failedAt := t0.Add(-time.Minute)
 	e.states["A"].FailureCount, e.states["A"].LastFailureAt = 3, failedAt // 20 minute backoff
-	e.shared.FailureCount, e.shared.LastFailureAt = 3, failedAt           // what the shared model would show B
 	cycle(t, s, e)
 	if e.count("open:A") != 0 || e.count("publish:B") != 1 || len(e.recorded) != 0 {
 		t.Fatalf("recorded %v log %v, want A skipped without a lock attempt and B published", e.recorded, e.log)

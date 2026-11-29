@@ -413,7 +413,7 @@ func (s *Scheduler) runSection(passCtx, base context.Context, sec Section, earli
 			pf = &phaseFailure{phase: phase, err: fmt.Errorf("panic: %v", r), cause: context.Cause(passCtx), at: s.d.clock(), panicked: true}
 		}
 		if pf != nil {
-			out = s.classify(passCtx, base, sec, *pf, earlierBuilt)
+			out = s.classify(base, sec, *pf, earlierBuilt)
 		}
 		out.began = began
 	}()
@@ -491,7 +491,7 @@ func (s *Scheduler) runSection(passCtx, base context.Context, sec Section, earli
 
 // classify turns a captured phase failure into an outcome. The order matters: an unresolved or
 // invalidated publish is decided first, then the budget, and everything else is a recorded failure.
-func (s *Scheduler) classify(passCtx, base context.Context, sec Section, pf phaseFailure, earlierBuilt bool) sectionOutcome {
+func (s *Scheduler) classify(base context.Context, sec Section, pf phaseFailure, earlierBuilt bool) sectionOutcome {
 	switch {
 	case errors.Is(pf.err, store.ErrAnalyticsPrecomputePublishUnresolved):
 		slog.Error(analyticsPrecomputeLogName+": publish result unknown", "section", sec.Name, "error", pf.err)
