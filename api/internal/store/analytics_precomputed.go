@@ -520,7 +520,8 @@ type AnalyticsPrecomputeState struct {
 
 // ReadAnalyticsPrecomputeStatus reads the state of section's keys in one statement on db. The
 // failure fields are the section's own (0 and NULL when it has no row or a count-0 row);
-// PublishRevision is 0 only when it has no row.
+// PublishRevision is the row's publish_revision: 0 when it has no row or no publish has advanced
+// it yet (a failure-only or pre-00566 row); a publish leaves it at 1 or higher.
 func ReadAnalyticsPrecomputeStatus(ctx context.Context, db DBTX, section string, keys []string) (AnalyticsPrecomputeState, error) {
 	row, err := New(db).AnalyticsPrecomputeStatus(ctx, AnalyticsPrecomputeStatusParams{Section: section, Keys: keys})
 	if errors.Is(err, pgx.ErrNoRows) {
