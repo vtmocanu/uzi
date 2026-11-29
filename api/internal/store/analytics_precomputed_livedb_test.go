@@ -1922,11 +1922,10 @@ func TestAnalyticsPrecomputePhaseObservationLiveDB(t *testing.T) {
 		dup := []AnalyticsPrecomputedDoc{{Key: "x", Document: []byte("1")}, {Key: "x", Document: []byte("2")}}
 		err = s.PublishObserved(e.ctx, obs, apSection, counter, apNow(), dup)
 		isDup := func(err error) bool {
-			var pe *pgconn.PgError
-			return errors.As(err, &pe) && pe.Code == "23505"
+			return apSQLState(err) == "23505" && !errors.Is(err, ErrAnalyticsPrecomputePublishUnresolved)
 		}
 		if !isDup(err) || len(*evs) != 1 || (*evs)[0].phase != AnalyticsPublishPhase || !isDup((*evs)[0].err) {
-			t.Fatalf("err = %v, events = %+v, want one observe(publish) of the 23505 insert error", err, *evs)
+			t.Fatalf("err = %v, events = %+v, want one observe(publish) of the resolved 23505 insert error", err, *evs)
 		}
 		*evs = nil
 		s.hooks.afterPublishCommit = func() error { return errors.New("ack lost") }
