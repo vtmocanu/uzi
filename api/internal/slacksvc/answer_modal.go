@@ -7,11 +7,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/slack-go/slack"
 
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/runquestion"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -140,37 +140,39 @@ func (q *QuestionActions) HandleViewSubmission(ctx context.Context, v ViewSubmis
 	if v.CallbackID != callbackAnswer {
 		return ViewResponse{}
 	}
-	var ver verified
-	resp := q.answerSubmission(ctx, v, &ver)
-	// A response that outlasts the submission's deadline is never delivered: the transport has
-	// already ACKed empty (closing the modal) and drops this send. A refusal would vanish, so
-	// the submitter is told on a fresh context, after the actor and the DM are verified again.
-	// Success and the uncertain outcome both return an empty response and need nothing here
-	// (the uncertain path posts its own notice).
-	if !resp.isEmpty() && q.pastDeadline(v) {
-		wctx, cancel := writeContext(ctx)
-		defer cancel()
-		q.noticeUncertain(wctx, strings.TrimSpace(v.SlackUserID), ver)
-	}
-	return resp
+	return q.answerSubmission(ctx, v)
 }
 
-// pastDeadline reports whether the submission's ACK budget has run out on the interactive
-// clock. A submission with no ReceivedAt (never produced by the transport) is not late.
-func (q *QuestionActions) pastDeadline(v ViewSubmission) bool {
-	if v.ReceivedAt.IsZero() {
-		return false
+// NotifyLateRefusal implements LateRefusalNotifier: the transport calls it when this handler's
+// refusal lost the race with the guard ACK (the modal already closed empty, the field error was
+// dropped). The submitter is told the answer may not have been recorded, but only after the
+// actor and the DM are verified again: the user must still resolve to the same confirmed user
+// and their DM must still be the anchor's channel (when an anchor exists). ctx is fresh.
+func (q *QuestionActions) NotifyLateRefusal(ctx context.Context, v ViewSubmission) {
+	if v.CallbackID != callbackAnswer {
+		return
 	}
-	now := time.Now
-	if q.now != nil {
-		now = q.now
+	slackID := strings.TrimSpace(v.SlackUserID)
+	if slackID == "" {
+		return
 	}
-	return now().After(v.Deadline())
+	user, err := q.store.GetConfirmedUserBySlackID(ctx, pgconv.Text(slackID))
+	if err != nil {
+		return
+	}
+	ver := verified{user: user}
+	if meta, merr := DecodeViewMetadata(v.PrivateMetadata); merr == nil {
+		if runID, perr := uuid.Parse(meta.RunID); perr == nil {
+			if anchor, aerr := q.store.GetSlackRunMessage(ctx, runID); aerr == nil {
+				ver.anchor = anchor
+			}
+		}
+	}
+	q.noticeUncertain(ctx, slackID, ver)
 }
 
-// answerSubmission is the submission's work. out receives whatever verify proved, so the late
-// path can re-verify against the same actor and anchor.
-func (q *QuestionActions) answerSubmission(ctx context.Context, v ViewSubmission, out *verified) ViewResponse {
+// answerSubmission is the submission's work. It returns the response the transport ACKs with.
+func (q *QuestionActions) answerSubmission(ctx context.Context, v ViewSubmission) ViewResponse {
 	fail := func(block, msg string) ViewResponse { return ViewErrors(block, msg) }
 	slackID := strings.TrimSpace(v.SlackUserID)
 	meta, err := DecodeViewMetadata(v.PrivateMetadata)
@@ -181,7 +183,6 @@ func (q *QuestionActions) answerSubmission(ctx context.Context, v ViewSubmission
 	ver, refusal := q.verify(ctx, slackID, runID, meta.QuestionID, func(anc store.SlackRunMessage) bool {
 		return meta.ChannelID == anc.ChannelID && meta.MessageTS == anc.QuestionTs.String && meta.RootTS == anc.RootTs
 	})
-	*out = ver
 	if refusal != "" {
 		return fail(busyBlockID(v), refusal)
 	}

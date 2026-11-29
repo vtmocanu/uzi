@@ -69,21 +69,24 @@ func blockModelText(s string, n int) string {
 	return strings.TrimSpace(boundRunes(ScrubSecrets(normalizeModelText(s)), n))
 }
 
-// normalizedLabel is an option's label with control and format runes dropped and trimmed; a
-// label that is only such runes is empty and is treated as absent everywhere.
+// normalizedLabel is an option's label with control and format runes dropped and trimmed. It
+// decides emptiness (a label that is only such runes is absent everywhere) and drives DISPLAY
+// only; the text sent to the run is the model's own label (see optionLabels).
 func normalizedLabel(o runquestion.Option) string {
 	return strings.TrimSpace(normalizeModelText(o.Label))
 }
 
-// optionLabels returns the item's non-empty option labels (normalized, trimmed) in order. The index of a
-// label in THIS list is what a button value or a modal option value carries; the handler
-// re-reads the label by that index from the stored payload and never trusts what the client
-// sent back.
+// optionLabels returns the item's non-empty options' labels in order, each the model's raw label
+// after TrimSpace, so the answer sent to the run keeps characters normalization would drop for
+// display (a ZWJ in an emoji sequence, a soft hyphen). "Non-empty" is decided on the normalized
+// label. The index of a label in THIS list is what a button value or a modal option value
+// carries; the handler re-reads the label by that index from the stored payload and never
+// trusts what the client sent back.
 func optionLabels(it runquestion.Item) []string {
 	var out []string
 	for _, o := range it.Options {
-		if l := normalizedLabel(o); l != "" {
-			out = append(out, l)
+		if normalizedLabel(o) != "" {
+			out = append(out, strings.TrimSpace(o.Label))
 		}
 	}
 	return out

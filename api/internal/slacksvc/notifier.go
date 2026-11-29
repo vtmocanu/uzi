@@ -165,7 +165,7 @@ type Notifier struct {
 	qcardCh chan uuid.UUID
 	// qcards remembers what each run's question card was last edited to, so a redundant state
 	// event edits nothing. Owned by the serial drain like rootRenders; entries are dropped on a
-	// terminal event, so it tracks only live runs. A miss (restart) renders the open card once more, one idempotent edit.
+	// terminal event, so it tracks only live runs. A miss (restart) re-renders the card's current state once.
 	qcards map[uuid.UUID]qcardMemo
 	// chatConvos holds per-chat-run turn-coalescing state, OWNED BY the drain goroutine
 	// (single-threaded, no lock). A present-but-nil value is the "known non-chat / no

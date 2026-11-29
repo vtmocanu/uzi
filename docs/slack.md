@@ -201,7 +201,7 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   was cancelled, requeued, timed out or answered from the web or CLI) the
   card reads **Question closed**; that is all it says, because uzi can't tell
   which surface settled it. A closed card reopens, buttons and all, when the
-  run asks the same question again and nobody has answered it yet (for example
+  run asks the same question again and nobody has answered it from Slack (for example
   after a requeue). Only a suggestion's label is ever shown back on the
   card, never text you typed. A few things worth knowing:
   - **Your reply answers the question it comes after.** uzi orders your reply

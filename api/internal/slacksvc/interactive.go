@@ -155,7 +155,24 @@ func (r ViewRouter) HandleViewSubmission(ctx context.Context, v ViewSubmission) 
 	return ViewResponse{}
 }
 
-var _ ViewHandler = ViewRouter(nil)
+// LateRefusalNotifier is an optional ViewHandler capability. The transport calls it when a
+// handler returned a non-empty (refusing) response that lost the race with the 2.5 s guard
+// ACK, so the field error was dropped and the modal closed with no explanation.
+type LateRefusalNotifier interface {
+	NotifyLateRefusal(ctx context.Context, v ViewSubmission)
+}
+
+// NotifyLateRefusal implements LateRefusalNotifier by routing on callback_id.
+func (r ViewRouter) NotifyLateRefusal(ctx context.Context, v ViewSubmission) {
+	if n, ok := r[v.CallbackID].(LateRefusalNotifier); ok {
+		n.NotifyLateRefusal(ctx, v)
+	}
+}
+
+var (
+	_ ViewHandler         = ViewRouter(nil)
+	_ LateRefusalNotifier = ViewRouter(nil)
+)
 
 // ViewOpener opens a modal against a trigger_id (views.open). It is kept out of
 // Poster; *slackPoster implements it.
@@ -366,9 +383,12 @@ const maxAckBytes = 20000
 // send ACKs with resp (an empty response ACKs with no payload, which closes the
 // modal). A response that would not fit the envelope limit, or an errors response
 // with no block to attach to, is replaced by an empty ACK so the envelope is always
-// ACKed.
-func (o *ackOnce) send(resp ViewResponse) {
+// ACKed. It reports whether THIS call performed the ACK; false means another sender
+// (the guard timer, the inline refusal) got there first and resp was dropped.
+func (o *ackOnce) send(resp ViewResponse) bool {
+	delivered := false
 	o.once.Do(func() {
+		delivered = true
 		if !resp.isEmpty() {
 			if _, ok := resp.Errors[""]; ok {
 				slog.Warn("slacksvc: view response has no block id; ACKing empty")
@@ -390,6 +410,7 @@ func (o *ackOnce) send(resp ViewResponse) {
 	if stop != nil {
 		stop()
 	}
+	return delivered
 }
 
 // laneSet is the bounded set of per-Slack-user serial lanes. An entry exists in
@@ -648,7 +669,16 @@ func handleViewSubmission(ctx context.Context, ack acker, d *interactiveDeps, re
 		hctx, cancel := d.clock.withDeadline(context.WithoutCancel(ctx), sub.Deadline())
 		defer cancel()
 		resp := d.views.HandleViewSubmission(hctx, sub)
-		once.send(resp)
+		// A non-empty response that lost to the guard is a refusal the submitter will never
+		// see (the modal already closed): let the handler tell them another way. The notice
+		// gets a fresh context, since hctx is at or past its deadline.
+		if !once.send(resp) && !resp.isEmpty() {
+			if n, ok := d.views.(LateRefusalNotifier); ok {
+				nctx, cancel := writeContext(ctx)
+				defer cancel()
+				n.NotifyLateRefusal(nctx, sub)
+			}
+		}
 	}
 	switch d.lanes.enqueueIdle(sub.SlackUserID, wrapSubmission(item, once)) {
 	case admitted:

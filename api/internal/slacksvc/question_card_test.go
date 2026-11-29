@@ -260,8 +260,8 @@ func TestNotifierPublishQuestionCardNeverBlocksWhenFull(t *testing.T) {
 func TestQuestionCardPostedCardHasNoCredential(t *testing.T) {
 	token := "ghp_" + strings.Repeat("A", 36)
 	p := runquestion.Payload{QuestionID: "q-1", Questions: []runquestion.Item{{
-		Question: "use " + token[:10] + "​" + token[10:] + "?",
-		Options:  []runquestion.Option{{Label: token[:8] + "​" + token[8:]}},
+		Question: "use " + token[:10] + "\u200b" + token[10:] + "?",
+		Options:  []runquestion.Option{{Label: token[:8] + "\u200b" + token[8:]}},
 	}}}
 	e := newCardEnv(t, p)
 	e.fs.msg.QuestionID, e.fs.msg.QuestionTs = pgNullText(), pgNullText()
