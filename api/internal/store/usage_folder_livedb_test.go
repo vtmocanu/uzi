@@ -554,7 +554,7 @@ func TestUsageFolderNotifyFoldsRealRunLiveDB(t *testing.T) {
 // A batch that failed because the lane deadline expired is remembered and retried run by run on
 // subsequent ticks, so the run whose fold outlasts the lane budget cannot block its neighbours
 // forever; that run, timing out alone, is skipped for the TTL. The retry's budget read is
-// injected as a whole lane budget: the retry runs behind its lane's fresh fold, so on a loaded
+// injected as a whole lane budget: the retry runs behind its lane's query and the retries queued ahead of it, so on a loaded
 // host its real remaining time can fall under half a lane and the run would then be kept
 // pending (not skipped) for a reason that has nothing to do with what this test checks.
 func TestUsageFolderDeadlineBatchRetriedRunByRunLiveDB(t *testing.T) {
@@ -2070,6 +2070,78 @@ func TestUsageFolderContendedRetryStillSelectsLiveDB(t *testing.T) {
 			c.release()
 			c.waitKickDone(t)
 			passUntil(t, c.f, e.passBound(t), func() bool { return e.isFresh(t, r) && e.isFresh(t, n) })
+		})
+	}
+
+	// The fresh-only turn is a single turn: when its uncapped query is slower than the whole lane
+	// and times out too, the next tick is capped again and the retries go first. Only a capped
+	// query's timeout may set the flag. The missing lane's failed uncapped query would start its
+	// backoff, and with the frozen clock the next query would not be due, hiding the flag; the
+	// budget hook makes that query start with a short budget (no backoff), so tick C queries.
+	for _, name := range []string{"stale", "missing"} {
+		t.Run("uncapped-fresh-turn-timeout-"+name, func(t *testing.T) {
+			e := newFolderEnv(t)
+			k := &laneKit{e: e, name: name}
+			waits := &waitLog{}
+			var probe *halfLaneQueryDB
+			var shortMissing atomic.Bool
+			c := e.startContendedOver(t, 3, lane, func(rec *recordingDB) store.UsageFolderDB {
+				probe = &halfLaneQueryDB{UsageFolderDB: rec, rec: rec, target: name, delay: lane / 2}
+				return probe
+			}, nil, func(f *store.UsageFolder, _ func()) {
+				store.SetWaitHookForTest(f, waits.hook)
+				store.SetBudgetHookForTest(f, func(_ context.Context, site string) time.Duration {
+					if site == "missingQuery" && shortMissing.Load() {
+						return 0
+					}
+					return lane
+				})
+			})
+			r := k.retained(t)
+
+			passNoErr(t, c.f, "tick 1")
+			wantSelected(t, "tick 1", c.sel.take(name), r)
+			wantIDs(t, "pending after tick 1", k.pending(c.f), r)
+			waits.take()
+
+			k.newRun(t, c.f)
+			probe.armed.Store(true)
+
+			// Tick A (capped): the query times out at its quarter of the lane and sets the flag.
+			passNoErr(t, c.f, "tick A")
+			if to, done := probe.timedOut.Load(), probe.completed.Load(); to != 1 || done != 0 {
+				t.Fatalf("tick A: armed queries timed out = %d, completed = %d, want 1 and 0", to, done)
+			}
+			waits.take()
+
+			// Tick B (uncapped, fresh-only): the query outlasts the whole lane and times out too; the
+			// retained run is not attempted.
+			probe.delay = 2 * lane
+			shortMissing.Store(true)
+			passNoErr(t, c.f, "tick B")
+			shortMissing.Store(false)
+			if to, done := probe.timedOut.Load(), probe.completed.Load(); to != 2 || done != 0 {
+				t.Fatalf("tick B: armed queries timed out = %d, completed = %d in all, want 2 and 0", to, done)
+			}
+			if got := c.sel.take(name); len(got) != 0 {
+				t.Fatalf("tick B: the lane's query returned %v, want it to time out and select nothing", got)
+			}
+			for _, w := range waits.take() {
+				if containsID(w, r) {
+					t.Fatalf("tick B: the retained run %s was attempted (awaited the materializer in %v), want a fresh-only tick", r, w)
+				}
+			}
+
+			// Tick C must be capped again: the query times out at the quarter and the retained run is
+			// the first one the materializer is awaited for.
+			passNoErr(t, c.f, "tick C")
+			if to, done := probe.timedOut.Load(), probe.completed.Load(); to != 3 || done != 0 {
+				t.Fatalf("tick C: armed queries timed out = %d, completed = %d in all, want 3 and 0", to, done)
+			}
+			if got := waits.take(); len(got) == 0 || !slices.Equal(got[0], []uuid.UUID{r}) {
+				t.Fatalf("tick C: the materializer was first awaited for %v, want the retained run [%s] first: the fresh-only turn was granted again", got, r)
+			}
+			wantNoSkips(t, "tick C", c.f)
 		})
 	}
 

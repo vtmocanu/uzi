@@ -109,8 +109,8 @@ type UsageFolder struct {
 	retryMissing []uuid.UUID
 	// staleFreshTurn / missingFreshTurn make a lane's next query turn a fresh-only one while a
 	// retry is pending: with LaneLimit 1 they alternate the lane's ticks, and with a larger
-	// LaneLimit they are set when a capped query timed out (see planLane). They are false whenever
-	// nothing is pending (guarded by passMu).
+	// LaneLimit they are set when a capped query timed out (see planLane). planLane clears them
+	// whenever nothing is pending (guarded by passMu).
 	staleFreshTurn   bool
 	missingFreshTurn bool
 
@@ -437,8 +437,8 @@ type lanePlan struct {
 // planLane splits the per-tick allowance (LaneLimit attempts) between pending retries and a fresh
 // query. queryDue is false while the missing lane backs off. With LaneLimit above 1, retries take
 // at most LaneLimit-1 attempts and the query keeps at least one; that capped query phase gets a
-// quarter of the lane. When a capped query times out (see staleLane and missingLane) *freshTurn is
-// set, and the lane's next query turn is uncapped and fresh-only: LaneLimit ids, no retries (they
+// quarter of the lane. When a capped query times out (its query-phase deadline, a quarter of the lane, or the
+// statement_timeout; see staleLane and missingLane) *freshTurn is set, and the lane's next query turn is uncapped and fresh-only: LaneLimit ids, no retries (they
 // keep their queue), a whole lane budget for the query. The turn after that is capped again, so
 // the retries get their slots first; a query that stays slow makes the lane alternate. With
 // LaneLimit 1 the two cannot share a tick, so a lane with a retry pending alternates, per lane

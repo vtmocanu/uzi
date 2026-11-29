@@ -152,7 +152,7 @@ failure or power loss.
   availability still decides whether a retry completes. The missing lane's backoff gates
   only its query, so its retries still run. With `LaneLimit` 1 a lane with a retry pending
   alternates retry and fresh ticks. With a larger `LaneLimit`, a capped query that times out
-  (the lane deadline or the `statement_timeout`) makes the lane's next query turn uncapped and
+  (its query-phase deadline, a quarter of the lane, or the `statement_timeout`) makes the lane's next query turn uncapped and
   fresh-only: a whole lane budget for the query, `LaneLimit` ids, no retries (they keep their
   queue); the turn after is capped again so the retries get their slots first, and a query that
   stays slow makes the lane alternate. A missing lane's uncapped full-budget failure backs off
