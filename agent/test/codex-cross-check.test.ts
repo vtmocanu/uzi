@@ -1962,3 +1962,16 @@ it("classifies a streamed grade larger than the result budget as malformed", asy
  }, "Frozen proposal", "/checkout", "/owned",
   new AbortController().signal, async () => {}, () => {}), { message: "malformed eval grade result" });
 });
+
+it("classifies disagreeing streamed and completed grade text as malformed", async () => {
+ const r = rig({ subscription: true, notes: emit => {
+  emit(diagnosticDelta({ delta: "partial" }));
+  emit(diagnosticCompletion({ text: "{}" }));
+ } });
+ await assert.rejects(r.checker.runGrade({
+  ...claim(true), kind: "eval_grade", secrets: { forge_pat: "" },
+  eval_grade: { mode: "single", harness: "codex", wall_deadline_at: new Date(Date.now() + 10_000).toISOString(),
+   codex_capability: "grade-release-cap", codex_auth_mode: "subscription" },
+ }, "Frozen proposal", "/checkout", "/owned",
+  new AbortController().signal, async () => {}, () => {}), { message: "malformed eval grade result" });
+});

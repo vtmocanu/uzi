@@ -58,7 +58,12 @@ func TestEvalWorkerFlowLiveDB(t *testing.T) {
 }
 
 func TestEvalGradeWorkerFlowLiveDB(t *testing.T) {
-	testEvalWorkerFlow(t, "grade_claim", "completed", "")
+	t.Run("result", func(t *testing.T) {
+		testEvalWorkerFlow(t, "grade_claim", "completed", "")
+	})
+	t.Run("cancel_before_admission", func(t *testing.T) {
+		testEvalWorkerFlow(t, "grade_cancel", "completed", "")
+	})
 }
 
 func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason string) {
@@ -167,7 +172,7 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 	cliMustExec(t, pool, "UPDATE agent_templates SET prompt_body='changed prompt' WHERE id=$1", templateID)
 
 	// Keep the existing #4809 fixture scenarios on the legacy trial-only lifecycle.
-	if scenario != "grade_claim" {
+	if scenario != "grade_claim" && scenario != "grade_cancel" {
 		cliMustExec(t, pool, `UPDATE evals SET grade_config=NULL, admission_summary=admission_summary-'grading' WHERE id=$1`, draft.ID)
 	}
 	evalPath := "/api/evals/" + draft.ID.String()
@@ -281,7 +286,7 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 		t.Fatalf("duplicate usage frame changed coverage: %d, %v", covered, err)
 	}
 
-	if scenario == "grade_claim" {
+	if scenario == "grade_claim" || scenario == "grade_cancel" {
 		cliMustExec(t, pool, `UPDATE eval_trials SET failure_reason='cancelled'
 			WHERE eval_id=$1 AND status='not_started'`, draft.ID)
 		patch := uploadEvalFlowArtifact(t, router, runID, token, claim.ClaimGeneration)
@@ -292,6 +297,28 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 		var n int
 		if err := pool.QueryRow(ctx, "SELECT count(*) FROM eval_gradings WHERE eval_id=$1", draft.ID).Scan(&n); err != nil || n != 0 {
 			t.Fatalf("closed activation gate created %d gradings: %v", n, err)
+		}
+		readReport := func() evalsvc.Report {
+			t.Helper()
+			rec := bearerReq(router, http.MethodGet, evalPath+"/report", ownerToken)
+			assertStatus(rec, http.StatusOK)
+			var report evalsvc.Report
+			if err := json.Unmarshal(rec.Body.Bytes(), &report); err != nil {
+				t.Fatal(err)
+			}
+			return report
+		}
+		if scenario == "grade_cancel" {
+			pending := readReport()
+			if len(pending.Counts) != 2 || pending.Counts[0].Pending != 1 || pending.Counts[0].Ungraded != 0 {
+				t.Fatalf("while admission is disabled: %+v", pending.Counts)
+			}
+			assertStatus(bearerReqBody(router, http.MethodPost, evalPath+"/cancel", ownerToken, ""), http.StatusOK)
+			cancelled := readReport()
+			if cancelled.Status != "cancelled" || len(cancelled.Counts) != 2 || cancelled.Counts[0].Pending != 0 || cancelled.Counts[0].Ungraded != 1 {
+				t.Fatalf("after cancellation: %+v", cancelled)
+			}
+			return
 		}
 		h.evalSvc.SetGradeAdmission(true)
 		if err := h.evalSvc.Advance(ctx, owner, draft.ID); err != nil {
@@ -324,14 +351,25 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 			t.Fatalf("grade input did not carry the frozen artifact: %v", err)
 		}
 		makeRequest(http.MethodPost, "/publish", "{}", 1, http.StatusForbidden)
+		workerPost("/runs/"+grade.RunID+"/messages", `{"claim_generation":1,"messages":[
+			{"seq":1,"kind":"status","agent":"eval-grader","payload":{"event":"init","model":"opus","harness":"claude"}},
+			{"seq":2,"kind":"status","agent":"eval-grader","payload":{"event":"result","modelUsage":{"opus":{"inputTokens":7,"outputTokens":2,"costUSD":0.25}}}}]}`, http.StatusNoContent)
 		makeRequest(http.MethodPost, "/eval-grade-result", "{", 2, http.StatusConflict)
 		makeRequest(http.MethodPost, "/eval-grade-result", "{", 1, http.StatusNoContent)
 		makeRequest(http.MethodPost, "/eval-grade-result", "{", 1, http.StatusConflict)
-		report := bearerReq(router, http.MethodGet, evalPath+"/report", ownerToken)
-		assertStatus(report, http.StatusOK)
-		if !strings.Contains(report.Body.String(), "malformed_result") || !strings.Contains(report.Body.String(), `"status":"completed"`) ||
-			!strings.Contains(report.Body.String(), `"cost_status":"unreported"`) {
-			t.Fatalf("grade did not settle the report: %s", report.Body.String())
+		report := readReport()
+		if report.Status != "completed" || len(report.Grades) != 1 || !strings.Contains(string(report.Grades[0].Result), "malformed_result") {
+			t.Fatalf("grade did not settle the report: %+v", report)
+		}
+		entry := report.Grades[0]
+		var usage struct {
+			Status string `json:"cost_status"`
+			Input  int    `json:"input_tokens"`
+			Output int    `json:"output_tokens"`
+		}
+		if err := json.Unmarshal(entry.Usage, &usage); err != nil || usage.Status != "metered" || usage.Input != 7 ||
+			usage.Output != 2 || entry.CostUSD == nil || entry.CostUSD.String() != "0.250000" && entry.CostUSD.String() != "0.25" {
+			t.Fatalf("grade did not persist metered usage: usage=%s cost=%v decode=%v", entry.Usage, entry.CostUSD, err)
 		}
 		return
 	}

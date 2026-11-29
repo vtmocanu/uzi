@@ -394,8 +394,13 @@ export class CodexCrossCheck {
    confirmNativeCleanup();
    throw new CrossCheckCheckerUnavailableError();
   }
-  return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, undefined,
-   { prompt, capability, authMode });
+  try {
+   return await this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, undefined,
+    { prompt, capability, authMode });
+  } catch (error) {
+   if (error instanceof CrossCheckMalformedError) throw new InvalidEvalGradeResult();
+   throw error;
+  }
  }
 
  private async runChecker(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
