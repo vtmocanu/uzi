@@ -728,6 +728,14 @@ func New(pool *pgxpool.Pool, q *store.Queries, cfg config.Config, box *secretbox
 	return hd
 }
 
+// RunEvalPublications runs the server-owned forge publication loop until shutdown.
+func (h *Handler) RunEvalPublications(ctx context.Context) {
+	if h.evalSvc == nil || h.box == nil {
+		return
+	}
+	h.evalSvc.RunPublications(ctx, h.evalPublicationCredential, h.cfg.CIAutofixConfigPaths)
+}
+
 // SetVersion stamps the server build version served at GET /api/version. Called
 // once in main with the ldflags-injected value; an empty value leaves the "dev"
 // default untouched (a local/compose build).

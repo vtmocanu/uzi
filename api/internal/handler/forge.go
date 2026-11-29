@@ -1702,3 +1702,18 @@ func writeEnableGuardBlocked(w http.ResponseWriter, res privcheck.GuardResult) {
 		"waivable": privcheck.AllBlocksWaivable(res.Findings),
 	})
 }
+
+// evalPublicationCredential is called only with the locked owner connection.
+func (h *Handler) evalPublicationCredential(conn store.ForgeConnection) (forge.CodeHost, string, error) {
+	plain, err := h.box.Open(conn.TokenCiphertext)
+	if err != nil {
+		return nil, "", err
+	}
+	defer clear(plain)
+	token := string(plain)
+	code, err := h.svc.ForgeForToken(forge.Type(conn.ForgeType), conn.BaseUrl, token)
+	if err != nil {
+		return nil, "", err
+	}
+	return code, token, nil
+}

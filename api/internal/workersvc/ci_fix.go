@@ -185,7 +185,15 @@ func (s *Service) CreateAutoCIFixRun(ctx context.Context, userID, repoID uuid.UU
 // the manual path always proceeds and just copies the selected run's override). Everything
 // else — repo-ownership check, the guards, the snapshot serialization and the queued
 // notify — is shared, so the two paths cannot drift.
+// isEvalPublicationRef recognizes both short and fully qualified branch names.
+func isEvalPublicationRef(ref string) bool {
+	return strings.HasPrefix(strings.TrimPrefix(ref, "refs/heads/"), "uzi/eval/")
+}
+
 func (s *Service) createCIFixRun(ctx context.Context, userID, repoID uuid.UUID, ref, title, description string, snapshot FailureSnapshot, ciConfigPaths []string, autoApprove bool) (store.Run, error) {
+	if isEvalPublicationRef(ref) {
+		return store.Run{}, ErrBranchInUse
+	}
 	row, err := s.q.GetRepoForUser(ctx, store.GetRepoForUserParams{ID: repoID, UserID: userID})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

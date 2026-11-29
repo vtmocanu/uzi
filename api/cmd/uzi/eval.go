@@ -333,16 +333,18 @@ func renderEvalResponse(env Env, gf *globalFlags, body []byte) error {
 
 func renderEval(p *uzicli.Printer, body []byte) error {
 	var eval struct {
-		ID            string          `json:"id"`
-		Status        string          `json:"status"`
-		Revision      int64           `json:"revision"`
-		Admission     json.RawMessage `json:"admission_summary"`
-		TrialID       string          `json:"trial_id"`
-		Trials        json.RawMessage `json:"trials"`
-		FailureReason string          `json:"failure_reason"`
-		Counts        json.RawMessage `json:"candidate_counts"`
-		CostNotice    string          `json:"cost_notice"`
-		TimingNotice  string          `json:"timing_notice"`
+		ID                string          `json:"id"`
+		Status            string          `json:"status"`
+		Revision          int64           `json:"revision"`
+		Admission         json.RawMessage `json:"admission_summary"`
+		TrialID           string          `json:"trial_id"`
+		Trials            json.RawMessage `json:"trials"`
+		FailureReason     string          `json:"failure_reason"`
+		Counts            json.RawMessage `json:"candidate_counts"`
+		Publications      json.RawMessage `json:"publications"`
+		PublicationReason string          `json:"publication_reason"`
+		CostNotice        string          `json:"cost_notice"`
+		TimingNotice      string          `json:"timing_notice"`
 	}
 	if json.Unmarshal(body, &eval) != nil || eval.ID == "" || eval.Status == "" || eval.Revision <= 0 {
 		return printEvalJSON(p, body)
@@ -378,6 +380,17 @@ func renderEval(p *uzicli.Printer, body []byte) error {
 	if len(eval.Counts) > 0 && string(eval.Counts) != "null" {
 		p.Println("Candidate outcomes")
 		if err := printEvalJSON(p, eval.Counts); err != nil {
+			return err
+		}
+	}
+	if eval.PublicationReason != "" {
+		if err := p.Table(nil, [][]string{{"Publication reason", eval.PublicationReason}}); err != nil {
+			return err
+		}
+	}
+	if len(eval.Publications) > 0 && string(eval.Publications) != "null" {
+		p.Println("Draft publications")
+		if err := printEvalJSON(p, eval.Publications); err != nil {
 			return err
 		}
 	}

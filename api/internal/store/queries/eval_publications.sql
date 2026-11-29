@@ -104,7 +104,7 @@ WHERE forge_origin = sqlc.arg(forge_origin) AND forge_project_id = sqlc.arg(forg
 WITH target AS (
     SELECT e.id AS eval_id, e.owner_user_id, e.repo_id, s.eval_revision, s.policy_revision,
            s.connection_id, s.forge_origin, s.forge_project_id, s.target_ref, s.review_lifetime_seconds,
-           e.base_sha
+           e.base_sha, s.repository_visibility
     FROM evals e
     JOIN eval_publication_settings s ON s.eval_id = e.id AND s.eval_revision = e.revision
     JOIN repos r ON r.id = e.repo_id AND r.connection_id = s.connection_id
@@ -149,13 +149,13 @@ WITH target AS (
 INSERT INTO eval_publications (
     eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision,
     forge_origin, forge_project_id, artifact_receipt_id, artifact_digest,
-    base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot
+    base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, repository_visibility
 )
 SELECT target.eval_id, matched.id, target.owner_user_id, target.repo_id, target.connection_id,
        target.eval_revision, target.policy_revision, target.forge_origin, target.forge_project_id,
        matched.artifact_receipt_id, matched.artifact_digest, matched.base_sha, matched.head_sha, matched.tree_sha,
        matched.neutral_sha, 'refs/heads/uzi/eval/' || target.eval_id::text || '/' || replace(gen_random_uuid()::text, '-', ''),
-       target.target_ref, target.review_lifetime_seconds, free.slot
+       target.target_ref, target.review_lifetime_seconds, free.slot, target.repository_visibility
 FROM target CROSS JOIN matched JOIN free USING (position)
 WHERE (SELECT count(*) FROM eligible) <= (SELECT count(*) FROM free)
   AND (SELECT count(*) FROM eligible) = (SELECT count(*) FROM input)
@@ -199,3 +199,48 @@ WITH cancelled AS (
 UPDATE eval_publications p SET authority_revoked_at = clock_timestamp(),
     generation = generation + 1, next_attempt_at = clock_timestamp()
 WHERE p.eval_id = @eval_id AND p.owner_user_id = @owner_user_id AND slot IS NOT NULL AND authority_revoked_at IS NULL;
+
+-- name: ListDueEvalPublicationBatches :many
+SELECT e.id, e.owner_user_id
+FROM eval_publication_settings s
+JOIN evals e ON e.id = s.eval_id AND e.revision = s.eval_revision
+WHERE s.cancelled_at IS NULL AND s.reservation_retry_at <= clock_timestamp()
+  AND e.confirmed_at IS NOT NULL AND e.status NOT IN ('draft', 'cancelled')
+  AND NOT EXISTS (SELECT 1 FROM eval_publications p WHERE p.eval_id = e.id)
+  AND NOT EXISTS (
+      SELECT 1 FROM eval_trials t WHERE t.eval_id = e.id
+        AND (t.status = 'running' OR (t.status = 'not_started' AND t.failure_reason IS NULL)
+             OR (t.run_id IS NOT NULL AND t.usage_finalized_at IS NULL))
+  )
+ORDER BY s.reservation_retry_at, e.id
+LIMIT sqlc.arg(batch_limit)::int;
+
+-- name: SetEvalPublicationReservationResult :exec
+UPDATE eval_publication_settings
+SET reservation_reason = @reason, reservation_retry_at = @retry_at
+WHERE eval_id = @eval_id AND eval_revision = @eval_revision;
+
+-- name: LockEvalPublicationIntent :one
+SELECT * FROM eval_publications WHERE id = @id AND generation = @generation FOR UPDATE;
+
+-- name: GetEvalPublicationTrial :one
+SELECT * FROM eval_trials
+WHERE id = @id AND eval_id = @eval_id AND status = 'completed' AND artifacts_purged_at IS NULL
+FOR SHARE;
+
+-- name: AdvanceEvalPublicationIntent :one
+UPDATE eval_publications
+SET stage = sqlc.arg(next_stage)::text,
+    generation = generation + 1,
+    slot = CASE WHEN sqlc.arg(next_stage)::text = 'released' THEN NULL ELSE slot END,
+    next_attempt_at = @next_attempt_at,
+    reason = sqlc.narg(reason),
+    pr_id = COALESCE(sqlc.narg(pr_id), pr_id),
+    pr_number = COALESCE(sqlc.narg(pr_number), pr_number),
+    pr_node_id = COALESCE(sqlc.narg(pr_node_id), pr_node_id),
+    pr_url = COALESCE(sqlc.narg(pr_url), pr_url),
+    review_expires_at = COALESCE(review_expires_at, sqlc.narg(review_expires_at)),
+    published_base_sha = COALESCE(published_base_sha, sqlc.narg(published_base_sha)),
+    cleanup_verified = cleanup_verified OR sqlc.arg(cleanup_verified)::boolean
+WHERE id = @id AND generation = @generation
+RETURNING *;

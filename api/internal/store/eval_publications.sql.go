@@ -12,6 +12,94 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const advanceEvalPublicationIntent = `-- name: AdvanceEvalPublicationIntent :one
+UPDATE eval_publications
+SET stage = $1::text,
+    generation = generation + 1,
+    slot = CASE WHEN $1::text = 'released' THEN NULL ELSE slot END,
+    next_attempt_at = $2,
+    reason = $3,
+    pr_id = COALESCE($4, pr_id),
+    pr_number = COALESCE($5, pr_number),
+    pr_node_id = COALESCE($6, pr_node_id),
+    pr_url = COALESCE($7, pr_url),
+    review_expires_at = COALESCE(review_expires_at, $8),
+    published_base_sha = COALESCE(published_base_sha, $9),
+    cleanup_verified = cleanup_verified OR $10::boolean
+WHERE id = $11 AND generation = $12
+RETURNING id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified
+`
+
+type AdvanceEvalPublicationIntentParams struct {
+	NextStage        string             `json:"next_stage"`
+	NextAttemptAt    pgtype.Timestamptz `json:"next_attempt_at"`
+	Reason           pgtype.Text        `json:"reason"`
+	PrID             pgtype.Int8        `json:"pr_id"`
+	PrNumber         pgtype.Int8        `json:"pr_number"`
+	PrNodeID         pgtype.Text        `json:"pr_node_id"`
+	PrUrl            pgtype.Text        `json:"pr_url"`
+	ReviewExpiresAt  pgtype.Timestamptz `json:"review_expires_at"`
+	PublishedBaseSha pgtype.Text        `json:"published_base_sha"`
+	CleanupVerified  bool               `json:"cleanup_verified"`
+	ID               uuid.UUID          `json:"id"`
+	Generation       int64              `json:"generation"`
+}
+
+func (q *Queries) AdvanceEvalPublicationIntent(ctx context.Context, arg AdvanceEvalPublicationIntentParams) (EvalPublication, error) {
+	row := q.db.QueryRow(ctx, advanceEvalPublicationIntent,
+		arg.NextStage,
+		arg.NextAttemptAt,
+		arg.Reason,
+		arg.PrID,
+		arg.PrNumber,
+		arg.PrNodeID,
+		arg.PrUrl,
+		arg.ReviewExpiresAt,
+		arg.PublishedBaseSha,
+		arg.CleanupVerified,
+		arg.ID,
+		arg.Generation,
+	)
+	var i EvalPublication
+	err := row.Scan(
+		&i.ID,
+		&i.EvalID,
+		&i.TrialID,
+		&i.OwnerUserID,
+		&i.RepoID,
+		&i.ConnectionID,
+		&i.EvalRevision,
+		&i.PolicyRevision,
+		&i.ForgeOrigin,
+		&i.ForgeProjectID,
+		&i.ArtifactReceiptID,
+		&i.ArtifactDigest,
+		&i.BaseSha,
+		&i.OriginalHeadSha,
+		&i.TreeSha,
+		&i.NeutralSha,
+		&i.SourceRef,
+		&i.TargetRef,
+		&i.ReviewLifetimeSeconds,
+		&i.Slot,
+		&i.Generation,
+		&i.Stage,
+		&i.AuthorityRevokedAt,
+		&i.NextAttemptAt,
+		&i.CreatedAt,
+		&i.ReviewExpiresAt,
+		&i.PrNumber,
+		&i.PrUrl,
+		&i.PublishedBaseSha,
+		&i.Reason,
+		&i.RepositoryVisibility,
+		&i.PrID,
+		&i.PrNodeID,
+		&i.CleanupVerified,
+	)
+	return i, err
+}
+
 const clearDraftEvalPublicationSettings = `-- name: ClearDraftEvalPublicationSettings :exec
 DELETE FROM eval_publication_settings s USING evals e
 WHERE s.eval_id = e.id AND e.id = $1 AND e.owner_user_id = $2 AND e.status = 'draft'
@@ -69,7 +157,7 @@ SET eval_revision = EXCLUDED.eval_revision, policy_revision = EXCLUDED.policy_re
     forge_project_id = EXCLUDED.forge_project_id, target_ref = EXCLUDED.target_ref,
     expected_checks = EXCLUDED.expected_checks, repository_visibility = EXCLUDED.repository_visibility
 WHERE eval_publication_settings.eval_revision < EXCLUDED.eval_revision
-RETURNING eval_id, eval_revision, policy_revision, connection_id, forge_origin, forge_project_id, target_ref, repository_visibility, cancelled_at, expected_checks, review_lifetime_seconds
+RETURNING eval_id, eval_revision, policy_revision, connection_id, forge_origin, forge_project_id, target_ref, repository_visibility, cancelled_at, expected_checks, review_lifetime_seconds, reservation_retry_at, reservation_reason
 `
 
 type FreezeEvalPublicationSettingsParams struct {
@@ -107,6 +195,8 @@ func (q *Queries) FreezeEvalPublicationSettings(ctx context.Context, arg FreezeE
 		&i.CancelledAt,
 		&i.ExpectedChecks,
 		&i.ReviewLifetimeSeconds,
+		&i.ReservationRetryAt,
+		&i.ReservationReason,
 	)
 	return i, err
 }
@@ -184,7 +274,7 @@ func (q *Queries) GetEvalPublicationScope(ctx context.Context, arg GetEvalPublic
 }
 
 const getEvalPublicationSettings = `-- name: GetEvalPublicationSettings :one
-SELECT s.eval_id, s.eval_revision, s.policy_revision, s.connection_id, s.forge_origin, s.forge_project_id, s.target_ref, s.repository_visibility, s.cancelled_at, s.expected_checks, s.review_lifetime_seconds FROM eval_publication_settings s
+SELECT s.eval_id, s.eval_revision, s.policy_revision, s.connection_id, s.forge_origin, s.forge_project_id, s.target_ref, s.repository_visibility, s.cancelled_at, s.expected_checks, s.review_lifetime_seconds, s.reservation_retry_at, s.reservation_reason FROM eval_publication_settings s
 JOIN evals e ON e.id = s.eval_id AND e.revision = s.eval_revision
 WHERE e.id = $1 AND e.owner_user_id = $2
 `
@@ -209,12 +299,105 @@ func (q *Queries) GetEvalPublicationSettings(ctx context.Context, arg GetEvalPub
 		&i.CancelledAt,
 		&i.ExpectedChecks,
 		&i.ReviewLifetimeSeconds,
+		&i.ReservationRetryAt,
+		&i.ReservationReason,
 	)
 	return i, err
 }
 
+const getEvalPublicationTrial = `-- name: GetEvalPublicationTrial :one
+SELECT id, eval_id, candidate_id, ordinal, run_id, status, failure_reason, base_sha, wall_deadline_at, finished_at, artifact_receipt_id, artifact_worker_id, artifact_claim_generation, artifact_digest, head_sha, tree_sha, patch, patch_sha256, patch_size, neutral_pack, artifacts_purged_at, queue_ms, active_ms, elapsed_ms, limit_wait_count, usage_finalized_at, usage_snapshot, cost_usd, cost_status, publication_scan_digest, publication_scanned_at FROM eval_trials
+WHERE id = $1 AND eval_id = $2 AND status = 'completed' AND artifacts_purged_at IS NULL
+FOR SHARE
+`
+
+type GetEvalPublicationTrialParams struct {
+	ID     uuid.UUID `json:"id"`
+	EvalID uuid.UUID `json:"eval_id"`
+}
+
+func (q *Queries) GetEvalPublicationTrial(ctx context.Context, arg GetEvalPublicationTrialParams) (EvalTrial, error) {
+	row := q.db.QueryRow(ctx, getEvalPublicationTrial, arg.ID, arg.EvalID)
+	var i EvalTrial
+	err := row.Scan(
+		&i.ID,
+		&i.EvalID,
+		&i.CandidateID,
+		&i.Ordinal,
+		&i.RunID,
+		&i.Status,
+		&i.FailureReason,
+		&i.BaseSha,
+		&i.WallDeadlineAt,
+		&i.FinishedAt,
+		&i.ArtifactReceiptID,
+		&i.ArtifactWorkerID,
+		&i.ArtifactClaimGeneration,
+		&i.ArtifactDigest,
+		&i.HeadSha,
+		&i.TreeSha,
+		&i.Patch,
+		&i.PatchSha256,
+		&i.PatchSize,
+		&i.NeutralPack,
+		&i.ArtifactsPurgedAt,
+		&i.QueueMs,
+		&i.ActiveMs,
+		&i.ElapsedMs,
+		&i.LimitWaitCount,
+		&i.UsageFinalizedAt,
+		&i.UsageSnapshot,
+		&i.CostUsd,
+		&i.CostStatus,
+		&i.PublicationScanDigest,
+		&i.PublicationScannedAt,
+	)
+	return i, err
+}
+
+const listDueEvalPublicationBatches = `-- name: ListDueEvalPublicationBatches :many
+SELECT e.id, e.owner_user_id
+FROM eval_publication_settings s
+JOIN evals e ON e.id = s.eval_id AND e.revision = s.eval_revision
+WHERE s.cancelled_at IS NULL AND s.reservation_retry_at <= clock_timestamp()
+  AND e.confirmed_at IS NOT NULL AND e.status NOT IN ('draft', 'cancelled')
+  AND NOT EXISTS (SELECT 1 FROM eval_publications p WHERE p.eval_id = e.id)
+  AND NOT EXISTS (
+      SELECT 1 FROM eval_trials t WHERE t.eval_id = e.id
+        AND (t.status = 'running' OR (t.status = 'not_started' AND t.failure_reason IS NULL)
+             OR (t.run_id IS NOT NULL AND t.usage_finalized_at IS NULL))
+  )
+ORDER BY s.reservation_retry_at, e.id
+LIMIT $1::int
+`
+
+type ListDueEvalPublicationBatchesRow struct {
+	ID          uuid.UUID `json:"id"`
+	OwnerUserID uuid.UUID `json:"owner_user_id"`
+}
+
+func (q *Queries) ListDueEvalPublicationBatches(ctx context.Context, batchLimit int32) ([]ListDueEvalPublicationBatchesRow, error) {
+	rows, err := q.db.Query(ctx, listDueEvalPublicationBatches, batchLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDueEvalPublicationBatchesRow{}
+	for rows.Next() {
+		var i ListDueEvalPublicationBatchesRow
+		if err := rows.Scan(&i.ID, &i.OwnerUserID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listDueEvalPublications = `-- name: ListDueEvalPublications :many
-SELECT id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, published_base_sha, reason FROM eval_publications
+SELECT id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified FROM eval_publications
 WHERE stage NOT IN ('manual_cleanup', 'released') AND next_attempt_at <= $1
 ORDER BY next_attempt_at, id
 LIMIT $2::int
@@ -265,6 +448,10 @@ func (q *Queries) ListDueEvalPublications(ctx context.Context, arg ListDueEvalPu
 			&i.PrUrl,
 			&i.PublishedBaseSha,
 			&i.Reason,
+			&i.RepositoryVisibility,
+			&i.PrID,
+			&i.PrNodeID,
+			&i.CleanupVerified,
 		); err != nil {
 			return nil, err
 		}
@@ -277,7 +464,7 @@ func (q *Queries) ListDueEvalPublications(ctx context.Context, arg ListDueEvalPu
 }
 
 const listEvalPublicationsForOwner = `-- name: ListEvalPublicationsForOwner :many
-SELECT id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, published_base_sha, reason FROM eval_publications WHERE eval_id = $1 AND owner_user_id = $2 ORDER BY id
+SELECT id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified FROM eval_publications WHERE eval_id = $1 AND owner_user_id = $2 ORDER BY id
 `
 
 type ListEvalPublicationsForOwnerParams struct {
@@ -325,6 +512,10 @@ func (q *Queries) ListEvalPublicationsForOwner(ctx context.Context, arg ListEval
 			&i.PrUrl,
 			&i.PublishedBaseSha,
 			&i.Reason,
+			&i.RepositoryVisibility,
+			&i.PrID,
+			&i.PrNodeID,
+			&i.CleanupVerified,
 		); err != nil {
 			return nil, err
 		}
@@ -414,6 +605,57 @@ func (q *Queries) ListReadyEvalPublicationTrials(ctx context.Context, arg ListRe
 	return items, nil
 }
 
+const lockEvalPublicationIntent = `-- name: LockEvalPublicationIntent :one
+SELECT id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified FROM eval_publications WHERE id = $1 AND generation = $2 FOR UPDATE
+`
+
+type LockEvalPublicationIntentParams struct {
+	ID         uuid.UUID `json:"id"`
+	Generation int64     `json:"generation"`
+}
+
+func (q *Queries) LockEvalPublicationIntent(ctx context.Context, arg LockEvalPublicationIntentParams) (EvalPublication, error) {
+	row := q.db.QueryRow(ctx, lockEvalPublicationIntent, arg.ID, arg.Generation)
+	var i EvalPublication
+	err := row.Scan(
+		&i.ID,
+		&i.EvalID,
+		&i.TrialID,
+		&i.OwnerUserID,
+		&i.RepoID,
+		&i.ConnectionID,
+		&i.EvalRevision,
+		&i.PolicyRevision,
+		&i.ForgeOrigin,
+		&i.ForgeProjectID,
+		&i.ArtifactReceiptID,
+		&i.ArtifactDigest,
+		&i.BaseSha,
+		&i.OriginalHeadSha,
+		&i.TreeSha,
+		&i.NeutralSha,
+		&i.SourceRef,
+		&i.TargetRef,
+		&i.ReviewLifetimeSeconds,
+		&i.Slot,
+		&i.Generation,
+		&i.Stage,
+		&i.AuthorityRevokedAt,
+		&i.NextAttemptAt,
+		&i.CreatedAt,
+		&i.ReviewExpiresAt,
+		&i.PrNumber,
+		&i.PrUrl,
+		&i.PublishedBaseSha,
+		&i.Reason,
+		&i.RepositoryVisibility,
+		&i.PrID,
+		&i.PrNodeID,
+		&i.CleanupVerified,
+	)
+	return i, err
+}
+
 const lockEvalPublicationRepository = `-- name: LockEvalPublicationRepository :exec
 SELECT pg_advisory_xact_lock(1970955639, hashtext(s.forge_origin || '/' || s.forge_project_id::text))
 FROM eval_publication_settings s
@@ -485,7 +727,7 @@ const reserveEvalPublicationBatch = `-- name: ReserveEvalPublicationBatch :many
 WITH target AS (
     SELECT e.id AS eval_id, e.owner_user_id, e.repo_id, s.eval_revision, s.policy_revision,
            s.connection_id, s.forge_origin, s.forge_project_id, s.target_ref, s.review_lifetime_seconds,
-           e.base_sha
+           e.base_sha, s.repository_visibility
     FROM evals e
     JOIN eval_publication_settings s ON s.eval_id = e.id AND s.eval_revision = e.revision
     JOIN repos r ON r.id = e.repo_id AND r.connection_id = s.connection_id
@@ -530,18 +772,18 @@ WITH target AS (
 INSERT INTO eval_publications (
     eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision,
     forge_origin, forge_project_id, artifact_receipt_id, artifact_digest,
-    base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot
+    base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, repository_visibility
 )
 SELECT target.eval_id, matched.id, target.owner_user_id, target.repo_id, target.connection_id,
        target.eval_revision, target.policy_revision, target.forge_origin, target.forge_project_id,
        matched.artifact_receipt_id, matched.artifact_digest, matched.base_sha, matched.head_sha, matched.tree_sha,
        matched.neutral_sha, 'refs/heads/uzi/eval/' || target.eval_id::text || '/' || replace(gen_random_uuid()::text, '-', ''),
-       target.target_ref, target.review_lifetime_seconds, free.slot
+       target.target_ref, target.review_lifetime_seconds, free.slot, target.repository_visibility
 FROM target CROSS JOIN matched JOIN free USING (position)
 WHERE (SELECT count(*) FROM eligible) <= (SELECT count(*) FROM free)
   AND (SELECT count(*) FROM eligible) = (SELECT count(*) FROM input)
   AND (SELECT count(*) FROM eligible) = (SELECT count(DISTINCT id) FROM matched)
-RETURNING id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, published_base_sha, reason
+RETURNING id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified
 `
 
 type ReserveEvalPublicationBatchParams struct {
@@ -594,6 +836,10 @@ func (q *Queries) ReserveEvalPublicationBatch(ctx context.Context, arg ReserveEv
 			&i.PrUrl,
 			&i.PublishedBaseSha,
 			&i.Reason,
+			&i.RepositoryVisibility,
+			&i.PrID,
+			&i.PrNodeID,
+			&i.CleanupVerified,
 		); err != nil {
 			return nil, err
 		}
@@ -667,6 +913,29 @@ func (q *Queries) SetEvalPublicationPolicy(ctx context.Context, arg SetEvalPubli
 		&i.DraftPrEnabled,
 	)
 	return i, err
+}
+
+const setEvalPublicationReservationResult = `-- name: SetEvalPublicationReservationResult :exec
+UPDATE eval_publication_settings
+SET reservation_reason = $1, reservation_retry_at = $2
+WHERE eval_id = $3 AND eval_revision = $4
+`
+
+type SetEvalPublicationReservationResultParams struct {
+	Reason       pgtype.Text        `json:"reason"`
+	RetryAt      pgtype.Timestamptz `json:"retry_at"`
+	EvalID       uuid.UUID          `json:"eval_id"`
+	EvalRevision int32              `json:"eval_revision"`
+}
+
+func (q *Queries) SetEvalPublicationReservationResult(ctx context.Context, arg SetEvalPublicationReservationResultParams) error {
+	_, err := q.db.Exec(ctx, setEvalPublicationReservationResult,
+		arg.Reason,
+		arg.RetryAt,
+		arg.EvalID,
+		arg.EvalRevision,
+	)
+	return err
 }
 
 const stampEvalTrialPublicationScan = `-- name: StampEvalTrialPublicationScan :execrows

@@ -541,6 +541,10 @@ type EvalPublication struct {
 	PrUrl                 pgtype.Text        `json:"pr_url"`
 	PublishedBaseSha      pgtype.Text        `json:"published_base_sha"`
 	Reason                pgtype.Text        `json:"reason"`
+	RepositoryVisibility  pgtype.Text        `json:"repository_visibility"`
+	PrID                  pgtype.Int8        `json:"pr_id"`
+	PrNodeID              pgtype.Text        `json:"pr_node_id"`
+	CleanupVerified       bool               `json:"cleanup_verified"`
 }
 
 type EvalPublicationPolicy struct {
@@ -562,6 +566,8 @@ type EvalPublicationSetting struct {
 	CancelledAt           pgtype.Timestamptz `json:"cancelled_at"`
 	ExpectedChecks        []byte             `json:"expected_checks"`
 	ReviewLifetimeSeconds int32              `json:"review_lifetime_seconds"`
+	ReservationRetryAt    pgtype.Timestamptz `json:"reservation_retry_at"`
+	ReservationReason     pgtype.Text        `json:"reservation_reason"`
 }
 
 type EvalTrial struct {

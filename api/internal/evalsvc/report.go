@@ -4,6 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -140,11 +145,20 @@ type CandidateReport struct {
 	TimingNotice           string `json:"timing_notice,omitempty"`
 }
 
+type PublicationReport struct {
+	TrialID  uuid.UUID `json:"trial_id"`
+	Stage    string    `json:"stage"`
+	Reason   string    `json:"reason,omitempty"`
+	DraftURL string    `json:"draft_url,omitempty"`
+}
+
 type Report struct {
 	View
-	Counts       []CandidateReport `json:"candidate_counts"`
-	CostNotice   string            `json:"cost_notice"`
-	TimingNotice string            `json:"timing_notice"`
+	Publications      []PublicationReport `json:"publications,omitempty"`
+	PublicationReason string              `json:"publication_reason,omitempty"`
+	Counts            []CandidateReport   `json:"candidate_counts"`
+	CostNotice        string              `json:"cost_notice"`
+	TimingNotice      string              `json:"timing_notice"`
 }
 
 func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, error) {
@@ -180,5 +194,60 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 		}
 		report.Counts = append(report.Counts, count)
 	}
+	if err := s.addPublicationReport(ctx, owner, &report); err != nil {
+		return Report{}, err
+	}
 	return report, nil
+}
+
+func (s *Service) addPublicationReport(ctx context.Context, owner uuid.UUID, report *Report) error {
+	settings, err := s.q.GetEvalPublicationSettings(ctx, store.GetEvalPublicationSettingsParams{EvalID: report.ID, OwnerUserID: owner})
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if settings.CancelledAt.Valid {
+		report.PublicationReason = "authority_revoked"
+	} else {
+		report.PublicationReason = settings.ReservationReason.String
+	}
+	rows, err := s.q.ListEvalPublicationsForOwner(ctx, store.ListEvalPublicationsForOwnerParams{EvalID: report.ID, OwnerUserID: owner})
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		report.Publications = append(report.Publications, PublicationReport{
+			TrialID: row.TrialID, Stage: row.Stage, Reason: row.Reason.String, DraftURL: publicationReportURL(row),
+		})
+	}
+	return nil
+}
+
+var publicationPullPath = regexp.MustCompile(`^/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+/pull/[1-9][0-9]*$`)
+
+func publicationReportURL(row store.EvalPublication) string {
+	if row.Stage == pubDraftPending || !row.PrNumber.Valid || !row.PrID.Valid || !row.PrNodeID.Valid {
+		return ""
+	}
+	web, err := url.Parse(row.PrUrl.String)
+	if err != nil || web.Scheme != "https" || web.User != nil || web.RawPath != "" ||
+		web.ForceQuery || web.RawQuery != "" || web.Fragment != "" || !publicationPullPath.MatchString(web.Path) ||
+		!strings.HasSuffix(web.Path, "/pull/"+strconv.FormatInt(row.PrNumber.Int64, 10)) {
+		return ""
+	}
+	for _, segment := range strings.Split(web.Path, "/") {
+		if segment == "." || segment == ".." {
+			return ""
+		}
+	}
+	host := strings.TrimPrefix(row.ForgeOrigin, "https://")
+	switch {
+	case host == "api.github.com":
+		host = "github.com"
+	case strings.HasPrefix(host, "api.") && strings.HasSuffix(web.Hostname(), ".ghe.com"):
+		host = strings.TrimPrefix(host, "api.")
+	}
+	if !strings.EqualFold(host, web.Host) {
+		return ""
+	}
+	return web.String()
 }

@@ -35,6 +35,7 @@ type githubDraftRepo struct {
 	Private    *bool
 	Name       string
 	FullName   string `json:"full_name"`
+	WebURL     string `json:"html_url"`
 	Owner      struct{ Login string }
 }
 
@@ -97,6 +98,36 @@ func (g *github) draftRoute(ctx context.Context, repo DraftRepository) (githubDr
 		return githubDraftRepo{}, ErrDraftEvidence
 	}
 	return r, nil
+}
+
+// ResolveEvalGitURL binds Git routing to the same fresh numeric and slug
+// lookups used for draft writes, and to the driver's actual API origin.
+func (g *github) ResolveEvalGitURL(ctx context.Context, repo DraftRepository, apiOrigin string) (string, error) {
+	api, err := url.Parse(g.client.BaseURL())
+	if err != nil || !strings.EqualFold(api.Scheme+"://"+api.Host, apiOrigin) || api.Scheme != "https" {
+		return "", ErrDraftEvidence
+	}
+	r, err := g.draftRoute(ctx, repo)
+	if err != nil {
+		return "", err
+	}
+	web, err := url.Parse(r.WebURL)
+	if err != nil || web.Scheme != "https" || web.User != nil || web.RawPath != "" ||
+		web.RawQuery != "" || web.ForceQuery || web.Fragment != "" || web.Path != "/"+r.FullName {
+		return "", ErrDraftEvidence
+	}
+	wantHost := strings.ToLower(api.Host)
+	switch {
+	case wantHost == "api.github.com":
+		wantHost = "github.com"
+	case strings.HasPrefix(wantHost, "api.") && strings.HasSuffix(api.Hostname(), ".ghe.com"):
+		wantHost = strings.TrimPrefix(wantHost, "api.")
+	}
+	if !strings.EqualFold(web.Host, wantHost) {
+		return "", ErrDraftEvidence
+	}
+	web.Path += ".git"
+	return web.String(), nil
 }
 
 type githubDraftSide struct {
