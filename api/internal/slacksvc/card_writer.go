@@ -51,9 +51,23 @@ const (
 	// cardQueueRetry is how soon a run is looked at again after the drain queue refused one of
 	// its events.
 	cardQueueRetry = 5 * time.Second
+	// cardSweepEvery is the reconcile sweep period; each sweep claims at most 100 anchors
+	// (ClaimSlackCardSweep), so its reads stay inside cardReadsPerWindow.
+	cardSweepEvery = time.Minute
+	// cardSweepTimeout bounds the one store call of a sweep.
+	cardSweepTimeout = 30 * time.Second
 )
 
-var _ CardStore = (*store.Queries)(nil)
+var (
+	_ CardStore      = (*store.Queries)(nil)
+	_ CardSweepStore = (*store.Queries)(nil)
+)
+
+// CardSweepStore is the reconcile sweep's claim query. It is its own interface, discovered on the
+// NotifierStore like CardStore, so a store without it keeps the card writer on and only runs no sweep.
+type CardSweepStore interface {
+	ClaimSlackCardSweep(ctx context.Context, excludedKinds []string) ([]store.ClaimSlackCardSweepRow, error)
+}
 
 // CardStore is the card bookkeeping slice of the store. *store.Queries satisfies it; the notifier
 // discovers it on its NotifierStore, and the card writer stays off when the store lacks it.
@@ -101,7 +115,7 @@ func (n *Notifier) markCard(runID uuid.UUID, prio Priority) {
 	if !n.cardActive() {
 		return
 	}
-	n.cards.mark(runID, prio, time.Time{})
+	n.cards.mark(runID, prio)
 }
 
 // markCardAfter marks a run dirty at prio but not before at (zero: after the minimum backoff),
@@ -239,6 +253,9 @@ type cardWriter struct {
 	// fingerprint is cardFingerprint; a test replaces it.
 	fingerprint func(string, []slack.Block) string
 
+	// sweepAt is when the next reconcile sweep is due (zero: at once). Touched only by run.
+	sweepAt time.Time
+
 	wake       chan struct{}
 	noPlan     atomic.Bool
 	noPlanOnce sync.Once
@@ -267,8 +284,8 @@ func (w *cardWriter) signal() {
 	}
 }
 
-// mark records a mark. not-before applies only to a new entry.
-func (w *cardWriter) mark(runID uuid.UUID, prio Priority, notBefore time.Time) {
+// mark records a mark; a mark of a higher priority than the entry's makes it due at once.
+func (w *cardWriter) mark(runID uuid.UUID, prio Priority) {
 	w.mu.Lock()
 	if _, ex := w.excluded[runID]; ex {
 		w.mu.Unlock()
@@ -276,7 +293,7 @@ func (w *cardWriter) mark(runID uuid.UUID, prio Priority, notBefore time.Time) {
 	}
 	e := w.dirty[runID]
 	if e == nil {
-		e = &cardMark{notBefore: notBefore}
+		e = &cardMark{}
 		w.dirty[runID] = e
 	}
 	e.gen++
@@ -284,9 +301,7 @@ func (w *cardWriter) mark(runID uuid.UUID, prio Priority, notBefore time.Time) {
 	if prio > e.prio {
 		// A higher priority may be admitted where the entry's last attempt was denied.
 		e.prio = prio
-		if notBefore.IsZero() {
-			e.notBefore, e.fails = time.Time{}, 0
-		}
+		e.notBefore, e.fails = time.Time{}, 0
 	}
 	w.mu.Unlock()
 	w.signal()
@@ -295,7 +310,7 @@ func (w *cardWriter) mark(runID uuid.UUID, prio Priority, notBefore time.Time) {
 // markNow is mark that also makes an existing entry due at once: a retry waiting out the
 // undeliverable memo must not outlast the link confirmation that lifted it.
 func (w *cardWriter) markNow(runID uuid.UUID, prio Priority) {
-	w.mark(runID, prio, time.Time{})
+	w.mark(runID, prio)
 	w.mu.Lock()
 	if e := w.dirty[runID]; e != nil {
 		e.notBefore, e.fails = time.Time{}, 0
@@ -364,7 +379,7 @@ func (w *cardWriter) promoteWakes(now time.Time) (next time.Time) {
 		if strings.HasPrefix(k.key, gateCloseWakePrefix) {
 			prio = PriorityDecision // the close is a decision-priority edit: a status-starved budget must not strand it
 		}
-		w.mark(k.run, prio, time.Time{})
+		w.mark(k.run, prio)
 	}
 	return next
 }
@@ -588,12 +603,61 @@ func (w *cardWriter) pass(ctx context.Context) (processed bool, next time.Time) 
 	return true, next
 }
 
-// run is the writer goroutine: serve due runs, then sleep until a mark, a timer or ctx.
+// sweepIfDue runs the reconcile sweep when it is due and returns when the next one is. A store
+// without the claim query (or a card that is off) never sweeps and reports a zero time.
+func (w *cardWriter) sweepIfDue(ctx context.Context) time.Time {
+	if _, ok := w.n.store.(CardSweepStore); !ok || !w.n.cardActive() {
+		return time.Time{}
+	}
+	now := w.now()
+	if !now.Before(w.sweepAt) {
+		w.n.sweepCards(ctx)
+		w.sweepAt = now.Add(cardSweepEvery)
+	}
+	return w.sweepAt
+}
+
+// sweepCards is one reconcile sweep (PRD #4845 module 4): claim the anchors that may have missed
+// an event or a restart and only mark them. A card candidate (or an invalidated anchor) is marked
+// for the writer, at terminal priority when the run is terminal and status priority otherwise; an
+// anchor with only thread work (a missing decision, a pending gate close) is handed to the drain
+// as a threadReconcile event, never a root edit. A failed claim is logged and the next tick tries
+// again, so the sweep never blocks and never retries in a loop.
+func (n *Notifier) sweepCards(ctx context.Context) {
+	ss, ok := n.store.(CardSweepStore)
+	if !ok {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, cardSweepTimeout)
+	defer cancel()
+	rows, err := ss.ClaimSlackCardSweep(cctx, cardExcludedKinds())
+	if err != nil {
+		if ctx.Err() == nil {
+			n.logf("card sweep claim", err)
+		}
+		return
+	}
+	for _, r := range rows {
+		switch {
+		case r.NeedsCard || r.Invalidated:
+			n.cards.mark(r.RunID, cardEventPrio(r.Status))
+		case r.NeedsThread:
+			n.enqueueReconcile(r.RunID)
+		}
+	}
+}
+
+// run is the writer goroutine: sweep when due, serve due runs, then sleep until a mark, a timer,
+// the next sweep or ctx.
 func (w *cardWriter) run(ctx context.Context) {
 	for ctx.Err() == nil {
+		sweepNext := w.sweepIfDue(ctx)
 		processed, next := w.pass(ctx)
 		if processed {
 			continue
+		}
+		if !sweepNext.IsZero() && (next.IsZero() || sweepNext.Before(next)) {
+			next = sweepNext
 		}
 		var timer *time.Timer
 		var fire <-chan time.Time

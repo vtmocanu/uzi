@@ -523,3 +523,67 @@ WHERE r.user_id = @user_id
   AND r.kind <> ALL(@excluded_kinds::text[])
 ORDER BY r.created_at DESC
 LIMIT 200;
+
+-- name: ClaimSlackCardSweep :many
+-- The card reconcile sweep's claim (PRD #4845 M4): atomically select up to 100 anchors that need
+-- the card writer or the notifier drain, stamp card_checked_at = now() on every one of them
+-- (fairness: the oldest-checked go first, NULLS FIRST, and a claimed row sorts last next tick
+-- whether or not anything was done for it), and return what the caller needs to mark them. Two
+-- sweepers (or a restart overlap) never claim the same row (FOR UPDATE SKIP LOCKED).
+--
+-- Rows of the kinds in @excluded_kinds (chat, cross_check, judge, self_improve, passed from
+-- internal/runkind) and repo-less runs never get a card and are never claimed.
+--   invalidated   the anchor's delivery was invalidated (replacement recovery), any status, final or not.
+--   needs_card    a card candidate: not final (card_final_at NULL), the run non-terminal or an already
+--                 carded terminal one (card_fingerprint set; a never-carded historical terminal
+--                 anchor is not), and any of: no card_seq yet or run-message seq above it, the
+--                 rendered `status|health` differs from the run's, or the card was last checked
+--                 over 10 minutes ago (or never). Also true when invalidated.
+--   needs_thread  thread work for the drain whatever the card state: a plan newer than the gate
+--                 card's generation or a higher gate revision (handleGate's own test), a newer
+--                 question than the anchor's, a pending gate close, or a gate card left open after
+--                 the run left awaiting_approval.
+WITH picked AS MATERIALIZED (
+    SELECT m2.run_id, r.status::text AS status, f.invalidated, f.needs_card, f.needs_thread
+    FROM slack_run_messages m2
+    JOIN runs r ON r.id = m2.run_id
+    LEFT JOIN LATERAL (
+        SELECT count(*) AS n FROM run_messages pm
+        WHERE r.status = 'awaiting_approval' AND pm.run_id = r.id AND pm.kind = 'plan'
+    ) pc ON true
+    LEFT JOIN LATERAL (
+        SELECT COALESCE(qm.payload->>'question_id', '') AS id FROM run_messages qm
+        WHERE r.status = 'awaiting_input' AND qm.run_id = r.id AND qm.kind = 'question'
+        ORDER BY qm.seq DESC LIMIT 1
+    ) lq ON true
+    CROSS JOIN LATERAL (
+        SELECT (m2.delivery_invalidated_at IS NOT NULL) AS invalidated,
+               (m2.delivery_invalidated_at IS NOT NULL
+                OR (m2.card_final_at IS NULL
+                    AND (r.status NOT IN ('completed', 'failed', 'cancelled') OR m2.card_fingerprint IS NOT NULL)
+                    AND (m2.card_seq IS NULL
+                         OR r.last_seq > m2.card_seq
+                         OR m2.card_rendered_status IS DISTINCT FROM (r.status || '|' || r.health)
+                         OR m2.card_checked_at IS NULL
+                         OR m2.card_checked_at < now() - interval '10 minutes'))) AS needs_card,
+               (m2.gate_close_pending
+                OR (m2.gate_ts IS NOT NULL AND m2.gate_ts <> '' AND r.status <> 'awaiting_approval')
+                OR (r.status = 'awaiting_approval' AND COALESCE(pc.n, 0) >= 1
+                    AND (pc.n > COALESCE(m2.gate_generation, 0)
+                         OR (COALESCE(m2.gate_revision, 0) > 0 AND r.gate_revision > m2.gate_revision)))
+                OR (r.status = 'awaiting_input' AND COALESCE(lq.id, '') <> ''
+                    AND lq.id IS DISTINCT FROM m2.question_id)) AS needs_thread
+    ) f
+    WHERE r.repo_id IS NOT NULL
+      AND r.kind <> ALL(@excluded_kinds::text[])
+      AND (f.invalidated OR f.needs_card OR f.needs_thread)
+    ORDER BY m2.card_checked_at NULLS FIRST, m2.run_id
+    LIMIT 100
+    FOR UPDATE OF m2 SKIP LOCKED
+)
+UPDATE slack_run_messages m
+SET card_checked_at = now()
+FROM picked p
+WHERE m.run_id = p.run_id
+RETURNING m.run_id, p.status, COALESCE(p.invalidated, false)::boolean AS invalidated,
+         COALESCE(p.needs_card, false)::boolean AS needs_card, COALESCE(p.needs_thread, false)::boolean AS needs_thread;

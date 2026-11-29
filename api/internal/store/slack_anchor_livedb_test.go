@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -460,4 +461,292 @@ func TestListSlackCardRunsForUserLiveDB(t *testing.T) {
 	if err != nil || len(ids) != 200 {
 		t.Fatalf("the list is bounded to 200, got %d err=%v", len(ids), err)
 	}
+}
+
+// ---- PRD #4845 M4: the card reconcile sweep's claim -------------------------------------------
+
+var sweepExcludedKinds = []string{"chat", "cross_check", "judge", "self_improve"}
+
+// swRun seeds a run of the given status and kind with its anchor and no card state: a legacy row.
+func swRun(fx *wpFixture, status, kind string) uuid.UUID {
+	fx.t.Helper()
+	id := fx.run(wpRun{status: status, kind: kind})
+	if _, err := fx.q.InsertSlackRunAnchor(fx.ctx, store.InsertSlackRunAnchorParams{
+		RunID: id, ChannelID: "D-" + id.String(), RootTs: "root-" + id.String(),
+	}); err != nil {
+		fx.t.Fatalf("InsertSlackRunAnchor: %v", err)
+	}
+	return id
+}
+
+// swQuiet makes the anchor's card current: the run's seq and `status|health` rendered, checked now.
+func swQuiet(fx *wpFixture, id uuid.UUID) {
+	fx.t.Helper()
+	mustExec(fx.ctx, fx.t, fx.pool, `UPDATE slack_run_messages m
+		SET card_fingerprint = 'fp', card_seq = r.last_seq, card_rendered_status = r.status || '|' || r.health, card_checked_at = now()
+		FROM runs r WHERE r.id = m.run_id AND m.run_id = $1`, id)
+}
+
+func swSet(fx *wpFixture, id uuid.UUID, set string, args ...any) {
+	fx.t.Helper()
+	mustExec(fx.ctx, fx.t, fx.pool, `UPDATE slack_run_messages SET `+set+` WHERE run_id = $1`, append([]any{id}, args...)...)
+}
+
+func swRunSet(fx *wpFixture, id uuid.UUID, set string, args ...any) {
+	fx.t.Helper()
+	mustExec(fx.ctx, fx.t, fx.pool, `UPDATE runs SET `+set+` WHERE id = $1`, append([]any{id}, args...)...)
+}
+
+func swMsg(fx *wpFixture, id uuid.UUID, seq int, kind, payload string) {
+	fx.t.Helper()
+	mustExec(fx.ctx, fx.t, fx.pool, `INSERT INTO run_messages (run_id, seq, kind, payload) VALUES ($1, $2, $3, $4::jsonb)`, id, seq, kind, payload)
+}
+
+func swClaim(fx *wpFixture) map[uuid.UUID]store.ClaimSlackCardSweepRow {
+	fx.t.Helper()
+	rows, err := fx.q.ClaimSlackCardSweep(fx.ctx, sweepExcludedKinds)
+	if err != nil {
+		fx.t.Fatalf("ClaimSlackCardSweep: %v", err)
+	}
+	out := map[uuid.UUID]store.ClaimSlackCardSweepRow{}
+	for _, r := range rows {
+		out[r.RunID] = r
+	}
+	return out
+}
+
+// swWant asserts the claim returned the run with exactly these flags.
+func swWant(t *testing.T, got map[uuid.UUID]store.ClaimSlackCardSweepRow, id uuid.UUID, card, thread, invalidated bool) {
+	t.Helper()
+	r, ok := got[id]
+	if !ok {
+		t.Fatalf("run %s must be claimed", id)
+	}
+	if r.NeedsCard != card || r.NeedsThread != thread || r.Invalidated != invalidated {
+		t.Fatalf("flags for %s: card=%v thread=%v invalidated=%v, want %v %v %v", id, r.NeedsCard, r.NeedsThread, r.Invalidated, card, thread, invalidated)
+	}
+}
+
+func swNot(t *testing.T, got map[uuid.UUID]store.ClaimSlackCardSweepRow, what string, id uuid.UUID) {
+	t.Helper()
+	if _, ok := got[id]; ok {
+		t.Fatalf("%s must not be claimed", what)
+	}
+}
+
+func TestClaimSlackCardSweepLiveDB(t *testing.T) {
+	t.Run("a current quiet card is not selected", func(t *testing.T) {
+		fx := newWPFixture(t)
+		id := swRun(fx, "running", "issue")
+		swQuiet(fx, id)
+		swNot(t, swClaim(fx), "a current card", id)
+	})
+
+	t.Run("card clauses", func(t *testing.T) {
+		fx := newWPFixture(t)
+		mk := func(mod func(id uuid.UUID)) uuid.UUID {
+			id := swRun(fx, "running", "issue")
+			swRunSet(fx, id, "last_seq = 5")
+			swQuiet(fx, id)
+			mod(id)
+			return id
+		}
+		noSeq := mk(func(id uuid.UUID) { swSet(fx, id, "card_seq = NULL") })
+		behind := mk(func(id uuid.UUID) { swSet(fx, id, "card_seq = 4") })
+		statusDiff := mk(func(id uuid.UUID) { swSet(fx, id, "card_rendered_status = 'queued|ok'") })
+		healthDiff := mk(func(id uuid.UUID) { swRunSet(fx, id, "health = 'stalled'") })
+		neverChecked := mk(func(id uuid.UUID) { swSet(fx, id, "card_checked_at = NULL") })
+		stale := mk(func(id uuid.UUID) { swSet(fx, id, "card_checked_at = now() - interval '11 minutes'") })
+		recent := mk(func(id uuid.UUID) { swSet(fx, id, "card_checked_at = now() - interval '9 minutes'") })
+		got := swClaim(fx)
+		for name, id := range map[string]uuid.UUID{"card_seq NULL": noSeq, "seq behind": behind, "status differs": statusDiff,
+			"health differs": healthDiff, "never checked": neverChecked, "checked over 10 minutes ago": stale} {
+			t.Run(name, func(t *testing.T) { swWant(t, got, id, true, false, false) })
+		}
+		swNot(t, got, "a card checked 9 minutes ago", recent)
+	})
+
+	t.Run("managed terminal not final is a card candidate", func(t *testing.T) {
+		fx := newWPFixture(t)
+		id := swRun(fx, "completed", "issue")
+		swQuiet(fx, id)
+		swSet(fx, id, "card_rendered_status = 'running|ok'") // the final edit never landed
+		swWant(t, swClaim(fx), id, true, false, false)
+	})
+
+	t.Run("invalidated is always selected", func(t *testing.T) {
+		fx := newWPFixture(t)
+		live := swRun(fx, "running", "issue")
+		swQuiet(fx, live)
+		finalCard := swRun(fx, "completed", "issue")
+		swQuiet(fx, finalCard)
+		swSet(fx, finalCard, "card_final_at = now()")
+		neverCarded := swRun(fx, "failed", "issue") // terminal, legacy: no fingerprint
+		for _, id := range []uuid.UUID{live, finalCard, neverCarded} {
+			swSet(fx, id, "delivery_invalidated_at = now()")
+		}
+		got := swClaim(fx)
+		for _, id := range []uuid.UUID{live, finalCard, neverCarded} {
+			swWant(t, got, id, true, false, true)
+		}
+	})
+
+	t.Run("exclusions", func(t *testing.T) {
+		fx := newWPFixture(t)
+		target := fx.run(wpRun{status: "running"})
+		for _, kind := range sweepExcludedKinds {
+			// An issue-shaped run reshaped to the kind, every other selection clause set: only the kind excludes it.
+			id := swRun(fx, "running", "issue")
+			swSet(fx, id, "delivery_invalidated_at = now(), gate_close_pending = true")
+			switch kind {
+			case "chat":
+				swRunSet(fx, id, "kind = 'chat', repo_id = NULL, issue_iid = NULL")
+			case "judge":
+				swRunSet(fx, id, "kind = 'judge', repo_id = NULL, issue_iid = NULL, target_run_id = $2", target)
+			case "cross_check":
+				swRunSet(fx, id, "kind = 'cross_check', issue_iid = NULL, target_run_id = $2, report_only = true, budget_wall_seconds = 600", target)
+			default:
+				swRunSet(fx, id, "kind = $2", kind)
+			}
+		}
+		swRun(fx, "completed", "issue") // a historical terminal anchor, never carded
+		finalQuiet := swRun(fx, "completed", "issue")
+		swQuiet(fx, finalQuiet)
+		swSet(fx, finalQuiet, "card_final_at = now(), card_seq = 0, card_rendered_status = 'running|ok', card_checked_at = now() - interval '1 hour'")
+		if got := swClaim(fx); len(got) != 0 {
+			t.Fatalf("nothing here may be claimed, got %d rows", len(got))
+		}
+	})
+
+	t.Run("the excluded kinds are the caller's list", func(t *testing.T) {
+		fx := newWPFixture(t)
+		id := swRun(fx, "running", "issue")
+		rows, err := fx.q.ClaimSlackCardSweep(fx.ctx, []string{"issue"})
+		if err != nil || len(rows) != 0 {
+			t.Fatalf("a kind in the caller's list is excluded: %v err=%v", rows, err)
+		}
+		swWant(t, swClaim(fx), id, true, false, false)
+	})
+
+	t.Run("a legacy row of a non-terminal run is selected, a terminal one is not", func(t *testing.T) {
+		fx := newWPFixture(t)
+		live := swRun(fx, "awaiting_input", "issue")
+		done := swRun(fx, "cancelled", "issue")
+		got := swClaim(fx)
+		swWant(t, got, live, true, false, false)
+		swNot(t, got, "a never-carded terminal anchor", done)
+	})
+
+	t.Run("thread clauses", func(t *testing.T) {
+		fx := newWPFixture(t)
+		quiet := func(status string) uuid.UUID {
+			id := swRun(fx, status, "issue")
+			swQuiet(fx, id)
+			return id
+		}
+		// Missing gate, arm 1: more plan messages than the card's generation (NULL counts as 0).
+		gateNew := quiet("awaiting_approval")
+		swMsg(fx, gateNew, 1, "plan", `{}`)
+		gateNext := quiet("awaiting_approval")
+		swMsg(fx, gateNext, 1, "plan", `{}`)
+		swMsg(fx, gateNext, 2, "plan", `{}`)
+		swSet(fx, gateNext, "gate_ts = 'g', gate_generation = 1")
+		// Arm 2: the run's gate revision is above the card's stamped one.
+		gateRev := quiet("awaiting_approval")
+		swMsg(fx, gateRev, 1, "plan", `{}`)
+		swRunSet(fx, gateRev, "gate_revision = 3")
+		swSet(fx, gateRev, "gate_ts = 'g', gate_generation = 1, gate_revision = 2")
+		// Not missing: the card carries the generation and revision; a legacy NULL revision never counts.
+		gateCurrent := quiet("awaiting_approval")
+		swMsg(fx, gateCurrent, 1, "plan", `{}`)
+		swRunSet(fx, gateCurrent, "gate_revision = 3")
+		swSet(fx, gateCurrent, "gate_ts = 'g', gate_generation = 1, gate_revision = 3")
+		gateLegacyRev := quiet("awaiting_approval")
+		swMsg(fx, gateLegacyRev, 1, "plan", `{}`)
+		swRunSet(fx, gateLegacyRev, "gate_revision = 3")
+		swSet(fx, gateLegacyRev, "gate_ts = 'g', gate_generation = 1")
+		noPlan := quiet("awaiting_approval") // no plan message yet: nothing to post
+		// Missing question.
+		qNew := quiet("awaiting_input")
+		swMsg(fx, qNew, 1, "question", `{"question_id":"q2"}`)
+		swSet(fx, qNew, "question_id = 'q1', question_ts = 't'")
+		qFirst := quiet("awaiting_input")
+		swMsg(fx, qFirst, 1, "question", `{"question_id":"q1"}`)
+		qCurrent := quiet("awaiting_input")
+		swMsg(fx, qCurrent, 1, "question", `{"question_id":"q1"}`)
+		swSet(fx, qCurrent, "question_id = 'q1', question_ts = 't'")
+		qNone := quiet("awaiting_input") // no question message: the notifier waits for a later event
+		// Close pending and an open gate while not awaiting approval; both on a FINAL card.
+		closePending := swRun(fx, "completed", "issue")
+		swQuiet(fx, closePending)
+		swSet(fx, closePending, "card_final_at = now(), gate_close_pending = true")
+		openGate := swRun(fx, "failed", "issue")
+		swQuiet(fx, openGate)
+		swSet(fx, openGate, "card_final_at = now(), gate_ts = 'g'")
+		openGateLive := quiet("running")
+		swSet(fx, openGateLive, "gate_ts = 'g'")
+
+		got := swClaim(fx)
+		for name, id := range map[string]uuid.UUID{"plan newer than a NULL generation": gateNew, "plan newer than generation 1": gateNext,
+			"revision advanced": gateRev, "new question": qNew, "first question": qFirst,
+			"close pending (final card)": closePending, "open gate on a final card": openGate, "open gate while running": openGateLive} {
+			t.Run(name, func(t *testing.T) { swWant(t, got, id, false, true, false) })
+		}
+		for name, id := range map[string]uuid.UUID{"gate current": gateCurrent, "legacy NULL revision": gateLegacyRev,
+			"no plan message": noPlan, "question current": qCurrent, "no question message": qNone} {
+			swNot(t, got, name, id)
+		}
+	})
+
+	t.Run("the claim marks every returned row and a second claim moves on", func(t *testing.T) {
+		fx := newWPFixture(t)
+		before := time.Now().Add(-time.Second)
+		var ids []uuid.UUID
+		for i := 0; i < 3; i++ {
+			ids = append(ids, swRun(fx, "running", "issue"))
+		}
+		got := swClaim(fx)
+		for _, id := range ids {
+			swWant(t, got, id, true, false, false)
+			row := saGet(fx, id)
+			if !row.CardCheckedAt.Valid || row.CardCheckedAt.Time.Before(before) {
+				t.Fatalf("the claim must stamp card_checked_at on every returned row: %+v", row.CardCheckedAt)
+			}
+		}
+	})
+
+	t.Run("ordered by card_checked_at NULLS FIRST, at most 100, two ticks cover all", func(t *testing.T) {
+		fx := newWPFixture(t)
+		var ids []uuid.UUID
+		for i := 0; i < 102; i++ {
+			ids = append(ids, swRun(fx, "running", "issue"))
+		}
+		// ids[0]: never checked. ids[1..100]: checked i hours ago (older = earlier). ids[101]: just now.
+		for i := 1; i <= 100; i++ {
+			swSet(fx, ids[i], fmt.Sprintf("card_checked_at = now() - interval '%d hours'", i+1))
+		}
+		swSet(fx, ids[101], "card_checked_at = now()")
+		// ids[1] is the second newest: both it and ids[101] are the ones a 100-row claim leaves out.
+		swSet(fx, ids[1], "card_checked_at = now() - interval '30 minutes'")
+		first := swClaim(fx)
+		if len(first) != 100 {
+			t.Fatalf("a claim is bounded to 100 rows, got %d", len(first))
+		}
+		swWant(t, first, ids[0], true, false, false)
+		swNot(t, first, "the newest-checked row", ids[101])
+		swNot(t, first, "the second newest-checked row", ids[1])
+		second := swClaim(fx)
+		swWant(t, second, ids[101], true, false, false)
+		swWant(t, second, ids[1], true, false, false)
+		seen := map[uuid.UUID]bool{}
+		for id := range first {
+			seen[id] = true
+		}
+		for id := range second {
+			seen[id] = true
+		}
+		if len(seen) != 102 {
+			t.Fatalf("two ticks must cover all 102 rows, covered %d", len(seen))
+		}
+	})
 }
