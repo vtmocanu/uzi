@@ -3836,6 +3836,18 @@ fwl_expect "window end marker (GET)"       "$FWL_DC unhandled GET /_e2e-window-e
 fwl_expect "unhandled /api/v3 GET is a read" "$FWL_TS unhandled /api/v3 GET /api/v3/repos/o/r" nomatch
 fwl_expect "fault armed is not a forge write" "$FWL_TS _e2e fault armed create-mr 500 x 1" nomatch
 fwl_expect "listening chatter"             "$FWL_TS listening on 443" nomatch
+# Drift guard: the hand-written fixtures above only prove the matcher; these prove forge-fake still
+# EMITS each GitLab write line the eval zero-forge-writes phase relies on (a renamed log() call
+# would otherwise blind leg (d) while every fixture case stays green).
+FWL_FAKE="$ROOT/e2e/forge-fake/forge-fake.mjs"
+for fwl_src in 'log("issue", issue.iid, "labels ->"' 'log("issue", issue.iid, "state ->"' 'log("note on issue",' \
+  'log("issue created",' 'log("MR updated",' 'log("MR created",' 'log("MR", mr.iid, "state ->"' \
+  'log("MR discussion note",' 'log("_e2e issue created",' 'log("_e2e comment on issue",' \
+  'log("_e2e label event",' 'log("pipeline set",' 'log("label created",' 'log("unhandled", method, path'; do
+  cases=$((cases + 1))
+  if grep -qF -- "$fwl_src" "$FWL_FAKE"; then passed=$((passed + 1)); echo "PASS: forge-fake still emits $fwl_src"
+  else echo "FAIL: forge-fake no longer emits $fwl_src (fake_write_lines and phase 78 leg (d) depend on it)"; fi
+done
 
 bash "$ROOT/e2e/restore-fixtures.test.sh"
 node --test "$ROOT/e2e/settlement-diagnostic.test.mjs"

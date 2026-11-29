@@ -2019,9 +2019,10 @@ close_issue() { fake_post "/_e2e/issues/$1/state" '{"state":"closed"}' >/dev/nul
 fake_state() { retry_read curl -fsSk "$FAKE_BASE/_e2e/state"; }
 
 # fake_write_lines — from forge-fake log text on stdin, print the lines that record a forge
-# WRITE: every handled-write log line (issue labels/state/note/create, MR create/update/state/
-# discussion note, the label-catalog create, the /_e2e mutators, pipeline set; the fj and gh
-# dialect twins of the issue ones) and any unserved NON-GET request (`unhandled <method>
+# WRITE: the GitLab-dialect handled-write log lines (issue labels/state/note/create, MR create/
+# update/state/discussion note, the label-catalog create, the /_e2e mutators, pipeline set), the
+# fj/gh issue labels/note/create twins (not their PR, description or actions lines: the only
+# consumer, phase 78, is gitlab-lane) and any unserved NON-GET request (`unhandled <method>
 # <path>`, `unhandled /api/v3 <method> <path>`). `unhandled GET` lines (including the window
 # markers of the eval zero-forge-writes phase) are reads and never print. Prints nothing and
 # exits 0 when there is no write line, so the caller tests for non-empty output.

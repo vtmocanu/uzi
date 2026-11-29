@@ -255,26 +255,33 @@ ez_marker() {
   [ "$code" = 404 ] || fail "leg (d): window $1 marker answered HTTP $code, expected the fall-through 404"
 }
 
-# ez_window_writes NONCE - leg (d): print the write lines between the two markers; fails when a
-# marker is missing, duplicated or out of order, or the log read fails.
+# ez_window_writes NONCE - leg (d): write the write lines between the two markers to
+# $EZ_WRITES (never call it inside $(...): its fail() must reach this shell). Docker copies
+# container stdout to its log asynchronously, so the log is re-read (bounded, 30s) until the end
+# marker has landed; fails when the read fails or a marker is missing, duplicated or out of order.
+EZ_WRITES="$EZ_DIR/writes.txt"
 ez_window_writes() {
-  local log="$EZ_DIR/forge-fake.log" win="$EZ_DIR/window.log"
-  "${COMPOSE[@]}" logs --no-color forge-fake > "$log" 2> "$log.err" \
-    || fail "leg (d): reading the forge-fake log failed: $(head -c 300 "$log.err")"
+  local log="$EZ_DIR/forge-fake.log" win="$EZ_DIR/window.log" deadline=$((SECONDS + 30))
+  while :; do
+    "${COMPOSE[@]}" logs --no-color forge-fake > "$log" 2> "$log.err" \
+      || fail "leg (d): reading the forge-fake log failed: $(head -c 300 "$log.err")"
+    grep -qF "unhandled GET /_e2e-window-end-$1" "$log" && break
+    [ "$SECONDS" -lt "$deadline" ] || break
+    sleep 0.5
+  done
   awk -v s="unhandled GET /_e2e-window-start-$1" -v e="unhandled GET /_e2e-window-end-$1" '
     index($0, s) { if (state == 0) state = 1; else bad = 1; next }
     index($0, e) { if (state == 1) state = 2; else bad = 1; next }
     state == 1 { print }
     END { exit (state == 2 && !bad) ? 0 : 3 }
   ' "$log" > "$win" || fail "leg (d): window markers for $1 are missing, duplicated or out of order in the forge-fake log"
-  fake_write_lines < "$win"
+  fake_write_lines < "$win" > "$EZ_WRITES" || fail "leg (d): scanning the window for write lines failed"
 }
 
 # ez_no_writes NONCE - fail with a bounded report when the window holds any write line.
 ez_no_writes() {
-  local w
-  w="$(ez_window_writes "$1")" || exit 1
-  [ -z "$w" ] || fail "leg (d): forge write line(s) between the window markers: $(printf '%s\n' "$w" | head -20 | tr '\n' '|')"
+  ez_window_writes "$1"
+  [ ! -s "$EZ_WRITES" ] || fail "leg (d): forge write line(s) between the window markers: $(head -20 "$EZ_WRITES" | tr '\n' '|')"
 }
 
 ez_nonce() { printf 'e78-%s-%s-%s' "$$" "$RANDOM" "$1"; }
@@ -340,7 +347,7 @@ B64AUTH="$(printf 'uzi-bot:%s' "$DUMMY_FORGE_PAT" | base64 | tr -d '\r\n')"
   rm -rf $EZ_AGENT_SRC
   git clone -q /fakeremote/repo.git $EZ_AGENT_SRC
 " || fail "install precondition: could not stage a source clone in the agent container"
-J0="$(ez_journal_count "$REPO_BARE")"
+J0="$(ez_journal_count "$REPO_BARE")" || fail "could not read the journal of repo.git"
 "${COMPOSE[@]}" exec -e GIT_CONFIG_GLOBAL=/e2e-git/neutral -T agent \
   git -C "$EZ_AGENT_SRC" push -q /fakeremote/repo.git "$MAINSHA:refs/e2e-canary/local" \
   || fail "install precondition: local-transport canary push failed"
@@ -349,7 +356,7 @@ J0="$(ez_journal_count "$REPO_BARE")"
   || fail "install precondition: local-transport canary delete failed"
 [ "$(ez_journal_count "$REPO_BARE")" -ge "$((J0 + 2))" ] \
   || fail "install precondition: the local transport (agent container) did not journal its create and delete (was $J0, now $(ez_journal_count "$REPO_BARE"))"
-J0="$(ez_journal_count "$REPO_BARE")"
+J0="$(ez_journal_count "$REPO_BARE")" || fail "could not read the journal of repo.git"
 "${COMPOSE[@]}" exec -e GIT_CONFIG_GLOBAL=/e2e-git/neutral -T agent \
   git -C "$EZ_AGENT_SRC" -c http.extraHeader="Authorization: Basic $B64AUTH" \
   push -q https://forge-fake.e2e/group/repo.git "$MAINSHA:refs/e2e-canary/smart" \
@@ -429,8 +436,8 @@ while read -r tid rid cand; do
     || fail "patch download request failed for trial $cand"
   [ "$code" = 200 ] || fail "trial $cand patch download expected 200, got $code"
   [ -s "$EZ_DIR/trial-$cand.patch" ] || fail "trial $cand patch is empty"
-  if ! grep -qE '^diff --git a/UZI_RUN\.md b/UZI_RUN\.md$' "$EZ_DIR/trial-$cand.patch" \
-    || ! grep -qE '^new file mode ' "$EZ_DIR/trial-$cand.patch"; then
+  if ! awk '/^diff --git / { f = ($0 == "diff --git a/UZI_RUN.md b/UZI_RUN.md"); next }
+            f && /^new file mode / { ok = 1 } END { exit !ok }' "$EZ_DIR/trial-$cand.patch"; then
     fail "trial $cand patch does not add UZI_RUN.md: $(head -5 "$EZ_DIR/trial-$cand.patch" | tr '\n' '|')"
   fi
 done <<<"$EZ_TRIALS"
@@ -443,7 +450,7 @@ while :; do
   active="$(db_psql "SELECT count(*) FROM worker_active_runs")" || active=""
   [ "$released" = 2 ] && [ "$active" = 0 ] && break
   [ "$SECONDS" -lt "$EZ_SETTLE_DEADLINE" ] \
-    || fail "settle: claims not released within 60s (released=${released:-unknown}/2, worker_active_runs=${active:-unknown})"
+    || fail "settle: within 60s the two trial claims were not released or worker_active_runs is not empty (released=${released:-unknown}/2, worker_active_runs=${active:-unknown}; deliberately global: no in-flight run of any phase may write during the window)"
   sleep 0.5
 done
 ez_snapshot "$EZ_DIR/s1"
@@ -515,7 +522,7 @@ printf '%s\n' "$FC_ERR" | grep -qF "reference-transaction hook" \
 if ez_git "$REPO_BARE" show-ref --verify --quiet refs/e2e-canary/f; then
   fail "control (journal fail-closed): the ref exists although the hook aborted the transaction"
 fi
-J0="$(ez_journal_count "$REPO_BARE")"
+J0="$(ez_journal_count "$REPO_BARE")" || fail "could not read the journal of repo.git"
 ez_git "$REPO_BARE" update-ref refs/e2e-canary/f "$MAINSHA" || fail "control (journal fail-closed): the repeat after restoring the journal failed"
 [ "$(ez_journal_count "$REPO_BARE")" -ge "$((J0 + 1))" ] || fail "control (journal fail-closed): the repeat did not add a journal line"
 ez_git "$REPO_BARE" update-ref -d refs/e2e-canary/f || fail "control: could not delete the fail-closed canary"
@@ -530,7 +537,7 @@ code="$(curl -sSk --max-time 15 -o /dev/null -w '%{http_code}' -X POST "$FAKE_BA
   -H 'Content-Type: application/json' -d '{"name":"e2e78-control","color":"#112233"}')" || fail "control: label POST request failed"
 [ "$code" = 201 ] || fail "control: label POST expected 201, got $code"
 ez_marker end "$NONCE2"
-W="$(ez_window_writes "$NONCE2")" || exit 1
+ez_window_writes "$NONCE2"; W="$(cat "$EZ_WRITES")"
 printf '%s\n' "$W" | grep -qF "label created" || fail "control (label catalog): leg (d) did not report 'label created' (write lines: ${W:-none})"
 pass "control: a label-catalog POST is reported by leg (d)"
 
@@ -544,7 +551,10 @@ ez_snapshot "$EZ_DIR/n6"
 diff -q "$EZ_DIR/n5/a.json" "$EZ_DIR/n6/a.json" >/dev/null && fail "control (issue write): leg (a) did not report the issue close"
 jq -e --argjson iid "$EZ_ISSUE_IID" '.issues[] | select(.iid == $iid) | .state == "closed"' "$EZ_DIR/n6/a.json" >/dev/null \
   || fail "control (issue write): leg (a) does not show issue $EZ_ISSUE_IID closed"
-W="$(ez_window_writes "$NONCE3")" || exit 1
+EZ_UA0="$(jq -r --argjson iid "$EZ_ISSUE_IID" '.issues[] | select(.iid == $iid) | .updated_at' "$EZ_DIR/n5/a.json")" || fail "control (issue write): could not read updated_at before"
+EZ_UA1="$(jq -r --argjson iid "$EZ_ISSUE_IID" '.issues[] | select(.iid == $iid) | .updated_at' "$EZ_DIR/n6/a.json")" || fail "control (issue write): could not read updated_at after"
+[ "$EZ_UA0" != "$EZ_UA1" ] || fail "control (issue write): leg (a) did not report an updated_at change ($EZ_UA0)"
+ez_window_writes "$NONCE3"; W="$(cat "$EZ_WRITES")"
 printf '%s\n' "$W" | grep -qF "issue $EZ_ISSUE_IID state ->" || fail "control (issue write): leg (d) did not report 'issue $EZ_ISSUE_IID state ->' (write lines: ${W:-none})"
 pass "control: an issue close is reported by legs (a) and (d)"
 
