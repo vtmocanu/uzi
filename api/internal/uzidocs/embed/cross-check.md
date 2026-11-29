@@ -626,8 +626,8 @@ the run's current attempt has arrived. Before then, or when it never arrives:
   init frame is delivered, and stay off for the rest of the leg after the
   channel spills to the outbox.
 - Checkpoint delivery does not change the verdict: an undelivered checkpoint
-  alone never fails a check, while an undelivered init, activity or final
-  result still fails as described above. If the API rejects a checkpoint (413,
+  alone never fails a check, while an undelivered init or final usage
+  frame (or a channel breaker trip) still fails the check as described above. If the API rejects a checkpoint (413,
   or a permanent 400/422) in a batch with a required frame behind it, the
   checkpoint is replaced by a same-sequence marker so the required frames still
   deliver. A lone rejected checkpoint with nothing behind it stays undelivered
