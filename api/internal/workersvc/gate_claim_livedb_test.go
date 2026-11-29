@@ -586,3 +586,37 @@ func TestGateClaimReconcileVersusAnswerLockOrderLiveDB(t *testing.T) {
 		}
 	}
 }
+
+// A cross_check run has no Slack gate: the claimed write path refuses it with ErrRunNotFound for
+// every verdict kind and writes nothing (PRD #4847 m4). The web path is deliberately not asserted.
+func TestGateClaimRefusesCrossCheckRunLiveDB(t *testing.T) {
+	f := newGateFix(t, 3)
+	for _, kind := range []string{"approve_plan", "reject_plan", "revise_plan"} {
+		t.Run(kind, func(t *testing.T) {
+			f.liveWorker()
+			parent := f.gatedRun()
+			run := f.gatedRun()
+			f.gcAnchor(run, "g1", "open", 1, 1)
+			claim := f.gcClaim(run, "g1", 1, "approve", "open")
+			// Re-shape the gated run into a cross_check child (runs_kind_shape).
+			f.exec(`UPDATE runs SET kind='cross_check', issue_iid=NULL, target_run_id=$2, harness='codex',
+			        report_only=true, budget_wall_seconds=60 WHERE id=$1`, run, parent)
+			before := f.row(run)
+			_, err := f.gcSubmit(run, kind, claim, "g1", 1)
+			if !errors.Is(err, ErrRunNotFound) {
+				t.Fatalf("claimed %s on a cross_check run = %v, want ErrRunNotFound", kind, err)
+			}
+			if got := f.gcInputs(run); len(got) != 0 {
+				t.Fatalf("refused write left inputs %v", got)
+			}
+			if after := f.row(run); after.status != before.status || after.revision != before.revision || string(after.digest) != string(before.digest) ||
+				after.refusals != before.refusals || after.generation != before.generation {
+				t.Fatalf("run changed: status %s->%s revision %d->%d", before.status, after.status, before.revision, after.revision)
+			}
+			var revises int
+			if err := f.pool.QueryRow(f.ctx, `SELECT revise_count FROM runs WHERE id = $1`, run).Scan(&revises); err != nil || revises != 0 {
+				t.Fatalf("revise_count = %d (%v), want 0", revises, err)
+			}
+		})
+	}
+}
