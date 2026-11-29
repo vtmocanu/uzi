@@ -60,7 +60,9 @@ export class InvalidEvalGradeResult extends Error {
   constructor() { super("malformed eval grade result"); }
 }
 
-export function validateEvalGradeResult(text: string, scrub?: TextRedactor): void {
+// Return only the validated JSON values. Raw output can carry discarded
+// duplicate members whose bytes must never leave the worker.
+export function validateEvalGradeResult(text: string, scrub?: TextRedactor): string {
   const fail = (): never => { throw new InvalidEvalGradeResult(); };
   if (Buffer.byteLength(text) > EVAL_GRADE_RESULT_LIMIT) fail();
   let value: unknown;
@@ -81,5 +83,7 @@ export function validateEvalGradeResult(text: string, scrub?: TextRedactor): voi
     if (Object.keys(score).length !== 2 || ![1, 2, 3, 4, 5, null].includes(score.score as number | null) ||
         !line(score.evidence, 300)) fail();
   }
-  if (scrub && JSON.stringify(redactStrings(grade, scrub)) !== JSON.stringify(grade)) fail();
+  const canonical = JSON.stringify(grade);
+  if (scrub && JSON.stringify(redactStrings(grade, scrub)) !== canonical) fail();
+  return canonical;
 }

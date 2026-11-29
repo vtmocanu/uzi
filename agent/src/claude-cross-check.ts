@@ -604,12 +604,13 @@ export class ClaudeCrossCheck {
       }
       if (grading) {
         if (protectedValues.some(value => text.includes(value))) throw new InvalidEvalGradeResult();
-        validateEvalGradeResult(text, scrub);
+        completedText = validateEvalGradeResult(text, scrub);
+      } else {
+        if (code) validateCodeFindings(text);
+        else validateVerdict(text);
+        completedText = text;
       }
-      else if (code) validateCodeFindings(text);
-      else validateVerdict(text);
       failed = false;
-      completedText = text;
     } catch (err) {
       failure = { error: err };
     } finally {

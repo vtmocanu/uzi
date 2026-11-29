@@ -802,7 +802,7 @@ export class CodexCrossCheck {
      }
      if (grading) {
       if (Array.from(secrets).some(secret => verdictText!.includes(secret))) throw new InvalidEvalGradeResult();
-      validateEvalGradeResult(verdictText, makeTextRedactor(Array.from(secrets)));
+      verdictText = validateEvalGradeResult(verdictText, makeTextRedactor(Array.from(secrets)));
      } else if (claim.cross_check?.stage === "code") {
       validateCodeFindings(verdictText);
      } else {

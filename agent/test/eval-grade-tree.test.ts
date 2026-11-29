@@ -73,6 +73,7 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
     criteria: Object.fromEntries(["solves_issue", "acceptance_criteria", "correctness", "tests", "scope_discipline",
       "maintainability"].map(name => [name, { score: 4, evidence: "Observed in the export" }])) };
   const results: unknown[] = [];
+  const resultBodies: string[] = [];
   const requests: string[] = [];
   const log = nullLogger();
   let offeredTree = treeSha;
@@ -84,13 +85,16 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
       if (init?.method === "GET") return Response.json({
         prompt, patch: patch.toString("base64"), base_sha: baseSha, tree_sha: offeredTree,
       });
-      results.push(JSON.parse(String(init?.body)));
+      const body = String(init?.body);
+      resultBodies.push(body);
+      results.push(JSON.parse(body));
       return new Response(null, { status: 204 });
     },
   });
   let calls = 0;
   let malformed = false;
   let leaksKey = false;
+  let duplicateFinding = false;
   const usage: Record<string, unknown>[] = [];
   const key = "fixture-gateway-credential";
   const observedModel = provider ? "gateway/reviewer" : "sonnet";
@@ -112,7 +116,11 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
     yield { type: "system", subtype: "init", session_id: "grade", model: observedModel, tools: ["Read", "Grep", "Glob"],
       mcp_servers: [], plugins: [], agents: ["claude", "general-purpose", "statusline-setup"], skills: ["doctor"] };
     const modelUsage = provider ? { [key]: { inputTokens: 3, costUSD: 2 } } : undefined;
-    if (leaksKey) {
+    if (duplicateFinding) {
+      const text = JSON.stringify(grade).replace('"findings":[]',
+        `"findings":["\\u0066${key.slice(1)}"],"findings":[]`);
+      yield { type: "result", subtype: "success", is_error: false, result: text, modelUsage };
+    } else if (leaksKey) {
       const escaped = JSON.stringify({ ...grade, findings: [key] }).replace(key, "\\u0066" + key.slice(1));
       yield { type: "result", subtype: "success", is_error: false, result: escaped, modelUsage };
     } else {
@@ -155,9 +163,14 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
     await run();
     assert.equal(calls, 3);
     assert.deepEqual(results.at(-1), {});
+    duplicateFinding = true;
+    await run();
+    assert.equal(calls, 4);
+    assert.deepEqual(results.at(-1), { resolved_model: observedModel, result: grade });
+    assert.ok(!resultBodies.at(-1)!.includes("\\u0066" + key.slice(1)), "discarded duplicate-member bytes must never be uploaded");
     claim.secrets.anthropic_oauth_token = "contradictory-credential";
     await run();
-    assert.equal(calls, 3);
+    assert.equal(calls, 4);
     assert.deepEqual(results.at(-1), { rubric_version: 1, verdict: "unknown", reason: "reviewer_unavailable" });
   }
   assert.deepEqual(await fs.readdir(directory), []);

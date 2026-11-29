@@ -148,14 +148,22 @@ func TestModelProviderPruneKeepsRunReferencedRevisionsLiveDB(t *testing.T) {
 }
 
 func TestEvalReviewerRevisionSurvivesProviderPruneLiveDB(t *testing.T) {
-	for _, role := range []string{"lead", "cross"} {
-		t.Run(role, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, role string
+		shared     bool
+	}{
+		{"owner lead", "lead", false},
+		{"owner cross", "cross", false},
+		{"shared lead", "lead", true},
+		{"shared cross", "cross", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, pool, q := productLiveDB(t)
 			ids := rollbackOwner(ctx, t, pool)
 			const endpoint = "https://gw.example.com/anthropic"
 			var provider store.ModelProvider
 			var prune func() (int64, error)
-			if role == "lead" {
+			if !tc.shared {
 				provider = newProvider(ctx, t, q, ids.user, "reviewer-prune")
 				if _, err := q.BumpModelProviderRevision(ctx, store.BumpModelProviderRevisionParams{ID: provider.ID, OwnerUserID: ids.user}); err != nil {
 					t.Fatal(err)
@@ -164,7 +172,7 @@ func TestEvalReviewerRevisionSurvivesProviderPruneLiveDB(t *testing.T) {
 					return q.PruneModelProviderRevisions(ctx, store.PruneModelProviderRevisionsParams{ProviderID: provider.ID, OwnerUserID: ids.user})
 				}
 			} else {
-				shared, err := q.InsertSharedModelProvider(ctx, store.InsertSharedModelProviderParams{Engine: "claude", Name: "reviewer-prune-shared"})
+				shared, err := q.InsertSharedModelProvider(ctx, store.InsertSharedModelProviderParams{Engine: "claude", Name: "reviewer-prune-" + uuid.NewString()})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -181,7 +189,7 @@ func TestEvalReviewerRevisionSurvivesProviderPruneLiveDB(t *testing.T) {
 				issue_digest,base_sha,max_trials,admission_summary,grade_config)
 				VALUES ($1,$2,$3,'reviewer-prune',42,'Fixture','',repeat('a',64),repeat('b',40),1,'{}',
 					jsonb_build_object($4::text || '_reviewer', jsonb_build_object('provider',$5::uuid),
-						$4::text || '_provider_revision', 1))`, evalID, ids.user, ids.repo, role, provider.ID)
+						$4::text || '_provider_revision', 1))`, evalID, ids.user, ids.repo, tc.role, provider.ID)
 			if n, err := prune(); err != nil || n != 0 {
 				t.Fatalf("prune with a reviewer-only reference deleted %d revisions: %v", n, err)
 			}
