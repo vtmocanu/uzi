@@ -185,9 +185,18 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 		return
 	}
 
+	// The anchor is read before the status check: a press on a run that already left the gate is
+	// where a claim stranded by a crashed writer is recovered, and only the anchor says whether
+	// one is held. The claim is fenced on the same gate_ts and revision, so this read only
+	// chooses the message and the claim to reconcile.
+	anchor, anchorErr := g.store.GetSlackRunMessage(ctx, runID)
+
 	// Stale-click: the gatekeeper checks awaiting_approval itself. Anything else means the
 	// gate was resolved from another surface (web UI, timeout, sweeper) already.
 	if run.Status != "awaiting_approval" {
+		if anchorErr == nil && anchor.GateState.String == gateStateSubmitting {
+			g.decider.reconcile(ctx, anchor)
+		}
 		g.ephemeral(ctx, a, "This plan was already handled (the run is now "+EscapeMrkdwn(run.Status)+").")
 		return
 	}
@@ -196,11 +205,15 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 	// awaiting_approval across MULTIPLE plan generations (a revision re-gates without
 	// leaving the status), so the status guard alone can't tell a live gate from a
 	// stale one. Refuse any click whose message ts no longer matches the anchor's live
-	// gate_ts — the plan it was showing has been superseded by a newer one. The claim is
-	// fenced on the same gate_ts and revision, so this read only chooses the message.
-	anchor, err := g.store.GetSlackRunMessage(ctx, runID)
-	if err != nil || !anchor.GateTs.Valid || anchor.GateTs.String != a.MessageTS {
+	// gate_ts — the plan it was showing has been superseded by a newer one — and any click
+	// whose container is not the anchor's channel: a coordinate pair, never a ts alone.
+	if anchorErr != nil || !anchor.GateTs.Valid || anchor.GateTs.String != a.MessageTS || a.ChannelID != anchor.ChannelID {
 		g.ephemeral(ctx, a, gateSupersededText)
+		return
+	}
+
+	// Every gate press must come from the presser's own DM with uzi.
+	if !g.inOwnDM(ctx, a, slackID, anchor) {
 		return
 	}
 
@@ -216,7 +229,7 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 		// Also valid on a legacy reject_pending card, whose only button this is.
 		g.decide(ctx, a, slackID, user.ID, anchor, gateDecision{Kind: GateClaimReject, Allowed: []string{gateStateOpen, gateStateRejectPending}})
 	case ActionGateReject, ActionGateRequestChanges:
-		g.openGateModal(ctx, a, slackID, run, anchor)
+		g.openGateModal(ctx, a, run, anchor)
 	}
 }
 
@@ -231,7 +244,7 @@ func (g *Gatekeeper) decide(ctx context.Context, a BlockAction, slackID string, 
 		// wctx may be dead when the commit failed on its deadline: the notice gets its own.
 		nctx, cancel := writeContext(ctx)
 		defer cancel()
-		if err := postVerifiedNotice(nctx, g.store, g.poster, slackID, userID, anchor.ChannelID, res.Notice); err != nil {
+		if err := postVerifiedNotice(nctx, g.store, g.svc, g.poster, slackID, userID, anchor.RunID, anchor.ChannelID, res.Notice); err != nil {
 			g.logf("post uncertain notice", err)
 		}
 	default:
@@ -240,19 +253,10 @@ func (g *Gatekeeper) decide(ctx context.Context, a BlockAction, slackID string, 
 }
 
 // openGateModal opens the Request-changes or Reject modal for a verified press. It changes no
-// anchor state. The press must come from the presser's own DM with uzi, and the modal is bound to
-// the exact live gate card (gate_ts and revision) through its private_metadata.
-func (g *Gatekeeper) openGateModal(ctx context.Context, a BlockAction, slackID string, run store.Run, anchor store.SlackRunMessage) {
-	dm, err := g.poster.OpenDM(ctx, slackID)
-	if err != nil {
-		g.logf("open dm", err)
-		g.ephemeral(ctx, a, answerTempText)
-		return
-	}
-	if dm == "" || dm != anchor.ChannelID {
-		g.ephemeral(ctx, a, answerWrongDMText)
-		return
-	}
+// anchor state. The caller has verified the press (the presser's own DM, the live card's
+// coordinates), and the modal is bound to the exact live gate card (gate_ts and revision)
+// through its private_metadata.
+func (g *Gatekeeper) openGateModal(ctx context.Context, a BlockAction, run store.Run, anchor store.SlackRunMessage) {
 	meta, err := gateModalMetadata(run.ID, anchor)
 	if err != nil {
 		g.logf("encode view metadata", err)
@@ -270,6 +274,22 @@ func (g *Gatekeeper) openGateModal(ctx context.Context, a BlockAction, slackID s
 	}
 	// The opener posts its own "Couldn't open the form" notice when views.open fails.
 	_ = g.opener.OpenModal(ctx, a, view)
+}
+
+// inOwnDM reports whether the presser's own DM with uzi is the anchor's channel, telling them
+// why when it is not.
+func (g *Gatekeeper) inOwnDM(ctx context.Context, a BlockAction, slackID string, anchor store.SlackRunMessage) bool {
+	dm, err := g.poster.OpenDM(ctx, slackID)
+	if err != nil {
+		g.logf("open dm", err)
+		g.ephemeral(ctx, a, answerTempText)
+		return false
+	}
+	if dm == "" || dm != anchor.ChannelID {
+		g.ephemeral(ctx, a, answerWrongDMText)
+		return false
+	}
+	return true
 }
 
 // ephemeral posts a notice only the presser sees, for stale clicks and unlinked

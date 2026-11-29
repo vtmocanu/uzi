@@ -708,14 +708,19 @@ func TestGateButtonsAreNotNewlyLimited(t *testing.T) {
 }
 
 // A blocked submission handler gets exactly one empty ACK from the guard at
-// received_at+2.5 s; its request context is dead by then, yet its write (on
-// writeContext) still completes, and its late response is not ACKed again.
+// received_at+2.5 s. Only views.open and the ACK are bound to that window (owner decision A1),
+// so the handler's own context carries no 2.5 s deadline and is still live after the guard
+// fired; its write (on writeContext) completes, and its late response is not ACKed again.
 func TestBlockedSubmissionGuardAcksEmptyOnceAndWriteStillCompletes(t *testing.T) {
 	clk := newFakeClock()
 	ic := clk.clock()
 	release := make(chan struct{})
 	started := make(chan struct{}, 1)
-	type outcome struct{ reqErr, writeErr error }
+	type outcome struct {
+		reqErr, writeErr error
+		deadline         time.Time
+		hasDeadline      bool
+	}
 	result := make(chan outcome, 1)
 	i := &Interactive{
 		clk: &ic,
@@ -724,7 +729,8 @@ func TestBlockedSubmissionGuardAcksEmptyOnceAndWriteStillCompletes(t *testing.T)
 			<-release // a slow pre-write read
 			wctx, cancel := writeContext(ctx)
 			defer cancel()
-			result <- outcome{reqErr: ctx.Err(), writeErr: wctx.Err()}
+			dl, ok := ctx.Deadline()
+			result <- outcome{reqErr: ctx.Err(), writeErr: wctx.Err(), deadline: dl, hasDeadline: ok}
 			return ViewErrors("feedback", "late")
 		}),
 		Mux: InboundMux{funcInbound(func(context.Context, BlockAction) {})},
@@ -744,8 +750,11 @@ func TestBlockedSubmissionGuardAcksEmptyOnceAndWriteStillCompletes(t *testing.T)
 	}
 	close(release)
 	o := <-result
-	if o.reqErr == nil {
-		t.Error("the request context must be past its deadline by now")
+	if o.reqErr != nil {
+		t.Errorf("the handler context must outlive the 2.5 s guard, got %v", o.reqErr)
+	}
+	if o.hasDeadline && time.Until(o.deadline) < 30*time.Second {
+		t.Errorf("the handler context must carry no 2.5 s deadline, got one in %v", time.Until(o.deadline))
 	}
 	if o.writeErr != nil {
 		t.Errorf("the write context must survive the request deadline, got %v", o.writeErr)
@@ -762,12 +771,14 @@ type notifyingViews struct {
 	funcViews
 	mu       sync.Mutex
 	notified int
+	lost     ViewResponse
 	ctxErr   error
 }
 
-func (n *notifyingViews) NotifyLateRefusal(ctx context.Context, _ ViewSubmission) {
+func (n *notifyingViews) NotifyLateRefusal(ctx context.Context, _ ViewSubmission, lost ViewResponse) {
 	n.mu.Lock()
 	n.notified++
+	n.lost = lost
 	n.ctxErr = ctx.Err()
 	n.mu.Unlock()
 }
@@ -825,6 +836,56 @@ func TestRefusalBeforeGuardCarriesErrorsAndNoNotice(t *testing.T) {
 	}
 	if views.count() != 0 {
 		t.Fatalf("notices = %d, want 0", views.count())
+	}
+}
+
+// The lost response itself is handed to the notifier, so it can say why the form wasn't sent.
+func TestLateRefusalPassesTheLostResponse(t *testing.T) {
+	_, views := runLateRefusalCase(t, ViewErrors("feedback", "nope"), true)
+	if views.lost.Errors["feedback"] != "nope" {
+		t.Fatalf("lost response = %+v", views.lost)
+	}
+}
+
+// B7: the guard is armed for the time left until received_at+2.5 s on the clock at arm time, not a
+// fresh 2.5 s, so a submission that waited before arming is still ACKed within Slack's window.
+func TestGuardArmedForTheTimeLeft(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		waited  time.Duration
+		fireAt  time.Duration // after arming
+		notYet  time.Duration
+		instant bool
+	}{
+		{name: "two seconds already spent", waited: 2 * time.Second, fireAt: 500 * time.Millisecond, notYet: 499 * time.Millisecond},
+		{name: "deadline already past", waited: 3 * time.Second, instant: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := newFakeClock()
+			ic := clk.clock()
+			release := make(chan struct{})
+			i := &Interactive{clk: &ic, Views: funcViews(func(context.Context, ViewSubmission) ViewResponse {
+				<-release
+				return ViewResponse{}
+			}), Mux: InboundMux{funcInbound(func(context.Context, BlockAction) {})}}
+			d := newDeps(t, i)
+			releaseOnCleanup(t, release)
+			ack := &fakeAcker{}
+			receivedAt := ic.now().Add(-tc.waited)
+			handleViewSubmission(context.Background(), ack, d, req("sub"), submitCB("U1", callbackRevise, "feedback"), receivedAt)
+			if tc.instant {
+				clk.Advance(0)
+			} else {
+				clk.Advance(tc.notYet)
+				if ack.count("sub") != 0 {
+					t.Fatal("the guard fired before the time left")
+				}
+				clk.Advance(tc.fireAt - tc.notYet)
+			}
+			if ack.count("sub") != 1 {
+				t.Fatalf("want the guard ACK at received_at+2.5 s: %+v", ack.snapshot())
+			}
+		})
 	}
 }
 
