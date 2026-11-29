@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -76,6 +78,22 @@ func flowGenericArg(t *testing.T, a any) string {
 func TestAnalyticsFlowGenericPlanShapeLiveDB(t *testing.T) {
 	const runs = 400
 	f := newSpendFixture(t)
+	// Issue #4752: the test runs on a single-connection pool, so a pool read made while it holds
+	// its EXPLAIN connection fails (bounded by the 2-minute context below) instead of passing only
+	// because the default pool has spare connections. The pool is closed after the DELETE
+	// cleanup registered below (cleanups run last-registered first).
+	pool, err := store.OpenPool(f.ctx, os.Getenv("UZI_TEST_DATABASE_URL"), store.WithMaxConns(1))
+	if err != nil {
+		t.Fatalf("open single-connection pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if got := pool.Config().MaxConns; got != 1 {
+		t.Fatalf("single-connection pool: MaxConns = %d, want 1", got)
+	}
+	f.pool, f.q = pool, store.New(pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	t.Cleanup(cancel)
+	f.ctx = ctx
 	o := f.owner("flowgp")
 	repo, _ := f.repo(o, "flowgp")
 	base := spendSeq.Add(runs)
@@ -104,20 +122,9 @@ func TestAnalyticsFlowGenericPlanShapeLiveDB(t *testing.T) {
 		mustExec(f.ctx, t, f.pool, "ANALYZE "+tbl)
 	}
 
-	conn, err := f.pool.Acquire(f.ctx)
-	if err != nil {
-		t.Fatalf("acquire: %v", err)
-	}
-	defer conn.Release()
-	simple := func(sql string) {
-		t.Helper()
-		if _, err := conn.Exec(f.ctx, sql, pgx.QueryExecModeSimpleProtocol); err != nil {
-			t.Fatalf("exec %q: %v", sql, err)
-		}
-	}
-	simple(`SET plan_cache_mode = force_generic_plan`)
-	defer func() { _, _ = conn.Exec(context.Background(), `RESET ALL`, pgx.QueryExecModeSimpleProtocol) }()
-
+	// Bounds read the history start through the pool, so they are computed before the test takes
+	// its EXPLAIN connection: on the single-connection pool a read after Acquire would wait for
+	// the connection this test holds (#4752).
 	b := f.bounds(spendCall{Now: flowNow, Window: analytics.Window7d})
 	kinds := runkind.All()
 	ownerP := store.AnalyticsOwnerFlowParams{
@@ -135,6 +142,21 @@ func TestAnalyticsFlowGenericPlanShapeLiveDB(t *testing.T) {
 	ownerArgs := capture.args
 	_, _ = store.New(capture).AnalyticsAllFlow(f.ctx, allP)
 	allArgs := capture.args
+
+	// force_generic_plan is set on this EXPLAIN connection only; nothing below reads the pool.
+	conn, err := f.pool.Acquire(f.ctx)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	defer conn.Release()
+	simple := func(sql string) {
+		t.Helper()
+		if _, err := conn.Exec(f.ctx, sql, pgx.QueryExecModeSimpleProtocol); err != nil {
+			t.Fatalf("exec %q: %v", sql, err)
+		}
+	}
+	simple(`SET plan_cache_mode = force_generic_plan`)
+	defer func() { _, _ = conn.Exec(context.Background(), `RESET ALL`, pgx.QueryExecModeSimpleProtocol) }()
 
 	for _, c := range []struct {
 		name, sql string
