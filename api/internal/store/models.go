@@ -90,9 +90,10 @@ type AnalyticsPrecomputedDocRecord struct {
 }
 
 type AnalyticsPrecomputedSectionState struct {
-	Section       string             `json:"section"`
-	FailureCount  int32              `json:"failure_count"`
-	LastFailureAt pgtype.Timestamptz `json:"last_failure_at"`
+	Section         string             `json:"section"`
+	FailureCount    int32              `json:"failure_count"`
+	LastFailureAt   pgtype.Timestamptz `json:"last_failure_at"`
+	PublishRevision int64              `json:"publish_revision"`
 }
 
 type AnalyticsPrecomputedState struct {
