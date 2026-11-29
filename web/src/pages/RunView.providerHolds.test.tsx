@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 // PRD #4320 module 5: the two provider-binding holds announce their own guidance (never the generic
 // "Resume it from this page" paused copy, which is false: the server refuses Resume with 409) and
-// offer no Resume button.
+// offer no Resume button. PRD #4540 M2's provider_not_granted is the exception: it is owner-resumable,
+// so its panel offers Resume and Cancel.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";

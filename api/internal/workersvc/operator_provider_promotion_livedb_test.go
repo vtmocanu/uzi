@@ -192,6 +192,9 @@ func TestOperatorPromoterReadsNoPerUserKeyTablesLiveDB(t *testing.T) {
 			t.Fatalf("the promoter pass never ran the operator read %s: the operator arm did not run", name)
 		}
 	}
+	if n := sinkReads(f.trace); n != 0 {
+		t.Fatalf("the promoter pass read the sealed organization key %d times, want 0", n)
+	}
 	wantNoFallback(t, f.trace)
 }
 
