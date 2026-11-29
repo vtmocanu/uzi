@@ -195,16 +195,31 @@ func deref(p *int) any {
 
 func TestProjectCardBudgetFrozenForPausedAndFinished(t *testing.T) {
 	rc, dto := cardRC(), cardDTO()
-	rc.Status = "paused"
+	rc.Status, dto.Status = "paused", "paused"
 	if v := projectCard(dto, rc, nil, cardRead); *v.BudgetUsedMin != 43 { // 42m70s floors to 43
 		t.Fatalf("paused budget = %d, want the DTO's 43 minutes untouched", *v.BudgetUsedMin)
 	}
 	rc, dto = cardRC(), cardDTO()
-	rc.Status = "completed"
+	rc.Status, dto.Status = "completed", "completed"
 	fin := cardRead.Add(-time.Hour)
 	dto.FinishedAt = &fin
 	if v := projectCard(dto, rc, nil, cardRead); *v.BudgetUsedMin != 43 || !v.HasDuration || v.Duration != (42*60+70)*time.Second {
 		t.Fatalf("finished budget = %d duration %v", *v.BudgetUsedMin, v.Duration)
+	}
+}
+
+// The freeze follows the DTO's own status, the one its budget figure was computed against.
+func TestProjectCardBudgetFreezeFollowsTheDTOStatus(t *testing.T) {
+	rc, dto := cardRCUsage(cardRC()), cardDTO()
+	rc.Status, dto.Status = "paused", "running" // the run resumed between the two reads
+	aged := projectCard(dto, rc, nil, cardRead)
+	if *aged.BudgetUsedMin != 42 { // aged to Updated (14:31:00): 42m, not the DTO's 43
+		t.Fatalf("a running DTO must be aged whatever the row says: %d", *aged.BudgetUsedMin)
+	}
+	rc, dto = cardRCUsage(cardRC()), cardDTO()
+	rc.Status, dto.Status = "running", "paused" // the DTO's figure is already frozen: no second aging
+	if v := projectCard(dto, rc, nil, cardRead); *v.BudgetUsedMin != 43 {
+		t.Fatalf("a paused DTO's frozen figure must not be aged again: %d", *v.BudgetUsedMin)
 	}
 }
 

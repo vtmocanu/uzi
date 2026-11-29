@@ -165,7 +165,7 @@ func projectCard(dto apitypes.RunDTO, rc store.GetSlackRunContextRow, pp *public
 		} else {
 			v.Lines = append(v.Lines, "Waiting for a free worker")
 		}
-		v.QueueWhy = queueReasonWords(v.CardDTOView.QueueReason)
+		v.QueueWhy = queueReasonWords(v.QueueReason)
 	case "awaiting_approval":
 		line := "Plan waiting"
 		if rc.GateRevision > 0 {
@@ -210,7 +210,8 @@ func projectCard(dto apitypes.RunDTO, rc store.GetSlackRunContextRow, pp *public
 	used := v.Timing.BudgetUsedSeconds
 	if used != nil {
 		secs := *used
-		frozen := rc.Status == "paused" || (v.Terminal && dto.FinishedAt != nil)
+		// The DTO's own status decides the freeze: its budget figure was computed against it.
+		frozen := dto.Status == "paused" || (apitypes.IsTerminalRunStatus(dto.Status) && dto.FinishedAt != nil)
 		if !frozen && !readAt.IsZero() {
 			asOf := v.Updated
 			if b := readAt.Truncate(budgetBucket); b.After(asOf) {

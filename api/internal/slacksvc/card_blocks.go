@@ -170,7 +170,8 @@ func cardBlocks(v cardView, base string, nonce func() string) (blocks []slack.Bl
 	if foot := cardFooter(v, base); foot != "" {
 		blocks = append(blocks, slack.NewContextBlock("card_footer", mrkdwnText(foot)))
 	}
-	return blocks, cardFallback(v, label, ref)
+	// The fallback is the message text, which Slack reads as mrkdwn; the status line above is plain_text.
+	return blocks, cardFallback(v, label, EscapeMrkdwn(ref))
 }
 
 func nonEmpty(parts ...string) []string {
@@ -364,7 +365,7 @@ func usageElements(v cardView) []slack.MixedElement {
 }
 
 func mrElem(v cardView) string {
-	return fmt.Sprintf("🔀 <%s|%s>", v.MRURL, ScrubSecrets(v.MRLabel))
+	return fmt.Sprintf("🔀 <%s|%s>", EscapeMrkdwn(v.MRURL), ScrubSecrets(v.MRLabel))
 }
 
 // terminalBlocks is the compact final card (O12): the failure reason for a failed run, then one
@@ -462,6 +463,7 @@ func planBlocks(v cardView, nonce func() string) []slack.Block {
 	title := fmt.Sprintf("Milestones %d/%d", done, total)
 
 	tasks := make([]planTask, 0, end-start)
+	seenIDs := make(map[string]bool, end-start)
 	for i := start; i < end; i++ {
 		id := ids[i]
 		status := "pending"
@@ -475,6 +477,11 @@ func planBlocks(v cardView, nonce func() string) []slack.Block {
 		if tid == "" {
 			tid = fmt.Sprintf("M%d", i+1)
 		}
+		// Slack wants unique task ids: an empty-id fallback, truncation or scrubbing can collide.
+		for seenIDs[tid] {
+			tid += fmt.Sprintf("-%d", i+1)
+		}
+		seenIDs[tid] = true
 		tasks = append(tasks, planTask{ID: tid, Title: cardText(v.Milestones.Titles[id], cardTitleMax), Status: status})
 	}
 

@@ -719,9 +719,12 @@ func (n *Notifier) closeGate(ctx context.Context, rc store.GetSlackRunContextRow
 		n.logf("close gate", err)
 		if carded && !permanentEditError(err) {
 			// Keep the gate: the close is retried, paced by the admission budget's next token.
-			n.markCardAfter(rc.ID, PriorityDecision, n.nextAdmission(PriorityDecision))
+			n.markCardAfter(rc.ID, PriorityDecision, n.cards.gateCloseRetryAt(rc.ID, n.nextAdmission(PriorityDecision)))
 			return stepOK
 		}
+	}
+	if carded {
+		n.cards.gateCloseDone(rc.ID)
 	}
 	if _, err := n.store.ClearSlackRunGateIf(ctx, store.ClearSlackRunGateIfParams{
 		RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,

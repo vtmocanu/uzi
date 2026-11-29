@@ -27,8 +27,9 @@ import (
 //
 //   - Priority: decision > terminal > status > telemetry, then the run whose last write is oldest.
 //   - Telemetry marks wait until 20 s after the run's last card write (the floor).
-//   - Reads: every RunCard read takes a permit from a rolling window of 100 a minute, so the read
-//     rate is bounded whatever the mark rate.
+//   - Reads: every RunCard read takes a permit from a rolling window of 100 a minute, taken
+//     immediately before the read (a pass that stops earlier spends none), so the read rate is
+//     bounded whatever the mark rate.
 //   - Limits: a denied or failed run keeps its entry with a not-before time (the budget's next
 //     token, a 429's Retry-After, or a backoff of 30 s doubling to 5 min). Nothing sleeps on a
 //     limit and nothing here blocks the notifier drain.
@@ -47,7 +48,12 @@ const (
 	cardMemoMax = 4096
 	// cardLinkRunsTimeout bounds the store reads of OnLinkConfirmed.
 	cardLinkRunsTimeout = 15 * time.Second
+	// cardQueueRetry is how soon a run is looked at again after the drain queue refused one of
+	// its events.
+	cardQueueRetry = 5 * time.Second
 )
+
+var _ CardStore = (*store.Queries)(nil)
 
 // CardStore is the card bookkeeping slice of the store. *store.Queries satisfies it; the notifier
 // discovers it on its NotifierStore, and the card writer stays off when the store lacks it.
@@ -98,8 +104,8 @@ func (n *Notifier) markCard(runID uuid.UUID, prio Priority) {
 	n.cards.mark(runID, prio, time.Time{})
 }
 
-// markCardAfter marks a run dirty at prio but not before at (zero: after the minimum backoff). An
-// entry that already exists keeps its own time.
+// markCardAfter marks a run dirty at prio but not before at (zero: after the minimum backoff),
+// whether or not the run already has an entry.
 func (n *Notifier) markCardAfter(runID uuid.UUID, prio Priority, at time.Time) {
 	if !n.cardActive() {
 		return
@@ -107,7 +113,7 @@ func (n *Notifier) markCardAfter(runID uuid.UUID, prio Priority, at time.Time) {
 	if at.IsZero() {
 		at = n.cards.now().Add(cardBackoffMin)
 	}
-	n.cards.mark(runID, prio, at)
+	n.cards.hold(runID, prio, at)
 }
 
 // MarkDecision marks a run for an immediate decision-priority card refresh: the owner resolved a
@@ -147,6 +153,7 @@ func (n *Notifier) OnLinkConfirmed(slackID string) {
 		n.logf("list linked user's runs", err)
 		return
 	}
+	n.cards.clearUndeliverable(user.ID)
 	for _, id := range ids {
 		n.markCard(id, PriorityStatus)
 	}
@@ -178,9 +185,14 @@ func permanentEditError(err error) bool {
 // cardMark is one run's dirty entry. gen counts marks, so a write that finishes can tell whether
 // another mark landed meanwhile (then the entry stays).
 type cardMark struct {
-	prio      Priority
+	prio Priority
+	// pend is the strongest priority of the marks received since the entry was last picked: when
+	// a write ends with the entry still dirty, only these marks are left to serve.
+	pend      Priority
 	gen       uint64
 	notBefore time.Time
+	// holdUntil is a not-before that survives a mark landing mid-write (a retry the caller paced).
+	holdUntil time.Time
 	fails     int
 }
 
@@ -207,6 +219,13 @@ type cardWriter struct {
 	wakeKeys  map[wakeKey]struct{} // armed or consumed
 	// editNotBefore is the method-wide not-before a 429 on chat.update set.
 	editNotBefore time.Time
+	// undeliverable is, per owner, until when a pass that found them undeliverable is not repeated
+	// (OnLinkConfirmed clears it).
+	undeliverable map[uuid.UUID]time.Time
+	// gateFails counts a run's consecutive failed gate closes, for the retry backoff.
+	gateFails map[uuid.UUID]int
+	// fingerprint is cardFingerprint; a test replaces it.
+	fingerprint func(string, []slack.Block) string
 
 	wake       chan struct{}
 	noPlan     atomic.Bool
@@ -221,6 +240,10 @@ func newCardWriter(n *Notifier) *cardWriter {
 		excluded:  make(map[uuid.UUID]struct{}),
 		wakeKeys:  make(map[wakeKey]struct{}),
 		wake:      make(chan struct{}, 1),
+
+		undeliverable: make(map[uuid.UUID]time.Time),
+		gateFails:     make(map[uuid.UUID]int),
+		fingerprint:   cardFingerprint,
 	}
 }
 
@@ -244,12 +267,36 @@ func (w *cardWriter) mark(runID uuid.UUID, prio Priority, notBefore time.Time) {
 		w.dirty[runID] = e
 	}
 	e.gen++
+	e.pend = max(e.pend, prio)
 	if prio > e.prio {
 		// A higher priority may be admitted where the entry's last attempt was denied.
 		e.prio = prio
 		if notBefore.IsZero() {
 			e.notBefore, e.fails = time.Time{}, 0
 		}
+	}
+	w.mu.Unlock()
+	w.signal()
+}
+
+// hold marks a run dirty at prio and keeps it from being served before at, even when it already
+// has an entry or a mark lands mid-write.
+func (w *cardWriter) hold(runID uuid.UUID, prio Priority, at time.Time) {
+	w.mu.Lock()
+	if _, ex := w.excluded[runID]; ex {
+		w.mu.Unlock()
+		return
+	}
+	e := w.dirty[runID]
+	if e == nil {
+		e = &cardMark{}
+		w.dirty[runID] = e
+	}
+	e.gen++
+	e.pend = max(e.pend, prio)
+	e.prio = max(e.prio, prio)
+	if at.After(e.holdUntil) {
+		e.holdUntil = at
 	}
 	w.mu.Unlock()
 	w.signal()
@@ -312,12 +359,48 @@ func (w *cardWriter) takeRead(now time.Time) (at time.Time, ok bool) {
 	return time.Time{}, true
 }
 
-// refundRead gives back the newest permit: the pass learned it needed no read.
-func (w *cardWriter) refundRead() {
+// isUndeliverable reports whether a pass found the owner undeliverable recently.
+func (w *cardWriter) isUndeliverable(userID uuid.UUID, now time.Time) bool {
 	w.mu.Lock()
-	if n := len(w.reads); n > 0 {
-		w.reads = w.reads[:n-1]
+	defer w.mu.Unlock()
+	return w.undeliverable[userID].After(now)
+}
+
+func (w *cardWriter) setUndeliverable(userID uuid.UUID, until time.Time) {
+	w.mu.Lock()
+	if len(w.undeliverable) >= cardMemoMax {
+		clear(w.undeliverable)
 	}
+	w.undeliverable[userID] = until
+	w.mu.Unlock()
+}
+
+func (w *cardWriter) clearUndeliverable(userID uuid.UUID) {
+	w.mu.Lock()
+	delete(w.undeliverable, userID)
+	w.mu.Unlock()
+}
+
+// gateCloseRetryAt is when a failed gate close is tried again: not before the admission budget's
+// next token (admit, or zero), and not sooner than a backoff that doubles with each failure.
+func (w *cardWriter) gateCloseRetryAt(runID uuid.UUID, admit time.Time) time.Time {
+	w.mu.Lock()
+	if _, ok := w.gateFails[runID]; !ok && len(w.gateFails) >= cardMemoMax {
+		clear(w.gateFails)
+	}
+	w.gateFails[runID]++
+	fails := w.gateFails[runID]
+	w.mu.Unlock()
+	at := w.now().Add(backoffFor(fails))
+	if admit.After(at) {
+		at = admit
+	}
+	return at
+}
+
+func (w *cardWriter) gateCloseDone(runID uuid.UUID) {
+	w.mu.Lock()
+	delete(w.gateFails, runID)
 	w.mu.Unlock()
 }
 
@@ -375,6 +458,9 @@ func (w *cardWriter) pick(now time.Time) (runID uuid.UUID, prio Priority, gen ui
 	var bestLast time.Time
 	for id, e := range w.dirty {
 		due := e.notBefore
+		if e.holdUntil.After(due) {
+			due = e.holdUntil
+		}
 		if e.prio == PriorityTelemetry {
 			if lw, ok := w.lastWrite[id]; ok {
 				if f := lw.Add(cardTelemetryFloor); f.After(due) {
@@ -388,10 +474,16 @@ func (w *cardWriter) pick(now time.Time) (runID uuid.UUID, prio Priority, gen ui
 			}
 			continue
 		}
-		lw := w.lastWrite[id]
+		lw, written := w.lastWrite[id]
+		if !written {
+			lw = now // never written (or forgotten) counts as just written: it must not win every tie
+		}
 		if !found || e.prio > prio || (e.prio == prio && lw.Before(bestLast)) {
 			runID, prio, gen, found, bestLast = id, e.prio, e.gen, true, lw
 		}
+	}
+	if found {
+		w.dirty[runID].pend = 0 // from here on, pend holds only the marks this serve did not see
 	}
 	return runID, prio, gen, found, next
 }
@@ -406,11 +498,14 @@ func (w *cardWriter) finish(runID uuid.UUID, gen uint64, res cardResult, now tim
 	if !res.retry {
 		if e.gen == gen {
 			delete(w.dirty, runID)
-		} else { // a mark landed mid-write: the entry stays, ready now
+		} else { // a mark landed mid-write: the entry stays, ready now, at the strength of those marks only
 			e.notBefore, e.fails = time.Time{}, 0
+			e.prio, e.pend = e.pend, 0
 		}
 		return
 	}
+	e.prio = max(e.prio, e.pend)
+	e.pend = 0
 	at := res.at
 	if res.backoff {
 		e.fails++
@@ -485,7 +580,7 @@ func isInvalidBlocks(err error) bool { return strings.Contains(err.Error(), "inv
 func (w *cardWriter) renderCard(v cardView, base string) (blocks []slack.Block, fallback, fp string) {
 	v.planFallback = v.planFallback || w.noPlan.Load()
 	blocks, fallback = cardBlocks(v, base, cardNonce)
-	return blocks, fallback, cardFingerprint(fallback, blocks)
+	return blocks, fallback, w.fingerprint(fallback, blocks)
 }
 
 // writeCard serves one run's mark: it reads the run, renders its card and makes the one write the
@@ -495,10 +590,6 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 	src := n.runCardSource()
 	if src == nil || n.cardStore == nil {
 		return cardResult{} // the card was switched off: nothing to do
-	}
-	now := w.now()
-	if at, ok := w.takeRead(now); !ok {
-		return cardResult{retry: true, at: at}
 	}
 
 	// The run context first: its last_seq is the card_seq, so an event landing before RunCard
@@ -518,11 +609,17 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 	}
 	cardSeq := int64(rc.LastSeq)
 
+	// An owner found undeliverable stays so for a backoff, so their marks cost no verifier call;
+	// OnLinkConfirmed lifts it. The mark is dropped either way: a relink re-marks.
+	if w.isUndeliverable(rc.UserID, w.now()) {
+		return cardResult{}
+	}
 	channel, _, verdict := n.verifier.VerifiedDM(ctx, rc.UserID)
 	switch verdict {
 	case VerdictMatch:
 	case VerdictUndeliverable:
-		return cardResult{} // unlinked, opted out or deactivated: nothing may be sent; a relink re-marks
+		w.setUndeliverable(rc.UserID, w.now().Add(cardBackoffMin))
+		return cardResult{} // unlinked, opted out or deactivated: nothing may be sent
 	default:
 		return cardFail()
 	}
@@ -542,10 +639,13 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 	editBlock := w.editNotBefore
 	w.mu.Unlock()
 	if hasAnchor && w.now().Before(editBlock) && n.verifier.Check(channel, anchor) == VerdictMatch {
-		w.refundRead()
 		return cardResult{retry: true, at: editBlock}
 	}
 
+	// The permit is taken here, right before the read it pays for.
+	if at, ok := w.takeRead(w.now()); !ok {
+		return cardResult{retry: true, at: at}
+	}
 	dto, readAt, err := src.RunCard(ctx, rc.UserID, runID)
 	if err != nil {
 		n.logf("card: read run", err)
@@ -557,6 +657,17 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 	blocks, fallback, fp := w.renderCard(view, base)
 	meta := &cardMeta{fingerprint: fp, seq: cardSeq, status: rc.Status + "|" + rc.Health, final: view.Terminal}
 	render := func() (string, []slack.Block) { return fallback, blocks }
+	// Slack refused the plan block (invalid_blocks): render the plan as a bullet list from now on,
+	// for the life of the process, and let the caller retry once with the new render.
+	meta.replan = func() (string, []slack.Block) {
+		w.noPlanOnce.Do(func() {
+			n.logger.Warn("slack card: plan blocks rejected by Slack (invalid_blocks); rendering plans as lists from now on")
+		})
+		w.noPlan.Store(true)
+		blocks, fallback, fp = w.renderCard(view, base)
+		meta.fingerprint = fp
+		return fallback, blocks
+	}
 	w.setLastWrite(runID, w.now())
 
 	switch {
@@ -580,8 +691,9 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 	}
 
 	// A live anchor on the verified DM: an equal fingerprint makes no call.
-	current := anchor
-	if anchor.CardFingerprint.Valid && anchor.CardFingerprint.String == fp {
+	var current store.SlackRunMessage
+	// An empty fingerprint (a render that could not be hashed) never matches: the card is written.
+	if fp != "" && anchor.CardFingerprint.Valid && anchor.CardFingerprint.String == fp {
 		row, err := n.cardStore.RecordSlackCardCheck(ctx, store.RecordSlackCardCheckParams{
 			CardSeq: pgtype.Int8{Int64: meta.seq, Valid: true}, CardRenderedStatus: pgconv.Text(meta.status), Final: meta.final,
 			RunID: runID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
@@ -613,20 +725,13 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 				break
 			}
 			if attempt == 0 && isInvalidBlocks(err) && hasPlanBlock(blocks) {
-				// Slack refused the plan block: render the plan as a bullet list from now on, for
-				// the life of the process, and retry once through the same admission.
-				w.noPlanOnce.Do(func() {
-					n.logger.Warn("slack card: plan blocks rejected by Slack (invalid_blocks); rendering plans as lists from now on")
-				})
-				w.noPlan.Store(true)
-				blocks, fallback, fp = w.renderCard(view, base)
-				meta.fingerprint = fp
+				meta.replan() // retried once, through the same admission
 				continue
 			}
 			return n.cardEditFailed(err, editPrio)
 		}
 		row, err := n.cardStore.RecordSlackCardRender(ctx, store.RecordSlackCardRenderParams{
-			CardFingerprint: pgconv.Text(meta.fingerprint), CardSeq: pgtype.Int8{Int64: meta.seq, Valid: true},
+			CardFingerprint: pgconv.TextOrNull(meta.fingerprint), CardSeq: pgtype.Int8{Int64: meta.seq, Valid: true},
 			CardRenderedStatus: pgconv.Text(meta.status), Final: meta.final,
 			RunID: runID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
 		})
@@ -683,7 +788,10 @@ func (n *Notifier) afterRootMoved(rc store.GetSlackRunContextRow) {
 	select {
 	case n.ch <- stateEvent{runID: rc.ID, status: rc.Status}:
 	default:
-		n.logger.Warn("slack notifier: queue full, the card writer's state event was dropped; the next event restores the thread", "run", rc.ID.String())
+		// A quiet run has no next event: look at it again soon, so the thread check re-drives the
+		// gate or question the event would have.
+		n.logger.Warn("slack notifier: queue full, the card writer's state event was dropped; the run is re-marked", "run", rc.ID.String())
+		n.markCardAfter(rc.ID, cardEventPrio(rc.Status), n.cards.now().Add(cardQueueRetry))
 	}
 }
 
@@ -727,7 +835,8 @@ func (n *Notifier) enqueueReconcile(runID uuid.UUID) {
 	case n.ch <- stateEvent{runID: runID, reconcile: true}:
 	default:
 		n.reconcileQueued.Delete(runID)
-		n.logger.Warn("slack notifier: queue full, dropping a thread reconcile", "run", runID.String())
+		n.logger.Warn("slack notifier: queue full, dropping a thread reconcile; the run is re-marked", "run", runID.String())
+		n.markCardAfter(runID, PriorityStatus, n.cards.now().Add(cardQueueRetry))
 	}
 }
 

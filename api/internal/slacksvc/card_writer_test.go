@@ -95,12 +95,19 @@ type cardPoster struct {
 	prios  []Priority
 	// updErr decides, per UpdateBlocks call (1-based), whether it fails.
 	updErr func(call int, ts string, blks []slack.Block) error
+	// postErr decides, per PostBlocks call, whether it fails (the attempt is still recorded).
+	postErr func(thread string, blks []slack.Block) error
 }
 
 func (p *cardPoster) PostBlocks(ctx context.Context, ch, thread, fb string, blks []slack.Block) (string, error) {
 	p.mu.Lock()
 	p.posted = append(p.posted, blks)
 	p.mu.Unlock()
+	if p.postErr != nil {
+		if err := p.postErr(thread, blks); err != nil {
+			return "", err
+		}
+	}
 	return p.fakePoster.PostBlocks(ctx, ch, thread, fb, blks)
 }
 
@@ -112,7 +119,7 @@ func (p *cardPoster) UpdateBlocks(ctx context.Context, ch, ts, fb string, blks [
 	p.mu.Unlock()
 	if p.updErr != nil {
 		if err := p.updErr(call, ts, blks); err != nil {
-			p.fakePoster.updateBlocks = append(p.fakePoster.updateBlocks, updateBlockCall{channel: ch, ts: ts, fallback: fb})
+			p.updateBlocks = append(p.updateBlocks, updateBlockCall{channel: ch, ts: ts, fallback: fb})
 			return err
 		}
 	}

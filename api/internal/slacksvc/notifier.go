@@ -200,7 +200,7 @@ type Notifier struct {
 	weeklyLimit func(ctx context.Context, runID uuid.UUID) *apitypes.WeeklyLimitDTO
 	// verifier gates every outbound run call on the owner's current verified DM (PRD #4845).
 	verifier *DeliveryVerifier
-	// anchorMoved are the OnAnchorMoved listeners, called from the drain after a swap.
+	// anchorMoved are the OnAnchorMoved listeners, called from the writer or drain goroutine after a swap.
 	anchorMoved []func(runID uuid.UUID, old, replacement store.SlackRunMessage)
 	// cardSource is the run card source (SetRunCardSource); nil keeps today's root rendering.
 	cardSource atomic.Pointer[cardSourceBox]
@@ -255,7 +255,7 @@ func WithDeliveryVerifier(v *DeliveryVerifier) NotifierOption {
 	return func(n *Notifier) { n.verifier = v }
 }
 
-// OnAnchorMoved registers a listener called, from the drain goroutine, after a run's anchor was
+// OnAnchorMoved registers a listener called, from the goroutine that made the swap (the card writer once a card source is set, else the drain), after a run's anchor was
 // swapped to a replacement root (PRD #4845): old is the invalidated anchor, replacement the
 // installed one. Register before Run; listeners must not block.
 func (n *Notifier) OnAnchorMoved(fn func(runID uuid.UUID, old, replacement store.SlackRunMessage)) {

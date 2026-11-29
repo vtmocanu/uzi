@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,6 +28,7 @@ func fixedNonce() string { return "n0nce" }
 // JSON with testdata/card_<name>.json.
 func cardGolden(t *testing.T, name string, rc store.GetSlackRunContextRow, dto apitypes.RunDTO, pp *publicationPark) {
 	t.Helper()
+	dto.Status = rc.Status // the DTO and the run row describe one run
 	renderGolden(t, name, projectCard(dto, rc, pp, cardRead))
 }
 
@@ -43,12 +45,12 @@ func renderGolden(t *testing.T, name string, v cardView) {
 	got = append(got, '\n')
 	path := filepath.Join("testdata", "card_"+name+".json")
 	if *updateCardGoldens {
-		if err := os.WriteFile(path, got, 0o644); err != nil {
+		if err := os.WriteFile(path, got, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		return
 	}
-	want, err := os.ReadFile(path)
+	want, err := fs.ReadFile(os.DirFS("testdata"), "card_"+name+".json")
 	if err != nil {
 		t.Fatalf("missing golden (run with -update): %v", err)
 	}
@@ -361,7 +363,7 @@ func TestCardPlanWindowKeepsActiveMilestone(t *testing.T) {
 
 func TestCardTerminalCompactLayout(t *testing.T) {
 	rc, dto := cardRCUsage(cardRC()), cardDTO()
-	rc.Status = "completed"
+	rc.Status, dto.Status = "completed", "completed"
 	fin := cardRead
 	dto.FinishedAt = &fin
 	dto.BudgetUsedSeconds = ip(72 * 60)
@@ -441,7 +443,8 @@ func TestCardHostileTitleStaysLiteral(t *testing.T) {
 	if !note {
 		t.Errorf("note not emitted as literal rich text: %q", e.rich)
 	}
-	if !strings.Contains(fallback, "<!here>/acme#4812") {
+	// The fallback is the message text, which Slack reads as mrkdwn: the repo path is escaped.
+	if strings.Contains(fallback, "<!here>") || !strings.Contains(fallback, "&lt;!here&gt;/acme#4812") {
 		t.Errorf("fallback = %q", fallback)
 	}
 }
@@ -455,7 +458,7 @@ func TestCardTokenShapedStringsAreScrubbed(t *testing.T) {
 	dto.CurrentActivity.Detail = "curl -H " + tok
 	dto.Milestones[0].Title = "rotate " + gl
 	// a zero-width rune must not hide the token from the scrub
-	dto.Milestones[1].Title = "x" + tok[:6] + "​" + tok[6:]
+	dto.Milestones[1].Title = "x" + tok[:6] + "\u200b" + tok[6:]
 	rc.Status = "failed"
 	rc.FailureReason = pgtype.Text{String: "boom " + tok, Valid: true}
 	for _, c := range []struct{ name string }{{"live"}, {"terminal"}} {
@@ -548,7 +551,7 @@ func TestCardTextInvalidUTF8AndSurrogates(t *testing.T) {
 		"lone surrogate bytes": "ab\xed\xa0\x80cd",
 		"truncated multibyte":  "ab\xe2\x82cd",
 		"stray continuation":   "ab\x80\x80cd",
-		"control and bidi":     "ab\x00‮cd​",
+		"control and bidi":     "ab\x00\u202ecd\u200b",
 	}
 	for name, in := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -684,5 +687,88 @@ func TestCardDateTokenFormat(t *testing.T) {
 	blocks := mustBlocks(projectCard(cardDTO(), cardRCUsage(cardRC()), nil, cardRead))
 	if all := emittedText(t, blocks).all(); strings.Contains(all, " ago") {
 		t.Fatalf("relative time in the card: %q", all)
+	}
+}
+
+// hostileCard fills every untrusted string the card renders with a marker-bearing, mention- and
+// link-shaped value, so a field that reaches mrkdwn instead of plain or rich text shows up.
+func TestCardHostileFieldsNeverReachMrkdwn(t *testing.T) {
+	hostile := func(name string) string { return "<!channel> <@U123> <https://evil.example|" + name + "> " + name }
+	rc, dto := cardRC(), cardDTO()
+	rc.PathWithNamespace = hostile("repo")
+	rc.IssueTitle = hostile("title")
+	v := projectCard(dto, rc, nil, cardRead)
+	v.Engine = CardEngine{Harness: hostile("harness"), Model: hostile("model"), ModelConfigured: true}
+	v.QueueWhy = hostile("queue")
+	v.Progress.Phase = hostile("phase")
+	v.Activity = &CardActivity{Agent: hostile("agent"), AgentLabel: hostile("agentlabel"), Tool: hostile("tool"), Detail: hostile("detail"), At: cardRead}
+	v.Milestones.IDs = []string{hostile("msid")}
+	v.Milestones.Titles = map[string]string{v.Milestones.IDs[0]: hostile("mstitle")}
+	v.Milestones.Completed, v.Milestones.InProgress = nil, nil
+
+	live := emittedText(t, mustBlocks(v))
+	fin := projectCard(cardDTO(), func() store.GetSlackRunContextRow {
+		r := cardRC()
+		r.Status, r.FailureReason = "failed", pgtype.Text{String: hostile("failure"), Valid: true}
+		return r
+	}(), nil, cardRead)
+	failed := emittedText(t, mustBlocks(fin))
+
+	for name, e := range map[string]emitted{"live": live, "failed": failed} {
+		for _, m := range e.mrkdwn {
+			for _, bad := range []string{"<!channel>", "<@U123>", "evil.example"} {
+				if strings.Contains(m, bad) {
+					t.Errorf("%s card: mrkdwn text %q carries untrusted %q", name, m, bad)
+				}
+			}
+		}
+		for _, l := range e.links {
+			if strings.Contains(l, "evil") {
+				t.Errorf("%s card: link built from untrusted text: %q", name, l)
+			}
+		}
+	}
+	for _, field := range []string{"repo", "title", "harness", "model", "queue", "phase", "agent", "tool", "detail", "mstitle"} {
+		if !strings.Contains(live.all(), field) {
+			t.Errorf("hostile %s never reached the card, so its escaping is untested", field)
+		}
+	}
+	if !strings.Contains(failed.all(), "failure") {
+		t.Error("hostile failure reason never reached the card")
+	}
+}
+
+func TestCardPlanTaskIDsAreUnique(t *testing.T) {
+	rc, dto := cardRC(), cardDTO()
+	v := projectCard(dto, rc, nil, cardRead)
+	// "M2" is also what the empty id at index 1 falls back to; the two long ids truncate alike.
+	long := strings.Repeat("a", cardShortMax+5)
+	v.Milestones.IDs = []string{"M2", "", long + "x", long + "y", "M2"}
+	v.Milestones.Titles = map[string]string{}
+	seen := map[string]bool{}
+	for _, b := range mustBlocks(v) {
+		pb, ok := b.(planBlock)
+		if !ok {
+			continue
+		}
+		if len(pb.tasks) != 5 {
+			t.Fatalf("want 5 tasks, got %d", len(pb.tasks))
+		}
+		for _, tk := range pb.tasks {
+			if seen[tk.ID] {
+				t.Errorf("duplicate task id %q in %+v", tk.ID, pb.tasks)
+			}
+			seen[tk.ID] = true
+		}
+		return
+	}
+	t.Fatal("no plan block")
+}
+
+func TestCardMRLinkURLIsEscapedAndFallbackRepoIsEscaped(t *testing.T) {
+	v := projectCard(cardDTO(), cardRC(), nil, cardRead)
+	v.MRURL, v.MRLabel = "https://github.com/acme/api/pull/1?a=1&b=<2>", "PR #1"
+	if got := mrElem(v); strings.Contains(got, "<2>") || !strings.Contains(got, "&amp;b=&lt;2&gt;") {
+		t.Errorf("mrElem = %q", got)
 	}
 }

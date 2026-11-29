@@ -62,6 +62,10 @@ type cardMeta struct {
 	seq         int64
 	status      string // composite `status|health`
 	final       bool
+	// replan re-renders the card with the plan as a list after Slack refused the plan block
+	// (invalid_blocks) and returns the new fallback and blocks; it also updates fingerprint. The
+	// create and replace paths retry their post once with it.
+	replan func() (fallback string, blocks []slack.Block)
 }
 
 // sendAnchoredCard is sendAnchored for the card writer when meta is set: a Mismatch then replaces
@@ -88,7 +92,7 @@ func (n *Notifier) sendAnchoredCard(ctx context.Context, rc store.GetSlackRunCon
 	}
 }
 
-// replaceAnchor moves a run whose owner's verified DM is no longer its anchor's to a fresh root:
+// replaceAnchorCard moves a run whose owner's verified DM is no longer its anchor's to a fresh root:
 //
 //  1. invalidate the old anchor (fenced to its coordinates; no row = the anchor already moved,
 //     stop and let the next event re-read it);
@@ -96,16 +100,12 @@ func (n *Notifier) sendAnchoredCard(ctx context.Context, rc store.GetSlackRunCon
 //  3. swap the anchor to it, a compare-and-swap on the old coordinates;
 //  4. tell the OnAnchorMoved listeners.
 //
+// meta (nil = none) is the card render meta recorded with the swap.
+//
 // A lost swap deletes the new post (another writer owns the anchor now). Any other swap error
 // keeps the post: whether the swap applied is unknown, and a delete could orphan a live root.
 // A failure after step 1 leaves the anchor invalidated, which every later event reads as a
 // Mismatch and retries.
-func (n *Notifier) replaceAnchor(ctx context.Context, rc store.GetSlackRunContextRow, old store.SlackRunMessage,
-	render func() (string, []slack.Block)) (store.SlackRunMessage, bool) {
-	return n.replaceAnchorCard(ctx, rc, old, render, nil)
-}
-
-// replaceAnchorCard is replaceAnchor that records the card render meta (nil = none) with the swap.
 func (n *Notifier) replaceAnchorCard(ctx context.Context, rc store.GetSlackRunContextRow, old store.SlackRunMessage,
 	render func() (string, []slack.Block), meta *cardMeta) (store.SlackRunMessage, bool) {
 	if _, err := n.store.InvalidateSlackRunDelivery(ctx, store.InvalidateSlackRunDeliveryParams{
@@ -121,7 +121,7 @@ func (n *Notifier) replaceAnchorCard(ctx context.Context, rc store.GetSlackRunCo
 	var ts string
 	res := n.verifier.sendRun(ctx, rc.UserID, ToVerifiedDM(), func(ch string) error {
 		var err error
-		ts, err = n.poster.PostBlocks(ctx, ch, "", fallback, blocks)
+		ts, err = n.postRoot(ctx, ch, &fallback, &blocks, meta)
 		return err
 	})
 	if res.Verdict != VerdictMatch {
@@ -169,7 +169,7 @@ func (n *Notifier) postFirstRootCard(ctx context.Context, rc store.GetSlackRunCo
 	var ts string
 	res := n.verifier.sendRun(ctx, rc.UserID, ToVerifiedDM(), func(ch string) error {
 		var err error
-		ts, err = n.poster.PostBlocks(ctx, ch, "", fallback, blocks)
+		ts, err = n.postRoot(ctx, ch, &fallback, &blocks, meta)
 		return err
 	})
 	if res.Verdict != VerdictMatch {
@@ -197,9 +197,20 @@ func (n *Notifier) postFirstRootCard(ctx context.Context, rc store.GetSlackRunCo
 	return saved, true, stepOK
 }
 
+// postRoot posts a top-level root. A card post (meta set) that Slack refuses for its plan block
+// is retried once with the plan as a list; *fallback and *blocks then hold what was posted.
+func (n *Notifier) postRoot(ctx context.Context, ch string, fallback *string, blocks *[]slack.Block, meta *cardMeta) (string, error) {
+	ts, err := n.poster.PostBlocks(ctx, ch, "", *fallback, *blocks)
+	if err != nil && meta != nil && meta.replan != nil && isInvalidBlocks(err) && hasPlanBlock(*blocks) {
+		*fallback, *blocks = meta.replan()
+		ts, err = n.poster.PostBlocks(ctx, ch, "", *fallback, *blocks)
+	}
+	return ts, err
+}
+
 // params is the render metadata as the insert and swap queries take it.
 func (m *cardMeta) params(now time.Time) (fp pgtype.Text, seq pgtype.Int8, status pgtype.Text, final pgtype.Timestamptz) {
-	fp, seq, status = pgconv.Text(m.fingerprint), pgtype.Int8{Int64: m.seq, Valid: true}, pgconv.Text(m.status)
+	fp, seq, status = pgconv.TextOrNull(m.fingerprint), pgtype.Int8{Int64: m.seq, Valid: true}, pgconv.Text(m.status)
 	if m.final {
 		final = pgtype.Timestamptz{Time: now, Valid: true}
 	}
