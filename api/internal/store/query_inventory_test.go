@@ -1133,6 +1133,8 @@ var queryInventory = []queryPin{
 		"declared when this file joined the inventory for PRD #3250; no test names this query. It runs inside the credential finisher or promoter path, which no test asserts statement by statement, so it is not observed here"},
 	{"RewriteProviderDestinationHoldStale", "credential_disabled.sql", "TestProviderDestinationHoldGoesStaleWhileParkedLiveDB",
 		"../workersvc: reached through the promoter pass; asserts the destination hold becomes provider_binding_stale with the pause anchor kept and that re-allowlisting never re-queues it"},
+	{"RewriteProviderDestinationHoldNotGranted", "credential_disabled.sql", "TestOperatorPromoterRevokedGrantRewritesHoldLiveDB",
+		"../workersvc: reached through the promoter pass; asserts a revoked organization grant rewrites the destination hold to provider_not_granted, which never auto-promotes"},
 	{"ListCredentialDisabledUsers", "credential_disabled.sql", "TestCredentialDisabledUsersWorklistLiveDB",
 		"the promoter sweep's owner worklist"},
 	{"LockCredentialDisabledRunForPromotion", "credential_disabled.sql", "TestCredentialPromoterTriggersLiveDB",
