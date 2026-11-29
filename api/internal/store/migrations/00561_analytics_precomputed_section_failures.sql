@@ -9,13 +9,17 @@ SET LOCAL lock_timeout = '5s';
 -- deletes its section's row in its own transaction, as the last statement before COMMIT.
 --
 -- LOCK ORDER. Publisher: state row (guarded UPDATE) -> docs rows -> section-failure row. A failure
--- record touches only the section-failure row and only reads the state row, so it never waits on a
--- deleter's state row lock beyond a share lock check. The 00559 trigger never touches this table.
+-- record touches only the section-failure row and only reads the state row (no row lock), so it never
+-- waits on a deleter. It may wait on a publisher's uncommitted delete of its own section row, and a
+-- publisher never waits on it. The 00559 trigger never touches this table.
 --
--- Failure records no longer write the state row, so a REPEATABLE READ or SERIALIZABLE users/repos
--- deleter can hit SQLSTATE 40001 at COMMIT when, after its snapshot, another transaction committed
--- on the state row: a publish, another users/repos delete or a TRUNCATE, or (only during a
--- mixed-version roll) an old replica's failure record. It fails closed; nothing is left behind.
+-- Since new replicas' failure records no longer write the state row, the remaining causes of SQLSTATE
+-- 40001 for a REPEATABLE READ or SERIALIZABLE users/repos deleter at COMMIT are a publish, another
+-- users/repos delete or a TRUNCATE, and (only during a mixed-version roll) an old replica's failure
+-- record, each committed on the state row after the deleter's snapshot. It fails closed; nothing is
+-- left behind. During a roll, old replicas back off only on the shared state-row failure_count, which
+-- new replicas no longer increment, so old replicas do not back off on a new replica's failures:
+-- extra build attempts during the roll, never wrong data.
 --
 -- MIXED-VERSION ROLL, Spend only. Old replicas never read or write this table and their publish
 -- resets only the shared state-row columns, so a new replica's spend row can survive an old

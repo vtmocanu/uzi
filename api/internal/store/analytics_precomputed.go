@@ -34,10 +34,15 @@ import (
 //     the LAST statement of its own transaction, so a reader of the single-statement status sees the
 //     old generation with the old count, or the new generation with no failure, never a mix. Lock
 //     order is state row, then docs, then the section-failure row; the 00559 trigger never touches
-//     the failure table. Because failure records no longer write the state row, a REPEATABLE READ or
-//     SERIALIZABLE users/repos deleter can hit SQLSTATE 40001 when another transaction committed on
-//     the state row after its snapshot (a publish, another delete, a TRUNCATE, or an old replica's
-//     failure record during a mixed-version roll); it fails closed.
+//     the failure table. A failure record only reads the state row (no row lock), so it never waits on
+//     a deleter; it may wait on a publisher's uncommitted delete of its own section row, and a
+//     publisher never waits on it. Since new replicas' failure records no longer write the state row,
+//     the remaining causes of SQLSTATE 40001 for a REPEATABLE READ or SERIALIZABLE users/repos deleter
+//     are a publish, another users/repos delete or TRUNCATE, and (only during a mixed-version roll) an
+//     old replica's failure record, each committed on the state row after the deleter's snapshot; it
+//     fails closed. During a roll, old replicas back off only on the shared state-row failure_count,
+//     which new replicas no longer increment, so old replicas do not back off on a new replica's
+//     failures: extra build attempts during the roll, never wrong data.
 
 // Phase names reported to an observer (RunBuildObserved, PublishObserved) at the point of failure.
 const (
@@ -97,6 +102,9 @@ type analyticsPrecomputeHooks struct {
 	// rollbackFault replaces the build's rollback: a non-nil error is its result and the real
 	// rollback is skipped.
 	rollbackFault func() error
+	// extraBuildSettings are appended to RunBuild's SET LOCAL statements, so a test can make one
+	// fail with the transaction already open.
+	extraBuildSettings []string
 }
 
 // AnalyticsPrecomputeSession is a hijacked connection holding the build's advisory lock. The
@@ -281,7 +289,8 @@ func (s *AnalyticsPrecomputeSession) RunBuildObserved(ctx context.Context, obser
 	}
 	// JIT off for the reason RunAnalyticsSnapshot records; force_custom_plan keeps a long-lived
 	// session from planning the build statements with a generic plan.
-	tx, snap, err := beginAnalyticsTx(ctx, s.conn, []string{"SET LOCAL jit = off", "SET LOCAL plan_cache_mode = force_custom_plan"})
+	settings := append([]string{"SET LOCAL jit = off", "SET LOCAL plan_cache_mode = force_custom_plan"}, s.hooks.extraBuildSettings...)
+	tx, snap, err := beginAnalyticsTx(ctx, s.conn, settings)
 	if tx == nil {
 		if observe != nil {
 			observe(AnalyticsBuildPhaseBegin, err)

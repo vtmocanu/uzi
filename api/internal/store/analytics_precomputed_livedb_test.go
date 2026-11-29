@@ -840,8 +840,9 @@ func TestAnalyticsPrecomputeNoDeadlockLiveDB(t *testing.T) {
 	}
 }
 
-// Mutation it must catch: Publish that does not compare the counter the build read, or a build
-// that reads its counter outside the snapshot its documents come from. Two sections, one delete
+// Mutation it must catch: Publish that does not compare the counter the build read. It does not
+// interleave a delete between a build's counter read and its document reads, so it does not prove
+// the counter and the documents share one snapshot. Two sections, one delete
 // each: A's snapshot is open when the delete commits (refused, nothing stored); B's build starts
 // after the delete and derives its document from ids read inside its own snapshot (published at the
 // new counter, without the deleted id).
@@ -1495,7 +1496,7 @@ func TestAnalyticsPrecomputeSectionFailureIsolationLiveDB(t *testing.T) {
 }
 
 // Mutation it must catch: a publish whose failure reset is a separate transaction (before or after
-// the set swap), or a status read built from more than one statement. While the publisher is paused
+// the set swap). It does not test the status read's own atomicity (nothing commits during the read). While the publisher is paused
 // after its last statement, a single-statement reader sees the old generation with the old count; after
 // COMMIT, the new generation with no failure.
 func TestAnalyticsPrecomputeFailureResetVisibilityLiveDB(t *testing.T) {
@@ -1740,6 +1741,34 @@ func TestAnalyticsPrecomputePhaseObservationLiveDB(t *testing.T) {
 			t.Fatalf("err = %v, want the rollback error joined", err)
 		}
 	})
+	t.Run("SET LOCAL failure with the transaction open is observed before the rollback", func(t *testing.T) {
+		e := apOpenEnv(t)
+		s := e.open(t)
+		evs, obs := newRecorder()
+		s.hooks.rollbackFault = func() error { *evs = append(*evs, event{kind: "rollback"}); return deadline }
+		s.hooks.extraBuildSettings = []string{"SET LOCAL jit = 'not-a-bool'"}
+		err := s.RunBuildObserved(e.ctx, obs, noFn(t))
+		if err == nil || len(*evs) != 2 || (*evs)[0].kind != "observe" || (*evs)[0].phase != AnalyticsBuildPhaseBegin || (*evs)[0].err == nil || errors.Is((*evs)[0].err, deadline) || (*evs)[1].kind != "rollback" {
+			t.Fatalf("err = %v, events = %+v, want observe(begin, the SET LOCAL error) then the rollback", err, *evs)
+		}
+		if !errors.Is(err, deadline) {
+			t.Fatalf("err = %v, want the rollback error joined", err)
+		}
+	})
+	t.Run("publish failure is observed before the rollback, with the primary error", func(t *testing.T) {
+		e := apOpenEnv(t)
+		s := e.open(t)
+		evs, obs := newRecorder()
+		counter := e.counterOf(t, s)
+		s.hooks.rollbackFault = func() error { *evs = append(*evs, event{kind: "rollback"}); return deadline }
+		err := s.PublishObserved(e.ctx, obs, apSection, counter+7, apNow(), apDocs("A", "a"))
+		if len(*evs) != 2 || (*evs)[0].kind != "observe" || (*evs)[0].phase != AnalyticsPublishPhase || !errors.Is((*evs)[0].err, ErrAnalyticsPrecomputedInvalidated) || errors.Is((*evs)[0].err, deadline) || (*evs)[1].kind != "rollback" {
+			t.Fatalf("err = %v, events = %+v, want observe(publish, invalidated) then the rollback", err, *evs)
+		}
+		if !errors.Is(err, ErrAnalyticsPrecomputedInvalidated) || !errors.Is(err, deadline) {
+			t.Fatalf("err = %v, want the invalidation joined with the rollback error", err)
+		}
+	})
 	t.Run("fn error then rollback timeout observes only the fn error", func(t *testing.T) {
 		e := apOpenEnv(t)
 		s := e.open(t)
@@ -1951,8 +1980,18 @@ func TestAnalyticsPrecomputeDeleteOrderingLiveDB(t *testing.T) {
 					if got := e.counter(t); got != counter {
 						t.Fatalf("counter = %d, want it unchanged at %d", got, counter)
 					}
-					// A retried delete (a new transaction) clears the set.
-					raExec(e.ctx, t, e.pool, stmt, arg)
+					// A retried delete (a new transaction at the isolation level that failed) clears the set.
+					rd, err := e.pool.BeginTx(e.ctx, pgx.TxOptions{IsoLevel: lv.iso})
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = rd.Rollback(context.Background()) })
+					if _, err := rd.Exec(e.ctx, stmt, arg); err != nil {
+						t.Fatalf("retried delete at %s: %v", lv.name, err)
+					}
+					if err := rd.Commit(e.ctx); err != nil {
+						t.Fatalf("retried delete COMMIT at %s: %v", lv.name, err)
+					}
 				} else if derr != nil {
 					t.Fatalf("deleter COMMIT: %v", derr)
 				}
