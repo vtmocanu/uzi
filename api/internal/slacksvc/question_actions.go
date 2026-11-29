@@ -319,22 +319,16 @@ func (q *QuestionActions) reportSubmitFailure(ctx context.Context, err error, sl
 	}
 }
 
-// noticeUncertain posts the "may not have been recorded" notice, but only when the actor still
-// resolves to the same confirmed user and their DM is still the anchor's channel: the notice
-// is a message to a person, and it must not go to a channel or a user the world has moved off.
-// It runs on a context the caller made fresh when the work's own context may be dead.
+// noticeUncertain posts the "may not have been recorded" notice through postVerifiedNotice, so
+// it goes out only when the actor still resolves to the same confirmed user, still owns the run,
+// and their DM is still the anchor's channel; with no anchor channel it posts nothing. The
+// notice is a message to a person, and it must not go to a channel, a run or a user the world
+// has moved off. It runs on a context the caller made fresh when the work's own context may be
+// dead.
 func (q *QuestionActions) noticeUncertain(ctx context.Context, slackID string, v verified) {
-	user, err := q.store.GetConfirmedUserBySlackID(ctx, pgconv.Text(slackID))
-	if err != nil || user.ID != v.user.ID {
-		return
+	if err := postVerifiedNotice(ctx, q.store, q.svc, q.poster, slackID, v.user.ID, v.run.ID, v.anchor.ChannelID, answerUncertainText); err != nil {
+		q.logf("post uncertain notice", err)
 	}
-	dm, err := q.poster.OpenDM(ctx, slackID)
-	// A verification that failed before the anchor was loaded has no channel to compare: the
-	// user's own DM is then the only place the notice may go.
-	if err != nil || dm == "" || (v.anchor.ChannelID != "" && dm != v.anchor.ChannelID) {
-		return
-	}
-	q.ephemeral(ctx, dm, slackID, answerUncertainText)
 }
 
 func (q *QuestionActions) refreshCard(runID uuid.UUID) {

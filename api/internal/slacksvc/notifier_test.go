@@ -53,6 +53,8 @@ type fakeNotifStore struct {
 	// refused fence: a newer card won, or a claim holds the anchor).
 	gateGenErr   error
 	gateClearErr error
+	// onGateClear runs at the start of ClearSlackRunGateObserved (before the fence is checked).
+	onGateClear func()
 	// onGateGen runs when the re-card write is attempted, before it answers: a hook for
 	// asserting what had already been edited at that point.
 	onGateGen    func()
@@ -208,10 +210,19 @@ func (f *fakeNotifStore) ClearSlackRunGateUnclaimed(_ context.Context, runID uui
 	return store.SlackRunMessage{RunID: runID}, nil
 }
 func (f *fakeNotifStore) ClearSlackRunGateObserved(_ context.Context, arg store.ClearSlackRunGateObservedParams) (store.SlackRunMessage, error) {
-	f.gateSet = append(f.gateSet, store.SetSlackRunGateParams{RunID: arg.RunID})
+	if f.onGateClear != nil {
+		f.onGateClear() // a concurrent writer lands between the anchor read and the clear
+	}
 	if f.gateClearErr != nil {
 		return store.SlackRunMessage{}, f.gateClearErr
 	}
+	// The SQL fence: the clear writes only while the anchor still holds the observed gate_ts and
+	// gate_state, else no row.
+	if f.msg.GateTs != arg.GateTs || f.msg.GateState != arg.GateState {
+		return store.SlackRunMessage{}, pgx.ErrNoRows
+	}
+	f.gateSet = append(f.gateSet, store.SetSlackRunGateParams{RunID: arg.RunID})
+	f.msg.GateTs, f.msg.GateState = pgtype.Text{}, pgtype.Text{}
 	return store.SlackRunMessage{RunID: arg.RunID}, nil
 }
 func (f *fakeNotifStore) SetSlackRunGateGenUnclaimed(_ context.Context, arg store.SetSlackRunGateGenUnclaimedParams) (store.SlackRunMessage, error) {
@@ -1140,6 +1151,45 @@ func TestNotifierClosesGateWhenResolvedElsewhere(t *testing.T) {
 	}
 	if len(fs.gateSet) != 1 || fs.gateSet[0].GateTs.Valid || fs.gateSet[0].GateState.Valid {
 		t.Fatalf("gate anchor must be cleared (both NULL): %+v", fs.gateSet)
+	}
+}
+
+// The close edit follows a successful fenced clear only: when a claim lands between the anchor
+// read and the clear, the clear is refused and the card is not overwritten.
+func TestNotifierCloseEditOnlyWhenObservedClearWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		interfer bool
+		wantEdit bool
+		wantClr  int
+	}{
+		{"clear writes then the card is closed", false, true, 1},
+		{"refused clear leaves the card alone", true, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := baseRun("running")
+			fs := &fakeNotifStore{
+				rc:       rc,
+				delivery: txt("U1"),
+				msg:      store.SlackRunMessage{RunID: rc.ID, ChannelID: "D1", RootTs: "ts1", GateTs: txt("gate-ts"), GateState: txt(gateStateOpen)},
+			}
+			if tc.interfer {
+				fs.onGateClear = func() { fs.msg.GateState = txt(gateStateSubmitting) }
+			}
+			fp := &fakePoster{dmChannel: "D1"}
+			n := NewNotifier(fs, fp, fixedBase, nil)
+			n.handle(context.Background(), stateEvent{runID: rc.ID, status: "running"})
+			closed, ok := findUpdateBlock(fp.updateBlocks, "gate-ts")
+			if ok != tc.wantEdit {
+				t.Fatalf("close edit present=%v want %v: %+v", ok, tc.wantEdit, fp.updateBlocks)
+			}
+			if ok && !strings.Contains(strings.ToLower(closed.sectionText), "already handled") {
+				t.Fatalf("close edit text: %q", closed.sectionText)
+			}
+			if len(fs.gateSet) != tc.wantClr {
+				t.Fatalf("clears = %d want %d", len(fs.gateSet), tc.wantClr)
+			}
+		})
 	}
 }
 

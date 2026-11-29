@@ -235,7 +235,7 @@ func (m *GateModals) submission(ctx context.Context, v ViewSubmission, kind, fie
 		return fail(answerTempText)
 	}
 	if run.Status != "awaiting_approval" && anchor.GateState.String == gateStateSubmitting {
-		// A terminal run with a claim still held: recover the claim before refusing.
+		// A run that left the gate with a claim still held: recover the claim before refusing.
 		m.decider.reconcile(ctx, anchor)
 	}
 	dm, err := m.poster.OpenDM(ctx, slackID)
