@@ -254,3 +254,54 @@ func TestEvalControlAndReportCommands(t *testing.T) {
 		})
 	}
 }
+
+func TestEvalPublicationCommands(t *testing.T) {
+	for _, tc := range []struct {
+		command, method, request string
+		flags                    []string
+	}{
+		{"get", http.MethodGet, "", nil},
+		{"configure", http.MethodPut, `{"revision":0,"draft_pr_enabled":false}`, []string{"--revision", "0", "--draft-pr-enabled=false"}},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			args := append([]string{"publication", tc.command, "--repo", evalTestRepo}, tc.flags...)
+			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil || string(body) != tc.request || r.Method != tc.method || r.URL.Path != "/api/evals/publication/"+evalTestRepo {
+					t.Errorf("policy request: %s %s %q (%v)", r.Method, r.URL.Path, body, err)
+				}
+				_, _ = io.WriteString(w, `{"repo_id":"`+evalTestRepo+`","revision":1,"draft_pr_enabled":false}`)
+			}, false, args...)
+			if code != uzicli.ExitOK || !strings.Contains(out, "draft_pr_enabled") {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+			}
+		})
+	}
+}
+
+func TestEvalCreatePublishOverride(t *testing.T) {
+	for _, mode := range []string{"local", "draft-pr"} {
+		t.Run(mode, func(t *testing.T) {
+			code, _, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+				var req evalCreateRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Publish != mode {
+					t.Errorf("publication override %q (%v)", req.Publish, err)
+				}
+				_, _ = io.WriteString(w, `{}`)
+			}, false, "create", "--repo", evalTestRepo, "--issue", "42",
+				"--candidate", "a=codex:model", "--candidate", "b=claude:model", "--publish", mode)
+			if code != uzicli.ExitOK {
+				t.Fatalf("code=%d stderr=%q", code, stderr)
+			}
+		})
+	}
+}
+
+func TestEvalConfirmRefreshedPublication(t *testing.T) {
+	code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"id":"`+evalTestID+`","revision":8,"status":"draft","admission_summary":{"publication":{"mode":"local","reason":"repository_opted_out"}}}`)
+	}, false, "confirm", evalTestID, "--revision", "7")
+	if code != uzicli.ExitConflict || !strings.Contains(out, "repository_opted_out") || !strings.Contains(stderr, "refreshed summary") {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+}

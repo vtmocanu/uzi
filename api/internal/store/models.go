@@ -551,15 +551,17 @@ type EvalPublicationPolicy struct {
 }
 
 type EvalPublicationSetting struct {
-	EvalID                uuid.UUID `json:"eval_id"`
-	EvalRevision          int32     `json:"eval_revision"`
-	PolicyRevision        int64     `json:"policy_revision"`
-	ConnectionID          uuid.UUID `json:"connection_id"`
-	ForgeOrigin           string    `json:"forge_origin"`
-	ForgeProjectID        int64     `json:"forge_project_id"`
-	TargetRef             string    `json:"target_ref"`
-	ExpectedChecks        []byte    `json:"expected_checks"`
-	ReviewLifetimeSeconds int32     `json:"review_lifetime_seconds"`
+	EvalID                uuid.UUID          `json:"eval_id"`
+	EvalRevision          int32              `json:"eval_revision"`
+	PolicyRevision        int64              `json:"policy_revision"`
+	ConnectionID          uuid.UUID          `json:"connection_id"`
+	ForgeOrigin           string             `json:"forge_origin"`
+	ForgeProjectID        int64              `json:"forge_project_id"`
+	TargetRef             string             `json:"target_ref"`
+	RepositoryVisibility  pgtype.Text        `json:"repository_visibility"`
+	CancelledAt           pgtype.Timestamptz `json:"cancelled_at"`
+	ExpectedChecks        []byte             `json:"expected_checks"`
+	ReviewLifetimeSeconds int32              `json:"review_lifetime_seconds"`
 }
 
 type EvalTrial struct {

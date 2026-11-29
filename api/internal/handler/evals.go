@@ -18,6 +18,8 @@ func (h *Handler) mountEvalRoutes(r chi.Router) {
 		r.Use(h.requireUser())
 		r.Use(h.requireEvalService)
 		r.Post("/evals", h.createEval)
+		r.Get("/evals/publication/{repo}", h.getEvalPublicationPolicy)
+		r.Put("/evals/publication/{repo}", h.configureEvalPublicationPolicy)
 		r.Get("/evals", h.listEvals)
 		r.Get("/evals/{id}/report", h.reportEval)
 		r.Post("/evals/{id}/cancel", h.cancelEval)
@@ -167,6 +169,8 @@ func writeEvalError(w http.ResponseWriter, err error) {
 		httpx.ErrorReason(w, http.StatusConflict, "idempotency key was already used for a different request", evalsvc.ErrIdempotencyConflict.Error())
 	case errors.Is(err, evalsvc.ErrStateConflict):
 		httpx.ErrorReason(w, http.StatusConflict, "eval operation conflicts with its current state", "eval_state_conflict")
+	case errors.Is(err, evalsvc.ErrPublicationPolicyConflict):
+		httpx.ErrorReason(w, http.StatusConflict, "eval publication policy revision no longer matches", evalsvc.ErrPublicationPolicyConflict.Error())
 	case errors.Is(err, evalsvc.ErrRevisionConflict):
 		httpx.ErrorReason(w, http.StatusConflict, "eval revision no longer matches", evalsvc.ErrRevisionConflict.Error())
 	case errors.Is(err, evalsvc.ErrAdmissionChanged):
@@ -183,4 +187,44 @@ func writeEvalError(w http.ResponseWriter, err error) {
 		slog.Error("eval request failed", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 	}
+}
+
+func (h *Handler) getEvalPublicationPolicy(w http.ResponseWriter, r *http.Request) {
+	repo, ok := httpx.PathUUID(w, r, "repo", "repository")
+	if !ok {
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	policy, err := h.evalSvc.GetPublicationPolicy(r.Context(), user.ID, repo)
+	if err != nil {
+		writeEvalError(w, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, policy)
+}
+
+func (h *Handler) configureEvalPublicationPolicy(w http.ResponseWriter, r *http.Request) {
+	repo, ok := httpx.PathUUID(w, r, "repo", "repository")
+	if !ok {
+		return
+	}
+	var req struct {
+		Revision       *int64 `json:"revision"`
+		DraftPREnabled *bool  `json:"draft_pr_enabled"`
+	}
+	if err := httpx.DecodeJSONStrict(r, &req); err != nil {
+		httpx.RespondDecodeError(w, err, "invalid eval publication policy")
+		return
+	}
+	if req.Revision == nil || req.DraftPREnabled == nil {
+		writeEvalError(w, evalsvc.ErrInvalidRequest)
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	policy, err := h.evalSvc.ConfigurePublicationPolicy(r.Context(), user.ID, repo, *req.Revision, *req.DraftPREnabled)
+	if err != nil {
+		writeEvalError(w, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, policy)
 }

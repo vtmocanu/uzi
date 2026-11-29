@@ -28,11 +28,11 @@ RETURNING *;
 -- calling this draft-only query and must recheck policy revision on confirmation.
 INSERT INTO eval_publication_settings (
     eval_id, eval_revision, policy_revision, connection_id, forge_origin, forge_project_id,
-    target_ref, expected_checks
+    target_ref, expected_checks, repository_visibility
 )
 SELECT e.id, e.revision, COALESCE(p.revision, 0), c.id,
        canonical_forge_api_origin(c.forge_type, r.web_url), r.forge_project_id,
-       @target_ref, @expected_checks
+       @target_ref, @expected_checks, sqlc.narg(repository_visibility)
 FROM evals e
 JOIN repos r ON r.id = e.repo_id
 JOIN forge_connections c ON c.id = r.connection_id AND c.user_id = e.owner_user_id
@@ -46,7 +46,7 @@ ON CONFLICT (eval_id) DO UPDATE
 SET eval_revision = EXCLUDED.eval_revision, policy_revision = EXCLUDED.policy_revision,
     connection_id = EXCLUDED.connection_id, forge_origin = EXCLUDED.forge_origin,
     forge_project_id = EXCLUDED.forge_project_id, target_ref = EXCLUDED.target_ref,
-    expected_checks = EXCLUDED.expected_checks
+    expected_checks = EXCLUDED.expected_checks, repository_visibility = EXCLUDED.repository_visibility
 WHERE eval_publication_settings.eval_revision < EXCLUDED.eval_revision
 RETURNING *;
 
@@ -69,7 +69,7 @@ FROM eval_trials t
 JOIN evals e ON e.id = t.eval_id
 JOIN eval_publication_settings s ON s.eval_id = e.id AND s.eval_revision = e.revision
 WHERE e.id = @eval_id AND e.owner_user_id = @owner_user_id
-  AND e.confirmed_at IS NOT NULL AND e.status NOT IN ('draft', 'cancelled')
+  AND e.confirmed_at IS NOT NULL AND e.status NOT IN ('draft', 'cancelled') AND s.cancelled_at IS NULL
   AND NOT EXISTS (
       SELECT 1 FROM eval_trials other WHERE other.eval_id = e.id
         AND (other.status = 'running' OR (other.status = 'not_started' AND other.failure_reason IS NULL)
@@ -110,7 +110,7 @@ WITH target AS (
     JOIN repos r ON r.id = e.repo_id AND r.connection_id = s.connection_id
     JOIN forge_connections c ON c.id = s.connection_id AND c.user_id = e.owner_user_id
     WHERE e.id = @eval_id AND e.owner_user_id = @owner_user_id
-      AND e.confirmed_at IS NOT NULL AND e.status NOT IN ('draft', 'cancelled')
+      AND e.confirmed_at IS NOT NULL AND e.status NOT IN ('draft', 'cancelled') AND s.cancelled_at IS NULL
       AND r.enabled AND c.forge_type = 'github' AND c.last_verified_at IS NOT NULL
       AND r.forge_project_id = s.forge_project_id
       AND canonical_forge_api_origin(c.forge_type, r.web_url) = s.forge_origin
@@ -170,3 +170,32 @@ SELECT * FROM eval_publications
 WHERE stage NOT IN ('manual_cleanup', 'released') AND next_attempt_at <= @due_at
 ORDER BY next_attempt_at, id
 LIMIT sqlc.arg(batch_limit)::int;
+
+-- name: GetEvalPublicationScope :one
+SELECT r.connection_id, r.forge_project_id, r.path_with_namespace, r.default_branch, r.web_url,
+       r.enabled, c.forge_type, c.base_url, (c.last_verified_at IS NOT NULL)::boolean AS verified,
+       COALESCE(canonical_forge_api_origin(c.forge_type, r.web_url), '')::text AS forge_origin
+FROM repos r JOIN forge_connections c ON c.id = r.connection_id
+WHERE r.id = @repo_id AND c.user_id = @owner_user_id
+FOR SHARE OF r, c;
+
+-- name: RefreshEvalPublicationAdmission :one
+UPDATE evals SET revision = revision + 1, admission_summary = @admission_summary
+WHERE id = @id AND owner_user_id = @owner_user_id AND revision = @revision AND status = 'draft'
+RETURNING *;
+
+-- name: ClearDraftEvalPublicationSettings :exec
+DELETE FROM eval_publication_settings s USING evals e
+WHERE s.eval_id = e.id AND e.id = @eval_id AND e.owner_user_id = @owner_user_id AND e.status = 'draft';
+
+-- name: RevokeEvalPublicationAuthority :exec
+-- Hold the owner and eval locks. Retain the last operation stage for reconciliation.
+WITH cancelled AS (
+    UPDATE eval_publication_settings s SET cancelled_at = clock_timestamp()
+    FROM evals e
+    WHERE s.eval_id = e.id AND e.id = @eval_id AND e.owner_user_id = @owner_user_id
+      AND s.cancelled_at IS NULL
+)
+UPDATE eval_publications p SET authority_revoked_at = clock_timestamp(),
+    generation = generation + 1, next_attempt_at = clock_timestamp()
+WHERE p.eval_id = @eval_id AND p.owner_user_id = @owner_user_id AND slot IS NOT NULL AND authority_revoked_at IS NULL;

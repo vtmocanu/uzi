@@ -19,10 +19,12 @@ import (
 type sourceFixture struct {
 	forge.IssueTracker
 	forge.CodeHost
-	issue    forge.Issue
-	issueErr error
-	base     string
-	baseErr  error
+	issue     forge.Issue
+	issueErr  error
+	base      string
+	baseErr   error
+	draftRepo forge.DraftRepository
+	draftErr  error
 }
 
 func (f *sourceFixture) IssueTrackerForRepo(context.Context, uuid.UUID, uuid.UUID) (forge.IssueTracker, error) {
@@ -42,6 +44,10 @@ func (f *sourceFixture) LookupDefaultBranchHead(_ context.Context, projectID int
 		return "", fmt.Errorf("unexpected project ID %d", projectID)
 	}
 	return f.base, f.baseErr
+}
+
+func (f *sourceFixture) ResolveDraftRepository(context.Context, int64) (forge.DraftRepository, error) {
+	return f.draftRepo, f.draftErr
 }
 
 type commitFixture struct {
@@ -142,7 +148,7 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 	src := &sourceFixture{base: strings.Repeat("a", 40), issue: forge.Issue{IID: 9, State: "opened", Title: "before", Description: "frozen body"}}
 	svc := New(pool, src, workersvc.New(store.New(pool), nil, workersvc.Params{}))
 	threshold := 1.25
-	req := CreateRequest{RepoID: repo, IssueIID: 9, IdempotencyKey: "retry", SpendThresholdUSD: &threshold,
+	req := CreateRequest{RepoID: repo, IssueIID: 9, IdempotencyKey: "retry", SpendThresholdUSD: &threshold, Publish: "draft-pr",
 		Candidates: []Candidate{{Label: "a", Harness: "claude", Model: "sonnet", Effort: "medium", Trials: 1}, {Label: "b", Harness: "claude", Model: "sonnet", Effort: "medium", Trials: 1}}}
 	if _, err := svc.Create(ctx, other, req); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("foreign create: %v", err)
@@ -154,7 +160,9 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 		VALUES ($1,'anthropic_token','eval credential',$2,'master',true)`, owner, []byte{1})
 	draft, err := svc.Create(ctx, owner, req)
 	if err != nil || draft.Status != "draft" || draft.Revision != 1 || draft.TrialID != nil ||
-		draft.AdmissionSummary.BaseSHA != src.base || draft.AdmissionSummary.HasRepoEnv {
+		draft.AdmissionSummary.BaseSHA != src.base || draft.AdmissionSummary.HasRepoEnv ||
+		draft.AdmissionSummary.Publication == nil || draft.AdmissionSummary.Publication.Mode != "local" ||
+		draft.AdmissionSummary.Publication.Reason != "draft_unsupported" {
 		t.Fatalf("draft = %+v, %v", draft, err)
 	}
 	var count int

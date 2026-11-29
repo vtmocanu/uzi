@@ -27,6 +27,7 @@ type evalCandidateRequest struct {
 }
 
 type evalCreateRequest struct {
+	Publish           string                 `json:"publish,omitempty"`
 	RepoID            string                 `json:"repo_id"`
 	IssueIID          int64                  `json:"issue_iid"`
 	BaseSHA           string                 `json:"base_sha,omitempty"`
@@ -42,9 +43,9 @@ type evalConfirmRequest struct {
 func newEvalCmd(env Env, gf *globalFlags) *cobra.Command {
 	eval := &cobra.Command{Use: "eval", Short: "Evaluate a run configuration on an open issue"}
 	eval.AddCommand(newEvalCreateCmd(env, gf), newEvalConfirmCmd(env, gf), newEvalGetCmd(env, gf), newEvalPatchCmd(env, gf),
-		newEvalListCmd(env, gf),
+		newEvalListCmd(env, gf), newEvalPublicationCmd(env, gf),
 		newEvalActionCmd(env, gf, "report", "Report trials and candidate outcomes", http.MethodGet, "/report"),
-		newEvalActionCmd(env, gf, "cancel", "Stop this eval and cancel its current trial", http.MethodPost, "/cancel"),
+		newEvalActionCmd(env, gf, "cancel", "Stop this eval or revoke its draft publication", http.MethodPost, "/cancel"),
 		newEvalActionCmd(env, gf, "delete", "Delete a draft or finished eval", http.MethodDelete, ""))
 	return eval
 }
@@ -60,6 +61,9 @@ func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			req := req
+			if cmd.Flags().Changed("publish") && req.Publish != "local" && req.Publish != "draft-pr" {
+				return uzicli.Exitf(uzicli.ExitUsage, "--publish must be local or draft-pr")
+			}
 			if err := req.prepare(specs, efforts, providers, trials, cmd.Flags().Changed("spend-threshold"), threshold); err != nil {
 				return err
 			}
@@ -69,6 +73,7 @@ func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 	f := cmd.Flags()
 	f.StringVar(&req.RepoID, "repo", "", "repository UUID")
 	f.Int64Var(&req.IssueIID, "issue", 0, "open issue number")
+	f.StringVar(&req.Publish, "publish", "", "publication mode (local or draft-pr)")
 	f.StringVar(&req.BaseSHA, "base", "", "base commit SHA (defaults to the default branch head)")
 	f.StringArrayVar(&specs, "candidate", nil, "candidate as label=harness:model")
 	f.IntVar(&trials, "trials", 1, "trials per candidate (1–3)")
@@ -169,7 +174,20 @@ func newEvalConfirmCmd(env Env, gf *globalFlags) *cobra.Command {
 			if req.Revision <= 0 {
 				return uzicli.Exitf(uzicli.ExitUsage, "--revision must be a positive revision")
 			}
-			return requestEval(cmd, env, gf, http.MethodPost, evalPath+"/"+id+"/confirm", req)
+			body, err := evalRequest(cmd.Context(), env, gf, http.MethodPost, evalPath+"/"+id+"/confirm", req, false)
+			if err != nil {
+				return err
+			}
+			if err := renderEvalResponse(env, gf, body); err != nil {
+				return err
+			}
+			var result struct {
+				Status string `json:"status"`
+			}
+			if json.Unmarshal(body, &result) == nil && result.Status == "draft" {
+				return uzicli.Exitf(uzicli.ExitConflict, "publication admission changed. Review the refreshed summary before confirming its revision")
+			}
+			return nil
 		},
 	}
 	cmd.Flags().Int32Var(&req.Revision, "revision", 0, "reviewed draft revision (required)")
@@ -299,6 +317,10 @@ func requestEval(cmd *cobra.Command, env Env, gf *globalFlags, method, path stri
 	if err != nil {
 		return err
 	}
+	return renderEvalResponse(env, gf, body)
+}
+
+func renderEvalResponse(env Env, gf *globalFlags, body []byte) error {
 	if !json.Valid(body) {
 		return uzicli.Exitf(uzicli.ExitGeneric, "malformed eval JSON response")
 	}

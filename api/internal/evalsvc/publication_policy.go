@@ -1,0 +1,224 @@
+package evalsvc
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"math"
+	"reflect"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/vtmocanu/uzi/api/internal/forge"
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/store"
+)
+
+const (
+	publishLocal   = "local"
+	publishDraftPR = "draft_pr"
+	reviewLifetime = 7 * 24 * 60 * 60
+)
+
+var ErrPublicationPolicyConflict = errors.New("eval_publication_policy_conflict")
+
+type PublicationPolicy struct {
+	RepoID         uuid.UUID `json:"repo_id"`
+	Revision       int64     `json:"revision"`
+	DraftPREnabled bool      `json:"draft_pr_enabled"`
+}
+
+type PublicationDisclosure struct {
+	Mode                  string                     `json:"mode"`
+	Reason                string                     `json:"reason,omitempty"`
+	RepoID                uuid.UUID                  `json:"repo_id"`
+	Repository            string                     `json:"repository,omitempty"`
+	PolicyRevision        int64                      `json:"policy_revision"`
+	Audience              forge.RepositoryVisibility `json:"audience,omitempty"`
+	TargetRef             string                     `json:"target_ref,omitempty"`
+	BaseSHA               string                     `json:"base_sha,omitempty"`
+	MaxDrafts             int32                      `json:"max_drafts"`
+	AutomationNotice      string                     `json:"automation_notice,omitempty"`
+	ReviewLifetimeSeconds int                        `json:"review_lifetime_seconds,omitempty"`
+	ExpectedChecks        []string                   `json:"expected_checks"`
+}
+
+func (s *Service) GetPublicationPolicy(ctx context.Context, owner, repo uuid.UUID) (PublicationPolicy, error) {
+	return readPublicationPolicy(ctx, s.q, owner, repo)
+}
+
+func readPublicationPolicy(ctx context.Context, q *store.Queries, owner, repo uuid.UUID) (PublicationPolicy, error) {
+	policy, err := q.GetEvalPublicationPolicy(ctx, store.GetEvalPublicationPolicyParams{OwnerUserID: owner, RepoID: repo})
+	return PublicationPolicy{RepoID: repo, Revision: policy.Revision, DraftPREnabled: policy.DraftPrEnabled}, mapNotFound(err)
+}
+
+func (s *Service) ConfigurePublicationPolicy(ctx context.Context, owner, repo uuid.UUID, revision int64, enabled bool) (PublicationPolicy, error) {
+	if revision < 0 || revision == math.MaxInt64 {
+		return PublicationPolicy{}, ErrInvalidRequest
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return PublicationPolicy{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+	if err := q.LockEvalOwner(ctx, owner); err != nil {
+		return PublicationPolicy{}, err
+	}
+	current, err := readPublicationPolicy(ctx, q, owner, repo)
+	if err != nil {
+		return PublicationPolicy{}, err
+	}
+	if current.Revision != revision {
+		return PublicationPolicy{}, ErrPublicationPolicyConflict
+	}
+	policy, err := q.SetEvalPublicationPolicy(ctx, store.SetEvalPublicationPolicyParams{
+		OwnerUserID: owner, RepoID: repo, ExpectedRevision: revision, DraftPrEnabled: enabled,
+	})
+	if err != nil {
+		return PublicationPolicy{}, mapNotFound(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return PublicationPolicy{}, err
+	}
+	return PublicationPolicy{RepoID: repo, Revision: policy.Revision, DraftPREnabled: policy.DraftPrEnabled}, nil
+}
+
+type publicationObservation struct {
+	scope    store.GetEvalPublicationScopeRow
+	audience forge.RepositoryVisibility
+	reason   string
+}
+
+// Observe outside the admission transaction. The owner lock protects policy
+// resolution, and a locked scope read checks that this observation still applies.
+func (s *Service) observePublication(ctx context.Context, owner, repo uuid.UUID, requested string) (publicationObservation, error) {
+	scope, err := s.q.GetEvalPublicationScope(ctx, store.GetEvalPublicationScopeParams{OwnerUserID: owner, RepoID: repo})
+	if err != nil {
+		return publicationObservation{}, mapNotFound(err)
+	}
+	observed := publicationObservation{scope: scope}
+	switch {
+	case requested == publishLocal:
+		observed.reason = "local_requested"
+	case scope.ForgeType != "github":
+		observed.reason = "draft_unsupported"
+	case !scope.Enabled:
+		observed.reason = "repository_disabled"
+	case !scope.Verified:
+		observed.reason = "connection_unverified"
+	case scope.ForgeOrigin == "" || scope.ForgeProjectID <= 0 || strings.TrimSpace(scope.DefaultBranch.String) == "":
+		observed.reason = "draft_unavailable"
+	default:
+		code, err := s.forges.CodeHostForRepo(ctx, owner, repo)
+		if err != nil {
+			observed.reason = "draft_unavailable"
+			break
+		}
+		resolved, err := code.ResolveDraftRepository(ctx, scope.ForgeProjectID)
+		switch {
+		case errors.Is(err, forge.ErrUnsupported):
+			observed.reason = "draft_unsupported"
+		case err != nil || resolved.ID != scope.ForgeProjectID:
+			observed.reason = "draft_unavailable"
+		default:
+			switch resolved.Visibility {
+			case forge.RepositoryPublic, forge.RepositoryPrivate, forge.RepositoryInternal:
+				observed.audience = resolved.Visibility
+			default:
+				observed.reason = "draft_unavailable"
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return publicationObservation{}, err
+	}
+	return observed, nil
+}
+
+func resolvePublication(ctx context.Context, q *store.Queries, owner, repo uuid.UUID, requested, base string, maxTrials int32, observed publicationObservation) (*PublicationDisclosure, error) {
+	scope, err := q.GetEvalPublicationScope(ctx, store.GetEvalPublicationScopeParams{OwnerUserID: owner, RepoID: repo})
+	if err != nil {
+		return nil, mapNotFound(err)
+	}
+	if scope != observed.scope {
+		return nil, ErrAdmissionChanged
+	}
+	policy, err := readPublicationPolicy(ctx, q, owner, repo)
+	if err != nil {
+		return nil, err
+	}
+	disclosure := &PublicationDisclosure{
+		Mode: publishLocal, Reason: observed.reason, RepoID: repo, Repository: scope.PathWithNamespace,
+		PolicyRevision: policy.Revision, ExpectedChecks: []string{},
+	}
+	if observed.reason != "" {
+		return disclosure, nil
+	}
+	if requested == "" && !policy.DraftPREnabled {
+		disclosure.Reason = "repository_opted_out"
+		return disclosure, nil
+	}
+	disclosure.Mode = publishDraftPR
+	disclosure.Audience = observed.audience
+	disclosure.TargetRef = "refs/heads/" + scope.DefaultBranch.String
+	disclosure.BaseSHA = base
+	disclosure.MaxDrafts = maxTrials
+	disclosure.AutomationNotice = "Draft pull requests expose trial changes to the repository audience and trigger CI and installed apps and bots."
+	disclosure.ReviewLifetimeSeconds = reviewLifetime
+	return disclosure, nil
+}
+
+func freezePublication(ctx context.Context, q *store.Queries, row store.Eval, disclosure *PublicationDisclosure) error {
+	if disclosure.Mode == publishLocal {
+		return nil
+	}
+	_, err := q.FreezeEvalPublicationSettings(ctx, store.FreezeEvalPublicationSettingsParams{
+		EvalID: row.ID, OwnerUserID: row.OwnerUserID, EvalRevision: row.Revision,
+		PolicyRevision: disclosure.PolicyRevision, TargetRef: disclosure.TargetRef,
+		RepositoryVisibility: pgconv.TextOrNull(string(disclosure.Audience)), ExpectedChecks: []byte("[]"),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrAdmissionChanged
+	}
+	return err
+}
+
+func refreshPublicationAdmission(ctx context.Context, q *store.Queries, row store.Eval, admission storedAdmission, observed publicationObservation) (store.Eval, bool, error) {
+	next, err := resolvePublication(ctx, q, row.OwnerUserID, row.RepoID, admission.RequestedPublication, row.BaseSha, row.MaxTrials, observed)
+	if err != nil {
+		return store.Eval{}, false, err
+	}
+	previous := admission.Publication
+	changed := !reflect.DeepEqual(previous, next)
+	if previous.Mode == publishDraftPR {
+		frozen, err := q.GetEvalPublicationSettings(ctx, store.GetEvalPublicationSettingsParams{EvalID: row.ID, OwnerUserID: row.OwnerUserID})
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return store.Eval{}, false, err
+		}
+		changed = changed || frozen.ConnectionID != observed.scope.ConnectionID ||
+			frozen.ForgeOrigin != observed.scope.ForgeOrigin || frozen.ForgeProjectID != observed.scope.ForgeProjectID
+	}
+	if !changed {
+		return row, false, nil
+	}
+	admission.Publication = next
+	raw, err := json.Marshal(admission)
+	if err != nil {
+		return store.Eval{}, false, err
+	}
+	row, err = q.RefreshEvalPublicationAdmission(ctx, store.RefreshEvalPublicationAdmissionParams{
+		ID: row.ID, OwnerUserID: row.OwnerUserID, Revision: row.Revision, AdmissionSummary: raw,
+	})
+	if err != nil {
+		return store.Eval{}, false, err
+	}
+	if next.Mode == publishLocal {
+		err = q.ClearDraftEvalPublicationSettings(ctx, store.ClearDraftEvalPublicationSettingsParams{EvalID: row.ID, OwnerUserID: row.OwnerUserID})
+	} else {
+		err = freezePublication(ctx, q, row, next)
+	}
+	return row, true, err
+}

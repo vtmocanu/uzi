@@ -40,6 +40,14 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if err != nil {
 		return View{}, err
 	}
+	observed, err := s.observePublication(ctx, ownerID, repo.ID, req.Publish)
+	if err != nil {
+		return View{}, err
+	}
+	if observed.scope.ConnectionID != repo.ConnectionID || observed.scope.ForgeProjectID != repo.ForgeProjectID ||
+		observed.scope.ForgeType != repo.ForgeType || observed.scope.BaseUrl != repo.BaseUrl {
+		return View{}, ErrAdmissionChanged
+	}
 	issueDigest, err := digestJSON([2]string{issue.Title, issue.Description})
 	if err != nil {
 		return View{}, err
@@ -127,7 +135,13 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if err != nil {
 		return View{}, err
 	}
-	raw, err := json.Marshal(storedAdmission{AdmissionSummary: summary, RequestDigest: requestDigest})
+	summary.Publication, err = resolvePublication(ctx, q, ownerID, repo.ID, req.Publish, base, summary.MaxTrials, observed)
+	if err != nil {
+		return View{}, err
+	}
+	raw, err := json.Marshal(storedAdmission{
+		AdmissionSummary: summary, RequestDigest: requestDigest, RequestedPublication: req.Publish,
+	})
 	if err != nil {
 		return View{}, err
 	}
@@ -139,6 +153,9 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	})
 	if err != nil {
 		return View{}, mapNotFound(err)
+	}
+	if err := freezePublication(ctx, q, row, summary.Publication); err != nil {
+		return View{}, err
 	}
 	for _, candidate := range frozen {
 		candidate.EvalID = row.ID
@@ -216,6 +233,7 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if err != nil {
 		return View{}, mapNotFound(err)
 	}
+	var observed publicationObservation
 	if pre.Status == "draft" && pre.Revision == revision {
 		repo, err := getOwnedRepo(ctx, s.q, ownerID, pre.RepoID)
 		if err != nil {
@@ -223,6 +241,16 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 		}
 		if _, err := s.openIssue(ctx, ownerID, repo, pre.IssueIid); err != nil {
 			return View{}, err
+		}
+		var prior storedAdmission
+		if err := json.Unmarshal(pre.AdmissionSummary, &prior); err != nil {
+			return View{}, err
+		}
+		if prior.Publication != nil {
+			observed, err = s.observePublication(ctx, ownerID, repo.ID, prior.RequestedPublication)
+			if err != nil {
+				return View{}, err
+			}
 		}
 	}
 	tx, err := s.db.Begin(ctx)
@@ -253,12 +281,25 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 		}
 		return loadView(ctx, tx, row)
 	}
-	var admission AdmissionSummary
+	var admission storedAdmission
 	if err := json.Unmarshal(row.AdmissionSummary, &admission); err != nil {
 		return View{}, err
 	}
 	if _, err := getOwnedRepo(ctx, q, ownerID, row.RepoID); err != nil {
 		return View{}, err
+	}
+	if admission.Publication != nil {
+		refreshed, changed, err := refreshPublicationAdmission(ctx, q, row, admission, observed)
+		if err != nil {
+			return View{}, err
+		}
+		if changed {
+			view, err := loadView(ctx, tx, refreshed)
+			if err != nil {
+				return View{}, err
+			}
+			return view, tx.Commit(ctx)
+		}
 	}
 	hasEnv, err := hasRepoEnv(ctx, tx, ownerID, row.RepoID)
 	if err != nil {

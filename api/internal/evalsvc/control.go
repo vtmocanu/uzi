@@ -68,8 +68,11 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 		return mapNotFound(err)
 	}
 	switch row.Status {
-	case "cancelled":
-		return nil
+	case "grading", "completed", "failed", "cancelled":
+		if err := q.RevokeEvalPublicationAuthority(ctx, store.RevokeEvalPublicationAuthorityParams{EvalID: id, OwnerUserID: owner}); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
 	case "draft", "running":
 	default:
 		return ErrStateConflict
@@ -145,6 +148,9 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 		if err := locked.snapshotAndFinish(ctx, tx, finished, "cancelled", "cancelled"); err != nil {
 			return err
 		}
+	}
+	if err := q.RevokeEvalPublicationAuthority(ctx, store.RevokeEvalPublicationAuthorityParams{EvalID: id, OwnerUserID: owner}); err != nil {
+		return err
 	}
 	if err := trimRetainedArtifacts(ctx, tx, owner); err != nil {
 		return err

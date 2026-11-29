@@ -12,6 +12,21 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const clearDraftEvalPublicationSettings = `-- name: ClearDraftEvalPublicationSettings :exec
+DELETE FROM eval_publication_settings s USING evals e
+WHERE s.eval_id = e.id AND e.id = $1 AND e.owner_user_id = $2 AND e.status = 'draft'
+`
+
+type ClearDraftEvalPublicationSettingsParams struct {
+	EvalID      uuid.UUID `json:"eval_id"`
+	OwnerUserID uuid.UUID `json:"owner_user_id"`
+}
+
+func (q *Queries) ClearDraftEvalPublicationSettings(ctx context.Context, arg ClearDraftEvalPublicationSettingsParams) error {
+	_, err := q.db.Exec(ctx, clearDraftEvalPublicationSettings, arg.EvalID, arg.OwnerUserID)
+	return err
+}
+
 const countOccupiedEvalPublicationSlots = `-- name: CountOccupiedEvalPublicationSlots :one
 SELECT count(*)
 FROM eval_publications
@@ -34,36 +49,37 @@ func (q *Queries) CountOccupiedEvalPublicationSlots(ctx context.Context, arg Cou
 const freezeEvalPublicationSettings = `-- name: FreezeEvalPublicationSettings :one
 INSERT INTO eval_publication_settings (
     eval_id, eval_revision, policy_revision, connection_id, forge_origin, forge_project_id,
-    target_ref, expected_checks
+    target_ref, expected_checks, repository_visibility
 )
 SELECT e.id, e.revision, COALESCE(p.revision, 0), c.id,
        canonical_forge_api_origin(c.forge_type, r.web_url), r.forge_project_id,
-       $1, $2
+       $1, $2, $3
 FROM evals e
 JOIN repos r ON r.id = e.repo_id
 JOIN forge_connections c ON c.id = r.connection_id AND c.user_id = e.owner_user_id
 LEFT JOIN eval_publication_policies p ON p.repo_id = r.id AND p.owner_user_id = c.user_id
-WHERE e.id = $3 AND e.owner_user_id = $4 AND e.revision = $5
+WHERE e.id = $4 AND e.owner_user_id = $5 AND e.revision = $6
   AND e.status = 'draft' AND e.confirmed_at IS NULL
   AND r.enabled AND c.forge_type = 'github' AND c.last_verified_at IS NOT NULL
   AND canonical_forge_api_origin(c.forge_type, r.web_url) IS NOT NULL
-  AND COALESCE(p.revision, 0) = $6::bigint
+  AND COALESCE(p.revision, 0) = $7::bigint
 ON CONFLICT (eval_id) DO UPDATE
 SET eval_revision = EXCLUDED.eval_revision, policy_revision = EXCLUDED.policy_revision,
     connection_id = EXCLUDED.connection_id, forge_origin = EXCLUDED.forge_origin,
     forge_project_id = EXCLUDED.forge_project_id, target_ref = EXCLUDED.target_ref,
-    expected_checks = EXCLUDED.expected_checks
+    expected_checks = EXCLUDED.expected_checks, repository_visibility = EXCLUDED.repository_visibility
 WHERE eval_publication_settings.eval_revision < EXCLUDED.eval_revision
-RETURNING eval_id, eval_revision, policy_revision, connection_id, forge_origin, forge_project_id, target_ref, expected_checks, review_lifetime_seconds
+RETURNING eval_id, eval_revision, policy_revision, connection_id, forge_origin, forge_project_id, target_ref, repository_visibility, cancelled_at, expected_checks, review_lifetime_seconds
 `
 
 type FreezeEvalPublicationSettingsParams struct {
-	TargetRef      string    `json:"target_ref"`
-	ExpectedChecks []byte    `json:"expected_checks"`
-	EvalID         uuid.UUID `json:"eval_id"`
-	OwnerUserID    uuid.UUID `json:"owner_user_id"`
-	EvalRevision   int32     `json:"eval_revision"`
-	PolicyRevision int64     `json:"policy_revision"`
+	TargetRef            string      `json:"target_ref"`
+	ExpectedChecks       []byte      `json:"expected_checks"`
+	RepositoryVisibility pgtype.Text `json:"repository_visibility"`
+	EvalID               uuid.UUID   `json:"eval_id"`
+	OwnerUserID          uuid.UUID   `json:"owner_user_id"`
+	EvalRevision         int32       `json:"eval_revision"`
+	PolicyRevision       int64       `json:"policy_revision"`
 }
 
 // Hold the parent eval lock. The caller resolves capability and mode before
@@ -72,6 +88,7 @@ func (q *Queries) FreezeEvalPublicationSettings(ctx context.Context, arg FreezeE
 	row := q.db.QueryRow(ctx, freezeEvalPublicationSettings,
 		arg.TargetRef,
 		arg.ExpectedChecks,
+		arg.RepositoryVisibility,
 		arg.EvalID,
 		arg.OwnerUserID,
 		arg.EvalRevision,
@@ -86,6 +103,8 @@ func (q *Queries) FreezeEvalPublicationSettings(ctx context.Context, arg FreezeE
 		&i.ForgeOrigin,
 		&i.ForgeProjectID,
 		&i.TargetRef,
+		&i.RepositoryVisibility,
+		&i.CancelledAt,
 		&i.ExpectedChecks,
 		&i.ReviewLifetimeSeconds,
 	)
@@ -119,8 +138,53 @@ func (q *Queries) GetEvalPublicationPolicy(ctx context.Context, arg GetEvalPubli
 	return i, err
 }
 
+const getEvalPublicationScope = `-- name: GetEvalPublicationScope :one
+SELECT r.connection_id, r.forge_project_id, r.path_with_namespace, r.default_branch, r.web_url,
+       r.enabled, c.forge_type, c.base_url, (c.last_verified_at IS NOT NULL)::boolean AS verified,
+       COALESCE(canonical_forge_api_origin(c.forge_type, r.web_url), '')::text AS forge_origin
+FROM repos r JOIN forge_connections c ON c.id = r.connection_id
+WHERE r.id = $1 AND c.user_id = $2
+FOR SHARE OF r, c
+`
+
+type GetEvalPublicationScopeParams struct {
+	RepoID      uuid.UUID `json:"repo_id"`
+	OwnerUserID uuid.UUID `json:"owner_user_id"`
+}
+
+type GetEvalPublicationScopeRow struct {
+	ConnectionID      uuid.UUID   `json:"connection_id"`
+	ForgeProjectID    int64       `json:"forge_project_id"`
+	PathWithNamespace string      `json:"path_with_namespace"`
+	DefaultBranch     pgtype.Text `json:"default_branch"`
+	WebUrl            string      `json:"web_url"`
+	Enabled           bool        `json:"enabled"`
+	ForgeType         string      `json:"forge_type"`
+	BaseUrl           string      `json:"base_url"`
+	Verified          bool        `json:"verified"`
+	ForgeOrigin       string      `json:"forge_origin"`
+}
+
+func (q *Queries) GetEvalPublicationScope(ctx context.Context, arg GetEvalPublicationScopeParams) (GetEvalPublicationScopeRow, error) {
+	row := q.db.QueryRow(ctx, getEvalPublicationScope, arg.RepoID, arg.OwnerUserID)
+	var i GetEvalPublicationScopeRow
+	err := row.Scan(
+		&i.ConnectionID,
+		&i.ForgeProjectID,
+		&i.PathWithNamespace,
+		&i.DefaultBranch,
+		&i.WebUrl,
+		&i.Enabled,
+		&i.ForgeType,
+		&i.BaseUrl,
+		&i.Verified,
+		&i.ForgeOrigin,
+	)
+	return i, err
+}
+
 const getEvalPublicationSettings = `-- name: GetEvalPublicationSettings :one
-SELECT s.eval_id, s.eval_revision, s.policy_revision, s.connection_id, s.forge_origin, s.forge_project_id, s.target_ref, s.expected_checks, s.review_lifetime_seconds FROM eval_publication_settings s
+SELECT s.eval_id, s.eval_revision, s.policy_revision, s.connection_id, s.forge_origin, s.forge_project_id, s.target_ref, s.repository_visibility, s.cancelled_at, s.expected_checks, s.review_lifetime_seconds FROM eval_publication_settings s
 JOIN evals e ON e.id = s.eval_id AND e.revision = s.eval_revision
 WHERE e.id = $1 AND e.owner_user_id = $2
 `
@@ -141,6 +205,8 @@ func (q *Queries) GetEvalPublicationSettings(ctx context.Context, arg GetEvalPub
 		&i.ForgeOrigin,
 		&i.ForgeProjectID,
 		&i.TargetRef,
+		&i.RepositoryVisibility,
+		&i.CancelledAt,
 		&i.ExpectedChecks,
 		&i.ReviewLifetimeSeconds,
 	)
@@ -276,7 +342,7 @@ FROM eval_trials t
 JOIN evals e ON e.id = t.eval_id
 JOIN eval_publication_settings s ON s.eval_id = e.id AND s.eval_revision = e.revision
 WHERE e.id = $1 AND e.owner_user_id = $2
-  AND e.confirmed_at IS NOT NULL AND e.status NOT IN ('draft', 'cancelled')
+  AND e.confirmed_at IS NOT NULL AND e.status NOT IN ('draft', 'cancelled') AND s.cancelled_at IS NULL
   AND NOT EXISTS (
       SELECT 1 FROM eval_trials other WHERE other.eval_id = e.id
         AND (other.status = 'running' OR (other.status = 'not_started' AND other.failure_reason IS NULL)
@@ -368,6 +434,53 @@ func (q *Queries) LockEvalPublicationRepository(ctx context.Context, arg LockEva
 	return err
 }
 
+const refreshEvalPublicationAdmission = `-- name: RefreshEvalPublicationAdmission :one
+UPDATE evals SET revision = revision + 1, admission_summary = $1
+WHERE id = $2 AND owner_user_id = $3 AND revision = $4 AND status = 'draft'
+RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at
+`
+
+type RefreshEvalPublicationAdmissionParams struct {
+	AdmissionSummary []byte    `json:"admission_summary"`
+	ID               uuid.UUID `json:"id"`
+	OwnerUserID      uuid.UUID `json:"owner_user_id"`
+	Revision         int32     `json:"revision"`
+}
+
+func (q *Queries) RefreshEvalPublicationAdmission(ctx context.Context, arg RefreshEvalPublicationAdmissionParams) (Eval, error) {
+	row := q.db.QueryRow(ctx, refreshEvalPublicationAdmission,
+		arg.AdmissionSummary,
+		arg.ID,
+		arg.OwnerUserID,
+		arg.Revision,
+	)
+	var i Eval
+	err := row.Scan(
+		&i.ID,
+		&i.OwnerUserID,
+		&i.RepoID,
+		&i.IdempotencyKey,
+		&i.Revision,
+		&i.IssueIid,
+		&i.IssueTitle,
+		&i.IssueBody,
+		&i.IssueDigest,
+		&i.BaseSha,
+		&i.Status,
+		&i.MaxTrials,
+		&i.TrialSettings,
+		&i.FailureReason,
+		&i.TrialWallSeconds,
+		&i.SpendThresholdUsd,
+		&i.PublishMode,
+		&i.AdmissionSummary,
+		&i.CreatedAt,
+		&i.ConfirmedAt,
+		&i.FinishedAt,
+	)
+	return i, err
+}
+
 const reserveEvalPublicationBatch = `-- name: ReserveEvalPublicationBatch :many
 WITH target AS (
     SELECT e.id AS eval_id, e.owner_user_id, e.repo_id, s.eval_revision, s.policy_revision,
@@ -378,7 +491,7 @@ WITH target AS (
     JOIN repos r ON r.id = e.repo_id AND r.connection_id = s.connection_id
     JOIN forge_connections c ON c.id = s.connection_id AND c.user_id = e.owner_user_id
     WHERE e.id = $1 AND e.owner_user_id = $2
-      AND e.confirmed_at IS NOT NULL AND e.status NOT IN ('draft', 'cancelled')
+      AND e.confirmed_at IS NOT NULL AND e.status NOT IN ('draft', 'cancelled') AND s.cancelled_at IS NULL
       AND r.enabled AND c.forge_type = 'github' AND c.last_verified_at IS NOT NULL
       AND r.forge_project_id = s.forge_project_id
       AND canonical_forge_api_origin(c.forge_type, r.web_url) = s.forge_origin
@@ -490,6 +603,29 @@ func (q *Queries) ReserveEvalPublicationBatch(ctx context.Context, arg ReserveEv
 		return nil, err
 	}
 	return items, nil
+}
+
+const revokeEvalPublicationAuthority = `-- name: RevokeEvalPublicationAuthority :exec
+WITH cancelled AS (
+    UPDATE eval_publication_settings s SET cancelled_at = clock_timestamp()
+    FROM evals e
+    WHERE s.eval_id = e.id AND e.id = $1 AND e.owner_user_id = $2
+      AND s.cancelled_at IS NULL
+)
+UPDATE eval_publications p SET authority_revoked_at = clock_timestamp(),
+    generation = generation + 1, next_attempt_at = clock_timestamp()
+WHERE p.eval_id = $1 AND p.owner_user_id = $2 AND slot IS NOT NULL AND authority_revoked_at IS NULL
+`
+
+type RevokeEvalPublicationAuthorityParams struct {
+	EvalID      uuid.UUID `json:"eval_id"`
+	OwnerUserID uuid.UUID `json:"owner_user_id"`
+}
+
+// Hold the owner and eval locks. Retain the last operation stage for reconciliation.
+func (q *Queries) RevokeEvalPublicationAuthority(ctx context.Context, arg RevokeEvalPublicationAuthorityParams) error {
+	_, err := q.db.Exec(ctx, revokeEvalPublicationAuthority, arg.EvalID, arg.OwnerUserID)
+	return err
 }
 
 const setEvalPublicationPolicy = `-- name: SetEvalPublicationPolicy :one

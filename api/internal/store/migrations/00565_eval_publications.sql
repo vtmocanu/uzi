@@ -20,6 +20,8 @@ CREATE TABLE eval_publication_settings (
     forge_origin text NOT NULL CHECK (canonical_forge_origin(forge_origin) IS NOT DISTINCT FROM forge_origin),
     forge_project_id bigint NOT NULL CHECK (forge_project_id > 0),
     target_ref text NOT NULL CHECK (target_ref LIKE 'refs/heads/_%'),
+    repository_visibility text CHECK (repository_visibility IN ('public', 'private', 'internal')),
+    cancelled_at timestamptz,
     expected_checks jsonb NOT NULL DEFAULT '[]' CHECK (
         CASE WHEN jsonb_typeof(expected_checks) = 'array' THEN jsonb_array_length(expected_checks) <= 16 ELSE false END
     ),
@@ -74,8 +76,7 @@ CREATE TABLE eval_publications (
     published_base_sha text CHECK (published_base_sha ~ '^[0-9a-f]{40}([0-9a-f]{24})?$'),
     reason text,
     UNIQUE (forge_origin, forge_project_id, source_ref),
-    CHECK ((slot IS NULL) = (stage = 'released')),
-    CHECK (authority_revoked_at IS NULL OR stage IN ('cleanup_pending', 'manual_cleanup', 'released'))
+    CHECK ((slot IS NULL) = (stage = 'released'))
 );
 
 CREATE INDEX eval_publications_eval_idx ON eval_publications (eval_id, id);
@@ -129,7 +130,7 @@ BEGIN
     UPDATE eval_publications
     SET authority_revoked_at = clock_timestamp(),
         generation = generation + 1,
-        stage = CASE WHEN stage = 'manual_cleanup' THEN stage ELSE 'cleanup_pending' END,
+        stage = CASE WHEN stage IN ('ref_pending', 'draft_pending', 'manual_cleanup') THEN stage ELSE 'cleanup_pending' END,
         next_attempt_at = clock_timestamp()
     WHERE eval_id = OLD.id AND slot IS NOT NULL AND authority_revoked_at IS NULL;
     RETURN OLD;

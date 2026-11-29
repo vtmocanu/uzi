@@ -83,6 +83,7 @@ type Candidate struct {
 }
 
 type CreateRequest struct {
+	Publish           string      `json:"publish,omitempty"`
 	RepoID            uuid.UUID   `json:"repo_id"`
 	IssueIID          int64       `json:"issue_iid"`
 	BaseSHA           string      `json:"base_sha,omitempty"`
@@ -92,22 +93,23 @@ type CreateRequest struct {
 }
 
 type AdmissionSummary struct {
-	MaxIterations     *int32               `json:"max_iterations,omitempty"`
-	PlanMaxRevisions  *int                 `json:"plan_max_revisions,omitempty"`
-	RepoDevboxOptIn   *bool                `json:"repo_devbox_opt_in,omitempty"`
-	ToolPackages      []string             `json:"tool_packages,omitempty"`
-	IssueDigest       string               `json:"issue_digest"`
-	BaseSHA           string               `json:"base_sha"`
-	MaxTrials         int32                `json:"max_trials"`
-	TrialWallSeconds  int                  `json:"trial_wall_seconds"`
-	EstimatedSpendUSD *float64             `json:"estimated_spend_usd"`
-	SpendThresholdUSD *float64             `json:"spend_threshold_usd,omitempty"`
-	CapacityNotice    string               `json:"capacity_notice"`
-	SpendNotice       string               `json:"spend_notice"`
-	HasRepoEnv        bool                 `json:"has_repo_env"`
-	ProviderRevision  *int32               `json:"provider_revision,omitempty"`
-	Candidate         *Candidate           `json:"candidate,omitempty"`
-	Candidates        []AdmissionCandidate `json:"candidates,omitempty"`
+	Publication       *PublicationDisclosure `json:"publication,omitempty"`
+	MaxIterations     *int32                 `json:"max_iterations,omitempty"`
+	PlanMaxRevisions  *int                   `json:"plan_max_revisions,omitempty"`
+	RepoDevboxOptIn   *bool                  `json:"repo_devbox_opt_in,omitempty"`
+	ToolPackages      []string               `json:"tool_packages,omitempty"`
+	IssueDigest       string                 `json:"issue_digest"`
+	BaseSHA           string                 `json:"base_sha"`
+	MaxTrials         int32                  `json:"max_trials"`
+	TrialWallSeconds  int                    `json:"trial_wall_seconds"`
+	EstimatedSpendUSD *float64               `json:"estimated_spend_usd"`
+	SpendThresholdUSD *float64               `json:"spend_threshold_usd,omitempty"`
+	CapacityNotice    string                 `json:"capacity_notice"`
+	SpendNotice       string                 `json:"spend_notice"`
+	HasRepoEnv        bool                   `json:"has_repo_env"`
+	ProviderRevision  *int32                 `json:"provider_revision,omitempty"`
+	Candidate         *Candidate             `json:"candidate,omitempty"`
+	Candidates        []AdmissionCandidate   `json:"candidates,omitempty"`
 }
 
 type AdmissionCandidate struct {
@@ -117,7 +119,8 @@ type AdmissionCandidate struct {
 
 type storedAdmission struct {
 	AdmissionSummary
-	RequestDigest string `json:"request_digest"`
+	RequestDigest        string `json:"request_digest"`
+	RequestedPublication string `json:"requested_publication,omitempty"`
 }
 
 type View struct {
@@ -134,6 +137,13 @@ func normalize(req CreateRequest) (CreateRequest, error) {
 	if req.RepoID == uuid.Nil || req.IssueIID <= 0 || strings.TrimSpace(req.IdempotencyKey) == "" ||
 		len(req.IdempotencyKey) > 256 || strings.ContainsRune(req.IdempotencyKey, 0) {
 		return req, ErrInvalidRequest
+	}
+	switch req.Publish {
+	case "draft-pr":
+		req.Publish = publishDraftPR
+	case "", publishLocal, publishDraftPR:
+	default:
+		return req, fmt.Errorf("%w: expected local or draft-pr publication", ErrInvalidRequest)
 	}
 	req.BaseSHA = strings.ToLower(req.BaseSHA)
 	if req.BaseSHA != "" && !fullSHA.MatchString(req.BaseSHA) {
