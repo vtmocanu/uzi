@@ -45,6 +45,16 @@ import (
 // and the shutdown-wiring check is a presence check that does not reject an extra Wait added before
 // the drain. A cast in the DELETE scope conjunct (run_id = $1::uuid) fails closed (rejected).
 
+// Name fragments shared by the DML and TRUNCATE matchers. usageQualIdent is one identifier, quoted
+// or not (an unquoted one may run through "$" and non-ASCII runes); usageQual is an optional
+// schema qualifier with exactly one dot; usageRel is the table itself: quoted, it is case-sensitive
+// ("RUN_USAGE" is another table), unquoted it folds case under the caller's (?i).
+const (
+	usageQualIdent = `(?:"(?:[^"]|"")+"|[A-Za-z_\x{80}-\x{10FFFF}][A-Za-z0-9_$\x{80}-\x{10FFFF}]*)`
+	usageQual      = `(?:` + usageQualIdent + `\s*\.\s*)?`
+	usageRel       = `(?:(?-i:"run_usage")|run_usage)`
+)
+
 var (
 	// DML writers of run_usage itself, never run_usage_legs / _messages / _tail_state /
 	// _model_totals / _fold_state: the table name (after an optional closing quote) must be
@@ -54,7 +64,7 @@ var (
 	// byte after the name (empty at the end of the text).
 	// It runs on the comment-stripped text WITH quoted identifiers intact (norm), and a match only
 	// counts when its keyword is also visible in the mask, i.e. is not inside a string.
-	runUsageDMLRE = regexp.MustCompile(`(?is)\b(INSERT\s+INTO|MERGE\s+INTO|UPDATE|DELETE\s+FROM)\s*(?:ONLY\b\s*\(?\s*)?(?:"?[A-Za-z_]\w*"?\s*\.\s*)?"?run_usage"?([^A-Za-z0-9_$.\x{80}-\x{10FFFF}]|$)`)
+	runUsageDMLRE = regexp.MustCompile(`(?is)\b(INSERT\s+INTO|MERGE\s+INTO|UPDATE|DELETE\s+FROM)\s*(?:ONLY\b\s*\(?\s*)?` + usageQual + usageRel + `([^A-Za-z0-9_$.\x{80}-\x{10FFFF}]|$)`)
 	// TRUNCATE [TABLE] [ONLY] t1 [*] [, ...]: run_usage may be anywhere in the target list, which
 	// stops at ON (GRANT / CREATE TRIGGER ... TRUNCATE ON), CASCADE, RESTRICT, RESTART, CONTINUE,
 	// ";" or the end of the statement.
@@ -65,7 +75,8 @@ var (
 	// A stop word must be a whole SQL token: not preceded or followed by an identifier byte
 	// (letters, digits, "_", "$", non-ASCII) or a ".", so scratch$on / public.on stay relation names.
 	truncateListEndRE = regexp.MustCompile(`(?i);|(?:^|[^A-Za-z0-9_$.\x{80}-\x{10FFFF}])(?:ON(?:[^A-Za-z0-9_$.\x{80}-\x{10FFFF}]|$)|(?:CASCADE|RESTRICT)\s*(?:;|\)|$)|(?:RESTART|CONTINUE)\s+IDENTITY(?:[^A-Za-z0-9_$.\x{80}-\x{10FFFF}]|$))`)
-	truncateTargetRE  = regexp.MustCompile(`(?is)(?:^|,)\s*(?:ONLY\b\s*\(?\s*)?(?:"?[A-Za-z_]\w*"?\s*\.\s*)?"?run_usage"?\s*\*?\s*(?:,|\)|$)`)
+	// One TRUNCATE list item (split at the commas of the mask): [ONLY [(]] [qualifier.]run_usage [*] [)].
+	truncateItemRE = regexp.MustCompile(`(?is)^\s*(?:ONLY\b\s*\(?\s*)?` + usageQual + usageRel + `\s*\*?\s*\)?\s*$`)
 	// The lock CTE must be defined as lk AND be the one the main statement reads. These run on the
 	// mask, so text in a string or quoted identifier never satisfies them.
 	runUsageLockDefRE = regexp.MustCompile(`(?is)\blk\s+AS\s*\(\s*SELECT\s+fn_run_usage_fold_lock\s*\(`)
@@ -112,12 +123,30 @@ func runUsageWrites(norm, mask string) []usageWrite {
 		if e := truncateListEndRE.FindStringIndex(mask[listStart:]); e != nil {
 			listEnd = listStart + e[0]
 		}
-		if truncateTargetRE.MatchString(norm[listStart:listEnd]) {
+		if truncateListHasRunUsage(norm[listStart:listEnd], mask[listStart:listEnd]) {
 			out = append(out, usageWrite{start: m[0], end: listEnd, kind: "TRUNCATE"})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].start < out[j].start })
 	return out
+}
+
+// truncateListHasRunUsage reports whether one item of a TRUNCATE target list (norm and mask of
+// equal length) names run_usage. The list is split at the commas of the mask, where the interior of
+// a quoted identifier is x-filled, so a comma inside "archive,run_usage" never splits it; each item
+// is then matched on norm.
+func truncateListHasRunUsage(norm, mask string) bool {
+	start := 0
+	for i := 0; i <= len(mask); i++ {
+		if i < len(mask) && mask[i] != ',' {
+			continue
+		}
+		if truncateItemRE.MatchString(norm[start:i]) {
+			return true
+		}
+		start = i + 1
+	}
+	return false
 }
 
 // usageWord is an identifier-like token of a mask with the parenthesis depth it sits at.
@@ -127,16 +156,18 @@ type usageWord struct {
 	depth      int
 }
 
+// usageWords tokenizes a mask. Parentheses and array brackets both raise the depth, so an AND or
+// OR inside ARRAY[...] or a subscript is never a top-level one.
 func usageWords(mask string) []usageWord {
 	var out []usageWord
 	depth := 0
 	for i := 0; i < len(mask); {
 		c := mask[i]
 		switch {
-		case c == '(':
+		case c == '(' || c == '[':
 			depth++
 			i++
-		case c == ')':
+		case c == ')' || c == ']':
 			depth--
 			i++
 		case (c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') && (i == 0 || !isUsageWordByte(mask[i-1]) && mask[i-1] != '.'):
@@ -315,7 +346,8 @@ func deleteScopeReason(norm, mask string, w usageWrite, arg string) string {
 	var scoped, locked bool
 	for _, sp := range spans {
 		scoped = scoped || scope.MatchString(norm[whereStart+sp[0]:whereStart+sp[1]])
-		locked = locked || usageLockExistsRE.MatchString(mask[whereStart+sp[0]:whereStart+sp[1]])
+		span := mask[whereStart+sp[0] : whereStart+sp[1]]
+		locked = locked || (usageLockExistsRE.MatchString(span) && !hasUsageWord(span, "WITH"))
 	}
 	switch {
 	case !scoped:
@@ -367,6 +399,16 @@ func unguardedReason(norm, mask string) string {
 		return deleteScopeReason(norm[ms:], mask[ms:], mainWrites[0], arg)
 	}
 	return ""
+}
+
+// hasUsageWord reports whether a token of mask, at any depth, is word (upper case).
+func hasUsageWord(mask, word string) bool {
+	for _, w := range usageWords(mask) {
+		if w.text == word {
+			return true
+		}
+	}
+	return false
 }
 
 func unguardedLexed(norm, mask string) bool { return unguardedReason(norm, mask) != "" }
@@ -440,6 +482,24 @@ func TestRunUsageWriterClassifier(t *testing.T) {
 		"SELECT foo$bar$ FROM t",
 		"SELECT 'DELETE FROM run_usage x'",
 		"TRUNCATE run_usage_legs RESTART IDENTITY CASCADE",
+		// A quoted name is case-sensitive, a dot qualifies exactly once, and a comma inside a quoted
+		// identifier belongs to its name.
+		"DELETE FROM \"usage-data\".\"RUN_USAGE\" WHERE x",
+		"DELETE FROM \"RUN_USAGE\" WHERE x",
+		"DELETE FROM public..run_usage WHERE x",
+		"DELETE FROM \"usage-data\".\"run_usage,archive\" WHERE x",
+		"DELETE FROM \"usage-data\".run_usage_legs WHERE x",
+		"TRUNCATE \"usage-data\".\"RUN_USAGE\"",
+		"TRUNCATE \"RUN_USAGE\"",
+		"TRUNCATE public..run_usage",
+		"TRUNCATE \"archive,run_usage\"",
+		"TRUNCATE \"usage-data\".\"run_usage,x\"",
+		"TRUNCATE \"usage-data\".run_usage_legs",
+		// Same lock, same scope, and EXISTS reads lk (also through an alias that contains "with").
+		"WITH lk AS (SELECT fn_run_usage_fold_lock($1) AS ok) DELETE FROM run_usage WHERE run_id = $1 AND EXISTS (SELECT 1 FROM lk WHERE lk.ok)",
+		"WITH lk AS (SELECT fn_run_usage_fold_lock($1) AS ok) DELETE FROM run_usage WHERE run_id = $1 AND EXISTS (SELECT 1 FROM lk AS lc$with WHERE lc$with.ok)",
+		// Top-level ANDs around an array literal still count.
+		"WITH lk AS (SELECT fn_run_usage_fold_lock($1) AS ok) DELETE FROM run_usage WHERE ARRAY[1, 2] = ARRAY[1, 2] AND run_id = $1 AND EXISTS (SELECT 1 FROM lk)",
 	}
 	for _, s := range good {
 		bad, err := unguardedRunUsageWrite(s)
@@ -509,6 +569,18 @@ func TestRunUsageWriterClassifier(t *testing.T) {
 		"WITH lk AS (SELECT fn_run_usage_fold_lock($1) AS ok) DELETE FROM run_usage WHERE (run_id = $1) AND EXISTS (SELECT 1 FROM lk WHERE lk.ok)",
 		"WITH lk AS (SELECT fn_run_usage_fold_lock($1) AS ok) DELETE FROM run_usage WHERE x BETWEEN run_id = $1 AND 2 AND EXISTS (SELECT 1 FROM lk WHERE lk.ok)",
 		"WITH lk AS (SELECT fn_run_usage_fold_lock($1) AS ok) DELETE FROM run_usage WHERE CASE WHEN a THEN run_id = $1 AND b END AND EXISTS (SELECT 1 FROM lk WHERE lk.ok)",
+		// A quoted schema, an unquoted upper-case name and a bare upper-case name are writers.
+		"DELETE FROM \"usage-data\".run_usage WHERE run_id = $1",
+		"DELETE FROM \"usage-data\".RUN_USAGE WHERE run_id = $1",
+		"DELETE FROM RUN_USAGE WHERE run_id = $1",
+		"TRUNCATE \"usage-data\".run_usage",
+		"TRUNCATE \"usage-data\".RUN_USAGE",
+		"TRUNCATE RUN_USAGE",
+		// TRUNCATE list items: ONLY, ONLY (...), a star and a later position.
+		"TRUNCATE ONLY x, public.\"run_usage\"",
+		"TRUNCATE ONLY (run_usage)",
+		"TRUNCATE run_usage *",
+		"TRUNCATE x, run_usage",
 	}
 	for _, s := range bad {
 		got, err := unguardedRunUsageWrite(s)
@@ -570,6 +642,10 @@ func TestRunUsageWriterClassifier(t *testing.T) {
 		{lk1 + "DELETE FROM run_usage aé USING other AS a WHERE a.run_id = $1 AND" + lkOK, "lacks a run_id"},
 		{lk1 + "DELETE FROM run_usage a$ USING other AS a WHERE a.run_id = $1 AND" + lkOK, "lacks a run_id"},
 		{lk1 + "DELETE FROM run_usage É USING other AS é WHERE é.run_id = $1 AND" + lkOK, "lacks a run_id"},
+		// An array bracket is a nesting level: an AND inside ARRAY[...] is not a top-level conjunct.
+		{lk1 + "DELETE FROM run_usage WHERE EXISTS (SELECT 1 FROM lk) AND ARRAY[true AND run_id = $1 AND false] = ARRAY[false]", "lacks a run_id"},
+		// The lock conjunct must read the main statement's lk, not one a nested WITH defines.
+		{lk1 + "DELETE FROM run_usage WHERE run_id = $1 AND EXISTS (SELECT 1 FROM (WITH lk AS (SELECT 1) SELECT 1 FROM lk) AS sub)", "lacks an EXISTS (SELECT ... FROM lk) conjunct"},
 		// Fail closed on a token after the target that is not an alias or a clause keyword.
 		{lk1 + "DELETE FROM run_usage (a) WHERE run_id = $1 AND" + lkOK, "something other than an alias"},
 	}
@@ -676,6 +752,10 @@ func TestMigrationViolations(t *testing.T) {
 		} else if len(bad) == 0 {
 			t.Errorf("%q: run_usage writer not reported", text)
 		}
+	}
+	// Statements are split at the ";" of the mask: only the writer is reported, not its neighbour.
+	if bad, err := migrationViolations("SELECT 1; TRUNCATE x, run_usage;"); err != nil || len(bad) != 1 || !strings.Contains(bad[0], "TRUNCATE") || strings.Contains(bad[0], "SELECT 1") {
+		t.Errorf("mixed migration: got %q, %v, want exactly the TRUNCATE statement", bad, err)
 	}
 	clean := []string{
 		"SELECT 'a;b'; /* DELETE FROM run_usage; */ SELECT 2;",
@@ -978,7 +1058,8 @@ func refoldProtocolViolations(t *testing.T, filename string, src any) []string {
 }
 
 // readCommittedOptions reports whether the BeginTx call's options argument is a pgx.TxOptions
-// composite literal with the key-value IsoLevel: pgx.ReadCommitted.
+// composite literal of key-value elements only, with IsoLevel: pgx.ReadCommitted as every
+// IsoLevel and no BeginQuery.
 func readCommittedOptions(call *ast.CallExpr) bool {
 	if len(call.Args) != 2 {
 		return false
@@ -987,16 +1068,28 @@ func readCommittedOptions(call *ast.CallExpr) bool {
 	if !ok || !isPgxSelector(lit.Type, "TxOptions") {
 		return false
 	}
+	found := false
 	for _, e := range lit.Elts {
 		kv, ok := e.(*ast.KeyValueExpr)
 		if !ok {
-			continue
+			return false
 		}
-		if k, ok := kv.Key.(*ast.Ident); ok && k.Name == "IsoLevel" && isPgxSelector(kv.Value, "ReadCommitted") {
-			return true
+		k, ok := kv.Key.(*ast.Ident)
+		if !ok {
+			return false
+		}
+		switch k.Name {
+		case "BeginQuery":
+			// A raw BEGIN statement overrides the isolation level.
+			return false
+		case "IsoLevel":
+			if !isPgxSelector(kv.Value, "ReadCommitted") {
+				return false
+			}
+			found = true
 		}
 	}
-	return false
+	return found
 }
 
 func isPgxSelector(e ast.Expr, sel string) bool {
@@ -1036,6 +1129,9 @@ func TestRefoldRunUsageLocksRunBeforeDelete(t *testing.T) {
 		"BeginTx in if body":         {head + "if c {\ntx, _ := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})\n}\n" + lock + del, "whole expression"},
 		"ReadCommitted in other arg": {head + "tx, _ := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable, AccessMode: m(pgx.ReadCommitted)})\n" + lock + del, "ReadCommitted"},
 		"ReadCommitted in ctx arg":   {head + "tx, _ := pool.BeginTx(withLevel(ctx, pgx.ReadCommitted), pgx.TxOptions{})\n" + lock + del, "ReadCommitted"},
+		"BeginQuery overrides":       {head + "tx, _ := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, BeginQuery: \"BEGIN ISOLATION LEVEL REPEATABLE READ\"})\n" + lock + del, "ReadCommitted"},
+		"positional element":         {head + "tx, _ := pool.BeginTx(ctx, pgx.TxOptions{pgx.ReadCommitted})\n" + lock + del, "ReadCommitted"},
+		"IsoLevel set twice":         {head + "tx, _ := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, IsoLevel: pgx.Serializable})\n" + lock + del, "ReadCommitted"},
 	}
 	for name, c := range bad {
 		got := strings.Join(refoldProtocolViolations(t, "fixture.go", c.src), "; ")

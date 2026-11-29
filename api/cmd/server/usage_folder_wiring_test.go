@@ -153,7 +153,14 @@ func TestMainWiresUsageFolderPassAndWait(t *testing.T) {
 //
 // An unlaunched closure, a Wait nested in an inner closure or an if body, an early return before
 // it inside the goroutine or at the top level of run (between drainWG.Wait and lifecycle.Wait), a
-// ctx not bound by the WithTimeout, or a receive on another channel are all reported.
+// ctx not bound by the WithTimeout, or a receive on another channel are all reported. So are a
+// ctx or channel name that is reassigned, ranged into or address-taken before the receive, a
+// cancel reference before the receive (except a top-level `defer cancel()`), a channel not made
+// by a top-level `<ch> := make(chan ...)`, a close or send on it before the receive, a launched
+// literal with parameters or results, and a goto that jumps over a required statement.
+//
+// Recorded limits, none detected: panic, os.Exit, log.Fatal, `select {}` and `for {}` that end or
+// stall run before the drain, and a close of the channel through an alias.
 func shutdownWaitViolations(src, folderVar string) []string {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "main.go", src, 0)
@@ -201,14 +208,14 @@ func shutdownWaitViolations(src, folderVar string) []string {
 	if drainIdx < 0 {
 		return []string{"run: top-level drainWG.Wait() not found"}
 	}
-	var ctxName string
+	var ctxName, cancelName string
 	ctxIdx := next(drainIdx+1, func(s ast.Stmt) bool {
 		as, ok := s.(*ast.AssignStmt)
 		if !ok || as.Tok != token.DEFINE || len(as.Lhs) != 2 || len(as.Rhs) != 1 {
 			return false
 		}
 		c, ok1 := as.Lhs[0].(*ast.Ident)
-		_, ok2 := as.Lhs[1].(*ast.Ident)
+		cn, ok2 := as.Lhs[1].(*ast.Ident)
 		call, ok3 := isMethodCall(as.Rhs[0], "context", "WithTimeout", 2)
 		if !ok1 || !ok2 || !ok3 {
 			return false
@@ -217,6 +224,7 @@ func shutdownWaitViolations(src, folderVar string) []string {
 			return false
 		}
 		ctxName = c.Name
+		cancelName = cn.Name
 		return true
 	})
 	if ctxIdx < 0 {
@@ -301,24 +309,155 @@ func shutdownWaitViolations(src, folderVar string) []string {
 	if lcIdx < 0 {
 		return []string{"run: top-level lifecycle.Wait() not found after the folder drain receive"}
 	}
-	// The bounded ctx must reach the Wait unchanged: no assignment to its name between the
-	// WithTimeout and the receive. (Inside the goroutine the Wait is already its first statement;
-	// a rebind through a range clause or a pointer is not detected.)
-	for _, st := range stmts[ctxIdx+1 : recvIdx] {
-		rebound := false
-		ast.Inspect(st, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.AssignStmt:
+	isName := func(e ast.Expr, name string) bool {
+		id, ok := e.(*ast.Ident)
+		return ok && id.Name == name
+	}
+	// rebinds reports whether any statement in list assigns to name (any assignment, also inside
+	// a func literal), uses it as a range Key/Value, or takes its address.
+	rebinds := func(list []ast.Stmt, name string) bool {
+		found := false
+		for _, st := range list {
+			ast.Inspect(st, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.AssignStmt:
+					for _, l := range x.Lhs {
+						if isName(l, name) {
+							found = true
+						}
+					}
+				case *ast.RangeStmt:
+					if (x.Key != nil && isName(x.Key, name)) || (x.Value != nil && isName(x.Value, name)) {
+						found = true
+					}
+				case *ast.UnaryExpr:
+					if x.Op == token.AND && isName(x.X, name) {
+						found = true
+					}
+				}
+				return !found
+			})
+		}
+		return found
+	}
+	// The bounded ctx must reach the Wait unchanged: no assignment, range binding or address-of
+	// of its name between the WithTimeout and the receive.
+	if rebinds(stmts[ctxIdx+1:recvIdx], ctxName) {
+		return []string{"run: the WithTimeout ctx " + ctxName + " is reassigned before the folder Wait (assignment, range binding or address-of)"}
+	}
+	// The cancel func must not run before the receive: a cancel fired early would cut the Wait
+	// short. Only a top-level `defer cancel()` of run is allowed there.
+	if cancelName != "" && cancelName != "_" {
+		for _, st := range stmts[ctxIdx+1 : recvIdx] {
+			if ds, ok := st.(*ast.DeferStmt); ok && len(ds.Call.Args) == 0 && isName(ds.Call.Fun, cancelName) {
+				continue
+			}
+			used := false
+			ast.Inspect(st, func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok && id.Name == cancelName {
+					used = true
+				}
+				return !used
+			})
+			if used {
+				return []string{"run: the WithTimeout cancel " + cancelName + " is referenced before the folder receive"}
+			}
+		}
+	}
+	// The channel binding: the receive must wait on the channel the goroutine closes, so the name
+	// must be defined by a top-level `<ch> := make(chan ...)` between the WithTimeout and the
+	// launch and left alone from the launch to the receive.
+	if lit := stmts[goIdx].(*ast.GoStmt).Call.Fun.(*ast.FuncLit); lit.Type.Params.NumFields() > 0 || lit.Type.Results.NumFields() > 0 {
+		return []string{"run: the launched func literal must have no parameters or results"}
+	}
+	madeCh := false
+	for _, st := range stmts[ctxIdx+1 : goIdx] {
+		as, ok := st.(*ast.AssignStmt)
+		if !ok || as.Tok != token.DEFINE || len(as.Lhs) != 1 || len(as.Rhs) != 1 || !isName(as.Lhs[0], chName) {
+			continue
+		}
+		if call, ok := as.Rhs[0].(*ast.CallExpr); ok && isName(call.Fun, "make") && len(call.Args) > 0 {
+			_, isChan := call.Args[0].(*ast.ChanType)
+			madeCh = madeCh || isChan
+		}
+	}
+	if !madeCh {
+		return []string{"run: the channel " + chName + " is not defined by a top-level `" + chName + " := make(chan ...)` between the WithTimeout and the launch"}
+	}
+	for _, st := range stmts[goIdx+1 : recvIdx] {
+		redeclared := false
+		switch x := st.(type) {
+		case *ast.AssignStmt:
+			if x.Tok == token.DEFINE {
 				for _, l := range x.Lhs {
-					if id, ok := l.(*ast.Ident); ok && id.Name == ctxName {
-						rebound = true
+					redeclared = redeclared || isName(l, chName)
+				}
+			}
+		case *ast.DeclStmt:
+			if gd, ok := x.Decl.(*ast.GenDecl); ok {
+				for _, sp := range gd.Specs {
+					if vs, ok := sp.(*ast.ValueSpec); ok {
+						for _, nm := range vs.Names {
+							redeclared = redeclared || nm.Name == chName
+						}
 					}
 				}
 			}
-			return !rebound
+		}
+		if redeclared {
+			return []string{"run: the channel " + chName + " is redeclared between the launch and the receive"}
+		}
+	}
+	if rebinds(stmts[goIdx:recvIdx], chName) {
+		return []string{"run: the channel " + chName + " is reassigned between the launch and the receive (assignment, range binding or address-of)"}
+	}
+	for _, st := range stmts[goIdx+1 : recvIdx] {
+		closedOrSent := false
+		ast.Inspect(st, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.CallExpr:
+				if isName(x.Fun, "close") && len(x.Args) == 1 && isName(x.Args[0], chName) {
+					closedOrSent = true
+				}
+			case *ast.SendStmt:
+				if isName(x.Chan, chName) {
+					closedOrSent = true
+				}
+			}
+			return !closedOrSent
 		})
-		if rebound {
-			return []string{"run: the WithTimeout ctx " + ctxName + " is reassigned before the folder Wait"}
+		if closedOrSent {
+			return []string{"run: the channel " + chName + " is closed or sent on between the launch and the receive"}
+		}
+	}
+	// A goto outside func literals may not jump over a required statement: forward from before it
+	// to a label after it. (A labeled break or continue stays within its statement.)
+	labels := map[string]token.Pos{}
+	var gotos []*ast.BranchStmt
+	for _, st := range stmts {
+		ast.Inspect(st, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.FuncLit:
+				return false
+			case *ast.LabeledStmt:
+				labels[x.Label.Name] = x.Label.Pos()
+			case *ast.BranchStmt:
+				if x.Tok == token.GOTO && x.Label != nil {
+					gotos = append(gotos, x)
+				}
+			}
+			return true
+		})
+	}
+	for _, g := range gotos {
+		to, ok := labels[g.Label.Name]
+		if !ok {
+			continue
+		}
+		for _, req := range []ast.Stmt{stmts[drainIdx], stmts[ctxIdx], stmts[goIdx], stmts[recvIdx], stmts[lcIdx]} {
+			if g.Pos() < req.Pos() && to > req.End() {
+				return []string{"run: goto " + g.Label.Name + " jumps over a required statement (drainWG.Wait, the WithTimeout, the launch, the receive or lifecycle.Wait)"}
+			}
 		}
 	}
 	// Between drainWG.Wait and lifecycle.Wait no return (outside a func literal) may skip the drain.
@@ -351,7 +490,7 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 	}
 	build := func(over map[string]string) string {
 		var b strings.Builder
-		b.WriteString("package main\nfunc run() error {\n")
+		b.WriteString("package main\n" + over["pkg"] + "func run() error {\n")
 		order := []string{"drain", "assign", "ch", "launch", "recv", "tail"}
 		for _, k := range order {
 			if v, ok := over[k]; ok {
@@ -369,7 +508,33 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 	if v := shutdownWaitViolations(build(map[string]string{"launch": "go func() {\ndefer close(done)\nusageFolder.Wait(c)\n}()\n"}), "usageFolder"); len(v) != 0 {
 		t.Errorf("plain ExprStmt Wait fixture rejected: %v", v)
 	}
+	for name, over := range map[string]map[string]string{
+		"top-level defer cancel":     {"ch": base["ch"] + "defer cancel()\n"},
+		"labeled break before drain": {"drain": "outer:\nfor {\nbreak outer\n}\ndrainWG.Wait()\n"},
+		"goto label after lifecycle": {"tail": "cancel()\nlifecycle.Wait()\ngoto end\nend:\n"},
+	} {
+		if v := shutdownWaitViolations(build(over), "usageFolder"); len(v) != 0 {
+			t.Errorf("accepted fixture %q rejected: %v", name, v)
+		}
+	}
 	bad := map[string]string{
+		"cancel before receive":   build(map[string]string{"recv": "cancel()\n<-done\n"}),
+		"done set to nil":         build(map[string]string{"recv": "done = nil\n<-done\n"}),
+		"named result launch":     build(map[string]string{"launch": "go func() (done chan struct{}) {\ndefer close(done)\nusageFolder.Wait(c)\nreturn\n}()\n"}),
+		"launch with params":      build(map[string]string{"launch": "go func(done chan struct{}) {\ndefer close(done)\nusageFolder.Wait(c)\n}()\n"}),
+		"package level done":      build(map[string]string{"pkg": "var done = make(chan struct{})\n", "ch": ""}),
+		"var done after launch":   build(map[string]string{"recv": "var done chan struct{}\n<-done\n"}),
+		"done assigned in range":  build(map[string]string{"recv": "for done = range chans {\n}\n<-done\n"}),
+		"done address taken":      build(map[string]string{"recv": "rebind(&done)\n<-done\n"}),
+		"done assigned in go":     build(map[string]string{"launch": "go func() {\ndefer close(done)\nusageFolder.Wait(c)\ndone = nil\n}()\n"}),
+		"done address in go":      build(map[string]string{"launch": "go func() {\ndefer close(done)\nusageFolder.Wait(c)\nrebind(&done)\n}()\n"}),
+		"done closed early":       build(map[string]string{"recv": "close(done)\n<-done\n"}),
+		"done sent on":            build(map[string]string{"recv": "done <- struct{}{}\n<-done\n"}),
+		"ctx address taken":       build(map[string]string{"ch": base["ch"] + "rebind(&c)\n"}),
+		"ctx assigned in range":   build(map[string]string{"ch": base["ch"] + "for c = range xs {\n}\n"}),
+		"goto over receive":       build(map[string]string{"recv": "goto cleanup\n<-done\n", "tail": "cleanup:\ncancel()\nlifecycle.Wait()\n"}),
+		"goto over lifecycle":     build(map[string]string{"tail": "goto cleanup\ncancel()\nlifecycle.Wait()\ncleanup:\n"}),
+		"goto over launch":        build(map[string]string{"ch": base["ch"] + "goto cleanup\n", "recv": "<-done\ncleanup:\n"}),
 		"unlaunched closure":      build(map[string]string{"launch": "func() {\ndefer close(done)\nusageFolder.Wait(c)\n}()\n"}),
 		"uninvoked closure":       build(map[string]string{"launch": "_ = func() {\ndefer close(done)\nusageFolder.Wait(c)\n}\n"}),
 		"ctx rebound in run":      build(map[string]string{"ch": base["ch"] + "c = context.Background()\n"}),
@@ -391,6 +556,23 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 	}
 	// The reason each fixture must be rejected for, so none passes by tripping an earlier check.
 	want := map[string]string{
+		"cancel before receive":   "cancel cancel is referenced before the folder receive",
+		"done set to nil":         "channel done is reassigned between the launch and the receive",
+		"named result launch":     "launched func literal must have no parameters or results",
+		"launch with params":      "launched func literal must have no parameters or results",
+		"package level done":      "channel done is not defined by a top-level `done := make(chan ...)`",
+		"var done after launch":   "channel done is redeclared between the launch and the receive",
+		"done assigned in range":  "channel done is reassigned between the launch and the receive",
+		"done address taken":      "channel done is reassigned between the launch and the receive",
+		"done assigned in go":     "channel done is reassigned between the launch and the receive",
+		"done address in go":      "channel done is reassigned between the launch and the receive",
+		"done closed early":       "channel done is closed or sent on between the launch and the receive",
+		"done sent on":            "channel done is closed or sent on between the launch and the receive",
+		"ctx address taken":       "ctx c is reassigned before the folder Wait",
+		"ctx assigned in range":   "ctx c is reassigned before the folder Wait",
+		"goto over receive":       "goto cleanup jumps over a required statement",
+		"goto over lifecycle":     "goto cleanup jumps over a required statement",
+		"goto over launch":        "goto cleanup jumps over a required statement",
 		"unlaunched closure":      "no launched",
 		"uninvoked closure":       "no launched",
 		"ctx rebound in run":      "is reassigned before the folder Wait",
