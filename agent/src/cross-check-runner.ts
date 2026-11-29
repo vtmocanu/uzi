@@ -357,7 +357,7 @@ export class CrossCheckRunner {
         b.emit({ kind: "status", agent: "cross-checker", payload });
         usageSeqs.push(b.currentSeq());
         if (payload.event === "init") initSeq = b.currentSeq();
-      },code ? () => { nativeCleanupConfirmed = true; } : undefined, rec).finally(() => { sessionEnded = true; });
+      }, code ?() => { nativeCleanupConfirmed = true; } : undefined, rec).finally(() => { sessionEnded = true; });
       cancel.signal.throwIfAborted();
       // Summary, then the one close: every row is delivered (or journaled) before the verdict and the
       // fence. The model timer is paused across the close so a slow post cannot turn a finished

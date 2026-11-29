@@ -1850,6 +1850,57 @@ it("caps offers per claim", async () => {
  assert.deepEqual(tokensOf(r.usage.at(-1)!), { inputTokens: 50, outputTokens: 15 });
 });
 
+it("a duplicate or stale usage note offers no checkpoint while a newer one does", async () => {
+ // Interval 0 and a fixed clock: pacing never defers an offer, so only adoption gates it.
+ const r = rig({ deps: { usageCheckpointIntervalMs: 0, now: () => 1 },
+  notes: (emit) => { usageNote(emit, 1); usageNote(emit, 1); usageNote(emit, 1); usageNote(emit, 2); usageNote(emit, 2); r.terminal(emit); } });
+ await r.run();
+ assert.deepEqual(checkpoints(r.usage).map(tokensOf), [{ inputTokens: 10, outputTokens: 3 }, { inputTokens: 20, outputTokens: 6 }],
+  "one offer per adopted total, none for repeats");
+ assert.equal(r.usage.at(-1)!.event, "result");
+});
+
+{
+ const bucket = { inputTokens: 1000, cachedInputTokens: 600, cacheWriteInputTokens: 100, outputTokens: 200, reasoningOutputTokens: 50, totalTokens: 1200 };
+ const half = { inputTokens: 500, cachedInputTokens: 300, cacheWriteInputTokens: 50, outputTokens: 100, reasoningOutputTokens: 25, totalTokens: 600 };
+ // `last` is the increment since the previous note, as a real app-server reports it.
+ const note = (emit: Emit, total: typeof bucket, last: typeof bucket): void => {
+  emit({ method: "thread/tokenUsage/updated", params: { threadId: "thread", turnId: "turn", tokenUsage: { total, last } } });
+ };
+ type Entry = { costStatus: string; costUSD?: number };
+ const entryOf = (payload: Record<string, unknown>): Entry => Object.values(payload.modelUsage as Record<string, Entry>)[0]!;
+ const provider = (): ClaimResponse => {
+  const c = claim();
+  c.secrets = { forge_pat: "", provider: { provider_id: "gw-1", revision: 2, engine: "codex", protocol: "openai_responses",
+   base_url: "https://gw.example.test/v1", auth_style: "bearer", credential: "gw-credential-12345678",
+   model_map: { default: { model: "gw/default-model" } } } } as unknown as ClaimResponse["secrets"];
+  return c;
+ };
+ const cases: { name: string; subscription?: boolean; claim: () => ClaimResponse; status: string }[] = [
+  { name: "subscription", subscription: true, claim: () => { const c = claim(true); c.config = { default_model: "gpt-6.1-sol", default_effort: "high" }; return c; }, status: "metered" },
+  { name: "api_key", claim: () => { const c = claim(); c.config = { default_model: "gpt-6.1-sol", default_effort: "high" }; return c; }, status: "metered" },
+  { name: "provider", claim: provider, status: "unreported" },
+ ];
+ for (const t of cases) {
+  it("checkpoint cost agrees with the result: " + t.name + " binding: the checkpoint and the result carry the same costStatus and the checkpoint never exceeds the result", async () => {
+   const r = rig({ subscription: t.subscription, claim: t.claim(), deps: { usageCheckpointIntervalMs: 0, now: () => 1 },
+    notes: (emit) => { note(emit, half, half); note(emit, bucket, half); r.terminal(emit); } });
+   await r.run();
+   const cps = checkpoints(r.usage);
+   assert.equal(cps.length, 2);
+   const final = entryOf(r.usage.at(-1)!);
+   assert.equal(final.costStatus, t.status);
+   for (const cp of cps) {
+    const e = entryOf(cp);
+    assert.equal(e.costStatus, final.costStatus);
+    if (t.status === "metered") assert.ok(e.costUSD! <= final.costUSD!, "checkpoint cost " + e.costUSD + " exceeds result " + final.costUSD);
+    else assert.equal(e.costUSD, undefined);
+   }
+   if (t.status === "metered") assert.ok(entryOf(cps[0]!).costUSD! < final.costUSD!, "an earlier checkpoint is strictly cheaper");
+  });
+ }
+}
+
 it("a failing checkpoint post never changes the outcome and the result is last", async () => {
  const r = rig({ failCheckpoint: true, notes: (emit) => { usageNote(emit, 1); r.terminal(emit); } });
  assert.equal(await r.run(), verdict);
