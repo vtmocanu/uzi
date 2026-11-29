@@ -483,7 +483,7 @@ func TestCardSweepRePostsAMissingGateWhenTheRootEditIsRefused(t *testing.T) {
 
 // A claimed row that is Invalidated AND NeedsThread gets both a card mark and a reconcile. The
 // plan and the gate land once under the new root and nothing is posted or edited at the old
-// coordinates, whichever of the writer and the drain runs first.
+// coordinates. settle runs the writer before the drain, so the drain-first order is not pinned here.
 func TestCardSweepInvalidatedRowWithThreadWorkReplacesTheAnchorAndRePostsTheGate(t *testing.T) {
 	e := newCardEnv(t, "awaiting_approval")
 	e.withPlan()
