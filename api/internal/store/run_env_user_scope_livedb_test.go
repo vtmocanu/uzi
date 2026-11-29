@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -242,27 +243,49 @@ func TestRunEnvEffectiveKeysPlanInlinesFunctionLiveDB(t *testing.T) {
 	user := cjSeedUser(t, pool, nil)
 	s := seedEnvRepo(t, pool, user)
 	run := seedEnvRun(t, pool, user, s.repo)
-	rows, err := pool.Query(ctx, "EXPLAIN (VERBOSE, COSTS OFF) "+listRunEnvEffectiveKeysForRun, run)
-	if err != nil {
+	var raw []byte
+	if err := pool.QueryRow(ctx, "EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) "+listRunEnvEffectiveKeysForRun, run).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
-	var plan strings.Builder
-	for rows.Next() {
-		var line string
-		if err := rows.Scan(&line); err != nil {
-			t.Fatal(err)
+	t.Logf("plan:\n%s", raw)
+	var doc []struct {
+		Plan envPlanNode `json:"Plan"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc) != 1 {
+		t.Fatalf("EXPLAIN returned %d plans, want 1", len(doc))
+	}
+	sawVars := false
+	var walk func(n envPlanNode)
+	walk = func(n envPlanNode) {
+		// VERBOSE reports the schema in its own key, so the function name is compared unqualified.
+		// A Function Scan with no name is a non-plain call; this query has no other function scan.
+		if n.NodeType == "Function Scan" && (n.FunctionName == "fn_run_env_effective_versions" || n.FunctionName == "") {
+			t.Errorf("fn_run_env_effective_versions was not inlined: Function Scan %q", n.FunctionName)
 		}
-		plan.WriteString(line + "\n")
+		if n.ParentRel == "SubPlan" {
+			t.Errorf("plan holds a SubPlan (a correlated call of the function): %+v", n)
+		}
+		if n.RelationName == "run_env_vars" {
+			sawVars = true
+		}
+		for _, c := range n.Plans {
+			walk(c)
+		}
 	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
+	walk(doc[0].Plan)
+	if !sawVars {
+		t.Error("plan never scans run_env_vars: the walk did not reach the inlined function body")
 	}
-	t.Logf("plan:\n%s", plan.String())
-	if strings.Contains(plan.String(), "Function Scan on fn_run_env_effective_versions") {
-		t.Errorf("fn_run_env_effective_versions was not inlined:\n%s", plan.String())
-	}
-	if strings.Contains(plan.String(), "SubPlan") {
-		t.Errorf("plan holds a SubPlan (a correlated call of the function):\n%s", plan.String())
-	}
+}
+
+// envPlanNode is one node of an EXPLAIN (FORMAT JSON) plan.
+type envPlanNode struct {
+	NodeType     string        `json:"Node Type"`
+	FunctionName string        `json:"Function Name"`
+	RelationName string        `json:"Relation Name"`
+	ParentRel    string        `json:"Parent Relationship"`
+	Plans        []envPlanNode `json:"Plans"`
 }

@@ -121,11 +121,15 @@ func TestRunEnvUserScopeDeliveryAndPrecedenceLiveDB(t *testing.T) {
 	if len(p.Secrets.RunEnvRedact) != 0 {
 		t.Fatalf("redact = %s, want none: the shadowed user SHARED was never delivered", redactShape(p.Secrets.RunEnvRedact))
 	}
+	receipts := fx.receipts(t, runID)
 	scopes := map[string]string{}
-	for _, r := range fx.receipts(t, runID) {
+	for _, r := range receipts {
+		if _, dup := scopes[r.name]; dup {
+			t.Fatalf("duplicate receipt for %q (a shadowed value was receipted): %v", r.name, receipts)
+		}
 		scopes[r.name] = r.scope
 	}
-	if len(scopes) != 3 || scopes["SHARED"] != runenv.ScopeRepo || scopes["ONLY_USER"] != runenv.ScopeUser || scopes["ONLY_REPO"] != runenv.ScopeRepo {
+	if len(receipts) != 3 || len(scopes) != 3 || scopes["SHARED"] != runenv.ScopeRepo || scopes["ONLY_USER"] != runenv.ScopeUser || scopes["ONLY_REPO"] != runenv.ScopeRepo {
 		t.Fatalf("receipt scopes = %v", scopes)
 	}
 }

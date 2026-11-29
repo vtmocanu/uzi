@@ -122,17 +122,30 @@ func TestMeEnvWriteWithoutCSRFRefusedLiveDB(t *testing.T) {
 	if rec := noCSRF(http.MethodPut, "/NO_CSRF", `{"value":"abcdefgh12345"}`); rec.Code != http.StatusForbidden || f.rowCount("name='NO_CSRF'") != 0 {
 		t.Errorf("cookie PUT without CSRF = %d, want 403 (rows %d)", rec.Code, f.rowCount("name='NO_CSRF'"))
 	}
-	for _, c := range []struct{ method, suffix string }{
-		{http.MethodPost, "/CSRF_KEY/disable"},
-		{http.MethodPost, "/CSRF_KEY/enable"},
-		{http.MethodDelete, "/CSRF_KEY"},
+	// A disabled variable for the enable case, so a refused enable cannot pass as a no-op.
+	f.put("CSRF_OFF", jsonBody(map[string]any{"value": secretFixture(2)}), http.StatusCreated)
+	f.must(f.do(http.MethodPost, "/CSRF_OFF/disable", ""), http.StatusOK)
+	const live = "name='CSRF_KEY' AND rev=1 AND disabled_at IS NULL AND pending_delete_at IS NULL AND retired_at IS NULL"
+	const off = "name='CSRF_OFF' AND rev=1 AND disabled_at IS NOT NULL AND pending_delete_at IS NULL AND retired_at IS NULL"
+	if got := f.rowCount(off); got != 1 {
+		t.Fatalf("the seeded CSRF_OFF is not disabled: rows %d", got)
+	}
+	// The persisted row is read right after each refusal, so a mutate-then-403 cannot be undone
+	// by the next request.
+	for _, c := range []struct{ method, suffix, want string }{
+		{http.MethodPost, "/CSRF_KEY/disable", live},
+		{http.MethodPost, "/CSRF_OFF/enable", off},
+		{http.MethodDelete, "/CSRF_KEY", live},
 	} {
 		if rec := noCSRF(c.method, c.suffix, ""); rec.Code != http.StatusForbidden {
 			t.Errorf("cookie %s %s without CSRF = %d, want 403", c.method, c.suffix, rec.Code)
 		}
+		if got := f.rowCount(c.want); got != 1 {
+			t.Fatalf("cookie %s %s without CSRF changed the variable: rows matching %q = %d", c.method, c.suffix, c.want, got)
+		}
 	}
-	if got := f.rowCount("name='CSRF_KEY' AND rev=1 AND disabled_at IS NULL AND pending_delete_at IS NULL AND retired_at IS NULL"); got != 1 || f.rowCount("true") != 1 {
-		t.Fatalf("a CSRF-less write changed the variable: live rows %d, total %d", got, f.rowCount("true"))
+	if got := f.rowCount("true"); got != 2 {
+		t.Fatalf("a CSRF-less write changed the row set: total %d, want 2", got)
 	}
 }
 
