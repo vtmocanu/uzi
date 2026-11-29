@@ -186,7 +186,7 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 		return publicationNext(pubManual, "draft_unavailable"), row, nil
 	}
 	repo := forge.DraftRepository{ID: row.ForgeProjectID, Visibility: forge.RepositoryVisibility(row.RepositoryVisibility.String)}
-	if authorized {
+	if authorized && send {
 		var admission storedAdmission
 		if err := json.Unmarshal(eval.AdmissionSummary, &admission); err != nil {
 			return publicationResult{}, row, err

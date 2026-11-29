@@ -414,6 +414,7 @@ func sameDraftEvidence(a, b DraftMergeRequest) bool {
 
 func githubDraftPages[T any](ctx context.Context, g *github, path string, query url.Values) ([]T, error) {
 	query.Set("per_page", strconv.Itoa(githubPerPage))
+	last := 0
 	return paginateLimits(func(err error) error { return err }, func(page int) ([]T, int, error) {
 		query.Set("page", strconv.Itoa(page))
 		var rows []T
@@ -421,7 +422,7 @@ func githubDraftPages[T any](ctx context.Context, g *github, path string, query 
 		if err != nil {
 			return nil, 0, err
 		}
-		next, err := draftNextPage(h, page)
+		next, err := draftNextPage(h, page, &last)
 		if err != nil || rows == nil || len(rows) > githubPerPage || (len(rows) == 0 && next != 0) {
 			return nil, 0, ErrDraftEvidence
 		}
@@ -429,7 +430,7 @@ func githubDraftPages[T any](ctx context.Context, g *github, path string, query 
 	}, draftPageLimit*githubPerPage, draftPageLimit, nil)
 }
 
-func draftNextPage(h http.Header, current int) (int, error) {
+func draftNextPage(h http.Header, current int, knownLast *int) (int, error) {
 	next, last := 0, 0
 	for _, line := range h.Values("Link") {
 		for item := range strings.SplitSeq(line, ",") {
@@ -470,7 +471,13 @@ func draftNextPage(h http.Header, current int) (int, error) {
 			}
 		}
 	}
-	if (last > current && next == 0) || (last != 0 && next > last) {
+	if last != 0 {
+		if *knownLast != 0 && *knownLast != last {
+			return 0, ErrDraftEvidence
+		}
+		*knownLast = last
+	}
+	if (*knownLast > current && next == 0) || (*knownLast != 0 && (current > *knownLast || next > *knownLast)) {
 		return 0, ErrDraftEvidence
 	}
 	return next, nil

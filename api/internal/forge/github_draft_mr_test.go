@@ -348,6 +348,23 @@ func TestGitHubEvaluationDraftSearchRejectsMissingContinuation(t *testing.T) {
 	}
 }
 
+func TestGitHubEvaluationDraftSearchRemembersAdvertisedLastPage(t *testing.T) {
+	g := draftTestDriver(t, map[string]http.HandlerFunc{
+		draftTestRepoPath + "/pulls": func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("page") == "1" {
+				w.Header().Set("Link", `<https://unused.invalid/?page=2>; rel="next", <https://unused.invalid/?page=3>; rel="last"`)
+				_, _ = io.WriteString(w, "[{}]")
+				return
+			}
+			_, _ = io.WriteString(w, "[]")
+		},
+	})
+	got, err := g.ListMergeRequestsBySourceHead(t.Context(), DraftRepository{ID: 7, Visibility: RepositoryPrivate}, draftTestInput().SourceRef)
+	if got != nil || !errors.Is(err, ErrDraftEvidence) {
+		t.Fatalf("incomplete head search = %+v, %v", got, err)
+	}
+}
+
 func TestGitHubListLabelsContinuesPastEvaluationPageLimit(t *testing.T) {
 	g := draftTestDriver(t, map[string]http.HandlerFunc{
 		draftTestRepoPath + "/labels": func(w http.ResponseWriter, r *http.Request) {

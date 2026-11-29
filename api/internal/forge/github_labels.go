@@ -56,7 +56,11 @@ func (g *github) listRepoLabels(ctx context.Context, slug repoSlug) ([]*gh.Label
 	wrap := func(e error) error { return g.wrapErr("list labels", e) }
 	return paginate(wrap, func(page int) ([]*gh.Label, int, error) {
 		opt.Page = page
-		labels, resp, err := g.client.Issues.ListLabels(ctx, slug.owner, slug.repo, opt)
+		state := newResponseLimitState(draftPageBytes)
+		labels, resp, err := g.client.Issues.ListLabels(withResponseLimit(ctx, state), slug.owner, slug.repo, opt)
+		if state.overflow.Load() {
+			return nil, 0, state.err()
+		}
 		if err != nil {
 			return nil, 0, err
 		}

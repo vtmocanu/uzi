@@ -237,14 +237,25 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 2, false); err != nil {
 		t.Fatal(err)
 	}
-	revoked, send, err := runtime.advance(ctx, pending, true)
-	if err != nil || send || !revoked.AuthorityRevokedAt.Valid || revoked.Stage != pubRefPending || !revoked.Slot.Valid {
-		t.Fatalf("opt-out during pending send: %+v, send=%v, err=%v", revoked, send, err)
+	stale, send, err := runtime.advance(ctx, pending, true)
+	if err != nil || send || stale.ID != uuid.Nil {
+		t.Fatalf("stale send was not fenced: %+v, send=%v, err=%v", stale, send, err)
+	}
+	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 3, true); err != nil {
+		t.Fatal(err)
+	}
+	revoked := loadIntent(defaultDraft.ID)
+	if !revoked.AuthorityRevokedAt.Valid || revoked.Stage != pubRefPending || !revoked.Slot.Valid ||
+		revoked.Generation <= pending.Generation {
+		t.Fatalf("re-enabling revived pending authority: %+v", revoked)
+	}
+	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 4, false); err != nil {
+		t.Fatal(err)
 	}
 
 	optedOutOverride := create("draft-pr")
 	settle(optedOutOverride.ID)
-	ref := seedIntent(optedOutOverride.ID, 3, pubRefCreated)
+	ref := seedIntent(optedOutOverride.ID, 5, pubRefCreated)
 	draftPending, send, err := runtime.advance(ctx, ref, false)
 	if err != nil || !send || draftPending.Stage != pubDraftPending {
 		t.Fatalf("explicit draft override: %q, %v, %v", draftPending.Stage, send, err)
