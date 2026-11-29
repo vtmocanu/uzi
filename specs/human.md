@@ -1505,7 +1505,7 @@ Tracked as GitHub issue vtmocanu/uzi#1484; PRD at `prds/done/1484-admin-health-t
 
 ## Feature #2560 — Price-table freshness reminders and Codex price coverage
 
-- Admin Health provides a read-only `pricing.codex` instance check for recent Codex usage without a currently valid price in the same release's embedded price table, distinguishing no price from promotional expiry. It fetches no rates; findings warn, query failure or a five-second deadline yields unknown, and results of both successful and failed reads are cached ten minutes per API replica. Recent means usage last folded within seven days, including redelivery, not exact inference time; counts are distinct runs per model. (AI-synced 2026-10-09)
+- Admin Health provides a read-only `pricing.codex` instance check for recent Codex usage without a currently valid price in the same release's embedded price table, distinguishing no price from promotional expiry. It fetches no rates; findings warn, query failure or a five-second deadline yields unknown, and results of both successful and failed reads are cached ten minutes per API replica. Recent means usage last folded within seven days, including redelivery, not exact inference time; counts are distinct runs per model. (AI-synced 2026-10-09) Runs bound to a custom model provider are excluded, since their cost is always unreported and no built-in price applies; their usage rows and Spend totals are unchanged. (AI-synced 2026-11-29, #4856)
 
 ## Feature #1594 — Codex provider-rejection surfaces as re-login required
 
