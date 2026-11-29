@@ -13,7 +13,7 @@ import (
 )
 
 // PRD #4847 module 2 storage: answer_submission_receipts, the slack_run_messages gate-claim
-// columns and CHECKs, run_user_inputs.client_ref and migration 00561's Down. Skipped unless
+// columns and CHECKs, run_user_inputs.client_ref and migration 00566's Down. Skipped unless
 // UZI_TEST_DATABASE_URL points at a throwaway Postgres (./e2e/run-store-it.sh).
 
 func TestAnswerReceiptsCascadeWithRunLiveDB(t *testing.T) {
@@ -134,9 +134,9 @@ func TestSlackModalsDownRowClassesLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(fx.ctx) }()
-	for _, stmt := range migrationDownStatements(t, "00561_slack_modals.sql") {
+	for _, stmt := range migrationDownStatements(t, "00566_slack_modals.sql") {
 		if _, err := tx.Exec(fx.ctx, stmt); err != nil {
-			t.Fatalf("00561 Down: %v\n%s", err, stmt)
+			t.Fatalf("00566 Down: %v\n%s", err, stmt)
 		}
 	}
 	readAnchorState(t, fx.ctx, tx, landed).want(t, "landed verdict", "", "")

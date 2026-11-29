@@ -9,14 +9,14 @@ import (
 // The client_ref unique index scans run_user_inputs, so it must build concurrently outside the
 // transaction that adds the column, and rebuild from a drop on retry.
 func TestClientRefIndexHasOnlineMigration(t *testing.T) {
-	columns, err := os.ReadFile("migrations/00561_slack_modals.sql")
+	columns, err := os.ReadFile("migrations/00566_slack_modals.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(columns), "CREATE UNIQUE INDEX") {
 		t.Fatal("the column-add migration builds the index; move its scan to the concurrent migration")
 	}
-	b, err := os.ReadFile("migrations/00562_run_user_inputs_client_ref_idx.sql")
+	b, err := os.ReadFile("migrations/00567_run_user_inputs_client_ref_idx.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
