@@ -472,7 +472,7 @@ func (r *Replier) answer(ctx context.Context, m MessageReply, userID uuid.UUID, 
 	case errors.Is(err, ErrAnswerStale), errors.Is(err, ErrNotAwaitingInput):
 		// Lost a race to another surface between the status read and this submit. Surfaced
 		// rather than dropped: no ✅, and a notice that says which way it went.
-		r.ephemeral(ctx, m, "The run already moved on from that question — open it in uzi to see where it is.")
+		r.ephemeral(ctx, m, answerMovedOnText)
 	case errors.Is(err, ErrAnswerInvalid):
 		r.ephemeral(ctx, m, "That answer is too long or invalid — shorten it and reply again.")
 	default:

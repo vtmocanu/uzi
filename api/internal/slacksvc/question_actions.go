@@ -1,0 +1,341 @@
+package slacksvc
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"strconv"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/slack-go/slack"
+
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/runquestion"
+	"github.com/vtmocanu/uzi/api/internal/store"
+)
+
+// Question answering from Slack (PRD #4847 module 2): the card's option and "Answer…" buttons
+// (QuestionActions.HandleBlockAction) and the Answer modal's submission
+// (QuestionActions.HandleViewSubmission, answer_modal.go).
+//
+// Both entry points run the SAME verification before any effect (verify): the Slack-
+// authenticated actor is re-resolved to their confirmed uzi user, the run is read
+// owner-scoped, the presser's DM is the anchor's channel, the card the press came from is the
+// anchor's live question card, no receipt exists yet, and the question id the client named,
+// the stored question payload, the anchor and the run's open question all agree. What is
+// sent as the answer is NEVER read from the client: an option label is re-read by index from
+// the stored payload.
+
+// User-facing outcomes. The copy carries no em dash except answerMovedOnText, which is the
+// replier's existing line for the same outcome.
+const (
+	answerUnlinkedText  = "This Slack account isn't linked to uzi. Open uzi → Settings → Notifications to link it."
+	answerNotYoursText  = "That run isn't yours, or it no longer exists."
+	answerReplacedText  = "This card was replaced, answer in the newer thread."
+	answerAlreadyText   = "Already submitted"
+	answerMovedOnText   = "The run already moved on from that question — open it in uzi to see where it is."
+	answerInvalidText   = "That answer is too long or invalid, shorten it and try again."
+	answerUncertainText = "This may not have been recorded. Check the thread before trying again."
+	answerFailedText    = "Couldn't record your answer, try again or answer from uzi."
+	answerTooManyText   = "Too many questions for Slack, answer in uzi"
+	answerWrongDMText   = "That question isn't in your DM with uzi."
+	answerTempText      = "Couldn't check that question, try again."
+)
+
+// QuestionStore is the slice of generated queries the question handlers read. *store.Queries
+// satisfies it.
+type QuestionStore interface {
+	GetConfirmedUserBySlackID(ctx context.Context, slackResolvedID pgtype.Text) (store.User, error)
+	GetSlackRunMessage(ctx context.Context, runID uuid.UUID) (store.SlackRunMessage, error)
+	GetAnswerSubmissionReceipt(ctx context.Context, arg store.GetAnswerSubmissionReceiptParams) (store.AnswerSubmissionReceipt, error)
+	GetLatestRunQuestion(ctx context.Context, runID uuid.UUID) ([]byte, error)
+}
+
+// QuestionSubmitter is the slice of the run service the question handlers drive;
+// PlanGateSubmitter's adapter in main satisfies it.
+type QuestionSubmitter interface {
+	GetRun(ctx context.Context, userID, runID uuid.UUID) (store.Run, error)
+	SubmitAnswers(ctx context.Context, userID, runID uuid.UUID, questionID string, answers []string, opts AnswerOptions) error
+}
+
+// QuestionPoster is the slice of Poster the handlers use: the DM check and the ephemerals.
+type QuestionPoster interface {
+	OpenDM(ctx context.Context, slackUserID string) (string, error)
+	PostEphemeral(ctx context.Context, channelID, userID, text string) error
+}
+
+// ModalOpener opens a modal for a press within its trigger budget; *Interactive implements it.
+type ModalOpener interface {
+	OpenModal(ctx context.Context, a BlockAction, view slack.ModalViewRequest) error
+}
+
+// QuestionActions handles the question card's buttons and the Answer modal's submission. It is
+// an InboundHandler (a member of the InboundMux; it ignores every action that is not a
+// slack_q_* id) and a ViewHandler (registered on the ViewRouter under callback_id uzi_answer).
+type QuestionActions struct {
+	store   QuestionStore
+	svc     QuestionSubmitter
+	poster  QuestionPoster
+	base    func(context.Context) (string, error)
+	limiter *Limiter
+	logger  *slog.Logger
+
+	opener ModalOpener
+	cards  QuestionCardPublisher
+}
+
+// NewQuestionActions builds the handler. base resolves the instance's public URL for the
+// deep link in the "too many questions" notice; limiter is the shared per-user flood window.
+func NewQuestionActions(s QuestionStore, svc QuestionSubmitter, poster QuestionPoster, base func(context.Context) (string, error), limiter *Limiter, logger *slog.Logger) *QuestionActions {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &QuestionActions{store: s, svc: svc, poster: poster, base: base, limiter: limiter, logger: logger}
+}
+
+// SetModalOpener wires the modal opener (the *Interactive built from the InboundMux this
+// handler belongs to, so it cannot be a constructor argument). Call once at startup.
+func (q *QuestionActions) SetModalOpener(o ModalOpener) { q.opener = o }
+
+// SetQuestionCardPublisher wires the post-submit card refresh; nil disables it.
+func (q *QuestionActions) SetQuestionCardPublisher(p QuestionCardPublisher) { q.cards = p }
+
+var (
+	_ InboundHandler = (*QuestionActions)(nil)
+	_ ViewHandler    = (*QuestionActions)(nil)
+)
+
+// verified is everything the verification proved, for the effect that follows it.
+type verified struct {
+	user    store.User
+	run     store.Run
+	anchor  store.SlackRunMessage
+	payload runquestion.Payload
+}
+
+// verify runs the shared pre-effect checks (steps 2 to 6 of the flow; the flood limiter is
+// step 1 and is applied by the caller). bind says whether the surface the request came from
+// (a button's container, or a modal's private_metadata) names the anchor's live question card.
+// It returns a non-empty refusal text when the request must not proceed.
+func (q *QuestionActions) verify(ctx context.Context, slackID string, runID uuid.UUID, questionID string, bind func(store.SlackRunMessage) bool) (verified, string) {
+	var v verified
+	user, err := q.store.GetConfirmedUserBySlackID(ctx, pgconv.Text(slackID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return v, answerUnlinkedText
+	}
+	if err != nil {
+		q.logf("resolve confirmed user", err)
+		return v, answerTempText
+	}
+	v.user = user
+
+	run, err := q.svc.GetRun(ctx, user.ID, runID)
+	if err != nil {
+		return v, answerNotYoursText
+	}
+	v.run = run
+
+	anchor, err := q.store.GetSlackRunMessage(ctx, runID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return v, answerReplacedText
+	}
+	if err != nil {
+		q.logf("load anchor", err)
+		return v, answerTempText
+	}
+	v.anchor = anchor
+	dm, err := q.poster.OpenDM(ctx, slackID)
+	if err != nil {
+		q.logf("open dm", err)
+		return v, answerTempText
+	}
+	if dm == "" || dm != anchor.ChannelID {
+		return v, answerWrongDMText
+	}
+	if !anchor.QuestionID.Valid || anchor.QuestionID.String == "" || !anchor.QuestionTs.Valid || !bind(anchor) {
+		return v, answerReplacedText
+	}
+
+	_, err = q.store.GetAnswerSubmissionReceipt(ctx, store.GetAnswerSubmissionReceiptParams{RunID: runID, QuestionID: anchor.QuestionID.String})
+	switch {
+	case err == nil:
+		q.refreshCard(runID)
+		return v, answerAlreadyText
+	case !errors.Is(err, pgx.ErrNoRows):
+		q.logf("read receipt", err)
+		return v, answerTempText
+	}
+
+	raw, err := q.store.GetLatestRunQuestion(ctx, runID)
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			q.logf("load question", err)
+			return v, answerTempText
+		}
+		return v, answerMovedOnText
+	}
+	p, ok := runquestion.Parse(raw)
+	if !ok {
+		return v, answerMovedOnText
+	}
+	v.payload = p
+	// The four ids must agree: what the client named, the stored payload, the anchor's card
+	// and the run's open question. The payload alone is not owner-checked, so it is read only
+	// after GetRun succeeded and is compared with the run's own open_question_id.
+	if run.Status != "awaiting_input" || !run.OpenQuestionID.Valid ||
+		p.QuestionID != questionID || p.QuestionID != anchor.QuestionID.String || p.QuestionID != run.OpenQuestionID.String {
+		return v, answerMovedOnText
+	}
+	return v, ""
+}
+
+// HandleBlockAction handles a question button press.
+func (q *QuestionActions) HandleBlockAction(ctx context.Context, a BlockAction) {
+	if !isQuestionAction(a.ActionID) {
+		return
+	}
+	slackID := strings.TrimSpace(a.SlackUserID)
+	if slackID == "" {
+		return
+	}
+	// The shared flood limiter runs first; over the window the press is dropped silently.
+	if q.limiter != nil && !q.limiter.Allow(slackID) {
+		return
+	}
+	var val questionButtonValue
+	if err := json.Unmarshal([]byte(a.Value), &val); err != nil {
+		q.ephemeral(ctx, a.ChannelID, slackID, answerMovedOnText)
+		return
+	}
+	runID, err := uuid.Parse(val.RunID)
+	if err != nil {
+		q.ephemeral(ctx, a.ChannelID, slackID, answerMovedOnText)
+		return
+	}
+	v, refusal := q.verify(ctx, slackID, runID, val.QuestionID, func(anc store.SlackRunMessage) bool {
+		return a.ChannelID == anc.ChannelID && a.MessageTS == anc.QuestionTs.String
+	})
+	if refusal != "" {
+		q.ephemeral(ctx, a.ChannelID, slackID, refusal)
+		return
+	}
+
+	if a.ActionID == ActionQuestionAnswer {
+		q.openAnswerModal(ctx, a, v)
+		return
+	}
+
+	// An option button. The label is re-read BY INDEX from the stored payload: the action id's
+	// index and the value's index must agree, and the index must be inside the one-click
+	// labels. The label the client may have forged into the value is never used.
+	idx, ierr := strconv.Atoi(strings.TrimPrefix(a.ActionID, ActionQuestionOptionPrefix))
+	labels := oneClickLabels(v.payload)
+	if ierr != nil || val.Index == nil || *val.Index != idx || idx < 0 || idx >= len(labels) {
+		q.ephemeral(ctx, a.ChannelID, slackID, answerMovedOnText)
+		return
+	}
+	label := labels[idx]
+
+	wctx, cancel := writeContext(ctx)
+	defer cancel()
+	err = q.svc.SubmitAnswers(wctx, v.user.ID, runID, v.payload.QuestionID, []string{label}, AnswerOptions{
+		ChannelID: v.anchor.ChannelID, RootTS: v.anchor.RootTs, QuestionTS: v.anchor.QuestionTs.String,
+		QuestionID: v.payload.QuestionID, Mode: AnswerRequired, Label: label,
+	})
+	if err != nil {
+		q.reportSubmitFailure(wctx, err, slackID, v)
+		return
+	}
+	q.refreshCard(runID)
+}
+
+// openAnswerModal opens the Answer modal for a verified press.
+func (q *QuestionActions) openAnswerModal(ctx context.Context, a BlockAction, v verified) {
+	if len(v.payload.Questions) > maxQuestionsInModal {
+		text := answerTooManyText
+		if q.base != nil {
+			if base, _ := q.base(ctx); base != "" {
+				if u := runURL(base, v.run.ID); u != "" {
+					text += ": " + u
+				}
+			}
+		}
+		q.ephemeral(ctx, a.ChannelID, a.SlackUserID, text)
+		return
+	}
+	meta, err := EncodeViewMetadata(ViewMetadata{
+		Kind: viewKindAnswer, RunID: v.run.ID.String(), ChannelID: v.anchor.ChannelID,
+		MessageTS: v.anchor.QuestionTs.String, RootTS: v.anchor.RootTs, QuestionID: v.payload.QuestionID,
+	})
+	if err != nil {
+		q.logf("encode view metadata", err)
+		q.ephemeral(ctx, a.ChannelID, a.SlackUserID, openFailedText)
+		return
+	}
+	if q.opener == nil {
+		q.logf("open answer modal", errors.New("no modal opener wired"))
+		return
+	}
+	_ = q.opener.OpenModal(ctx, a, answerModalView(v.payload, meta))
+}
+
+// reportSubmitFailure maps a SubmitAnswers error onto an ephemeral for a button press. An
+// uncertain outcome notifies only after the actor and DM are verified again.
+func (q *QuestionActions) reportSubmitFailure(ctx context.Context, err error, slackID string, v verified) {
+	ch := v.anchor.ChannelID
+	switch {
+	case errors.Is(err, ErrAnswerAlreadySubmitted):
+		q.ephemeral(ctx, ch, slackID, answerAlreadyText)
+		q.refreshCard(v.run.ID)
+	case errors.Is(err, ErrAnswerCardReplaced):
+		q.ephemeral(ctx, ch, slackID, answerReplacedText)
+	case errors.Is(err, ErrAnswerStale), errors.Is(err, ErrNotAwaitingInput):
+		q.ephemeral(ctx, ch, slackID, answerMovedOnText)
+	case errors.Is(err, ErrAnswerInvalid):
+		q.ephemeral(ctx, ch, slackID, answerInvalidText)
+	case errors.Is(err, ErrAnswerUncertain):
+		q.noticeUncertain(ctx, slackID, v)
+	default:
+		q.logf("submit answer", err)
+		q.ephemeral(ctx, ch, slackID, answerFailedText)
+	}
+}
+
+// noticeUncertain posts the "may not have been recorded" notice, but only when the actor still
+// resolves to the same confirmed user and their DM is still the anchor's channel: the notice
+// is a message to a person, and it must not go to a channel or a user the world has moved off.
+func (q *QuestionActions) noticeUncertain(ctx context.Context, slackID string, v verified) {
+	user, err := q.store.GetConfirmedUserBySlackID(ctx, pgconv.Text(slackID))
+	if err != nil || user.ID != v.user.ID {
+		return
+	}
+	dm, err := q.poster.OpenDM(ctx, slackID)
+	if err != nil || dm == "" || dm != v.anchor.ChannelID {
+		return
+	}
+	q.ephemeral(ctx, dm, slackID, answerUncertainText)
+}
+
+func (q *QuestionActions) refreshCard(runID uuid.UUID) {
+	if q.cards != nil {
+		q.cards.PublishQuestionCard(runID)
+	}
+}
+
+// ephemeral posts a notice only the presser sees (fixed text, scrubbed).
+func (q *QuestionActions) ephemeral(ctx context.Context, channelID, slackID, text string) {
+	if channelID == "" || slackID == "" {
+		return
+	}
+	if err := q.poster.PostEphemeral(ctx, channelID, slackID, ScrubSecrets(text)); err != nil {
+		q.logf("post ephemeral", err)
+	}
+}
+
+func (q *QuestionActions) logf(what string, err error) {
+	q.logger.Warn("slack question actions: "+what+" failed (best-effort)", "error", Redact(err.Error()))
+}

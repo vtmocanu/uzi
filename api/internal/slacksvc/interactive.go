@@ -66,7 +66,7 @@ const (
 	tooManyText      = "Too many requests, try again in a minute"
 	openTooLateText  = "That took too long, press again"
 	openFailedText   = "Couldn't open the form — press the button again, or open the run in uzi."
-	callbackAnswer   = "uzi_answer"
+	callbackAnswer   = CallbackAnswer
 	callbackRevise   = "uzi_revise"
 	callbackReject   = "uzi_reject"
 	blockAnswerPick  = "q0_choice"

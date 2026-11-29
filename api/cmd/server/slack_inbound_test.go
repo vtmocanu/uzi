@@ -16,12 +16,7 @@ func TestSlackInboundWiringPassesInteractive(t *testing.T) {
 	poster := slacksvc.NewPoster(func(context.Context) (string, error) { return "xoxb-test", nil }, &http.Client{})
 	mux := slacksvc.InboundMux{}
 
-	in := newSlackInbound(mux, lim, poster)
-
-	i, ok := in.(*slacksvc.Interactive)
-	if !ok {
-		t.Fatalf("Config.Inbound must be *slacksvc.Interactive, got %T", in)
-	}
+	i := newSlackInbound(mux, lim, slacksvc.ViewRouter{}, poster)
 	if i.Limiter != lim {
 		t.Error("the Interactive must share the Replier's limiter instance")
 	}
