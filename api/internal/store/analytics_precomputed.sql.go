@@ -17,8 +17,10 @@ SELECT
       WHERE d.section = $1::text AND d.variant_key = ANY($2::text[]))::bigint AS present,
     (SELECT min(d.generated_at) FROM analytics_precomputed_docs d
       WHERE d.section = $1::text AND d.variant_key = ANY($2::text[]))::timestamptz AS oldest_generated_at,
-    s.failure_count,
-    s.last_failure_at
+    COALESCE((SELECT f.failure_count FROM analytics_precomputed_section_state f
+      WHERE f.section = $1::text), 0)::int AS failure_count,
+    (SELECT f.last_failure_at FROM analytics_precomputed_section_state f
+      WHERE f.section = $1::text)::timestamptz AS last_failure_at
 FROM analytics_precomputed_state s
 WHERE s.id
 `
@@ -36,7 +38,8 @@ type AnalyticsPrecomputeStatusRow struct {
 }
 
 // Present-key count and oldest generated_at among the requested keys of a section, plus the
-// failure status from the state row, in one statement.
+// section's own failure status (analytics_precomputed_section_state; no row means 0 and NULL),
+// in one statement. The state row gates it so a missing state row is still reported.
 func (q *Queries) AnalyticsPrecomputeStatus(ctx context.Context, arg AnalyticsPrecomputeStatusParams) (AnalyticsPrecomputeStatusRow, error) {
 	row := q.db.QueryRow(ctx, analyticsPrecomputeStatus, arg.Section, arg.Keys)
 	var i AnalyticsPrecomputeStatusRow
@@ -85,14 +88,22 @@ func (q *Queries) GetAnalyticsPrecomputedDoc(ctx context.Context, arg GetAnalyti
 
 const guardAnalyticsPrecomputePublish = `-- name: GuardAnalyticsPrecomputePublish :execrows
 UPDATE analytics_precomputed_state
-SET publications = publications + 1, failure_count = 0, last_failure_at = NULL
-WHERE id AND invalidation = $1
+SET publications = publications + 1,
+    failure_count = CASE WHEN $1::text = 'spend' THEN 0 ELSE failure_count END,
+    last_failure_at = CASE WHEN $1::text = 'spend' THEN NULL ELSE last_failure_at END
+WHERE id AND invalidation = $2
 `
+
+type GuardAnalyticsPrecomputePublishParams struct {
+	Section      string `json:"section"`
+	Invalidation int64  `json:"invalidation"`
+}
 
 // The publish guard: succeeds only while no users or repos delete committed since the counter
 // was read. The UPDATE takes the state row lock a deleting commit also needs.
-func (q *Queries) GuardAnalyticsPrecomputePublish(ctx context.Context, invalidation int64) (int64, error) {
-	result, err := q.db.Exec(ctx, guardAnalyticsPrecomputePublish, invalidation)
+// The legacy failure columns are Spend-only during a mixed-version roll.
+func (q *Queries) GuardAnalyticsPrecomputePublish(ctx context.Context, arg GuardAnalyticsPrecomputePublishParams) (int64, error) {
+	result, err := q.db.Exec(ctx, guardAnalyticsPrecomputePublish, arg.Section, arg.Invalidation)
 	if err != nil {
 		return 0, err
 	}
@@ -175,15 +186,35 @@ func (q *Queries) ReadAnalyticsPrecomputeCounter(ctx context.Context) (int64, er
 }
 
 const recordAnalyticsPrecomputeFailure = `-- name: RecordAnalyticsPrecomputeFailure :execrows
-UPDATE analytics_precomputed_state
-SET failure_count = failure_count + 1, last_failure_at = $1
-WHERE id
+INSERT INTO analytics_precomputed_section_state (section, failure_count, last_failure_at)
+SELECT $1::text, 1, $2::timestamptz
+WHERE EXISTS (SELECT 1 FROM analytics_precomputed_state WHERE id)
+ON CONFLICT (section) DO UPDATE
+SET failure_count = analytics_precomputed_section_state.failure_count + 1,
+    last_failure_at = EXCLUDED.last_failure_at
 `
 
-func (q *Queries) RecordAnalyticsPrecomputeFailure(ctx context.Context, lastFailureAt pgtype.Timestamptz) (int64, error) {
-	result, err := q.db.Exec(ctx, recordAnalyticsPrecomputeFailure, lastFailureAt)
+type RecordAnalyticsPrecomputeFailureParams struct {
+	Section string             `json:"section"`
+	At      pgtype.Timestamptz `json:"at"`
+}
+
+// Counts one failed build on the section's own row. The state row is only read (EXISTS), never
+// written, so a failure record does not conflict with a deleter's state row update. Zero rows
+// means the state row is missing.
+func (q *Queries) RecordAnalyticsPrecomputeFailure(ctx context.Context, arg RecordAnalyticsPrecomputeFailureParams) (int64, error) {
+	result, err := q.db.Exec(ctx, recordAnalyticsPrecomputeFailure, arg.Section, arg.At)
 	if err != nil {
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const resetAnalyticsPrecomputeSectionFailures = `-- name: ResetAnalyticsPrecomputeSectionFailures :exec
+DELETE FROM analytics_precomputed_section_state WHERE section = $1
+`
+
+func (q *Queries) ResetAnalyticsPrecomputeSectionFailures(ctx context.Context, section string) error {
+	_, err := q.db.Exec(ctx, resetAnalyticsPrecomputeSectionFailures, section)
+	return err
 }

@@ -7213,7 +7213,7 @@ export interface AnalyticsSpendDTO extends AnalyticsEnvelopeDTO {
   breakdown: AnalyticsBreakdownDTO;
 }
 
-/** Snapshot metadata of a stored all-time Spend document (issue #4771). */
+/** Snapshot metadata of a stored admin all-users all-time document (Spend #4771; Reliability, Capacity, Quality and Flow #4837). */
 export interface AnalyticsSnapshotMetaDTO {
   /** When the build that produced the document took its snapshot (RFC 3339). */
   generated_at: string;

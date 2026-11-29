@@ -32,6 +32,7 @@ func apSchedPublications(t *testing.T, pool *pgxpool.Pool) int64 {
 func apSchedResetState(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	cliMustExec(t, pool, `DELETE FROM analytics_precomputed_docs`)
+	cliMustExec(t, pool, `DELETE FROM analytics_precomputed_section_state`)
 	cliMustExec(t, pool, `UPDATE analytics_precomputed_state SET failure_count = 0, last_failure_at = NULL WHERE id`)
 }
 
