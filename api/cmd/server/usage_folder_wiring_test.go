@@ -160,9 +160,10 @@ func checkSweepPassesFlow(t *testing.T, fset *token.FileSet, file *ast.File, pas
 	}
 	var fn *ast.FuncDecl
 	var lit *ast.CompositeLit
+	var litAssign *ast.AssignStmt
 	for _, d := range file.Decls {
 		fd, ok := d.(*ast.FuncDecl)
-		if !ok || fd.Body == nil {
+		if !ok || fd.Body == nil || fd.Name.Name != "run" {
 			continue
 		}
 		ast.Inspect(fd.Body, func(n ast.Node) bool {
@@ -174,13 +175,13 @@ func checkSweepPassesFlow(t *testing.T, fset *token.FileSet, file *ast.File, pas
 				return true
 			}
 			if c, ok := a.Rhs[0].(*ast.CompositeLit); ok {
-				fn, lit = fd, c
+				fn, lit, litAssign = fd, c, a
 			}
 			return true
 		})
 	}
 	if fn == nil || lit == nil {
-		t.Fatal("main.go has no function that builds the sweepPasses slice literal")
+		t.Fatal("main.go's run() has no statement that builds the sweepPasses slice literal")
 	}
 
 	var wireCalls, newCalls []*ast.CallExpr
@@ -227,8 +228,11 @@ func checkSweepPassesFlow(t *testing.T, fset *token.FileSet, file *ast.File, pas
 	}
 	// Both statements must be direct elements of the function's top-level statement list, wire
 	// first: nested in an if/for/switch/func literal either could silently not run.
-	wireIdx, newIdx := -1, -1
+	wireIdx, newIdx, litIdx := -1, -1, -1
 	for i, st := range fn.Body.List {
+		if st == ast.Stmt(litAssign) {
+			litIdx = i
+		}
 		if a, ok := st.(*ast.AssignStmt); ok {
 			if a == wireAssign {
 				wireIdx = i
@@ -240,6 +244,11 @@ func checkSweepPassesFlow(t *testing.T, fset *token.FileSet, file *ast.File, pas
 	}
 	if wireIdx < 0 || newIdx < 0 || wireIdx >= newIdx {
 		t.Fatalf("the wireAnalyticsPrecompute assignment and the `sweep := sweeper.New(...)` statement must both be top-level statements of the function, wire first (wire index %d, New index %d)", wireIdx, newIdx)
+	}
+	// The literal's assignment must also be a top-level statement before the wire call: inside a
+	// conditional it could leave sweepPasses nil or unset on the path that reaches wire.
+	if litIdx < 0 || litIdx >= wireIdx {
+		t.Fatalf("the sweepPasses literal assignment must be a top-level statement of run() before the wireAnalyticsPrecompute assignment (literal index %d, wire index %d)", litIdx, wireIdx)
 	}
 	allowed := map[*ast.Ident]bool{lhs0: true, arg3: true, spread: true}
 	// Every reference after the literal to the end of the function, not just up to sweeper.New:

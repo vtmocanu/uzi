@@ -134,13 +134,24 @@ func checkAnalyticsPrecomputeSchedulerAST(t *testing.T) {
 	// of an assignment is the var declaration, which is not an AssignStmt.
 	assigns := 0
 	ast.Inspect(file, func(n ast.Node) bool {
-		a, ok := n.(*ast.AssignStmt)
-		if !ok {
-			return true
-		}
-		for _, l := range a.Lhs {
-			if id, ok := ast.Unparen(l).(*ast.Ident); ok && id.Name == x {
-				assigns++
+		switch a := n.(type) {
+		case *ast.AssignStmt:
+			for _, l := range a.Lhs {
+				if id, ok := ast.Unparen(l).(*ast.Ident); ok && id.Name == x {
+					assigns++
+				}
+			}
+		case *ast.RangeStmt:
+			// `for x = range ...` (Tok ASSIGN) writes the handle on every iteration.
+			if a.Tok == token.ASSIGN {
+				for _, e := range []ast.Expr{a.Key, a.Value} {
+					if e == nil {
+						continue
+					}
+					if id, ok := ast.Unparen(e).(*ast.Ident); ok && id.Name == x {
+						assigns++
+					}
+				}
 			}
 		}
 		return true
@@ -253,41 +264,44 @@ func checkAnalyticsPrecomputeSchedulerAST(t *testing.T) {
 		}
 		return true
 	})
-	// Stop inside the deferred function literal, next to the process-context cancel.
-	deferredStop, deferredCancel := false, false
-	deferredGuarded := false
+	// Every defer anywhere in the file (function literals included) that stops the scheduler, either
+	// directly (`defer x.Stop()`) or through a function literal whose body calls x.Stop(), must be
+	// directly inside the nil guard; each offender is reported on its own. A guarded defer literal
+	// that also calls stop() is the early-return cleanup, and one must exist.
+	validDefer := false
 	ast.Inspect(file, func(n ast.Node) bool {
 		d, ok := n.(*ast.DeferStmt)
 		if !ok {
 			return true
 		}
-		lit, ok := d.Call.Fun.(*ast.FuncLit)
-		if !ok {
+		stop, cancel := isStop(d.Call), false
+		if lit, ok := d.Call.Fun.(*ast.FuncLit); ok {
+			ast.Inspect(lit.Body, func(m ast.Node) bool {
+				if isStop(m) {
+					stop = true
+				}
+				if c, ok := m.(*ast.CallExpr); ok {
+					if id, ok := c.Fun.(*ast.Ident); ok && id.Name == "stop" {
+						cancel = true
+					}
+				}
+				return true
+			})
+		}
+		if !stop {
 			return true
 		}
-		var stop, cancel bool
-		ast.Inspect(lit.Body, func(m ast.Node) bool {
-			if isStop(m) {
-				stop = true
-			}
-			if c, ok := m.(*ast.CallExpr); ok {
-				if id, ok := c.Fun.(*ast.Ident); ok && id.Name == "stop" {
-					cancel = true
-				}
-			}
+		if !guarded[d] {
+			t.Errorf("the deferred %s.Stop() at %s must be directly inside `if %s != nil { ... }`", x, fset.Position(d.Pos()), x)
 			return true
-		})
-		if stop {
-			deferredStop, deferredCancel = true, cancel
-			deferredGuarded = guarded[d]
+		}
+		if cancel {
+			validDefer = true
 		}
 		return true
 	})
-	if !deferredStop || !deferredCancel {
-		t.Errorf("no deferred func literal calls both stop() and %s.Stop() (Stop=%v, stop()=%v)", x, deferredStop, deferredCancel)
-	}
-	if deferredStop && !deferredGuarded {
-		t.Errorf("the deferred func literal calling %s.Stop() must be directly inside `if %s != nil { ... }`", x, x)
+	if !validDefer {
+		t.Errorf("no guarded deferred func literal calls both stop() and %s.Stop()", x)
 	}
 	// Stop on the normal shutdown path: a call that is not inside any function literal. Each such
 	// call statement must be directly inside `if x != nil { ... }`.
@@ -305,16 +319,13 @@ func checkAnalyticsPrecomputeSchedulerAST(t *testing.T) {
 			if inLit {
 				return true
 			}
-			// A defer or go statement evaluates its receiver at once, so an unguarded `defer x.Stop()`
-			// would call Stop on the nil handle; it must be guarded like a plain call.
+			// A go statement evaluates its receiver at once, so an unguarded `go x.Stop()` would call
+			// Stop on the nil handle; it must be guarded like a plain call. Defers are checked once,
+			// in the defer scan above.
 			var st ast.Stmt
 			switch s := m.(type) {
 			case *ast.ExprStmt:
 				if isStop(s.X) {
-					st = s
-				}
-			case *ast.DeferStmt:
-				if isStop(s.Call) {
 					st = s
 				}
 			case *ast.GoStmt:
