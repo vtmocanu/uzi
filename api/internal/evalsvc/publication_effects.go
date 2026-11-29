@@ -2,6 +2,7 @@ package evalsvc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -185,6 +186,17 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 		return publicationNext(pubManual, "draft_unavailable"), row, nil
 	}
 	repo := forge.DraftRepository{ID: row.ForgeProjectID, Visibility: forge.RepositoryVisibility(row.RepositoryVisibility.String)}
+	if authorized {
+		var admission storedAdmission
+		if err := json.Unmarshal(eval.AdmissionSummary, &admission); err != nil {
+			return publicationResult{}, row, err
+		}
+		if admission.Publication == nil || admission.Publication.Repository == "" {
+			return publicationNext(pubManual, "repository_evidence_unavailable"), row, nil
+		}
+		repo.Path = admission.Publication.Repository
+		repo.TargetRef = row.TargetRef
+	}
 	clone, err := resolver.ResolveEvalGitURL(ctx, repo, row.ForgeOrigin)
 	if err != nil || clone == "" {
 		if row.Stage == pubRefPending && send && authorized {

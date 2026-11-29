@@ -174,17 +174,19 @@ func newEvalConfirmCmd(env Env, gf *globalFlags) *cobra.Command {
 			if req.Revision <= 0 {
 				return uzicli.Exitf(uzicli.ExitUsage, "--revision must be a positive revision")
 			}
-			body, err := evalRequest(cmd.Context(), env, gf, http.MethodPost, evalPath+"/"+id+"/confirm", req, false)
-			if err != nil {
-				return err
+			body, requestErr := evalRequest(cmd.Context(), env, gf, http.MethodPost, evalPath+"/"+id+"/confirm", req, false)
+			var result struct {
+				Status   string `json:"status"`
+				Revision int32  `json:"revision"`
+			}
+			refreshed := json.Unmarshal(body, &result) == nil && result.Status == "draft" && result.Revision > req.Revision
+			if requestErr != nil && !refreshed {
+				return requestErr
 			}
 			if err := renderEvalResponse(env, gf, body); err != nil {
 				return err
 			}
-			var result struct {
-				Status string `json:"status"`
-			}
-			if json.Unmarshal(body, &result) == nil && result.Status == "draft" {
+			if refreshed {
 				return uzicli.Exitf(uzicli.ExitConflict, "publication admission changed. Review the refreshed summary before confirming its revision")
 			}
 			return nil

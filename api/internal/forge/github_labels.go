@@ -20,7 +20,17 @@ func (g *github) ListLabels(ctx context.Context, projectID int64) ([]Label, erro
 	if err != nil {
 		return nil, err
 	}
-	return g.listBoundedLabels(ctx, "repos/"+url.PathEscape(slug.owner)+"/"+url.PathEscape(slug.repo))
+	labels, err := g.listRepoLabels(ctx, slug)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Label, 0, len(labels))
+	for _, l := range labels {
+		if l != nil {
+			out = append(out, Label{Name: l.Name, Color: l.Color, NodeID: l.NodeID})
+		}
+	}
+	return out, nil
 }
 
 func (g *github) listBoundedLabels(ctx context.Context, repoPath string) ([]Label, error) {

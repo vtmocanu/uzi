@@ -30,13 +30,14 @@ const (
 var githubRepoSegment = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
 
 type githubDraftRepo struct {
-	ID         int64
-	Visibility RepositoryVisibility
-	Private    *bool
-	Name       string
-	FullName   string `json:"full_name"`
-	WebURL     string `json:"html_url"`
-	Owner      struct{ Login string }
+	ID            int64
+	Visibility    RepositoryVisibility
+	Private       *bool
+	Name          string
+	DefaultBranch string `json:"default_branch"`
+	FullName      string `json:"full_name"`
+	WebURL        string `json:"html_url"`
+	Owner         struct{ Login string }
 }
 
 func (r githubDraftRepo) valid(id int64) bool {
@@ -75,7 +76,11 @@ func (g *github) ResolveDraftRepository(ctx context.Context, id int64) (DraftRep
 	if err != nil {
 		return DraftRepository{}, err
 	}
-	return DraftRepository{ID: id, Visibility: r.Visibility}, nil
+	target := "refs/heads/" + r.DefaultBranch
+	if _, ok := draftBranch(target); !ok {
+		return DraftRepository{}, ErrDraftEvidence
+	}
+	return DraftRepository{ID: id, Visibility: r.Visibility, Path: r.FullName, TargetRef: target}, nil
 }
 
 // draftRoute checks both the numeric lookup and the slug it returned. Every
@@ -86,7 +91,7 @@ func (g *github) draftRoute(ctx context.Context, repo DraftRepository) (githubDr
 	if err != nil {
 		return githubDraftRepo{}, err
 	}
-	if r.Visibility != repo.Visibility {
+	if !r.matchesDraftScope(repo) {
 		return githubDraftRepo{}, ErrDraftEvidence
 	}
 	var routed githubDraftRepo
@@ -94,10 +99,36 @@ func (g *github) draftRoute(ctx context.Context, repo DraftRepository) (githubDr
 	if err != nil {
 		return githubDraftRepo{}, err
 	}
-	if !routed.valid(repo.ID) || routed.FullName != r.FullName || routed.Visibility != repo.Visibility {
+	if !routed.valid(repo.ID) || routed.FullName != r.FullName || !routed.matchesDraftScope(repo) {
 		return githubDraftRepo{}, ErrDraftEvidence
 	}
 	return r, nil
+}
+
+func (r githubDraftRepo) matchesDraftScope(repo DraftRepository) bool {
+	return r.Visibility == repo.Visibility &&
+		(repo.Path == "" || r.FullName == repo.Path) &&
+		(repo.TargetRef == "" || "refs/heads/"+r.DefaultBranch == repo.TargetRef)
+}
+
+// LookupDraftTargetHead reads the specific branch observed for admission.
+func (g *github) LookupDraftTargetHead(ctx context.Context, repo DraftRepository) (string, error) {
+	branch, ok := draftBranch(repo.TargetRef)
+	if !ok || repo.Path == "" {
+		return "", ErrDraftEvidence
+	}
+	r, err := g.draftRoute(ctx, repo)
+	if err != nil {
+		return "", err
+	}
+	head, err := g.branchHeadAt(ctx, "repos/"+r.FullName, branch)
+	if err != nil {
+		return "", err
+	}
+	if _, err := g.draftRoute(ctx, repo); err != nil {
+		return "", err
+	}
+	return head, nil
 }
 
 // ResolveEvalGitURL binds Git routing to the same fresh numeric and slug
@@ -363,12 +394,10 @@ func (g *github) CloseMergeRequest(ctx context.Context, repo DraftRepository, ex
 	if !sameDraftEvidence(current, expected) {
 		return DraftMergeRequest{}, ErrDraftEvidence
 	}
-	var pr githubDraftPR
-	_, err = g.draftREST(ctx, http.MethodPatch, draftPullPath(r, current.IID), map[string]string{"state": "closed"}, http.StatusOK, objectResponseBytes, &pr)
-	if err != nil {
+	if err := g.closeDraftByID(ctx, current.NodeID); err != nil {
 		return DraftMergeRequest{}, err
 	}
-	got, err := pr.evidence(repo)
+	got, err := g.GetDraftMergeRequest(ctx, repo, expected.IID)
 	expected.State = MRStateClosed
 	if err != nil || !sameDraftEvidence(got, expected) {
 		return DraftMergeRequest{}, ErrDraftEvidence
@@ -401,7 +430,7 @@ func githubDraftPages[T any](ctx context.Context, g *github, path string, query 
 }
 
 func draftNextPage(h http.Header, current int) (int, error) {
-	next := 0
+	next, last := 0, 0
 	for _, line := range h.Values("Link") {
 		for item := range strings.SplitSeq(line, ",") {
 			address, params, ok := strings.Cut(strings.TrimSpace(item), ">")
@@ -409,15 +438,40 @@ func draftNextPage(h http.Header, current int) (int, error) {
 			if !ok || !strings.HasPrefix(address, "<") || err != nil || attrs["rel"] == "" {
 				return 0, ErrDraftEvidence
 			}
-			if !strings.Contains(" "+attrs["rel"]+" ", " next ") {
-				continue
+			rels := strings.Fields(attrs["rel"])
+			for _, rel := range rels {
+				if rel != "next" && rel != "last" {
+					continue
+				}
+				u, err := url.Parse(address[1:])
+				if err != nil {
+					return 0, ErrDraftEvidence
+				}
+				query, err := url.ParseQuery(u.RawQuery)
+				if err != nil || len(query["page"]) != 1 {
+					return 0, ErrDraftEvidence
+				}
+				page, err := strconv.Atoi(query.Get("page"))
+				if err != nil || page < current {
+					return 0, ErrDraftEvidence
+				}
+				switch rel {
+				case "next":
+					if next != 0 || page != current+1 {
+						return 0, ErrDraftEvidence
+					}
+					next = page
+				case "last":
+					if last != 0 {
+						return 0, ErrDraftEvidence
+					}
+					last = page
+				}
 			}
-			u, err := url.Parse(address[1:])
-			if err != nil || next != 0 || u.Query().Get("page") != strconv.Itoa(current+1) {
-				return 0, ErrDraftEvidence
-			}
-			next = current + 1
 		}
+	}
+	if (last > current && next == 0) || (last != 0 && next > last) {
+		return 0, ErrDraftEvidence
 	}
 	return next, nil
 }

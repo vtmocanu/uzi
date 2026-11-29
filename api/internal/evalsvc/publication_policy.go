@@ -6,7 +6,6 @@ import (
 	"errors"
 	"math"
 	"reflect"
-	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -38,6 +37,7 @@ type PublicationDisclosure struct {
 	PolicyRevision        int64                      `json:"policy_revision"`
 	Audience              forge.RepositoryVisibility `json:"audience,omitempty"`
 	TargetRef             string                     `json:"target_ref,omitempty"`
+	ImplicitBase          bool                       `json:"implicit_base,omitempty"`
 	BaseSHA               string                     `json:"base_sha,omitempty"`
 	MaxDrafts             int32                      `json:"max_drafts"`
 	AutomationNotice      string                     `json:"automation_notice,omitempty"`
@@ -100,6 +100,20 @@ func (s *Service) ConfigurePublicationPolicy(ctx context.Context, owner, repo uu
 	if err != nil {
 		return PublicationPolicy{}, mapNotFound(err)
 	}
+	if !enabled {
+		const revoke = `WITH revoked AS (
+		    UPDATE eval_publication_settings s SET cancelled_at = clock_timestamp()
+		    FROM evals e WHERE s.eval_id=e.id AND e.owner_user_id=$1 AND e.repo_id=$2
+		        AND e.confirmed_at IS NOT NULL AND s.cancelled_at IS NULL
+		    RETURNING s.eval_id
+		)
+		UPDATE eval_publications p SET authority_revoked_at=clock_timestamp(),
+		    generation=generation+1, next_attempt_at=clock_timestamp()
+		FROM revoked WHERE p.eval_id=revoked.eval_id AND p.slot IS NOT NULL AND p.authority_revoked_at IS NULL`
+		if _, err := tx.Exec(ctx, revoke, owner, repo); err != nil {
+			return PublicationPolicy{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return PublicationPolicy{}, err
 	}
@@ -107,9 +121,10 @@ func (s *Service) ConfigurePublicationPolicy(ctx context.Context, owner, repo uu
 }
 
 type publicationObservation struct {
-	scope    store.GetEvalPublicationScopeRow
-	audience forge.RepositoryVisibility
-	reason   string
+	scope      store.GetEvalPublicationScopeRow
+	repository forge.DraftRepository
+	targetHead string
+	reason     string
 }
 
 // Observe outside the admission transaction. The owner lock protects policy
@@ -129,7 +144,7 @@ func (s *Service) observePublication(ctx context.Context, owner, repo uuid.UUID,
 		observed.reason = "repository_disabled"
 	case !scope.Verified:
 		observed.reason = "connection_unverified"
-	case scope.ForgeOrigin == "" || scope.ForgeProjectID <= 0 || strings.TrimSpace(scope.DefaultBranch.String) == "":
+	case scope.ForgeOrigin == "" || scope.ForgeProjectID <= 0:
 		observed.reason = "draft_unavailable"
 	default:
 		code, err := s.forges.CodeHostForRepo(ctx, owner, repo)
@@ -141,12 +156,12 @@ func (s *Service) observePublication(ctx context.Context, owner, repo uuid.UUID,
 		switch {
 		case errors.Is(err, forge.ErrUnsupported):
 			observed.reason = "draft_unsupported"
-		case err != nil || resolved.ID != scope.ForgeProjectID:
+		case err != nil || resolved.ID != scope.ForgeProjectID || resolved.Path == "" || resolved.TargetRef == "":
 			observed.reason = "draft_unavailable"
 		default:
 			switch resolved.Visibility {
 			case forge.RepositoryPublic, forge.RepositoryPrivate, forge.RepositoryInternal:
-				observed.audience = resolved.Visibility
+				observed.repository = resolved
 			default:
 				observed.reason = "draft_unavailable"
 			}
@@ -158,7 +173,28 @@ func (s *Service) observePublication(ctx context.Context, owner, repo uuid.UUID,
 	return observed, nil
 }
 
-func resolvePublication(ctx context.Context, q *store.Queries, owner, repo uuid.UUID, requested, base string, maxTrials int32, observed publicationObservation) (*PublicationDisclosure, error) {
+func (s *Service) observeDraftTargetHead(ctx context.Context, owner, repo uuid.UUID, observed publicationObservation) (string, error) {
+	code, err := s.forges.CodeHostForRepo(ctx, owner, repo)
+	if err != nil {
+		return "", err
+	}
+	lookup, ok := code.(interface {
+		LookupDraftTargetHead(context.Context, forge.DraftRepository) (string, error)
+	})
+	if !ok {
+		return "", ErrBaseLookupUnavailable
+	}
+	head, err := lookup.LookupDraftTargetHead(ctx, observed.repository)
+	if err != nil {
+		return "", err
+	}
+	if !fullSHA.MatchString(head) {
+		return "", ErrBaseLookupUnavailable
+	}
+	return head, nil
+}
+
+func resolvePublication(ctx context.Context, q *store.Queries, owner, repo uuid.UUID, requested, base string, implicit bool, maxTrials int32, observed publicationObservation) (*PublicationDisclosure, error) {
 	scope, err := q.GetEvalPublicationScope(ctx, store.GetEvalPublicationScopeParams{OwnerUserID: owner, RepoID: repo})
 	if err != nil {
 		return nil, mapNotFound(err)
@@ -172,7 +208,7 @@ func resolvePublication(ctx context.Context, q *store.Queries, owner, repo uuid.
 	}
 	disclosure := &PublicationDisclosure{
 		Mode: publishLocal, Reason: observed.reason, RepoID: repo, Repository: scope.PathWithNamespace,
-		PolicyRevision: policy.Revision, ExpectedChecks: []string{},
+		PolicyRevision: policy.Revision, ExpectedChecks: []string{}, ImplicitBase: implicit,
 	}
 	if observed.reason != "" {
 		return disclosure, nil
@@ -182,8 +218,9 @@ func resolvePublication(ctx context.Context, q *store.Queries, owner, repo uuid.
 		return disclosure, nil
 	}
 	disclosure.Mode = publishDraftPR
-	disclosure.Audience = observed.audience
-	disclosure.TargetRef = "refs/heads/" + scope.DefaultBranch.String
+	disclosure.Repository = observed.repository.Path
+	disclosure.Audience = observed.repository.Visibility
+	disclosure.TargetRef = observed.repository.TargetRef
 	disclosure.BaseSHA = base
 	disclosure.MaxDrafts = maxTrials
 	disclosure.AutomationNotice = "Draft pull requests expose trial changes to the repository audience and trigger CI and installed apps and bots."
@@ -206,12 +243,16 @@ func freezePublication(ctx context.Context, q *store.Queries, row store.Eval, di
 	return err
 }
 
-func refreshPublicationAdmission(ctx context.Context, q *store.Queries, row store.Eval, admission storedAdmission, observed publicationObservation) (store.Eval, bool, error) {
-	next, err := resolvePublication(ctx, q, row.OwnerUserID, row.RepoID, admission.RequestedPublication, row.BaseSha, row.MaxTrials, observed)
+func refreshPublicationAdmission(ctx context.Context, tx pgx.Tx, q *store.Queries, row store.Eval, admission storedAdmission, observed publicationObservation) (store.Eval, bool, error) {
+	previous := admission.Publication
+	next, err := resolvePublication(ctx, q, row.OwnerUserID, row.RepoID, admission.RequestedPublication, row.BaseSha, previous.ImplicitBase, row.MaxTrials, observed)
 	if err != nil {
 		return store.Eval{}, false, err
 	}
-	previous := admission.Publication
+	if next.Mode == publishDraftPR && observed.targetHead != "" {
+		next.BaseSHA = observed.targetHead
+		admission.BaseSHA = observed.targetHead
+	}
 	changed := !reflect.DeepEqual(previous, next)
 	if previous.Mode == publishDraftPR {
 		frozen, err := q.GetEvalPublicationSettings(ctx, store.GetEvalPublicationSettingsParams{EvalID: row.ID, OwnerUserID: row.OwnerUserID})
@@ -234,6 +275,15 @@ func refreshPublicationAdmission(ctx context.Context, q *store.Queries, row stor
 	})
 	if err != nil {
 		return store.Eval{}, false, err
+	}
+	if next.Mode == publishDraftPR && row.BaseSha != next.BaseSHA {
+		if _, err := tx.Exec(ctx, "UPDATE evals SET base_sha = $2 WHERE id = $1", row.ID, next.BaseSHA); err != nil {
+			return store.Eval{}, false, err
+		}
+		if _, err := tx.Exec(ctx, "UPDATE eval_trials SET base_sha = $2 WHERE eval_id = $1", row.ID, next.BaseSHA); err != nil {
+			return store.Eval{}, false, err
+		}
+		row.BaseSha = next.BaseSHA
 	}
 	if next.Mode == publishLocal {
 		err = q.ClearDraftEvalPublicationSettings(ctx, store.ClearDraftEvalPublicationSettingsParams{EvalID: row.ID, OwnerUserID: row.OwnerUserID})

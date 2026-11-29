@@ -15,11 +15,13 @@ var (
 	ErrDraftEvidence = errors.New("forge: incomplete or conflicting draft evidence")
 )
 
-// DraftRepository is the immutable repository ID and expected audience. Routing
-// is resolved anew by the driver and can change as the repository is renamed.
+// DraftRepository carries the immutable repository ID and observed publication scope.
+// A nonempty path or target constrains fresh routing checks.
 type DraftRepository struct {
 	ID         int64
 	Visibility RepositoryVisibility
+	Path       string
+	TargetRef  string
 }
 
 type RepositoryVisibility string

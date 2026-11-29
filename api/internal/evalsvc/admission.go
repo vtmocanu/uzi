@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -36,10 +37,6 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if len(req.Candidates) != 2 {
 		return View{}, fmt.Errorf("%w: new evals require candidates a and b", ErrInvalidRequest)
 	}
-	issue, base, err := s.freezeSource(ctx, ownerID, repo, req)
-	if err != nil {
-		return View{}, err
-	}
 	observed, err := s.observePublication(ctx, ownerID, repo.ID, req.Publish)
 	if err != nil {
 		return View{}, err
@@ -47,6 +44,19 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if observed.scope.ConnectionID != repo.ConnectionID || observed.scope.ForgeProjectID != repo.ForgeProjectID ||
 		observed.scope.ForgeType != repo.ForgeType || observed.scope.BaseUrl != repo.BaseUrl {
 		return View{}, ErrAdmissionChanged
+	}
+	var issue forge.Issue
+	var base string
+	if req.BaseSHA == "" && observed.repository.TargetRef != "" {
+		issue, err = s.openIssue(ctx, ownerID, repo, req.IssueIID)
+		if err == nil {
+			base, err = s.observeDraftTargetHead(ctx, ownerID, repo.ID, observed)
+		}
+	} else {
+		issue, base, err = s.freezeSource(ctx, ownerID, repo, req)
+	}
+	if err != nil {
+		return View{}, err
 	}
 	issueDigest, err := digestJSON([2]string{issue.Title, issue.Description})
 	if err != nil {
@@ -135,7 +145,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if err != nil {
 		return View{}, err
 	}
-	summary.Publication, err = resolvePublication(ctx, q, ownerID, repo.ID, req.Publish, base, summary.MaxTrials, observed)
+	summary.Publication, err = resolvePublication(ctx, q, ownerID, repo.ID, req.Publish, base, req.BaseSHA == "", summary.MaxTrials, observed)
 	if err != nil {
 		return View{}, err
 	}
@@ -251,6 +261,13 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 			if err != nil {
 				return View{}, err
 			}
+			if prior.Publication.ImplicitBase && observed.repository.TargetRef != "" &&
+				(prior.Publication.TargetRef != observed.repository.TargetRef || prior.Publication.Repository != observed.repository.Path) {
+				observed.targetHead, err = s.observeDraftTargetHead(ctx, ownerID, repo.ID, observed)
+				if err != nil {
+					return View{}, err
+				}
+			}
 		}
 	}
 	tx, err := s.db.Begin(ctx)
@@ -267,6 +284,11 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	}
 	if err := q.LockEvalOwner(ctx, ownerID); err != nil {
 		return View{}, err
+	}
+	if pre.Status == "draft" && pre.Revision == revision {
+		if _, err := q.GetEvalPublicationScope(ctx, store.GetEvalPublicationScopeParams{OwnerUserID: ownerID, RepoID: pre.RepoID}); err != nil {
+			return View{}, mapNotFound(err)
+		}
 	}
 	row, err := q.LockEvalForOwner(ctx, store.LockEvalForOwnerParams{ID: id, OwnerUserID: ownerID})
 	if err != nil {
@@ -289,7 +311,7 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 		return View{}, err
 	}
 	if admission.Publication != nil {
-		refreshed, changed, err := refreshPublicationAdmission(ctx, q, row, admission, observed)
+		refreshed, changed, err := refreshPublicationAdmission(ctx, tx, q, row, admission, observed)
 		if err != nil {
 			return View{}, err
 		}

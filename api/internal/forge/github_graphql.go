@@ -139,15 +139,48 @@ func (g *github) addDraftLabelByID(ctx context.Context, prID, labelID string) er
 			labelable { id }
 		}
 	}`
-	payload, err := json.Marshal(map[string]any{
-		"query": mutation, "variables": map[string]string{"pr": prID, "label": labelID},
-	})
+	var result struct {
+		AddLabelsToLabelable struct {
+			Labelable struct{ ID string }
+		}
+	}
+	if err := g.draftGraphQL(ctx, mutation, map[string]string{"pr": prID, "label": labelID}, &result); err != nil {
+		return err
+	}
+	if result.AddLabelsToLabelable.Labelable.ID != prID {
+		return ErrDraftEvidence
+	}
+	return nil
+}
+
+func (g *github) closeDraftByID(ctx context.Context, prID string) error {
+	const mutation = `mutation($pr: ID!) {
+		closePullRequest(input: {pullRequestId: $pr}) {
+			pullRequest { id state }
+		}
+	}`
+	var result struct {
+		ClosePullRequest struct {
+			PullRequest struct{ ID, State string }
+		}
+	}
+	if err := g.draftGraphQL(ctx, mutation, map[string]string{"pr": prID}, &result); err != nil {
+		return err
+	}
+	if result.ClosePullRequest.PullRequest.ID != prID || result.ClosePullRequest.PullRequest.State != "CLOSED" {
+		return ErrDraftEvidence
+	}
+	return nil
+}
+
+func (g *github) draftGraphQL(ctx context.Context, query string, variables map[string]string, out any) error {
+	payload, err := json.Marshal(map[string]any{"query": query, "variables": variables})
 	if err != nil {
-		return g.wrapErr("encode evaluation label mutation", err)
+		return g.wrapErr("encode evaluation GraphQL request", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.graphqlURL(), bytes.NewReader(payload))
 	if err != nil {
-		return g.wrapErr("build evaluation label mutation", err)
+		return g.wrapErr("build evaluation GraphQL request", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -155,13 +188,7 @@ func (g *github) addDraftLabelByID(ctx context.Context, prID, labelID string) er
 	if _, err := g.draftHTTP(req, http.StatusOK, objectResponseBytes, &envelope); err != nil {
 		return err
 	}
-	var result struct {
-		AddLabelsToLabelable struct {
-			Labelable struct{ ID string }
-		}
-	}
-	if len(envelope.Errors) != 0 || json.Unmarshal(envelope.Data, &result) != nil ||
-		result.AddLabelsToLabelable.Labelable.ID != prID {
+	if len(envelope.Errors) != 0 || json.Unmarshal(envelope.Data, out) != nil {
 		return ErrDraftEvidence
 	}
 	return nil

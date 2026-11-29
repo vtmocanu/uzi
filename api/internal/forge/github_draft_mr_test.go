@@ -27,7 +27,7 @@ const (
 var draftTestPublication = uuid.MustParse("41d2443b-abf4-4067-a31c-bfd04afac811")
 
 func draftTestRepoJSON(id int64, visibility string) string {
-	return fmt.Sprintf(`{"id":%d,"name":"renamed","full_name":"acme/renamed","owner":{"login":"acme"},"visibility":%q,"private":%t}`, id, visibility, visibility != "public")
+	return fmt.Sprintf(`{"id":%d,"name":"renamed","full_name":"acme/renamed","default_branch":"main","owner":{"login":"acme"},"visibility":%q,"private":%t}`, id, visibility, visibility != "public")
 }
 
 func draftTestDriver(t *testing.T, routes map[string]http.HandlerFunc) *github {
@@ -62,7 +62,7 @@ func draftTestInput() DraftMergeRequestInput {
 
 func TestGitHubEvaluationDraftCreateAndClose(t *testing.T) {
 	ctx := context.Background()
-	var posts, patches atomic.Int32
+	var posts, closes, reads atomic.Int32
 	g := draftTestDriver(t, map[string]http.HandlerFunc{
 		draftTestRepoPath + "/pulls": func(w http.ResponseWriter, r *http.Request) {
 			posts.Add(1)
@@ -80,26 +80,33 @@ func TestGitHubEvaluationDraftCreateAndClose(t *testing.T) {
 			_, _ = io.WriteString(w, draftTestPR(9, 7, draftTestSource, "open", "null"))
 		},
 		draftTestRepoPath + "/pulls/9": func(w http.ResponseWriter, r *http.Request) {
-			state := "open"
-			switch r.Method {
-			case http.MethodPatch:
-				patches.Add(1)
-				var body map[string]string
-				if err := json.NewDecoder(r.Body).Decode(&body); err != nil ||
-					!reflect.DeepEqual(body, map[string]string{"state": "closed"}) {
-					t.Errorf("close request = %v, %v", body, err)
-				}
-				state = "closed"
-			case http.MethodGet:
-			default:
+			reads.Add(1)
+			if r.Method != http.MethodGet {
 				t.Errorf("unexpected method %s", r.Method)
 			}
+			state := "open"
+			if closes.Load() != 0 {
+				state = "closed"
+			}
 			_, _ = io.WriteString(w, draftTestPR(9, 7, draftTestSource, state, "null"))
+		},
+		"/api/graphql": func(w http.ResponseWriter, r *http.Request) {
+			closes.Add(1)
+			var body struct {
+				Query     string
+				Variables map[string]string
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); r.Method != http.MethodPost || err != nil ||
+				!strings.Contains(body.Query, "closePullRequest") ||
+				!reflect.DeepEqual(body.Variables, map[string]string{"pr": "PR_node"}) {
+				t.Errorf("close request = %s, %+v, %v", r.Method, body, err)
+			}
+			_, _ = io.WriteString(w, `{"data":{"closePullRequest":{"pullRequest":{"id":"PR_node","state":"CLOSED"}}}}`)
 		},
 	})
 	g.slugs[7] = repoSlug{owner: "old", repo: "stale"}
 	repo, err := g.ResolveDraftRepository(ctx, 7)
-	if err != nil || repo != (DraftRepository{ID: 7, Visibility: RepositoryPrivate}) {
+	if err != nil || repo != (DraftRepository{ID: 7, Visibility: RepositoryPrivate, Path: "acme/renamed", TargetRef: "refs/heads/main"}) {
 		t.Fatalf("resolve = %+v, %v", repo, err)
 	}
 	pr, err := g.CreateDraftMergeRequest(ctx, repo, draftTestInput())
@@ -111,12 +118,12 @@ func TestGitHubEvaluationDraftCreateAndClose(t *testing.T) {
 	}
 	stale := pr
 	stale.ID++
-	if _, err := g.CloseMergeRequest(ctx, repo, stale); !errors.Is(err, ErrDraftEvidence) || patches.Load() != 0 {
-		t.Fatalf("close with wrong PR ID = %v, patches = %d", err, patches.Load())
+	if _, err := g.CloseMergeRequest(ctx, repo, stale); !errors.Is(err, ErrDraftEvidence) || closes.Load() != 0 {
+		t.Fatalf("close with wrong PR ID = %v, closes = %d", err, closes.Load())
 	}
 	closed, err := g.CloseMergeRequest(ctx, repo, pr)
-	if err != nil || closed.State != MRStateClosed || patches.Load() != 1 {
-		t.Fatalf("close = %+v, %v, patches = %d", closed, err, patches.Load())
+	if err != nil || closed.State != MRStateClosed || closes.Load() != 1 || reads.Load() != 3 {
+		t.Fatalf("close = %+v, %v, closes = %d", closed, err, closes.Load())
 	}
 	if _, err := g.CreateDraftMergeRequest(ctx, DraftRepository{ID: 7, Visibility: RepositoryPublic}, draftTestInput()); !errors.Is(err, ErrDraftEvidence) || posts.Load() != 1 {
 		t.Fatalf("create with wrong visibility = %v, posts = %d", err, posts.Load())
@@ -303,7 +310,7 @@ func TestGitHubEvaluationDraftListBoundRejectsPartialResults(t *testing.T) {
 					t.Fatalf("head search = %+v, %v", got, err)
 				}
 			} else {
-				got, err := g.ListLabels(ctx, 7)
+				got, err := g.listBoundedLabels(ctx, "repos/acme/renamed")
 				if got != nil || err == nil {
 					t.Fatalf("list labels = %+v, %v", got, err)
 				}
@@ -325,5 +332,50 @@ func TestGitHubEvaluationDraftSearchRejectsIncompleteMergeEvidence(t *testing.T)
 	got, err := g.ListMergeRequestsBySourceHead(context.Background(), DraftRepository{ID: 7, Visibility: RepositoryPrivate}, draftTestInput().SourceRef)
 	if got != nil || !errors.Is(err, ErrDraftEvidence) {
 		t.Fatalf("head search = %+v, %v", got, err)
+	}
+}
+
+func TestGitHubEvaluationDraftSearchRejectsMissingContinuation(t *testing.T) {
+	g := draftTestDriver(t, map[string]http.HandlerFunc{
+		draftTestRepoPath + "/pulls": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Link", `<https://unused.invalid/?page=2>; rel="last"`)
+			_, _ = io.WriteString(w, "[]")
+		},
+	})
+	got, err := g.ListMergeRequestsBySourceHead(t.Context(), DraftRepository{ID: 7, Visibility: RepositoryPrivate}, draftTestInput().SourceRef)
+	if got != nil || !errors.Is(err, ErrDraftEvidence) {
+		t.Fatalf("incomplete head search = %+v, %v", got, err)
+	}
+}
+
+func TestGitHubListLabelsContinuesPastEvaluationPageLimit(t *testing.T) {
+	g := draftTestDriver(t, map[string]http.HandlerFunc{
+		draftTestRepoPath + "/labels": func(w http.ResponseWriter, r *http.Request) {
+			page := 1
+			if p := r.URL.Query().Get("page"); p != "" {
+				page, _ = strconv.Atoi(p)
+			}
+			if page <= draftPageLimit {
+				w.Header().Set("Link", fmt.Sprintf(`<https://unused.invalid/?page=%d>; rel="next"`, page+1))
+			}
+			_, _ = fmt.Fprintf(w, `[{"name":"label-%d","node_id":"node-%d"}]`, page, page)
+		},
+	})
+	labels, err := g.ListLabels(t.Context(), 7)
+	if err != nil || len(labels) != draftPageLimit+1 || labels[draftPageLimit].NodeID != fmt.Sprintf("node-%d", draftPageLimit+1) {
+		t.Fatalf("ordinary label list returned %d labels, error %v", len(labels), err)
+	}
+}
+
+func TestGitHubEvaluationCreateRejectsUnconsentedPath(t *testing.T) {
+	g := draftTestDriver(t, map[string]http.HandlerFunc{
+		draftTestRepoPath + "/pulls": func(w http.ResponseWriter, _ *http.Request) {
+			t.Error("create reached new repository path")
+			w.WriteHeader(http.StatusInternalServerError)
+		},
+	})
+	repo := DraftRepository{ID: 7, Visibility: RepositoryPrivate, Path: "acme/old", TargetRef: "refs/heads/main"}
+	if _, err := g.CreateDraftMergeRequest(t.Context(), repo, draftTestInput()); !errors.Is(err, ErrDraftEvidence) {
+		t.Fatalf("create at changed path = %v", err)
 	}
 }

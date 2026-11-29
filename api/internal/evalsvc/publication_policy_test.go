@@ -53,10 +53,10 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	exec(`INSERT INTO user_secrets (user_id,kind,label,ciphertext,sealed_with,is_default)
 		VALUES ($1,'anthropic_token','eval credential',$2,'master',true)`, owner, []byte{1})
 
-	src := &sourceFixture{
+	src := &publicationSourceFixture{sourceFixture: sourceFixture{
 		base: strings.Repeat("a", 40), issue: forge.Issue{IID: 9, State: "opened"},
-		draftRepo: forge.DraftRepository{ID: 42, Visibility: forge.RepositoryPrivate},
-	}
+		draftRepo: forge.DraftRepository{ID: 42, Visibility: forge.RepositoryPrivate, Path: "g/eval", TargetRef: "refs/heads/main"},
+	}}
 	q := store.New(pool)
 	svc := New(pool, src, workersvc.New(q, nil, workersvc.Params{}))
 	create := func(mode string) View {
@@ -80,11 +80,28 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 		disclosure.ExpectedChecks == nil || !strings.Contains(disclosure.AutomationNotice, "CI and installed apps and bots") {
 		t.Fatalf("default draft disclosure: %+v", disclosure)
 	}
+	// The forge changes independently of the cached repo metadata.
+	src.draftRepo.Path = "g/moved"
+	src.draftRepo.TargetRef = "refs/heads/next"
+	src.base = strings.Repeat("b", 40)
+	changed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
+	if err != nil || changed.Revision != draft.Revision+1 || changed.Status != "draft" ||
+		changed.AdmissionSummary.Publication.Repository != "g/moved" ||
+		changed.AdmissionSummary.Publication.TargetRef != "refs/heads/next" ||
+		changed.AdmissionSummary.BaseSHA != src.base || changed.AdmissionSummary.Publication.BaseSHA != src.base {
+		t.Fatalf("repository and target drift: %+v, %v", changed, err)
+	}
+	var updatedTrials int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM eval_trials WHERE eval_id=$1 AND base_sha=$2 AND run_id IS NULL`,
+		draft.ID, src.base).Scan(&updatedTrials); err != nil || updatedTrials != 2 {
+		t.Fatalf("trial bases after refresh: %d, %v", updatedTrials, err)
+	}
+	draft = changed
 	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 0, false); err != nil {
 		t.Fatal(err)
 	}
 	refreshed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
-	if err != nil || refreshed.Revision != 2 || refreshed.Status != "draft" ||
+	if err != nil || refreshed.Revision != draft.Revision+1 || refreshed.Status != "draft" ||
 		refreshed.AdmissionSummary.Publication.Mode != "local" ||
 		refreshed.AdmissionSummary.Publication.Reason != "repository_opted_out" ||
 		refreshed.AdmissionSummary.Publication.PolicyRevision != 1 {
@@ -266,6 +283,19 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 		t.Fatalf("detached custody: %q, %v, loads=%d, err=%v", held.Stage, held.Reason, credentialLoads, err)
 	}
 
+}
+
+type publicationSourceFixture struct{ sourceFixture }
+
+func (f *publicationSourceFixture) CodeHostForRepo(context.Context, uuid.UUID, uuid.UUID) (forge.CodeHost, error) {
+	return f, nil
+}
+
+func (f *publicationSourceFixture) LookupDraftTargetHead(_ context.Context, repo forge.DraftRepository) (string, error) {
+	if repo != f.draftRepo {
+		return "", forge.ErrDraftEvidence
+	}
+	return f.base, f.baseErr
 }
 
 type publicationForgeFixture struct {

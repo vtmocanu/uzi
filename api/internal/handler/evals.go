@@ -76,6 +76,13 @@ func (h *Handler) confirmEval(w http.ResponseWriter, r *http.Request) {
 	}
 	user, _ := mw.UserFromContext(r.Context())
 	view, err := h.evalSvc.Confirm(r.Context(), user.ID, id, req.Revision)
+	if err == nil && view.Status == "draft" {
+		httpx.JSON(w, http.StatusConflict, struct {
+			evalsvc.View
+			Error string `json:"error"`
+		}{view, "publication admission changed. Review the refreshed summary before confirming its revision"})
+		return
+	}
 	writeEvalView(w, http.StatusOK, view, err)
 }
 
