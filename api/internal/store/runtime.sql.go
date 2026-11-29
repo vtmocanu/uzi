@@ -32049,6 +32049,13 @@ WITH candidates AS MATERIALIZED (
   -- service fence rejects reports carrying the old generation. Other holds stay paused-only.
   AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason = 'provider_unavailable', FALSE))
   AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason = 'phase_switch_unavailable', FALSE))
+  -- Issue #4838: the worker failed arm's branch_moved report passes refuse_publication_auth_hold = true,
+  -- so a late unstamped supersede cannot end a publication_forge_auth_rejected hold (same fence as
+  -- SetRunFailed). Other callers pass NULL and are unchanged.
+  AND ($4::boolean IS NOT TRUE
+       OR NOT (runs.publication_auth_hold_generation IS NOT NULL
+               AND runs.publication_auth_hold_generation = runs.claim_generation
+               AND COALESCE(runs.stop_kind, '') = ''))
 ), parent_mapping AS MATERIALIZED (
     SELECT candidates.id AS run_id, parent.id AS parent_id
     FROM candidates
@@ -32100,13 +32107,21 @@ WHERE runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   -- service fence rejects reports carrying the old generation. Other holds stay paused-only.
   AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason = 'provider_unavailable', FALSE))
   AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason = 'phase_switch_unavailable', FALSE))
+  -- Issue #4838: the worker failed arm's branch_moved report passes refuse_publication_auth_hold = true,
+  -- so a late unstamped supersede cannot end a publication_forge_auth_rejected hold (same fence as
+  -- SetRunFailed). Other callers pass NULL and are unchanged.
+  AND ($4::boolean IS NOT TRUE
+       OR NOT (runs.publication_auth_hold_generation IS NOT NULL
+               AND runs.publication_auth_hold_generation = runs.claim_generation
+               AND COALESCE(runs.stop_kind, '') = ''))
   AND runs.id IN (SELECT run_id FROM eligible_candidates)
 `
 
 type SupersedeRunByWorkerParams struct {
-	StopReason string      `json:"stop_reason"`
-	ID         uuid.UUID   `json:"id"`
-	WorkerID   pgtype.UUID `json:"worker_id"`
+	StopReason                string      `json:"stop_reason"`
+	ID                        uuid.UUID   `json:"id"`
+	WorkerID                  pgtype.UUID `json:"worker_id"`
+	RefusePublicationAuthHold pgtype.Bool `json:"refuse_publication_auth_hold"`
 }
 
 // SetState allowlists mr_rework/ci_fix branch_moved reports and composes the bounded
@@ -32114,7 +32129,12 @@ type SupersedeRunByWorkerParams struct {
 // Terminal cleanup mirrors CancelRunByWorker; ownership, release, terminal and hold
 // guards keep late reports from changing runs they no longer control.
 func (q *Queries) SupersedeRunByWorker(ctx context.Context, arg SupersedeRunByWorkerParams) (int64, error) {
-	result, err := q.db.Exec(ctx, supersedeRunByWorker, arg.StopReason, arg.ID, arg.WorkerID)
+	result, err := q.db.Exec(ctx, supersedeRunByWorker,
+		arg.StopReason,
+		arg.ID,
+		arg.WorkerID,
+		arg.RefusePublicationAuthHold,
+	)
 	if err != nil {
 		return 0, err
 	}

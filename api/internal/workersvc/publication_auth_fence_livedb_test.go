@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -254,6 +255,108 @@ func TestPublicationAuthFenceParkVersusUnstampedFailedRaceLiveDB(t *testing.T) {
 	}
 }
 
+// The end-to-end order for an unstamped branch_moved report on a ci_fix run (a kind the failed arm
+// routes to SupersedeRunByWorker): started while the park transaction is open, it must not end the
+// hold once the park commits. The service's own refusal may decide this before the statement runs;
+// TestPublicationAuthFenceParkVersusArmedSupersedeRaceLiveDB isolates the SQL fence.
+func TestPublicationAuthFenceParkVersusUnstampedSupersedeRaceLiveDB(t *testing.T) {
+	f := newFenceFixture(t)
+	ctx := f.env.ctx
+	f.env.exec(`UPDATE runs SET kind='ci_fix', issue_iid=NULL, pipeline_id=77, pipeline_ref='ref-fence' WHERE id=$1`, f.runID)
+	tx, err := f.env.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `UPDATE runs SET status='recovery_wait', status_since=now(), recovery_wait_count=recovery_wait_count+1,
+	  recovery_wait_cause='forge_unreachable', recovery_wait_phase='publication', recovery_retry_not_before=NULL,
+	  publication_auth_hold_generation=claim_generation WHERE id=$1`, f.runID); err != nil {
+		t.Fatal(err)
+	}
+	moved := true
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+	var bRun store.Run
+	var bApplied bool
+	var bErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(done)
+		bRun, bApplied, bErr = f.svc.SetState(ctx, f.wkr, f.runID, StateRequest{
+			State: "failed", BranchMoved: &moved, FailureReason: strPtr("branch moved"),
+		})
+	}()
+	select {
+	case <-done:
+		t.Fatal("the supersede finished while the park held the run row lock")
+	case <-time.After(500 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	if bErr != nil || bApplied {
+		t.Fatalf("raced supersede = status %q applied=%v err=%v, want a refused no-op", bRun.Status, bApplied, bErr)
+	}
+	if r := f.run(t); r.Status != "recovery_wait" || r.StopKind.Valid {
+		t.Fatalf("after the race: status %q stop_kind %+v, want recovery_wait with no stop", r.Status, r.StopKind)
+	}
+}
+
+// The same race against the statement itself: the armed supersede blocks behind the park's row lock
+// and, once the park commits, re-evaluates the fence against the committed row and matches nothing.
+// An unarmed supersede still ends the run (the other callers pass NULL).
+func TestPublicationAuthFenceParkVersusArmedSupersedeRaceLiveDB(t *testing.T) {
+	f := newFenceFixture(t)
+	ctx := f.env.ctx
+	f.env.exec(`UPDATE runs SET kind='ci_fix', issue_iid=NULL, pipeline_id=78, pipeline_ref='ref-fence-armed' WHERE id=$1`, f.runID)
+	tx, err := f.env.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := store.New(tx).ParkRunPublicationForgeUnreachable(ctx, store.ParkRunPublicationForgeUnreachableParams{
+		ID: f.runID, WorkerID: pgconv.UUID(f.workerID), ClaimGeneration: 1,
+		AuthHold: pgtype.Bool{Bool: true, Valid: true}, KeepHealth: pgtype.Bool{Bool: true, Valid: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	supersede := func(refuse pgtype.Bool) (int64, error) {
+		return f.env.q.SupersedeRunByWorker(ctx, store.SupersedeRunByWorkerParams{
+			StopReason: "branch moved", ID: f.runID, WorkerID: pgconv.UUID(f.workerID), RefusePublicationAuthHold: refuse,
+		})
+	}
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+	var n int64
+	var berr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(done)
+		n, berr = supersede(pgtype.Bool{Bool: true, Valid: true})
+	}()
+	select {
+	case <-done:
+		t.Fatal("the armed supersede finished while the park held the run row lock")
+	case <-time.After(500 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	if berr != nil || n != 0 {
+		t.Fatalf("raced armed SupersedeRunByWorker = %d rows, %v, want 0", n, berr)
+	}
+	if r := f.run(t); r.Status != "recovery_wait" || !r.PublicationAuthHoldGeneration.Valid || r.StopKind.Valid {
+		t.Fatalf("after the race: %q fence=%+v stop=%+v", r.Status, r.PublicationAuthHoldGeneration, r.StopKind)
+	}
+	if n, err := supersede(pgtype.Bool{}); err != nil || n != 1 {
+		t.Fatalf("unarmed SupersedeRunByWorker = %d rows, %v, want 1", n, err)
+	}
+}
+
 // The reverse order is today's behaviour: a failed report that commits first ends the run, and the
 // park that follows finds a terminal run.
 func TestPublicationAuthFenceFailedThenParkReverseOrderLiveDB(t *testing.T) {
@@ -396,9 +499,9 @@ func TestPublicationAuthFenceResumeIntervalLiveDB(t *testing.T) {
 	})
 
 	t.Run("a legacy completed row is also refused", func(t *testing.T) {
-		f, before := setup(t)
+		f, _ := setup(t)
 		f.env.exec(`UPDATE runs SET completion_contract_version=NULL WHERE id=$1`, f.runID)
-		before = f.rowImage(t)
+		before := f.rowImage(t)
 		run, applied, err := f.svc.SetState(f.env.ctx, f.wkr, f.runID, StateRequest{State: "completed", ClaimGeneration: i64Ptr(1)})
 		if err != nil || applied || run.Status != "queued" {
 			t.Fatalf("legacy completed = status %q applied=%v err=%v", run.Status, applied, err)

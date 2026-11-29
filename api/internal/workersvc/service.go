@@ -6131,6 +6131,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 			rows, err = q.SupersedeRunByWorker(ctx, store.SupersedeRunByWorkerParams{
 				StopReason: branchMovedStopReason(req.FailureReason),
 				ID:         runID, WorkerID: pgconv.UUID(wkr.ID),
+				// Issue #4838: an unstamped branch_moved report must not end a
+				// publication_forge_auth_rejected hold; same fence as SetRunFailed below.
+				RefusePublicationAuthHold: pgtype.Bool{Bool: true, Valid: true},
 			})
 		default:
 			// PRD #69 M7a: stamp the TRUSTED failure class. The worker-reported origin is

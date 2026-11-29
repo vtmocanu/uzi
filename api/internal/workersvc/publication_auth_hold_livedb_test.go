@@ -363,6 +363,106 @@ func TestPublicationAuthHoldResumeThenRejectedTokenClaimLiveDB(t *testing.T) {
 	}
 }
 
+// Resume with a fixed forge token: the heartbeat omitting the run and the claimant's own request
+// omitting it let exactly one fresh claim through, and that claim is publication-only and carries
+// the PAT current at claim time (not the rejected one).
+func TestPublicationAuthHoldResumeWithFixedTokenOneEpisodeLiveDB(t *testing.T) {
+	f := newFenceFixture(t)
+	ctx := f.env.ctx
+	caps := []string{capability.RecoveryArchiveV2, capability.PublicationResumeV1}
+	f.wkr.ProtocolCapabilities = caps
+	f.env.exec(`UPDATE workers SET protocol_capabilities=$2 WHERE id=$1`, f.workerID, caps)
+	if res, err := f.svc.SetStateReportWithReconciliation(ctx, f.wkr, f.runID, f.authReport()); err != nil || !res.Applied {
+		t.Fatalf("hold = %v, %v", res.Applied, err)
+	}
+	// The owner fixes the token, then Resumes.
+	fixed := codexToken("fixed-pat")
+	sealed, err := f.env.box.Seal([]byte(fixed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.env.exec(`UPDATE forge_connections SET token_ciphertext = $1 WHERE user_id = $2`, sealed, f.userID)
+	f.resume(t)
+	// The worker's snapshot omits the run: it is not readopted and stays claimable.
+	f.heartbeat(t, 1)
+	if r := f.run(t); r.Status != "queued" || r.ClaimGeneration != 1 {
+		t.Fatalf("after the omitting heartbeat: %q gen %d, want queued gen 1", r.Status, r.ClaimGeneration)
+	}
+	f.svc.SetRepoGuard(&fakeGuard{res: privcheck.GuardResult{}})
+	payload, err := f.svc.Claim(ctx, f.wkr, nil)
+	if err != nil || payload == nil {
+		t.Fatalf("Claim = %v, %v, want one claim", payload, err)
+	}
+	if payload.RunID != f.runID.String() || payload.ClaimGeneration != 2 {
+		t.Fatalf("claim = run %s gen %d, want %s at generation 2", payload.RunID, payload.ClaimGeneration, f.runID)
+	}
+	if payload.PublicationResume == nil {
+		t.Fatal("the claim carries no publication_resume input: it is not publication-only")
+	}
+	if payload.Secrets.ForgePAT != fixed {
+		t.Fatalf("the claim carries a forge PAT that is not the fixed one (len %d)", len(payload.Secrets.ForgePAT))
+	}
+	if again, err := f.svc.Claim(ctx, f.wkr, nil); err != nil || again != nil {
+		t.Fatalf("second Claim = %v, %v, want none (exactly one G+1 claim)", again, err)
+	}
+	var claims int
+	if err := f.env.pool.QueryRow(ctx, `SELECT count(*) FROM recovery_custody_holds WHERE run_id=$1 AND generation=2`, f.runID).Scan(&claims); err != nil || claims != 1 {
+		t.Fatalf("generation 2 custody holds = %d, %v, want 1", claims, err)
+	}
+	if r := f.run(t); r.ClaimGeneration != 2 || r.Status == "failed" {
+		t.Fatalf("run after the claim: gen %d status %q", r.ClaimGeneration, r.Status)
+	}
+}
+
+// The real set-token service path refuses the NULL-stamp publication hold with
+// ErrForgeUnreachableHeld and leaves the hold row exactly as it was.
+func TestPublicationAuthHoldSetTokenRefusedLiveDB(t *testing.T) {
+	f := newFenceFixture(t)
+	ctx := f.env.ctx
+	if res, err := f.svc.SetStateReportWithReconciliation(ctx, f.wkr, f.runID, f.authReport()); err != nil || !res.Applied {
+		t.Fatalf("hold = %v, %v", res.Applied, err)
+	}
+	before := f.rowImage(t)
+	side := f.side(t)
+	_, err := f.svc.SetRunCredential(ctx, f.userID, f.runID, CredentialOverrideModeAuto, nil)
+	if !errors.Is(err, ErrForgeUnreachableHeld) {
+		t.Fatalf("SetRunCredential = %v, want ErrForgeUnreachableHeld", err)
+	}
+	f.wantUnchanged(t, "the refused set-token", before)
+	if got := f.side(t); got.HoldReason != side.HoldReason || got.ParkTotal != side.ParkTotal || got.State != side.State {
+		t.Fatalf("side row changed: %+v -> %+v", side, got)
+	}
+	if got := f.fenceColumn(t); !got.Valid || got.Int64 != 1 {
+		t.Fatalf("fence column = %+v, want 1", got)
+	}
+	var audits int
+	if err := f.env.pool.QueryRow(ctx, `SELECT count(*) FROM run_user_inputs WHERE run_id=$1 AND kind='resume'`, f.runID).Scan(&audits); err != nil || audits != 0 {
+		t.Fatalf("resume audits = %d, %v, want 0", audits, err)
+	}
+}
+
+// The owner's Cancel of a Resumed, fenced queued row ends the run through the server-side cancel
+// (a queued run has no live poller), so it does not depend on a worker failed report, which the
+// fence refuses even when stamped.
+func TestPublicationAuthHoldOwnerCancelOfResumedRowLiveDB(t *testing.T) {
+	f := newFenceFixture(t)
+	ctx := f.env.ctx
+	if res, err := f.svc.SetStateReportWithReconciliation(ctx, f.wkr, f.runID, f.authReport()); err != nil || !res.Applied {
+		t.Fatalf("hold = %v, %v", res.Applied, err)
+	}
+	f.resume(t)
+	if r := f.run(t); r.Status != "queued" || !publicationAuthFenced(r) {
+		t.Fatalf("resumed row: %q fenced=%v, want a fenced queued row", r.Status, publicationAuthFenced(r))
+	}
+	res, err := f.svc.SubmitInput(ctx, f.userID, f.runID, "cancel", "owner gave up", nil)
+	if err != nil || !res.ServerSide {
+		t.Fatalf("SubmitInput cancel = %+v, %v, want a server-side cancel", res, err)
+	}
+	if r := f.run(t); r.Status != "cancelled" {
+		t.Fatalf("status after the owner cancel = %q, want cancelled", r.Status)
+	}
+}
+
 // An exhausted queued run whose requeue budget and custody holds are spent still parks through the
 // existing frozen exhaustion path after Resume: the fence blocks readoption only, and the intent
 // stays active.

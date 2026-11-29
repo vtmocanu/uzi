@@ -6,8 +6,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/vtmocanu/uzi/api/internal/store"
+	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
 // Issue #4838: the worker ownership probe carries the park cause and phase, the active side-row
@@ -107,12 +111,43 @@ func TestWorkerRunOwnershipPublicationHoldFieldsLiveDB(t *testing.T) {
 		want(t, probe(t), "recovery_wait", "forge_unreachable", "publication", nil, nil)
 	})
 
-	t.Run("after Resume the reason and phase are gone and the fence column keeps its value", func(t *testing.T) {
+	t.Run("a fence from another generation is reported as stored", func(t *testing.T) {
+		mustExecT(ctx, t, f.pool, `UPDATE run_publication_resume SET hold_reason='publication_forge_auth_rejected' WHERE run_id=$1 AND state='active'`, f.runID)
+		mustExecT(ctx, t, f.pool, `UPDATE runs SET recovery_retry_not_before=NULL, publication_auth_hold_generation=$2 WHERE id=$1`, f.runID, int64(gen-1))
+		want(t, probe(t), "recovery_wait", "forge_unreachable", "publication", "publication_forge_auth_rejected", float64(gen-1))
+	})
+
+	t.Run("another hold reason keeps its own value beside a fence", func(t *testing.T) {
+		mustExecT(ctx, t, f.pool, `UPDATE run_publication_resume SET hold_reason='publication_source_unavailable' WHERE run_id=$1 AND state='active'`, f.runID)
+		mustExecT(ctx, t, f.pool, `UPDATE runs SET publication_auth_hold_generation=claim_generation WHERE id=$1`, f.runID)
+		want(t, probe(t), "recovery_wait", "forge_unreachable", "publication", "publication_source_unavailable", float64(gen))
+	})
+
+	t.Run("a timed forge_unreachable wait carries its stamp and no owner-hold shape", func(t *testing.T) {
+		mustExecT(ctx, t, f.pool, `UPDATE run_publication_resume SET hold_reason=NULL WHERE run_id=$1 AND state='active'`, f.runID)
+		mustExecT(ctx, t, f.pool, `UPDATE runs SET publication_auth_hold_generation=NULL, recovery_retry_not_before=now() + interval '1 hour' WHERE id=$1`, f.runID)
+		body := probe(t)
+		want(t, body, "recovery_wait", "forge_unreachable", "publication", nil, nil)
+		if body["recovery_retry_not_before"] == nil {
+			t.Fatalf("a timed wait lost its recovery_retry_not_before: %v", body)
+		}
+	})
+
+	t.Run("after the owner's Resume the reason and phase are gone and the fence column keeps its value", func(t *testing.T) {
 		mustExecT(ctx, t, f.pool, `UPDATE run_publication_resume SET hold_reason='publication_forge_auth_rejected' WHERE run_id=$1 AND state='active'`, f.runID)
 		mustExecT(ctx, t, f.pool, `UPDATE runs SET recovery_retry_not_before=NULL, publication_auth_hold_generation=claim_generation WHERE id=$1`, f.runID)
-		// What the owner's Resume writes: queued, same worker and generation, cause cleared. The
-		// database clears the phase and the side-row reason when the park is left.
-		mustExecT(ctx, t, f.pool, `UPDATE runs SET status='queued', status_since=now(), recovery_wait_cause=NULL, recovery_retry_not_before=NULL WHERE id=$1`, f.runID)
+		// The real owner Resume (the service call the resume-now handler makes): queued, same worker
+		// and generation, cause cleared. The database clears the phase and the side-row reason when
+		// the park is left.
+		svc := workersvc.New(store.New(f.pool), newHandlerTestBox(t), workersvc.Params{RunTimeout: time.Hour})
+		svc.SetTxBeginner(f.pool)
+		run, err := store.New(f.pool).GetRunByID(ctx, f.runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := svc.ResumePublicationForgeHold(ctx, f.owner, run); err != nil || !ok {
+			t.Fatalf("ResumePublicationForgeHold = %v, %v", ok, err)
+		}
 		want(t, probe(t), "queued", nil, nil, nil, float64(gen))
 	})
 }
