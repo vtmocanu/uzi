@@ -54,6 +54,26 @@ func readPublicationPolicy(ctx context.Context, q *store.Queries, owner, repo uu
 	return PublicationPolicy{RepoID: repo, Revision: policy.Revision, DraftPREnabled: policy.DraftPrEnabled}, mapNotFound(err)
 }
 
+// Read under the owner fence shared with ConfigurePublicationPolicy. An explicit
+// draft override can bypass the opt-out that was disclosed at confirmation.
+func publicationPolicyAllows(ctx context.Context, q *store.Queries, eval store.Eval, frozenRevision int64) (bool, error) {
+	current, err := readPublicationPolicy(ctx, q, eval.OwnerUserID, eval.RepoID)
+	if err != nil {
+		return false, err
+	}
+	if current.DraftPREnabled {
+		return true, nil
+	}
+	if current.Revision != frozenRevision {
+		return false, nil
+	}
+	var admission storedAdmission
+	if err := json.Unmarshal(eval.AdmissionSummary, &admission); err != nil {
+		return false, err
+	}
+	return admission.RequestedPublication == publishDraftPR, nil
+}
+
 func (s *Service) ConfigurePublicationPolicy(ctx context.Context, owner, repo uuid.UUID, revision int64, enabled bool) (PublicationPolicy, error) {
 	if revision < 0 || revision == math.MaxInt64 {
 		return PublicationPolicy{}, ErrInvalidRequest

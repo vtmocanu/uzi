@@ -79,7 +79,21 @@ WHERE e.id = @eval_id AND e.owner_user_id = @owner_user_id
   AND t.artifact_receipt_id IS NOT NULL AND t.artifacts_purged_at IS NULL
   AND t.patch IS NOT NULL AND octet_length(t.neutral_pack) > 0
   AND t.head_sha IS NOT NULL AND t.tree_sha IS NOT NULL AND t.base_sha = e.base_sha
+  AND t.publication_scanned_at IS NOT NULL AND t.publication_scan_digest = t.artifact_digest
 ORDER BY t.id;
+
+-- name: HasUnscannedEvalPublicationTrials :one
+-- Called for a settled batch. Report artifacts excluded only by the scan gate.
+SELECT EXISTS (
+    SELECT 1
+    FROM eval_trials t JOIN evals e ON e.id = t.eval_id
+    WHERE e.id = @eval_id
+      AND t.status = 'completed' AND t.usage_finalized_at IS NOT NULL
+      AND t.artifact_receipt_id IS NOT NULL AND t.artifacts_purged_at IS NULL
+      AND t.patch IS NOT NULL AND octet_length(t.neutral_pack) > 0
+      AND t.head_sha IS NOT NULL AND t.tree_sha IS NOT NULL AND t.base_sha = e.base_sha
+      AND (t.publication_scanned_at IS NULL OR (t.publication_scan_digest = t.artifact_digest) IS NOT TRUE)
+)::boolean;
 
 -- name: LockEvalPublicationRepository :exec
 -- Call in its own statement in the READ COMMITTED reservation transaction,
@@ -128,6 +142,7 @@ WITH target AS (
       AND t.artifact_receipt_id IS NOT NULL AND t.artifacts_purged_at IS NULL
       AND t.patch IS NOT NULL AND octet_length(t.neutral_pack) > 0
       AND t.head_sha IS NOT NULL AND t.tree_sha IS NOT NULL AND t.base_sha = target.base_sha
+      AND t.publication_scanned_at IS NOT NULL AND t.publication_scan_digest = t.artifact_digest
     FOR UPDATE OF t
 ), input AS (
     SELECT (m.value ->> 'trial_id')::uuid AS trial_id,
@@ -234,13 +249,24 @@ SET stage = sqlc.arg(next_stage)::text,
     generation = generation + 1,
     slot = CASE WHEN sqlc.arg(next_stage)::text = 'released' THEN NULL ELSE slot END,
     next_attempt_at = @next_attempt_at,
-    reason = sqlc.narg(reason),
+    reason = CASE
+        WHEN sqlc.arg(base_drift)::boolean THEN 'publication_base_drift'
+        WHEN reason = 'publication_base_drift' AND sqlc.narg(reason)::text IS NULL THEN reason
+        ELSE sqlc.narg(reason)::text
+    END,
     pr_id = COALESCE(sqlc.narg(pr_id), pr_id),
     pr_number = COALESCE(sqlc.narg(pr_number), pr_number),
     pr_node_id = COALESCE(sqlc.narg(pr_node_id), pr_node_id),
     pr_url = COALESCE(sqlc.narg(pr_url), pr_url),
     review_expires_at = COALESCE(review_expires_at, sqlc.narg(review_expires_at)),
-    published_base_sha = COALESCE(published_base_sha, sqlc.narg(published_base_sha)),
+    -- A changed initial base invalidates the evidence baseline permanently.
+    -- Only the original create acknowledgment can populate it.
+    published_base_sha = CASE
+        WHEN sqlc.arg(base_drift)::boolean OR reason = 'publication_base_drift' THEN NULL
+        WHEN stage = 'draft_pending' AND pr_id IS NULL THEN
+            COALESCE(published_base_sha, sqlc.narg(published_base_sha))
+        ELSE published_base_sha
+    END,
     cleanup_verified = cleanup_verified OR sqlc.arg(cleanup_verified)::boolean
 WHERE id = @id AND generation = @generation
 RETURNING *;

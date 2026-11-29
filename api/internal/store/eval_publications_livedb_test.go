@@ -23,12 +23,12 @@ func publicationFixture(t *testing.T, webURL string) *rollAffinityFixture {
 	return fx
 }
 
-func draftPublicationEval(t *testing.T, fx *rollAffinityFixture, count int, policyRevision int64) (store.Eval, []uuid.UUID) {
+func draftPublicationEval(t *testing.T, fx *rollAffinityFixture, count int32, policyRevision int64) (store.Eval, []uuid.UUID) {
 	t.Helper()
 	eval, err := fx.q.CreateEval(fx.ctx, store.CreateEvalParams{
 		OwnerUserID: fx.userID, RepoID: fx.repoID, IdempotencyKey: uuid.NewString(),
 		IssueIid: 42, IssueDigest: strings.Repeat("b", 64), BaseSha: strings.Repeat("a", 40),
-		MaxTrials: int32(count), TrialWallSeconds: 7200, AdmissionSummary: []byte("{}"),
+		MaxTrials: count, TrialWallSeconds: 7200, AdmissionSummary: []byte("{}"),
 		TrialSettings: []byte(`{"version":1}`),
 	})
 	if err != nil {
@@ -43,7 +43,7 @@ func draftPublicationEval(t *testing.T, fx *rollAffinityFixture, count int, poli
 	}
 
 	var ids []uuid.UUID
-	for i := 0; i < count; i += 3 {
+	for i := int32(0); i < count; i += 3 {
 		candidate, err := fx.q.CreateEvalCandidate(fx.ctx, store.CreateEvalCandidateParams{
 			EvalID: eval.ID, Label: []string{"a", "b"}[i/3], Harness: "claude",
 			Model: "fixture-model", Effort: "medium", Trials: 3,
@@ -51,9 +51,9 @@ func draftPublicationEval(t *testing.T, fx *rollAffinityFixture, count int, poli
 		if err != nil {
 			t.Fatal(err)
 		}
-		for ordinal := 1; ordinal <= 3 && i+ordinal <= count; ordinal++ {
+		for ordinal := int32(1); ordinal <= 3 && i+ordinal <= count; ordinal++ {
 			trial, err := fx.q.CreateEvalTrial(fx.ctx, store.CreateEvalTrialParams{
-				CandidateID: candidate.ID, Ordinal: int32(ordinal),
+				CandidateID: candidate.ID, Ordinal: ordinal,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -72,6 +72,7 @@ func settlePublicationTrial(t *testing.T, fx *rollAffinityFixture, trialID uuid.
         usage_finalized_at=now(), usage_snapshot='{}', cost_status='unreported',
         artifact_receipt_id=gen_random_uuid(), artifact_worker_id=gen_random_uuid(),
         artifact_claim_generation=1, artifact_digest=repeat('d',64), head_sha=repeat('e',40),
+        publication_scan_digest=repeat('d',64), publication_scanned_at=now(),
         tree_sha=repeat('f',40), patch=decode('', 'hex'), patch_sha256=repeat('0',64),
         patch_size=0, neutral_pack=decode('00','hex') WHERE id=$1`, trialID)
 }
@@ -101,6 +102,8 @@ func confirmPublicationEval(t *testing.T, fx *rollAffinityFixture, eval store.Ev
 }
 
 func TestEvalPublicationReadinessAndCustodyLiveDB(t *testing.T) {
+	_, dsn := standIsolatedDB(t, "publication_custody_")
+	t.Setenv("UZI_TEST_DATABASE_URL", dsn)
 	fx := publicationFixture(t, "https://github.com/example/project")
 	policy, err := fx.q.GetEvalPublicationPolicy(fx.ctx, store.GetEvalPublicationPolicyParams{
 		RepoID: fx.repoID, OwnerUserID: fx.userID,
@@ -134,6 +137,7 @@ func TestEvalPublicationReadinessAndCustodyLiveDB(t *testing.T) {
 		}
 	}
 	settlePublicationTrial(t, fx, ids[0])
+	mustExec(fx.ctx, t, fx.pool, `UPDATE eval_trials SET publication_scan_digest=NULL, publication_scanned_at=NULL WHERE id=$1`, ids[0])
 	settlePublicationTrial(t, fx, ids[1])
 	mustExec(fx.ctx, t, fx.pool, `UPDATE eval_trials SET patch=NULL, neutral_pack=NULL, artifacts_purged_at=now()
         WHERE id=$1`, ids[1])
@@ -150,7 +154,19 @@ func TestEvalPublicationReadinessAndCustodyLiveDB(t *testing.T) {
 	ready(0)
 	mustExec(fx.ctx, t, fx.pool, `UPDATE eval_trials SET usage_finalized_at=now(), usage_snapshot='{}',
         cost_status='unreported' WHERE id=$1`, ids[2])
-	ready(1)
+	ready(0)
+	unscanned, err := fx.q.HasUnscannedEvalPublicationTrials(fx.ctx, eval.ID)
+	if err != nil || !unscanned {
+		t.Fatalf("missing scan reason: %v, %v", unscanned, err)
+	}
+	tx, q := beginPublicationReservation(t, fx)
+	lockPublicationRepository(t, fx, q, eval.ID)
+	if rows := reservePublicationBatch(t, fx, q, eval.ID, ids[:1]); len(rows) != 0 {
+		t.Fatalf("unstamped artifact reserved %d rows", len(rows))
+	}
+	if err := tx.Commit(fx.ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	scan := store.StampEvalTrialPublicationScanParams{
 		TrialID: ids[0], ArtifactDigest: pgtype.Text{String: strings.Repeat("0", 64), Valid: true},
@@ -163,7 +179,12 @@ func TestEvalPublicationReadinessAndCustodyLiveDB(t *testing.T) {
 		t.Fatalf("clean scan: %d, %v", n, err)
 	}
 
-	tx, q := beginPublicationReservation(t, fx)
+	ready(1)
+	unscanned, err = fx.q.HasUnscannedEvalPublicationTrials(fx.ctx, eval.ID)
+	if err != nil || unscanned {
+		t.Fatalf("scan reason after stamping: %v, %v", unscanned, err)
+	}
+	tx, q = beginPublicationReservation(t, fx)
 	lockPublicationRepository(t, fx, q, eval.ID)
 	if n := reservePublicationBatch(t, fx, q, eval.ID, ids[:2]); len(n) != 0 {
 		t.Fatalf("manifest with a purged trial reserved %d rows", len(n))
@@ -202,12 +223,32 @@ func TestEvalPublicationReadinessAndCustodyLiveDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	found := false
 	for _, item := range due {
-		if item.ID == row.ID {
-			return
-		}
+		found = found || item.ID == row.ID
 	}
-	t.Fatal("revoked reservation missing from due cleanup")
+	if !found {
+		t.Fatal("revoked reservation missing from due cleanup")
+	}
+	if err := store.MigrateDownTo(fx.ctx, dsn, 565); err == nil || !strings.Contains(err.Error(), "00566: eval publication custody remains") {
+		t.Fatalf("Down with occupied custody: %v", err)
+	}
+	params := store.AdvanceEvalPublicationIntentParams{
+		ID: row.ID, Generation: row.Generation, NextStage: "cleanup_pending", NextAttemptAt: row.NextAttemptAt,
+		BaseDrift: true, PublishedBaseSha: pgtype.Text{String: strings.Repeat("b", 40), Valid: true},
+	}
+	drifted, err := fx.q.AdvanceEvalPublicationIntent(fx.ctx, params)
+	if err != nil || drifted.PublishedBaseSha.Valid || drifted.Reason.String != "publication_base_drift" {
+		t.Fatalf("initial base drift: %+v, %v", drifted, err)
+	}
+	params.Generation, params.NextStage, params.BaseDrift = drifted.Generation, "released", false
+	released, err := fx.q.AdvanceEvalPublicationIntent(fx.ctx, params)
+	if err != nil || released.PublishedBaseSha.Valid || released.Reason.String != "publication_base_drift" || released.Slot.Valid {
+		t.Fatalf("release after initial base drift: %+v, %v", released, err)
+	}
+	if err := store.MigrateDownTo(fx.ctx, dsn, 565); err != nil {
+		t.Fatalf("Down after custody is released: %v", err)
+	}
 }
 
 func beginPublicationReservation(t *testing.T, fx *rollAffinityFixture) (pgx.Tx, *store.Queries) {
@@ -286,7 +327,9 @@ func TestEvalPublicationReservationContentionLiveDB(t *testing.T) {
 	defer func() {
 		cancel()
 		if !finished {
-			<-lockResult
+			if err := <-lockResult; err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("second repository lock cleanup: %v", err)
+			}
 		}
 	}()
 	ticker := time.NewTicker(10 * time.Millisecond)

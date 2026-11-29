@@ -18,21 +18,33 @@ SET stage = $1::text,
     generation = generation + 1,
     slot = CASE WHEN $1::text = 'released' THEN NULL ELSE slot END,
     next_attempt_at = $2,
-    reason = $3,
-    pr_id = COALESCE($4, pr_id),
-    pr_number = COALESCE($5, pr_number),
-    pr_node_id = COALESCE($6, pr_node_id),
-    pr_url = COALESCE($7, pr_url),
-    review_expires_at = COALESCE(review_expires_at, $8),
-    published_base_sha = COALESCE(published_base_sha, $9),
-    cleanup_verified = cleanup_verified OR $10::boolean
-WHERE id = $11 AND generation = $12
+    reason = CASE
+        WHEN $3::boolean THEN 'publication_base_drift'
+        WHEN reason = 'publication_base_drift' AND $4::text IS NULL THEN reason
+        ELSE $4::text
+    END,
+    pr_id = COALESCE($5, pr_id),
+    pr_number = COALESCE($6, pr_number),
+    pr_node_id = COALESCE($7, pr_node_id),
+    pr_url = COALESCE($8, pr_url),
+    review_expires_at = COALESCE(review_expires_at, $9),
+    -- A changed initial base invalidates the evidence baseline permanently.
+    -- Only the original create acknowledgment can populate it.
+    published_base_sha = CASE
+        WHEN $3::boolean OR reason = 'publication_base_drift' THEN NULL
+        WHEN stage = 'draft_pending' AND pr_id IS NULL THEN
+            COALESCE(published_base_sha, $10)
+        ELSE published_base_sha
+    END,
+    cleanup_verified = cleanup_verified OR $11::boolean
+WHERE id = $12 AND generation = $13
 RETURNING id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified
 `
 
 type AdvanceEvalPublicationIntentParams struct {
 	NextStage        string             `json:"next_stage"`
 	NextAttemptAt    pgtype.Timestamptz `json:"next_attempt_at"`
+	BaseDrift        bool               `json:"base_drift"`
 	Reason           pgtype.Text        `json:"reason"`
 	PrID             pgtype.Int8        `json:"pr_id"`
 	PrNumber         pgtype.Int8        `json:"pr_number"`
@@ -49,6 +61,7 @@ func (q *Queries) AdvanceEvalPublicationIntent(ctx context.Context, arg AdvanceE
 	row := q.db.QueryRow(ctx, advanceEvalPublicationIntent,
 		arg.NextStage,
 		arg.NextAttemptAt,
+		arg.BaseDrift,
 		arg.Reason,
 		arg.PrID,
 		arg.PrNumber,
@@ -355,6 +368,27 @@ func (q *Queries) GetEvalPublicationTrial(ctx context.Context, arg GetEvalPublic
 	return i, err
 }
 
+const hasUnscannedEvalPublicationTrials = `-- name: HasUnscannedEvalPublicationTrials :one
+SELECT EXISTS (
+    SELECT 1
+    FROM eval_trials t JOIN evals e ON e.id = t.eval_id
+    WHERE e.id = $1
+      AND t.status = 'completed' AND t.usage_finalized_at IS NOT NULL
+      AND t.artifact_receipt_id IS NOT NULL AND t.artifacts_purged_at IS NULL
+      AND t.patch IS NOT NULL AND octet_length(t.neutral_pack) > 0
+      AND t.head_sha IS NOT NULL AND t.tree_sha IS NOT NULL AND t.base_sha = e.base_sha
+      AND (t.publication_scanned_at IS NULL OR (t.publication_scan_digest = t.artifact_digest) IS NOT TRUE)
+)::boolean
+`
+
+// Called for a settled batch. Report artifacts excluded only by the scan gate.
+func (q *Queries) HasUnscannedEvalPublicationTrials(ctx context.Context, evalID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, hasUnscannedEvalPublicationTrials, evalID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const listDueEvalPublicationBatches = `-- name: ListDueEvalPublicationBatches :many
 SELECT e.id, e.owner_user_id
 FROM eval_publication_settings s
@@ -543,6 +577,7 @@ WHERE e.id = $1 AND e.owner_user_id = $2
   AND t.artifact_receipt_id IS NOT NULL AND t.artifacts_purged_at IS NULL
   AND t.patch IS NOT NULL AND octet_length(t.neutral_pack) > 0
   AND t.head_sha IS NOT NULL AND t.tree_sha IS NOT NULL AND t.base_sha = e.base_sha
+  AND t.publication_scanned_at IS NOT NULL AND t.publication_scan_digest = t.artifact_digest
 ORDER BY t.id
 `
 
@@ -751,6 +786,7 @@ WITH target AS (
       AND t.artifact_receipt_id IS NOT NULL AND t.artifacts_purged_at IS NULL
       AND t.patch IS NOT NULL AND octet_length(t.neutral_pack) > 0
       AND t.head_sha IS NOT NULL AND t.tree_sha IS NOT NULL AND t.base_sha = target.base_sha
+      AND t.publication_scanned_at IS NOT NULL AND t.publication_scan_digest = t.artifact_digest
     FOR UPDATE OF t
 ), input AS (
     SELECT (m.value ->> 'trial_id')::uuid AS trial_id,

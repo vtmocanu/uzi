@@ -126,15 +126,10 @@ func (r publicationRuntime) reserve(ctx context.Context, owner, id uuid.UUID) er
 	if err := q.LockEvalOwner(ctx, owner); err != nil {
 		return err
 	}
-	eval, err := q.LockEvalForOwner(ctx, store.LockEvalForOwnerParams{ID: id, OwnerUserID: owner})
+	// Lock the repo and connection before the eval, as repo updates can
+	// revoke publication authority and repo removal can cascade into evals.
+	eval, err := q.GetEvalForOwner(ctx, store.GetEvalForOwnerParams{ID: id, OwnerUserID: owner})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	settings, err := q.GetEvalPublicationSettings(ctx, store.GetEvalPublicationSettingsParams{EvalID: id, OwnerUserID: owner})
-	if errors.Is(err, pgx.ErrNoRows) || settings.CancelledAt.Valid {
 		return nil
 	}
 	if err != nil {
@@ -144,7 +139,34 @@ func (r publicationRuntime) reserve(ctx context.Context, owner, id uuid.UUID) er
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
+	locked, err := q.LockEvalForOwner(ctx, store.LockEvalForOwnerParams{ID: id, OwnerUserID: owner})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if locked.RepoID != eval.RepoID {
+		return nil
+	}
+	settings, err := q.GetEvalPublicationSettings(ctx, store.GetEvalPublicationSettingsParams{EvalID: id, OwnerUserID: owner})
+	if errors.Is(err, pgx.ErrNoRows) || settings.CancelledAt.Valid {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	if !publicationScopeMatches(scope, settings.ConnectionID, settings.ForgeProjectID, settings.ForgeOrigin) || !scope.Enabled {
+		if err := q.RevokeEvalPublicationAuthority(ctx, store.RevokeEvalPublicationAuthorityParams{EvalID: id, OwnerUserID: owner}); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	authorized, err := publicationPolicyAllows(ctx, q, locked, settings.PolicyRevision)
+	if err != nil {
+		return err
+	}
+	if !authorized {
 		if err := q.RevokeEvalPublicationAuthority(ctx, store.RevokeEvalPublicationAuthorityParams{EvalID: id, OwnerUserID: owner}); err != nil {
 			return err
 		}
@@ -176,8 +198,19 @@ func reservePublicationTrials(ctx context.Context, q *store.Queries, settings st
 	if err != nil {
 		return time.Time{}, "", err
 	}
+	unscanned, err := q.HasUnscannedEvalPublicationTrials(ctx, settings.EvalID)
+	if err != nil {
+		return time.Time{}, "", err
+	}
+	reason := ""
+	if unscanned {
+		reason = "publication_scan_unverified"
+	}
 	if len(trials) == 0 {
-		return settled, "no_publishable_trials", nil
+		if reason == "" {
+			reason = "no_publishable_trials"
+		}
+		return settled, reason, nil
 	}
 	occupied, err := q.CountOccupiedEvalPublicationSlots(ctx, store.CountOccupiedEvalPublicationSlotsParams{
 		ForgeOrigin: settings.ForgeOrigin, ForgeProjectID: settings.ForgeProjectID,
@@ -209,7 +242,7 @@ func reservePublicationTrials(ctx context.Context, q *store.Queries, settings st
 	if len(rows) != len(trials) {
 		return time.Now().Add(publicationRetry), "artifact_changed", nil
 	}
-	return settled, "", nil
+	return settled, reason, nil
 }
 
 func publicationScopeMatches(scope store.GetEvalPublicationScopeRow, conn uuid.UUID, projectID int64, origin string) bool {

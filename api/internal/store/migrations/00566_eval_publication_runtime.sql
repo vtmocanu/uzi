@@ -47,6 +47,16 @@ $$;
 
 -- +goose Down
 SET LOCAL lock_timeout = '5s';
+LOCK TABLE eval_publications IN ACCESS EXCLUSIVE MODE;
+-- +goose StatementBegin
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM eval_publications WHERE slot IS NOT NULL) THEN
+        RAISE EXCEPTION 'refusing to roll back 00566: eval publication custody remains';
+    END IF;
+END;
+$$;
+-- +goose StatementEnd
 DROP TRIGGER repos_disable_eval_publications ON repos;
 DROP FUNCTION fn_revoke_disabled_repo_eval_publications();
 -- +goose StatementBegin

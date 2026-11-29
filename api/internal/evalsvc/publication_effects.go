@@ -32,6 +32,7 @@ type publicationResult struct {
 	pr              forge.DraftMergeRequest
 	base            string
 	cleanupVerified bool
+	baseDrift       bool
 	send            bool
 }
 
@@ -68,6 +69,9 @@ func (r publicationRuntime) advance(ctx context.Context, observed store.EvalPubl
 		return store.EvalPublication{}, false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		return store.EvalPublication{}, false, err
+	}
 	q := r.q.WithTx(tx)
 	result, row, err := r.lockedStep(ctx, q, observed, send)
 	if err != nil || result.stage == "" {
@@ -75,7 +79,7 @@ func (r publicationRuntime) advance(ctx context.Context, observed store.EvalPubl
 	}
 	params := store.AdvanceEvalPublicationIntentParams{
 		ID: row.ID, Generation: row.Generation, NextStage: result.stage, Reason: pgconv.TextOrNull(result.reason),
-		NextAttemptAt: publicationTime(result.next), CleanupVerified: result.cleanupVerified,
+		NextAttemptAt: publicationTime(result.next), CleanupVerified: result.cleanupVerified, BaseDrift: result.baseDrift,
 	}
 	if result.pr.ID > 0 {
 		params.PrID = pgtype.Int8{Int64: result.pr.ID, Valid: true}
@@ -99,11 +103,11 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 	if err := q.LockEvalOwner(ctx, observed.OwnerUserID); err != nil {
 		return publicationResult{}, observed, err
 	}
-	eval, err := q.LockEvalForOwner(ctx, store.LockEvalForOwnerParams{ID: observed.EvalID, OwnerUserID: observed.OwnerUserID})
+	scope, err := q.GetEvalPublicationScope(ctx, store.GetEvalPublicationScopeParams{RepoID: observed.RepoID, OwnerUserID: observed.OwnerUserID})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return publicationResult{}, observed, err
 	}
-	scope, err := q.GetEvalPublicationScope(ctx, store.GetEvalPublicationScopeParams{RepoID: observed.RepoID, OwnerUserID: observed.OwnerUserID})
+	eval, err := q.LockEvalForOwner(ctx, store.LockEvalForOwnerParams{ID: observed.EvalID, OwnerUserID: observed.OwnerUserID})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return publicationResult{}, observed, err
 	}
@@ -127,6 +131,12 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 			settings.ForgeOrigin == row.ForgeOrigin && settings.TargetRef == row.TargetRef &&
 			settings.RepositoryVisibility.Valid && settings.RepositoryVisibility == row.RepositoryVisibility
 	}
+	if authorized {
+		authorized, err = publicationPolicyAllows(ctx, q, eval, row.PolicyRevision)
+		if err != nil {
+			return publicationResult{}, row, err
+		}
+	}
 	if !authorized && !row.AuthorityRevokedAt.Valid {
 		if err := q.RevokeEvalPublicationAuthority(ctx, store.RevokeEvalPublicationAuthorityParams{EvalID: row.EvalID, OwnerUserID: row.OwnerUserID}); err != nil {
 			return publicationResult{}, row, err
@@ -147,9 +157,6 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 	if !validScope {
 		return publicationNext(pubManual, "repository_scope_changed"), row, nil
 	}
-	if !scope.Enabled {
-		return publicationWait(row.Stage, "repository_disabled", publicationRetry), row, nil
-	}
 	switch row.Stage {
 	case pubPublished:
 		return publicationNext(pubCleanup, row.Reason.String), row, nil
@@ -163,6 +170,9 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 	conn, err := q.GetForgeConnectionForUser(ctx, store.GetForgeConnectionForUserParams{
 		ID: row.ConnectionID, UserID: row.OwnerUserID,
 	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return publicationNext(pubManual, "credential_unavailable"), row, nil
+	}
 	if err != nil {
 		return publicationResult{}, row, err
 	}
@@ -337,11 +347,12 @@ func (e publicationEffect) createDraft(ctx context.Context) publicationResult {
 	}
 	// Allow one delayed readback. Persist a positive create response even if
 	// the immediate reads fail so the next reconciliation has its identity.
-	result = publicationWait(pubDraftPending, result.reason, publicationPendingLease)
+	delayed := publicationWait(pubDraftPending, result.reason, publicationPendingLease)
+	delayed.baseDrift = result.baseDrift
 	if e.matchesPR(created) && created.State == forge.MRStateOpened {
-		result.pr, result.base = created, created.BaseSHA
+		delayed.pr, delayed.base = created, created.BaseSHA
 	}
-	return result
+	return delayed
 }
 
 func (e publicationEffect) reconcileDraft(ctx context.Context, ack forge.DraftMergeRequest, revoked bool) publicationResult {
@@ -350,24 +361,33 @@ func (e publicationEffect) reconcileDraft(ctx context.Context, ack forge.DraftMe
 	if err != nil || len(refs) != 1 || !e.matchesPR(refs[0]) {
 		return publicationNext(pubManual, "draft_create_unacknowledged")
 	}
+	if ack.ID > 0 && (!e.matchesPR(ack) || !samePublicationPR(refs[0], ack) || ack.State != forge.MRStateOpened) {
+		return publicationNext(pubManual, "draft_ack_conflict")
+	}
+	if row.PrID.Valid && !matchesStoredPublicationPR(row, refs[0]) {
+		return publicationNext(pubManual, "draft_ack_conflict")
+	}
+	base := row.PublishedBaseSha.String
+	if ack.ID > 0 {
+		base = ack.BaseSHA
+	}
+	drift := publicationBaseChanged(base, refs[0].BaseSHA)
 	pr, err := e.code.GetDraftMergeRequest(ctx, e.repo, refs[0].IID)
 	if err != nil || !e.matchesPR(pr) || !samePublicationPR(pr, refs[0]) ||
 		(pr.State != forge.MRStateOpened && pr.State != forge.MRStateClosed) {
-		return publicationNext(pubManual, "draft_identity_unverified")
+		result := publicationNext(pubManual, "draft_identity_unverified")
+		result.baseDrift = drift
+		return result
 	}
-	if ack.ID > 0 && (!e.matchesPR(ack) || !samePublicationPR(pr, ack) || ack.State != forge.MRStateOpened) {
-		return publicationNext(pubManual, "draft_ack_conflict")
-	}
-	if row.PrID.Valid && !matchesStoredPublicationPR(row, pr) {
-		return publicationNext(pubManual, "draft_ack_conflict")
-	}
+	drift = drift || publicationBaseChanged(base, pr.BaseSHA)
 	tip, exists, err := e.tip(ctx)
 	if err != nil || !exists || tip != row.NeutralSha {
-		return publicationNext(pubManual, "draft_ref_unverified")
+		result := publicationNext(pubManual, "draft_ref_unverified")
+		result.baseDrift = drift
+		return result
 	}
 	result := publicationNext(pubPublished, "")
-	result.pr = pr
-	result.base = ack.BaseSHA
+	result.pr, result.base, result.baseDrift = pr, ack.BaseSHA, drift
 	result.next = pr.CreatedAt.Add(time.Duration(row.ReviewLifetimeSeconds) * time.Second)
 	if revoked || pr.State == forge.MRStateClosed {
 		result.stage = pubCleanup
@@ -378,6 +398,10 @@ func (e publicationEffect) reconcileDraft(ctx context.Context, ack forge.DraftMe
 		_ = e.code.AddEvaluationLabel(ctx, e.repo, pr)
 	}
 	return result
+}
+
+func publicationBaseChanged(createBase, observedBase string) bool {
+	return createBase != "" && observedBase != "" && createBase != observedBase
 }
 
 func (e publicationEffect) cleanup(ctx context.Context) publicationResult {
