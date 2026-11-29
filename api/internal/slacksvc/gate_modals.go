@@ -286,7 +286,7 @@ func (m *GateModals) gateText(v ViewSubmission, kind string, run store.Run) (str
 	if kind == GateClaimReject {
 		reason := strings.TrimSpace(v.Values[blockRejectInput][rejectReasonAction].Value)
 		if len([]rune(reason)) > maxRejectRunes {
-			errs[blockRejectInput] = fmt.Sprintf("Keep this under %d characters.", maxRejectRunes)
+			errs[blockRejectInput] = fmt.Sprintf("Keep this to %d characters or fewer.", maxRejectRunes)
 			return "", errs
 		}
 		return ScrubSecrets(reason), nil
@@ -295,7 +295,7 @@ func (m *GateModals) gateText(v ViewSubmission, kind string, run store.Run) (str
 	feedback := strings.TrimSpace(v.Values[blockReviseInput][reviseFeedbackAction].Value)
 	switch n := len([]rune(feedback)); {
 	case n > maxReviseRunes:
-		errs[blockReviseInput] = fmt.Sprintf("Keep this under %d characters.", maxReviseRunes)
+		errs[blockReviseInput] = fmt.Sprintf("Keep this to %d characters or fewer.", maxReviseRunes)
 	case n == 0:
 		errs[blockReviseInput] = "Write what should change."
 	}

@@ -198,7 +198,7 @@ func (q *QuestionActions) answerSubmission(ctx context.Context, v ViewSubmission
 		// R9: the text bound is checked in RUNES, before anything is truncated or persisted.
 		text := strings.TrimSpace(v.Values[textBlockID(i)][answerTextAction].Value)
 		if len([]rune(text)) > maxModalTextRunes {
-			errs[textBlockID(i)] = fmt.Sprintf("Keep this under %d characters.", maxModalTextRunes)
+			errs[textBlockID(i)] = fmt.Sprintf("Keep this to %d characters or fewer.", maxModalTextRunes)
 			continue
 		}
 		var chosen []string
