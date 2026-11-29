@@ -84,6 +84,32 @@ type SubmitInputOptions struct {
 	ExpectedGateRevision     *int64
 	Reconciliation           *apitypes.MilestoneReconciliation
 	ExpectedResetStateDigest string
+	// Precondition and ClientRef are the Slack plan-gate claim seam (PRD #4847 m4). Either one
+	// moves approve_plan, reject_plan and revise_plan onto ONE read-committed, run-locked
+	// transaction (lock_timeout 2s, statement_timeout 5s): Precondition runs after the run row
+	// is locked and the owner and expected-revision checks passed, with the tx-bound queries,
+	// and a non-nil error aborts with nothing written. ClientRef (zero = unset) is written to
+	// the verdict input's client_ref so a claim can be reconciled against exactly one input.
+	// Every error COMMIT returns on this path wraps ErrCommitUncertain. Web and CLI never set
+	// either and keep the unchanged paths.
+	Precondition func(ctx context.Context, q *store.Queries, run store.Run) error
+	ClientRef    uuid.UUID
+	// fanOutSink, set only by the claimed transaction, receives the server-side reject fan-out
+	// instead of running it, so it can run on the outer service after COMMIT.
+	fanOutSink *func(outer *Service)
+}
+
+// claimedGate reports whether the options select the transactional Slack gate path.
+func (o SubmitInputOptions) claimedGate() bool {
+	return o.Precondition != nil || o.ClientRef != uuid.Nil
+}
+
+// clientRefParam is the nullable client_ref the verdict INSERTs take.
+func (o SubmitInputOptions) clientRefParam() pgtype.UUID {
+	if o.ClientRef == uuid.Nil {
+		return pgtype.UUID{}
+	}
+	return pgtype.UUID{Bytes: o.ClientRef, Valid: true}
 }
 
 // SubmitInputWithOptions is SubmitInput carrying the owner-authorized bypasses (PRD #84 M4 4c
@@ -108,6 +134,9 @@ func (s *Service) SubmitInputWithCapabilityOverride(ctx context.Context, userID,
 }
 
 func (s *Service) submitInput(ctx context.Context, userID, runID uuid.UUID, kind, body string, sel *AgentSelection, opts SubmitInputOptions) (SubmitInputResult, error) {
+	if opts.claimedGate() {
+		return s.submitClaimedGate(ctx, userID, runID, kind, body, sel, opts)
+	}
 	run, err := s.GetRun(ctx, userID, runID)
 	if err != nil {
 		return SubmitInputResult{}, err
@@ -184,9 +213,9 @@ func (s *Service) submitInputForRun(ctx context.Context, userID, runID uuid.UUID
 			row store.RunUserInput
 		)
 		if sel != nil {
-			res, row, err = s.submitApproval(ctx, userID, run, *sel, opts.ExpectedGateRevision, opts.OverrideCapabilities)
+			res, row, err = s.submitApproval(ctx, userID, run, *sel, opts.ExpectedGateRevision, opts.OverrideCapabilities, opts.clientRefParam())
 		} else {
-			res, row, err = s.enqueueGateApproval(ctx, run, body, opts.ExpectedGateRevision)
+			res, row, err = s.enqueueGateApproval(ctx, run, body, opts.ExpectedGateRevision, opts.clientRefParam())
 		}
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -526,32 +555,13 @@ func (s *Service) submitInputForRun(ctx context.Context, userID, runID uuid.UUID
 			if err != nil {
 				return SubmitInputResult{}, err
 			}
-			if s.bcast != nil {
-				s.bcast.PublishState(runID, status)
+			fanOut := func(outer *Service) { outer.serverSideTerminalFanOut(ctx, runID, status, run) }
+			if opts.fanOutSink != nil {
+				// The claimed transaction runs this on the outer service only after COMMIT.
+				*opts.fanOutSink = fanOut
+			} else {
+				fanOut(s)
 			}
-			s.notify(runID, status) // cancelled → origin restore; failed (reject) → origin restore
-			// PRD #46 Decision 2: a server-side plan REJECT commits the run to 'failed',
-			// a judged status — enqueue a judge on it. A server-side CANCEL commits
-			// 'cancelled', which the enqueue gate filters out. Best-effort, gated inside.
-			s.maybeEnqueueJudgeByID(ctx, runID)
-			// PRD #634 follow-up: a server-side cancel/reject on a scope-directed run commits
-			// terminal outside SetState, so settle the pending scope audit row here too (it would
-			// otherwise stay "active" forever). Best-effort — must never fail the operator's cancel.
-			// Guarded on the run carrying a directive so it is a no-op when there is none.
-			if run.ScopeCeiling.Valid {
-				if _, setErr := s.q.SettleScopeInputDisposition(ctx, store.SettleScopeInputDispositionParams{
-					RunID: runID, Disposition: pgconv.TextOrNull("declined"),
-				}); setErr != nil {
-					slog.Warn("settle scope input disposition (server-side cancel/reject)", "run", runID, "error", setErr)
-				}
-			}
-			// PRD #1030 M4 / PRD #1810 M1: a server-side cancel/reject commits the run
-			// terminal OUTSIDE SetState (no live worker to route the cleanup through the state
-			// report), so settle the checkpoint ref here too: retained while a custody hold of
-			// the run is open, else deleted CAS on its tip. Runs after the terminal write
-			// committed; the forge call is dispatched off this goroutine and never delays or
-			// fails the operator's cancel. Kind-gated to checkpoint-eligible runs in the helper.
-			s.retainOrDeleteCheckpoint(ctx, runID, run.Kind, run.IssueIid)
 			return SubmitInputResult{ServerSide: true}, nil
 		}
 		// Live poller: the worker will consume this verdict. Enqueue it AND stamp the
@@ -580,6 +590,7 @@ func (s *Service) submitInputForRun(ctx context.Context, userID, runID uuid.UUID
 		if _, err := s.q.CreateStopVerdictInput(ctx, store.CreateStopVerdictInputParams{
 			RunID: runID, Kind: kind, Body: pgconv.TextOrNull(cleanBody), StopKind: pgconv.TextOrNull(stopKindFor(kind)), StopReason: stopReason,
 			ExpectedGateRevision: pgconv.Int8Ptr(opts.ExpectedGateRevision),
+			ClientRef:            opts.clientRefParam(),
 		}); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return SubmitInputResult{}, s.verdictNotWritten(ctx, userID, runID, opts.ExpectedGateRevision, ErrRunNotFound)
@@ -630,6 +641,7 @@ func (s *Service) submitInputForRun(ctx context.Context, userID, runID uuid.UUID
 		row, err := s.q.CreateRunReviseInputIfUnderCap(ctx, store.CreateRunReviseInputIfUnderCapParams{
 			RunID: runID, Body: pgconv.TextOrNull(cleanBody), MaxRevisions: int32(s.p.PlanMaxRevisions), //nolint:gosec // G115: PlanMaxRevisions is a small bounded config int (env PLAN_MAX_REVISIONS), never near int32 range
 			ExpectedGateRevision: pgconv.Int8Ptr(opts.ExpectedGateRevision),
+			ClientRef:            opts.clientRefParam(),
 		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			// PRD #1795 M2: with an expected revision a 0-row result is either the cap or a
@@ -647,14 +659,47 @@ func (s *Service) submitInputForRun(ctx context.Context, userID, runID uuid.UUID
 	return s.enqueueRunInput(ctx, runID, kind, body)
 }
 
+// serverSideTerminalFanOut is the post-write fan-out of a server-side cancel/reject: broadcast,
+// notify, judge enqueue, scope-settle and checkpoint settle. It runs only after the terminal
+// write committed, on the service that owns the broadcaster and lifecycle callbacks. Every step
+// is best-effort and never fails the operator's action.
+func (s *Service) serverSideTerminalFanOut(ctx context.Context, runID uuid.UUID, status string, run store.Run) {
+	if s.bcast != nil {
+		s.bcast.PublishState(runID, status)
+	}
+	s.notify(runID, status) // cancelled → origin restore; failed (reject) → origin restore
+	// PRD #46 Decision 2: a server-side plan REJECT commits the run to 'failed',
+	// a judged status — enqueue a judge on it. A server-side CANCEL commits
+	// 'cancelled', which the enqueue gate filters out. Best-effort, gated inside.
+	s.maybeEnqueueJudgeByID(ctx, runID)
+	// PRD #634 follow-up: a server-side cancel/reject on a scope-directed run commits
+	// terminal outside SetState, so settle the pending scope audit row here too (it would
+	// otherwise stay "active" forever). Best-effort — must never fail the operator's cancel.
+	// Guarded on the run carrying a directive so it is a no-op when there is none.
+	if run.ScopeCeiling.Valid {
+		if _, setErr := s.q.SettleScopeInputDisposition(ctx, store.SettleScopeInputDispositionParams{
+			RunID: runID, Disposition: pgconv.TextOrNull("declined"),
+		}); setErr != nil {
+			slog.Warn("settle scope input disposition (server-side cancel/reject)", "run", runID, "error", setErr)
+		}
+	}
+	// PRD #1030 M4 / PRD #1810 M1: a server-side cancel/reject commits the run
+	// terminal OUTSIDE SetState (no live worker to route the cleanup through the state
+	// report), so settle the checkpoint ref here too: retained while a custody hold of
+	// the run is open, else deleted CAS on its tip. Runs after the terminal write
+	// committed; the forge call is dispatched off this goroutine and never delays or
+	// fails the operator's cancel. Kind-gated to checkpoint-eligible runs in the helper.
+	s.retainOrDeleteCheckpoint(ctx, runID, run.Kind, run.IssueIid)
+}
+
 // enqueueGateApproval writes a selection-less approve_plan verdict through
 // CreateGateVerdictInput (PRD #1795 M2), which locks the run row and stamps the verdict with
 // the plan-gate binding it was sent against. expected is the D5 expected revision (nil = none);
 // a mismatch returns pgx.ErrNoRows and writes nothing.
-func (s *Service) enqueueGateApproval(ctx context.Context, run store.Run, body string, expected *int64) (SubmitInputResult, store.RunUserInput, error) {
+func (s *Service) enqueueGateApproval(ctx context.Context, run store.Run, body string, expected *int64, clientRef pgtype.UUID) (SubmitInputResult, store.RunUserInput, error) {
 	cleanBody, _ := stripNUL(body)
 	row, err := s.q.CreateGateVerdictInput(ctx, store.CreateGateVerdictInputParams{
-		RunID: run.ID, Body: pgconv.TextOrNull(cleanBody), ExpectedGateRevision: pgconv.Int8Ptr(expected),
+		RunID: run.ID, Body: pgconv.TextOrNull(cleanBody), ExpectedGateRevision: pgconv.Int8Ptr(expected), ClientRef: clientRef,
 	})
 	if err != nil {
 		return SubmitInputResult{}, store.RunUserInput{}, err
@@ -802,7 +847,7 @@ const approveMilestoneAttempts = 3
 // client's text: the worker parses it back with parseAgentSelection, and a raw
 // pass-through would hand an unvalidated string to the process that builds the
 // agent map.
-func (s *Service) submitApproval(ctx context.Context, userID uuid.UUID, run store.Run, sel AgentSelection, expected *int64, overrideCaps bool) (SubmitInputResult, store.RunUserInput, error) {
+func (s *Service) submitApproval(ctx context.Context, userID uuid.UUID, run store.Run, sel AgentSelection, expected *int64, overrideCaps bool, clientRef pgtype.UUID) (SubmitInputResult, store.RunUserInput, error) {
 	exclusions, err := encodeJSONArray(sel.Exclusions)
 	if err != nil {
 		return SubmitInputResult{}, store.RunUserInput{}, fmt.Errorf("encode agent exclusions: %w", err)
@@ -887,6 +932,7 @@ func (s *Service) submitApproval(ctx context.Context, userID uuid.UUID, run stor
 			CompletionContract:   completionContract,
 			ContractSource:       contractSource,
 			ExpectedGateRevision: pgconv.Int8Ptr(expected),
+			ClientRef:            clientRef,
 			// PRD #122 M2 (Decision 5/5b): the budget-scaling config the freeze reads to derive
 			// this run's effective budget from its frozen milestone count, atomically with the
 			// candidate→frozen copy. IDEMPOTENT via COALESCE — a re-gate resume re-supplies the
