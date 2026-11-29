@@ -209,7 +209,7 @@ func TestEvalRetentionCapOnCancelLiveDB(t *testing.T) {
 		t.Helper()
 		var n int
 		if err := pool.QueryRow(ctx, `SELECT count(*) FROM eval_trials t JOIN evals e ON e.id=t.eval_id
-			WHERE e.owner_user_id=$1 AND t.patch IS NOT NULL`, owner).Scan(&n); err != nil {
+			WHERE e.owner_user_id=$1 AND (t.patch IS NOT NULL OR t.neutral_pack IS NOT NULL)`, owner).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n

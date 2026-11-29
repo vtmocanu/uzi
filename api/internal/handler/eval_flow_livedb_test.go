@@ -164,7 +164,7 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 	}
 	register("[]")
 	workerPost("/runs/claim", "", http.StatusNoContent)
-	register(`["eval_trial_v1"]`)
+	register(`["eval_trial_v1","run_env_v1"]`)
 	if failureReason == "configuration_invalidated" {
 		cliMustExec(t, pool, `UPDATE evals SET trial_settings='{"version":1}' WHERE id=$1`, draft.ID)
 		workerPost("/runs/claim", "", http.StatusNoContent)
@@ -270,6 +270,17 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 	}
 
 	workerPost("/runs/claim", "", http.StatusNoContent)
+	if terminalStatus == "completed" {
+		cliMustExec(t, pool, `UPDATE repos SET repo_devbox_opt_in=NOT repo_devbox_opt_in WHERE id=$1`, repo)
+		cliMustExec(t, pool, "UPDATE skills SET body='live skill body' WHERE id=$1", skillID)
+		cliMustExec(t, pool, `INSERT INTO repo_tool_profiles(user_id,repo_id,packages)
+			VALUES($1,$2,'["live-fixture-package"]')`, owner, repo)
+		cliMustExec(t, pool, `INSERT INTO run_env_vars(var_id,user_id,repo_id,name,secret,ciphertext,sealed_with,value_bytes,rev)
+			VALUES($1,$2,$3,'EVAL_LATE_VAR',true,$4,'master_aad',1,1)`, uuid.New(), owner, repo, []byte{1})
+		fixture.wsvc = newWorkerService(80, 9)
+		h = New(pool, fixture.q, fixture.cfg, fixture.box, forges, fixture.wsvc, nil, fixture.hub, fixture.settings)
+		router = h.Routes(lim, lim, lim, lim, lim, lim, lim, lim, lim, lim, lim)
+	}
 	// Independent API instances compete on the same pending trial.
 	progress := make(chan error, 2)
 	for _, svc := range []*evalsvc.Service{h.evalSvc, evalsvc.New(pool, forges, fixture.wsvc)} {
@@ -298,15 +309,6 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 		workerPost("/runs/claim", "", http.StatusNoContent)
 		return
 	}
-	cliMustExec(t, pool, `UPDATE repos SET repo_devbox_opt_in=NOT repo_devbox_opt_in WHERE id=$1`, repo)
-	cliMustExec(t, pool, "UPDATE skills SET body='live skill body' WHERE id=$1", skillID)
-	cliMustExec(t, pool, `INSERT INTO repo_tool_profiles(user_id,repo_id,packages)
-		VALUES($1,$2,'["live-fixture-package"]')`, owner, repo)
-	cliMustExec(t, pool, `INSERT INTO run_env_vars(var_id,user_id,repo_id,name,secret,ciphertext,sealed_with,value_bytes,rev)
-		VALUES($1,$2,$3,'EVAL_LATE_VAR',true,$4,'master_aad',1,1)`, uuid.New(), owner, repo, []byte{1})
-	restartedWorker := newWorkerService(80, 9)
-	h = New(pool, fixture.q, fixture.cfg, fixture.box, forges, restartedWorker, nil, fixture.hub, fixture.settings)
-	router = h.Routes(lim, lim, lim, lim, lim, lim, lim, lim, lim, lim, lim)
 
 	var next workersvc.ClaimPayload
 	rec = workerPost("/runs/claim", "", http.StatusOK)
@@ -318,7 +320,7 @@ func testEvalWorkerFlow(t *testing.T, terminalStatus, failureReason string) {
 		t.Fatalf("second claim = %s generation %d, %v", next.RunID, next.ClaimGeneration, err)
 	}
 	nextRun, err := fixture.q.GetRunByID(ctx, nextID)
-	if err != nil || nextRun.Model.String != "sonnet" || next.Config.DefaultModel == nil || *next.Config.DefaultModel != "sonnet" {
+	if err != nil || nextRun.Model.String != "sonnet" || !nextRun.BudgetMaxIterations.Valid || nextRun.BudgetMaxIterations.Int32 != 10 || next.Config.DefaultModel == nil || *next.Config.DefaultModel != "sonnet" {
 		t.Fatalf("second trial used the current model default: stored=%q claim=%v err=%v", nextRun.Model.String, next.Config.DefaultModel, err)
 	}
 	if !slices.ContainsFunc(next.Agents, func(agent workersvc.ClaimAgent) bool {
