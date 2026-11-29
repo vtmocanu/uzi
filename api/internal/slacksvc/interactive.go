@@ -157,15 +157,17 @@ func (r ViewRouter) HandleViewSubmission(ctx context.Context, v ViewSubmission) 
 
 // LateRefusalNotifier is an optional ViewHandler capability. The transport calls it when a
 // handler returned a non-empty (refusing) response that lost the race with the 2.5 s guard
-// ACK, so the field error was dropped and the modal closed with no explanation.
+// ACK, so the field error was dropped and the modal closed with no explanation. lost is the
+// dropped response, so a notifier can say why; only definite refusals arrive here, because an
+// uncertain outcome returns an empty response and tells the submitter itself.
 type LateRefusalNotifier interface {
-	NotifyLateRefusal(ctx context.Context, v ViewSubmission)
+	NotifyLateRefusal(ctx context.Context, v ViewSubmission, lost ViewResponse)
 }
 
 // NotifyLateRefusal implements LateRefusalNotifier by routing on callback_id.
-func (r ViewRouter) NotifyLateRefusal(ctx context.Context, v ViewSubmission) {
+func (r ViewRouter) NotifyLateRefusal(ctx context.Context, v ViewSubmission, lost ViewResponse) {
 	if n, ok := r[v.CallbackID].(LateRefusalNotifier); ok {
-		n.NotifyLateRefusal(ctx, v)
+		n.NotifyLateRefusal(ctx, v, lost)
 	}
 }
 
@@ -660,13 +662,15 @@ func handleViewSubmission(ctx context.Context, ack acker, d *interactiveDeps, re
 
 	// Guard: whatever happens to the lane, the envelope is ACKed (empty) at
 	// received_at + 2.5 s. The worker's ACK stops it.
-	once.setStop(d.clock.afterFunc(sub.Deadline().Sub(receivedAt), func() { once.send(ViewResponse{}) }))
+	guardAfter := max(sub.Deadline().Sub(d.clock.now()), 0)
+	once.setStop(d.clock.afterFunc(guardAfter, func() { once.send(ViewResponse{}) }))
 
 	item := func() {
-		// The request context carries the 2.5 s deadline for pre-write reads and
-		// views only; it outlives the socket (handlers finish on their own context)
-		// and handlers write through writeContext.
-		hctx, cancel := d.clock.withDeadline(context.WithoutCancel(ctx), sub.Deadline())
+		// Only views.open and the ACK are bound to the trigger's 2.5 s window (owner decision
+		// A1), so the handler carries no such deadline: it outlives the socket (handlers finish
+		// on their own context), is bounded by laneHandlerTimeout so a hung dependency cannot
+		// pin a lane, and writes through writeContext.
+		hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), laneHandlerTimeout)
 		defer cancel()
 		resp := d.views.HandleViewSubmission(hctx, sub)
 		// A non-empty response that lost to the guard is a refusal the submitter will never
@@ -676,7 +680,7 @@ func handleViewSubmission(ctx context.Context, ack acker, d *interactiveDeps, re
 			if n, ok := d.views.(LateRefusalNotifier); ok {
 				nctx, cancel := writeContext(ctx)
 				defer cancel()
-				n.NotifyLateRefusal(nctx, sub)
+				n.NotifyLateRefusal(nctx, sub, resp)
 			}
 		}
 	}

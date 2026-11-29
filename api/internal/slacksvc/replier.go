@@ -403,7 +403,9 @@ func (r *Replier) answer(ctx context.Context, m MessageReply, userID uuid.UUID, 
 	// RecordOnly: a threaded reply stays acceptable after a modal answer, and twice; the
 	// receipt only records that an answer exists. The coordinates are the anchor's own, so
 	// the submit refuses when a re-card replaced the question between this read and the lock.
-	err := r.svc.SubmitAnswers(ctx, userID, anchor.RunID, qid, []string{text}, AnswerOptions{
+	wctx, wcancel := writeContext(ctx)
+	defer wcancel()
+	err := r.svc.SubmitAnswers(wctx, userID, anchor.RunID, qid, []string{text}, AnswerOptions{
 		ChannelID: anchor.ChannelID, RootTS: anchor.RootTs,
 		QuestionTS: anchor.QuestionTs.String, QuestionID: anchor.QuestionID.String,
 		Mode: AnswerRecordOnly,
@@ -417,7 +419,13 @@ func (r *Replier) answer(ctx context.Context, m MessageReply, userID uuid.UUID, 
 	case errors.Is(err, ErrAnswerCardReplaced):
 		r.ephemeral(ctx, m, "This card was replaced, answer in the newer thread.")
 	case errors.Is(err, ErrAnswerUncertain):
-		r.ephemeral(ctx, m, "This may not have been recorded. Check the thread before trying again.")
+		// The reply's own context may be dead, and the notice is a message to a person: it goes
+		// out only after the actor, the run's owner and the DM are verified again.
+		nctx, cancel := writeContext(ctx)
+		defer cancel()
+		if err := postVerifiedNotice(nctx, r.store, r.svc, r.poster, strings.TrimSpace(m.SlackUserID), userID, anchor.RunID, anchor.ChannelID, answerUncertainText); err != nil {
+			r.logf("post uncertain notice", err)
+		}
 	case errors.Is(err, ErrAnswerStale), errors.Is(err, ErrNotAwaitingInput):
 		// Lost a race to another surface between the status read and this submit. Surfaced
 		// rather than dropped: no ✅, and a notice that says which way it went.
@@ -475,7 +483,7 @@ func (r *Replier) legacyGateReply(ctx context.Context, m MessageReply, userID uu
 	case gateUncertain:
 		nctx, cancel := writeContext(ctx)
 		defer cancel()
-		if err := postVerifiedNotice(nctx, r.store, r.poster, strings.TrimSpace(m.SlackUserID), userID, anchor.ChannelID, res.Notice); err != nil {
+		if err := postVerifiedNotice(nctx, r.store, r.svc, r.poster, strings.TrimSpace(m.SlackUserID), userID, anchor.RunID, anchor.ChannelID, res.Notice); err != nil {
 			r.logf("post uncertain notice", err)
 		}
 	default:

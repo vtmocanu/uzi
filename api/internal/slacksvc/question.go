@@ -19,10 +19,12 @@ import (
 const (
 	// maxInlineRunes bounds every single-line model field: button text, option text and
 	// option description share Slack's 75-character limit.
-	maxInlineRunes       = 75
-	maxModalPromptRunes  = 2000
-	maxQuestionsInModal  = 10
-	maxModalOptions      = 10
+	maxInlineRunes      = 75
+	maxModalPromptRunes = 2000
+	maxQuestionsInModal = 10
+	maxModalOptions     = 10
+	// maxModalBlocks is Slack's cap on the blocks of a modal view.
+	maxModalBlocks       = 100
 	maxModalTextRunes    = 2000
 	questionActionsBlock = "slack_question_actions"
 )

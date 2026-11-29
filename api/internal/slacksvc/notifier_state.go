@@ -637,12 +637,21 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 		gateOpen = anchor.GateTs.Valid && anchor.GateTs.String != ""
 	}
 	if gateOpen {
+		// Clear first, fenced on the gate_ts and gate_state this event observed, and edit the
+		// card only when the clear wrote: a claim taken or a settle landed since the anchor was
+		// read refuses the clear (no row), and a close edit on that card would overwrite the
+		// claimant's card text.
+		if _, err := n.store.ClearSlackRunGateObserved(ctx, store.ClearSlackRunGateObservedParams{
+			RunID: rc.ID, GateTs: anchor.GateTs, GateState: anchor.GateState,
+		}); err != nil {
+			if !errors.Is(err, pgx.ErrNoRows) {
+				n.logf("clear gate", err)
+			}
+			return
+		}
 		if err := n.poster.UpdateBlocks(ctx, anchor.ChannelID, anchor.GateTs.String, "Plan gate closed",
 			gateResolvedBlocks("Plan already handled — this gate is closed.")); err != nil {
 			n.logf("close gate", err)
-		}
-		if _, err := n.store.ClearSlackRunGateUnclaimed(ctx, rc.ID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			n.logf("clear gate", err)
 		}
 	}
 }

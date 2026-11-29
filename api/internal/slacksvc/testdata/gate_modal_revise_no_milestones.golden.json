@@ -18,11 +18,11 @@
         "type": "plain_text_input",
         "action_id": "feedback_input",
         "multiline": true,
-        "max_length": 4000
+        "max_length": 3000
       },
       "hint": {
         "type": "plain_text",
-        "text": "The plan is revised with this and posted again for approval. Max 4000 characters.",
+        "text": "The plan is revised with this and posted again for approval. Max 3000 characters.",
         "emoji": false
       }
     }

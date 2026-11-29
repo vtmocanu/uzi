@@ -11,7 +11,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/slack-go/slack"
 
-	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/runquestion"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -93,14 +92,11 @@ func answerModalView(p runquestion.Payload, privateMetadata string) slack.ModalV
 			}
 			blocks = append(blocks, slack.NewInputBlock(choiceBlockID(i), plainText(label), nil, el).WithOptional(true))
 		case len(labels) > maxModalOptions:
-			var b strings.Builder
-			b.WriteString("Suggested answers:")
-			for _, o := range it.Options {
-				if l := inlineModelText(o.Label); l != "" {
-					b.WriteString("\n• " + l)
-				}
+			// Every option is listed: the text is split across as many sections as needed, on
+			// option boundaries, each within the prompt bound (a label is already bounded).
+			for _, text := range suggestedAnswerSections(it) {
+				blocks = append(blocks, slack.NewSectionBlock(plainText(text), nil, nil))
 			}
-			blocks = append(blocks, slack.NewSectionBlock(plainText(boundRunes(b.String(), maxModalPromptRunes)), nil, nil))
 		}
 
 		textLabel, optional := "Your answer", false
@@ -120,6 +116,28 @@ func answerModalView(p runquestion.Payload, privateMetadata string) slack.ModalV
 		PrivateMetadata: privateMetadata,
 		Blocks:          slack.Blocks{BlockSet: blocks},
 	}
+}
+
+// suggestedAnswerSections lists an over-long option list as text, one bullet per option, packed
+// into sections of at most maxModalPromptRunes runes without cutting an option in two.
+func suggestedAnswerSections(it runquestion.Item) []string {
+	var sections []string
+	cur, n := "Suggested answers:", len("Suggested answers:")
+	for _, o := range it.Options {
+		l := inlineModelText(o.Label)
+		if l == "" {
+			continue
+		}
+		line := "\n• " + l
+		if lr := len([]rune(line)); n+lr > maxModalPromptRunes {
+			sections = append(sections, cur)
+			cur, n = strings.TrimPrefix(line, "\n"), lr-1
+			continue
+		}
+		cur += line
+		n += len([]rune(line))
+	}
+	return append(sections, cur)
 }
 
 // firstAnswerBlock names the block a whole-form error attaches to: question 0's choice block
@@ -144,31 +162,30 @@ func (q *QuestionActions) HandleViewSubmission(ctx context.Context, v ViewSubmis
 }
 
 // NotifyLateRefusal implements LateRefusalNotifier: the transport calls it when this handler's
-// refusal lost the race with the guard ACK (the modal already closed empty, the field error was
-// dropped). The submitter is told the answer may not have been recorded, but only after the
-// actor and the DM are verified again: the user must still resolve to the same confirmed user
-// and their DM must still be the anchor's channel (when an anchor exists). ctx is fresh.
-func (q *QuestionActions) NotifyLateRefusal(ctx context.Context, v ViewSubmission) {
+// refusal (lost) lost the race with the guard ACK (the modal already closed empty, the field
+// error was dropped). A refusal is definite, so the submitter is told the form wasn't sent and
+// why; an uncertain outcome closes the modal itself and never comes here. The notice goes only to
+// the actor bound to the submission, who must own the run, in the anchor's DM. ctx is fresh.
+func (q *QuestionActions) NotifyLateRefusal(ctx context.Context, v ViewSubmission, lost ViewResponse) {
 	if v.CallbackID != callbackAnswer {
 		return
 	}
 	slackID := strings.TrimSpace(v.SlackUserID)
-	if slackID == "" {
+	meta, err := DecodeViewMetadata(v.PrivateMetadata)
+	if slackID == "" || err != nil {
 		return
 	}
-	user, err := q.store.GetConfirmedUserBySlackID(ctx, pgconv.Text(slackID))
+	runID, err := uuid.Parse(meta.RunID)
 	if err != nil {
 		return
 	}
-	ver := verified{user: user}
-	if meta, merr := DecodeViewMetadata(v.PrivateMetadata); merr == nil {
-		if runID, perr := uuid.Parse(meta.RunID); perr == nil {
-			if anchor, aerr := q.store.GetSlackRunMessage(ctx, runID); aerr == nil {
-				ver.anchor = anchor
-			}
-		}
+	anchor, err := q.store.GetSlackRunMessage(ctx, runID)
+	if err != nil {
+		return
 	}
-	q.noticeUncertain(ctx, slackID, ver)
+	if err := postVerifiedNotice(ctx, q.store, q.svc, q.poster, slackID, uuid.Nil, runID, anchor.ChannelID, lateRefusalText(lost)); err != nil {
+		q.logf("post late notice", err)
+	}
 }
 
 // answerSubmission is the submission's work. It returns the response the transport ACKs with.
@@ -196,8 +213,10 @@ func (q *QuestionActions) answerSubmission(ctx context.Context, v ViewSubmission
 	errs := map[string]string{}
 	for i, it := range p.Questions {
 		// R9: the text bound is checked in RUNES, before anything is truncated or persisted.
-		text := strings.TrimSpace(v.Values[textBlockID(i)][answerTextAction].Value)
-		if len([]rune(text)) > maxModalTextRunes {
+		// The bound counts the raw submitted value, before the trim.
+		rawText := v.Values[textBlockID(i)][answerTextAction].Value
+		text := strings.TrimSpace(rawText)
+		if len([]rune(rawText)) > maxModalTextRunes {
 			errs[textBlockID(i)] = fmt.Sprintf("Keep this to %d characters or fewer.", maxModalTextRunes)
 			continue
 		}

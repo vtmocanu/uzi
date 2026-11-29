@@ -31,9 +31,13 @@ const (
 
 	viewKindGate = "gate"
 
-	maxReviseRunes    = 4000
-	maxRejectRunes    = 2000
-	maxGateMilestones = 50
+	maxReviseRunes = 4000
+	maxRejectRunes = 2000
+	// slackInputMaxLength is the largest max_length Slack accepts on a plain_text_input: a
+	// larger value makes views.open fail. The Request-changes input is capped here client-side;
+	// the server-side bound (maxReviseRunes) is unchanged and still enforced on the submission.
+	slackInputMaxLength = 3000
+	maxGateMilestones   = 50
 
 	blockReviseMilestone  = "milestone"
 	reviseFeedbackAction  = "feedback_input"
@@ -79,8 +83,8 @@ func appendGateMilestone(out []gateMilestone, m apitypes.Milestone) []gateMilest
 // candidate milestones, an optional milestone select.
 func reviseModalView(privateMetadata string, milestones []gateMilestone) slack.ModalViewRequest {
 	var blocks []slack.Block
-	input := slack.NewPlainTextInputBlockElement(nil, reviseFeedbackAction).WithMultiline(true).WithMaxLength(maxReviseRunes)
-	hint := plainText(fmt.Sprintf("The plan is revised with this and posted again for approval. Max %d characters.", maxReviseRunes))
+	input := slack.NewPlainTextInputBlockElement(nil, reviseFeedbackAction).WithMultiline(true).WithMaxLength(slackInputMaxLength)
+	hint := plainText(fmt.Sprintf("The plan is revised with this and posted again for approval. Max %d characters.", slackInputMaxLength))
 	blocks = append(blocks, slack.NewInputBlock(blockReviseInput, plainText("What should change?"), hint, input))
 	if len(milestones) > 0 {
 		opts := make([]*slack.OptionBlockObject, len(milestones))
@@ -167,30 +171,29 @@ func (m *GateModals) HandleViewSubmission(ctx context.Context, v ViewSubmission)
 }
 
 // NotifyLateRefusal implements LateRefusalNotifier: the transport calls it when this handler's
-// refusal lost the race with the guard ACK, so the field error was dropped and the modal closed.
-// The submitter is told the decision may not have been recorded, only after the actor and the DM
-// are verified again. ctx is fresh.
-func (m *GateModals) NotifyLateRefusal(ctx context.Context, v ViewSubmission) {
+// refusal (lost) lost the race with the guard ACK, so the field error was dropped and the modal
+// closed. A refusal is definite, so the submitter is told their form wasn't sent and why; the
+// "may not have been recorded" text belongs to the uncertain outcomes, which close the modal
+// themselves and never come here. The notice goes only to the actor bound to the submission, who
+// must own the run, in the anchor's DM. ctx is fresh.
+func (m *GateModals) NotifyLateRefusal(ctx context.Context, v ViewSubmission, lost ViewResponse) {
 	if v.CallbackID != CallbackRevise && v.CallbackID != CallbackReject {
 		return
 	}
 	slackID := strings.TrimSpace(v.SlackUserID)
-	if slackID == "" {
+	meta, err := DecodeViewMetadata(v.PrivateMetadata)
+	if slackID == "" || err != nil {
 		return
 	}
-	user, err := m.store.GetConfirmedUserBySlackID(ctx, pgconv.Text(slackID))
+	runID, err := uuid.Parse(meta.RunID)
 	if err != nil {
 		return
 	}
-	channel := ""
-	if meta, merr := DecodeViewMetadata(v.PrivateMetadata); merr == nil {
-		if runID, perr := uuid.Parse(meta.RunID); perr == nil {
-			if anchor, aerr := m.store.GetSlackRunMessage(ctx, runID); aerr == nil {
-				channel = anchor.ChannelID
-			}
-		}
+	anchor, err := m.store.GetSlackRunMessage(ctx, runID)
+	if err != nil {
+		return
 	}
-	if err := postVerifiedNotice(ctx, m.store, m.poster, slackID, user.ID, channel, gateUncertainText); err != nil {
+	if err := postVerifiedNotice(ctx, m.store, m.svc, m.poster, slackID, uuid.Nil, runID, anchor.ChannelID, lateRefusalText(lost)); err != nil {
 		m.logf("post late notice", err)
 	}
 }
@@ -231,6 +234,10 @@ func (m *GateModals) submission(ctx context.Context, v ViewSubmission, kind, fie
 		m.logf("load anchor", err)
 		return fail(answerTempText)
 	}
+	if run.Status != "awaiting_approval" && anchor.GateState.String == gateStateSubmitting {
+		// A terminal run with a claim still held: recover the claim before refusing.
+		m.decider.reconcile(ctx, anchor)
+	}
 	dm, err := m.poster.OpenDM(ctx, slackID)
 	if err != nil {
 		m.logf("open dm", err)
@@ -268,7 +275,7 @@ func (m *GateModals) submission(ctx context.Context, v ViewSubmission, kind, fie
 		// context may be dead (the commit failed on its deadline), so the notice gets its own.
 		nctx, ncancel := writeContext(ctx)
 		defer ncancel()
-		if err := postVerifiedNotice(nctx, m.store, m.poster, slackID, user.ID, anchor.ChannelID, res.Notice); err != nil {
+		if err := postVerifiedNotice(nctx, m.store, m.svc, m.poster, slackID, user.ID, runID, anchor.ChannelID, res.Notice); err != nil {
 			m.logf("post uncertain notice", err)
 		}
 		return ViewResponse{}
@@ -284,19 +291,22 @@ func (m *GateModals) submission(ctx context.Context, v ViewSubmission, kind, fie
 func (m *GateModals) gateText(v ViewSubmission, kind string, run store.Run) (string, map[string]string) {
 	errs := map[string]string{}
 	if kind == GateClaimReject {
-		reason := strings.TrimSpace(v.Values[blockRejectInput][rejectReasonAction].Value)
-		if len([]rune(reason)) > maxRejectRunes {
+		// The bound counts the raw submitted value: trimming first would let padding hide an
+		// over-limit value.
+		raw := v.Values[blockRejectInput][rejectReasonAction].Value
+		if len([]rune(raw)) > maxRejectRunes {
 			errs[blockRejectInput] = fmt.Sprintf("Keep this to %d characters or fewer.", maxRejectRunes)
 			return "", errs
 		}
-		return ScrubSecrets(reason), nil
+		return ScrubSecrets(strings.TrimSpace(raw)), nil
 	}
 
-	feedback := strings.TrimSpace(v.Values[blockReviseInput][reviseFeedbackAction].Value)
-	switch n := len([]rune(feedback)); {
-	case n > maxReviseRunes:
+	rawFeedback := v.Values[blockReviseInput][reviseFeedbackAction].Value
+	feedback := strings.TrimSpace(rawFeedback)
+	switch {
+	case len([]rune(rawFeedback)) > maxReviseRunes:
 		errs[blockReviseInput] = fmt.Sprintf("Keep this to %d characters or fewer.", maxReviseRunes)
-	case n == 0:
+	case feedback == "":
 		errs[blockReviseInput] = "Write what should change."
 	}
 	prefix := ""
