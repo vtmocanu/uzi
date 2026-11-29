@@ -319,18 +319,15 @@ func TestAllTimeCapacityLiveGaugesLiveDB(t *testing.T) {
 		// Anthropic poll intervals and past twice the 4h snapshot interval.
 		const step = 10 * time.Hour
 		var reads int
-		var first time.Time
 		f.h.now = func() time.Time {
 			at := f.now.Add(time.Duration(reads) * step)
-			if reads == 0 {
-				first = at
-			}
 			reads++
 			return at
 		}
 		rec := f.cookie(admin, path)
-		if reads == 0 || !first.Equal(f.now) {
-			t.Fatalf("clock reads %d, first %v, want the request clock to be the first read at %v", reads, first, f.now)
+		// The stale and freshness checks below prove the response used the first read (f.now).
+		if reads == 0 {
+			t.Fatal("the handler clock was never read")
 		}
 		got, snap := scDecodeCapacity(t, rec)
 		if snap.Stale {
@@ -339,6 +336,9 @@ func TestAllTimeCapacityLiveGaugesLiveDB(t *testing.T) {
 		a, ok := capAnthropicBySecret(got.Gauges.Anthropic, tok)
 		if !ok || a.Limits.Stale == nil || *a.Limits.Stale {
 			t.Fatalf("anthropic identity %+v (found %v): stale must be judged at the request start", a, ok)
+		}
+		if c, ok := capCodexByAccount(got.Gauges.Codex, acct); !ok || c.Status != "fresh" {
+			t.Fatalf("codex identity %+v (found %v): freshness must be judged at the request start", c, ok)
 		}
 	})
 
