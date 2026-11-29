@@ -199,10 +199,34 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 	if _, err := svc.Create(ctx, owner, changed); !errors.Is(err, ErrIdempotencyConflict) {
 		t.Fatalf("changed request replay: %v", err)
 	}
+	// Confirm rechecks the issue on the forge: a forge error or an issue closed after the
+	// draft was created refuses confirmation and admits nothing.
+	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision); err == nil {
+		t.Fatal("confirm with the forge offline succeeded")
+	}
+	src.issueErr, src.issue.State = nil, "closed"
+	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision); !errors.Is(err, ErrIssueNotOpen) {
+		t.Fatalf("confirm after the issue closed: %v", err)
+	}
+	still, err := svc.Get(ctx, owner, draft.ID)
+	if err != nil || still.Status != "draft" || still.Revision != draft.Revision {
+		t.Fatalf("draft after refused confirm = %+v, %v", still, err)
+	}
+	for _, trial := range still.Trials {
+		if trial.RunID != nil {
+			t.Fatalf("refused confirm admitted trial %+v", trial)
+		}
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM runs WHERE user_id=$1`, owner).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("runs after refused confirm = %d, %v", count, err)
+	}
+	src.issue.State = "opened"
 	running, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
 	if err != nil || running.Status != "running" || len(running.Trials) != 2 {
 		t.Fatalf("confirm = %+v, %v", running, err)
 	}
+	// A confirmed eval keeps returning its result even after the issue closes.
+	src.issue.State = "closed"
 	again, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
 	if err != nil || len(again.Trials) != 2 || again.Trials[0].ID != running.Trials[0].ID {
 		t.Fatalf("confirm retry = %+v, %v", again, err)

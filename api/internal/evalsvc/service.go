@@ -200,11 +200,27 @@ func hasRepoEnv(ctx context.Context, tx store.DBTX, ownerID, repoID uuid.UUID) (
 }
 
 func (s *Service) freezeSource(ctx context.Context, ownerID uuid.UUID, repo store.GetRepoForUserRow, req CreateRequest) (forge.Issue, string, error) {
-	issueSide, err := s.forges.IssueTrackerForRepo(ctx, ownerID, repo.ID)
+	issue, err := s.openIssue(ctx, ownerID, repo, req.IssueIID)
+	if err != nil {
+		return forge.Issue{}, "", err
+	}
+	code, err := s.forges.CodeHostForRepo(ctx, ownerID, repo.ID)
 	if err != nil {
 		return forge.Issue{}, "", mapNotFound(err)
 	}
-	issue, err := forge.GetIssueBounded(ctx, issueSide, repo.ForgeProjectID, req.IssueIID)
+	base, err := resolveBase(ctx, code, repo.ForgeProjectID, req.BaseSHA)
+	return issue, base, err
+}
+
+// openIssue reads the issue from the forge and refuses one that is missing, a pull
+// request, closed, or over the issue-body cap. Create and Confirm both call it, so an
+// issue closed after the draft was created cannot start trials.
+func (s *Service) openIssue(ctx context.Context, ownerID uuid.UUID, repo store.GetRepoForUserRow, iid int64) (forge.Issue, error) {
+	issueSide, err := s.forges.IssueTrackerForRepo(ctx, ownerID, repo.ID)
+	if err != nil {
+		return forge.Issue{}, mapNotFound(err)
+	}
+	issue, err := forge.GetIssueBounded(ctx, issueSide, repo.ForgeProjectID, iid)
 	if err != nil {
 		var missing *forge.IssueNotFoundError
 		var tooLarge *forge.ResponseTooLargeError
@@ -214,23 +230,18 @@ func (s *Service) freezeSource(ctx context.Context, ownerID uuid.UUID, repo stor
 		case errors.As(err, &tooLarge):
 			err = ErrIssueTooLarge
 		}
-		return forge.Issue{}, "", err
+		return forge.Issue{}, err
 	}
-	if issue.IID != req.IssueIID || issue.IsPullRequest {
-		return forge.Issue{}, "", ErrNotFound
+	if issue.IID != iid || issue.IsPullRequest {
+		return forge.Issue{}, ErrNotFound
 	}
 	if issue.State != string(forge.StateOpened) {
-		return forge.Issue{}, "", ErrIssueNotOpen
+		return forge.Issue{}, ErrIssueNotOpen
 	}
 	if len(issue.Description) > 256*1024 {
-		return forge.Issue{}, "", ErrIssueTooLarge
+		return forge.Issue{}, ErrIssueTooLarge
 	}
-	code, err := s.forges.CodeHostForRepo(ctx, ownerID, repo.ID)
-	if err != nil {
-		return forge.Issue{}, "", mapNotFound(err)
-	}
-	base, err := resolveBase(ctx, code, repo.ForgeProjectID, req.BaseSHA)
-	return issue, base, err
+	return issue, nil
 }
 
 func resolveBase(ctx context.Context, code forge.CodeHost, projectID int64, requested string) (string, error) {

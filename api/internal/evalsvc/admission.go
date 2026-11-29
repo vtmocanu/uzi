@@ -209,6 +209,22 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if revision <= 0 {
 		return View{}, ErrInvalidRequest
 	}
+	// Recheck the issue on the forge before taking any lock: the forge call must not run
+	// inside the transaction. Only a draft at the requested revision is checked; an
+	// already-confirmed eval keeps returning its existing result below.
+	pre, err := s.q.GetEvalForOwner(ctx, store.GetEvalForOwnerParams{ID: id, OwnerUserID: ownerID})
+	if err != nil {
+		return View{}, mapNotFound(err)
+	}
+	if pre.Status == "draft" && pre.Revision == revision {
+		repo, err := getOwnedRepo(ctx, s.q, ownerID, pre.RepoID)
+		if err != nil {
+			return View{}, err
+		}
+		if _, err := s.openIssue(ctx, ownerID, repo, pre.IssueIid); err != nil {
+			return View{}, err
+		}
+	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return View{}, err
