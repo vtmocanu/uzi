@@ -431,7 +431,7 @@ type GetOperatorBindingGrantParams struct {
 // exact named grant for this user (PRD #4540 R5 (e), R8, R9). Both facts are read together so no split read
 // can pair a stale all-users flag with a fresh grant list. Never a lock: a missing grant is protected by the
 // definition-row fence, not by locking an absent row. A missing definition is pgx.ErrNoRows. Authorized
-// caller: the claim's preliminary and final decisions and the promoter's operator arm.
+// caller: the claim's preliminary and final decisions, inherited run creation and the promoter's operator arm.
 func (q *Queries) GetOperatorBindingGrant(ctx context.Context, arg GetOperatorBindingGrantParams) (bool, error) {
 	row := q.db.QueryRow(ctx, getOperatorBindingGrant, arg.UserID, arg.ProviderID)
 	var granted bool
@@ -467,7 +467,7 @@ type GetOperatorBindingRevisionRow struct {
 // PRELIMINARY decision: the frozen revision of an organization-funded definition, read by identity with
 // credential_mode = 'operator_key', a NULL owner and NO grant term (the grant is a separate read). The
 // per-user-key original keeps its own predicate and misses an operator revision. Same lock strength as the
-// original: FOR KEY SHARE OF r. A missing row is pgx.ErrNoRows (stale). Authorized caller: claim assembly and the promoter's operator arm.
+// original: FOR KEY SHARE OF r. A missing row is pgx.ErrNoRows (stale). Authorized caller: claim assembly, inherited run creation and the promoter's operator arm.
 func (q *Queries) GetOperatorBindingRevision(ctx context.Context, arg GetOperatorBindingRevisionParams) (GetOperatorBindingRevisionRow, error) {
 	row := q.db.QueryRow(ctx, getOperatorBindingRevision, arg.ProviderID, arg.Revision)
 	var i GetOperatorBindingRevisionRow
@@ -596,7 +596,7 @@ type GetOperatorProviderKeyIdentityRow struct {
 // The organization key's identity, revision and enablement by definition, a plain read with no lock and no
 // ciphertext (PRD #4540 R8, R9): the claim's preliminary decision compares it to the run's frozen
 // binding, and the final decision re-reads it under the definition-row fence. No row (pgx.ErrNoRows) means
-// no key is set. Authorized caller: claim assembly, the claim finisher and the promoter's operator arm.
+// no key is set. Authorized caller: claim assembly, the claim finisher, inherited run creation and the promoter's operator arm.
 func (q *Queries) GetOperatorProviderKeyIdentity(ctx context.Context, providerID uuid.UUID) (GetOperatorProviderKeyIdentityRow, error) {
 	row := q.db.QueryRow(ctx, getOperatorProviderKeyIdentity, providerID)
 	var i GetOperatorProviderKeyIdentityRow
@@ -1656,6 +1656,33 @@ SELECT pg_advisory_xact_lock(
 func (q *Queries) LockModelProviderOwner(ctx context.Context, ownerUserID uuid.UUID) error {
 	_, err := q.db.Exec(ctx, lockModelProviderOwner, ownerUserID)
 	return err
+}
+
+const lockOperatorBindingDefinitionForInherit = `-- name: LockOperatorBindingDefinitionForInherit :one
+SELECT p.id, p.current_revision, p.retired_at
+FROM model_providers p
+WHERE p.id = $1 AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
+FOR SHARE OF p
+`
+
+type LockOperatorBindingDefinitionForInheritRow struct {
+	ID              uuid.UUID          `json:"id"`
+	CurrentRevision int32              `json:"current_revision"`
+	RetiredAt       pgtype.Timestamptz `json:"retired_at"`
+}
+
+// The inherited creation's definition-row fence (PRD #4540 R6, D19), taken after the per-user secret lock
+// and held through the successor insert: the organization-funded definition FOR SHARE, by the source run's
+// frozen provider id, with a NULL owner and no grant term. Same strength as the claim's NOWAIT twin
+// (LockOperatorBindingDefinitionForShareNowait) but WITHOUT NOWAIT: creation holds no run lock, so waiting
+// for an in-flight revoke, edit or rotation to commit is safe, and the plain reads that follow then see its
+// committed result under READ COMMITTED. A missing row is pgx.ErrNoRows (stale). Authorized caller:
+// inherited run creation (workersvc/provider_source.go).
+func (q *Queries) LockOperatorBindingDefinitionForInherit(ctx context.Context, id uuid.UUID) (LockOperatorBindingDefinitionForInheritRow, error) {
+	row := q.db.QueryRow(ctx, lockOperatorBindingDefinitionForInherit, id)
+	var i LockOperatorBindingDefinitionForInheritRow
+	err := row.Scan(&i.ID, &i.CurrentRevision, &i.RetiredAt)
+	return i, err
 }
 
 const lockOperatorBindingDefinitionForShareNowait = `-- name: LockOperatorBindingDefinitionForShareNowait :one

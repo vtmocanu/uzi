@@ -268,7 +268,7 @@ FOR KEY SHARE OF r;
 -- PRELIMINARY decision: the frozen revision of an organization-funded definition, read by identity with
 -- credential_mode = 'operator_key', a NULL owner and NO grant term (the grant is a separate read). The
 -- per-user-key original keeps its own predicate and misses an operator revision. Same lock strength as the
--- original: FOR KEY SHARE OF r. A missing row is pgx.ErrNoRows (stale). Authorized caller: claim assembly and the promoter's operator arm.
+-- original: FOR KEY SHARE OF r. A missing row is pgx.ErrNoRows (stale). Authorized caller: claim assembly, inherited run creation and the promoter's operator arm.
 SELECT r.provider_id, r.revision, r.protocol, r.base_url, r.auth_style, r.model_map, p.engine
 FROM model_provider_revisions r
 JOIN model_providers p ON p.id = r.provider_id
@@ -302,12 +302,25 @@ FROM model_providers p
 WHERE p.id = @id AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
 FOR SHARE OF p NOWAIT;
 
+-- name: LockOperatorBindingDefinitionForInherit :one
+-- The inherited creation's definition-row fence (PRD #4540 R6, D19), taken after the per-user secret lock
+-- and held through the successor insert: the organization-funded definition FOR SHARE, by the source run's
+-- frozen provider id, with a NULL owner and no grant term. Same strength as the claim's NOWAIT twin
+-- (LockOperatorBindingDefinitionForShareNowait) but WITHOUT NOWAIT: creation holds no run lock, so waiting
+-- for an in-flight revoke, edit or rotation to commit is safe, and the plain reads that follow then see its
+-- committed result under READ COMMITTED. A missing row is pgx.ErrNoRows (stale). Authorized caller:
+-- inherited run creation (workersvc/provider_source.go).
+SELECT p.id, p.current_revision, p.retired_at
+FROM model_providers p
+WHERE p.id = @id AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
+FOR SHARE OF p;
+
 -- name: GetOperatorBindingGrant :one
 -- Whether the run's owner may use an organization-funded definition, in ONE statement: all-users, or an
 -- exact named grant for this user (PRD #4540 R5 (e), R8, R9). Both facts are read together so no split read
 -- can pair a stale all-users flag with a fresh grant list. Never a lock: a missing grant is protected by the
 -- definition-row fence, not by locking an absent row. A missing definition is pgx.ErrNoRows. Authorized
--- caller: the claim's preliminary and final decisions and the promoter's operator arm.
+-- caller: the claim's preliminary and final decisions, inherited run creation and the promoter's operator arm.
 SELECT (p.operator_all_users OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid))::boolean AS granted
 FROM model_providers p
 WHERE p.id = @provider_id AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key';
@@ -763,7 +776,7 @@ WHERE id = @id AND provider_id = @provider_id AND key_rev = @key_rev AND disable
 -- The organization key's identity, revision and enablement by definition, a plain read with no lock and no
 -- ciphertext (PRD #4540 R8, R9): the claim's preliminary decision compares it to the run's frozen
 -- binding, and the final decision re-reads it under the definition-row fence. No row (pgx.ErrNoRows) means
--- no key is set. Authorized caller: claim assembly, the claim finisher and the promoter's operator arm.
+-- no key is set. Authorized caller: claim assembly, the claim finisher, inherited run creation and the promoter's operator arm.
 SELECT id, key_rev, disabled_at FROM model_provider_operator_keys
 WHERE provider_id = @provider_id;
 

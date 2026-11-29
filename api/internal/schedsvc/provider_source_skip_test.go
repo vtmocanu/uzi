@@ -69,6 +69,7 @@ func TestSkipReasonForErr_ProviderSource(t *testing.T) {
 		{&workersvc.ProviderModelUnmappedError{Model: "m", Source: "run"}, "provider_model_unmapped"},
 		{fmt.Errorf("wrapped: %w", workersvc.ErrProviderBindingStale), "provider_binding_stale"},
 		{workersvc.ErrProviderDestinationNotAllowed, "provider_destination_not_allowed"},
+		{fmt.Errorf("wrapped: %w", workersvc.ErrProviderNotGranted), "provider_not_granted"},
 		{workersvc.ErrCredentialOverrideProviderSource, "credential_override_provider_source"},
 	}
 	for _, tc := range cases {

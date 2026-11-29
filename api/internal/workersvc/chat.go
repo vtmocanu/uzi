@@ -784,7 +784,9 @@ func (s *Service) continueChatBound(ctx context.Context, src store.Run, params s
 	if s.txBeginner == nil {
 		return store.Run{}, errProviderCreateRequiresTx
 	}
-	tx, err := s.txBeginner.Begin(ctx)
+	// READ COMMITTED explicitly (PRD #4540 D18, D25): an organization-funded binding reads its grant after
+	// the definition-row lock, so a repeatable-read database default must not decide it on the first snapshot.
+	tx, err := s.beginReadCommitted(ctx)
 	if err != nil {
 		return store.Run{}, err
 	}
