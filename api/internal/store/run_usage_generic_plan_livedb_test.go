@@ -48,6 +48,7 @@ import (
 // provides one), like TestUpsertRunUsageMergeLiveDB.
 func TestRunUsageGenericPlanLiveDB(t *testing.T) {
 	e := newGenericPlanEnv(t)
+	e.dropBaseSeed(t)
 	ctx, q := e.ctx, e.q
 	userID, targetID := e.userID, e.targetID
 
@@ -883,6 +884,7 @@ func sqlLiteral(t *testing.T, a any) string {
 // must produce the scoped run_usage offender, i.e. a plan that folds other users' usage.
 func TestAnalyticsSpendGenericPlanNegativeControlLiveDB(t *testing.T) {
 	e := newGenericPlanEnv(t)
+	e.dropBaseSeed(t)
 	const unscoped = `SELECT r.id, m.model, m.cost_usd
 	FROM runs r
 	LEFT JOIN run_usage_model_totals m ON m.run_id = r.id
@@ -909,6 +911,7 @@ func TestAnalyticsSpendGenericPlanNegativeControlLiveDB(t *testing.T) {
 // as an un-hashed read of merged_witness.
 func TestAnalyticsSpendWitnessNegativeControlLiveDB(t *testing.T) {
 	e := newGenericPlanEnv(t)
+	e.dropBaseSeed(t)
 	const inForm = "(c.repo_id, c.mr_iid) IN (SELECT mw.repo_id, mw.mr_iid FROM merged_witness mw)"
 	const existsForm = "EXISTS (SELECT 1 FROM merged_witness mw WHERE mw.repo_id = c.repo_id AND mw.mr_iid = c.mr_iid)"
 	if strings.Count(store.AnalyticsOwnerSpendSQL, inForm) != 1 {
