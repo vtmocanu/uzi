@@ -163,6 +163,38 @@ refold or a replayed legacy frame can revert a backfilled row. This was a
 one-off exception: uzi does not backfill automatically, and the policy above
 still holds.
 
+**One-time maintainer backfill of runs with no usage (2026-11-29).** On the
+same deployment, the maintainer backfilled the 689 finished runs that had no
+usage rows at all, so Spend showed them as `missing`. Each run got one
+`run_usage` row with `cost_status` `metered`, so every one of these runs now
+counts toward metered coverage, including the ones below whose cost is an
+estimate or an imputed zero:
+
+- **Observed responses (6 runs).** Cancelled Codex CI-fix runs that had stored
+  per-response usage events but no usage rows. Their tokens are the recorded
+  responses, priced with the Codex Standard table. The cost is an observed
+  subtotal: these runs never reached a terminal result, so whole-run coverage
+  is not proven.
+- **Estimates (522 runs).** No tokens were recorded, so each run got an
+  estimated cost with model `unknown` and zero tokens:
+  - judge runs: the median cost of metered judge runs on the same harness
+    within 30 days;
+  - interrupted runs with tool calls: the median cost per tool call of similar
+    metered runs times the run's tool-call count, or the plain median where a
+    leave-one-out test favoured it;
+  - runs where model work may have begun without a tool call: a one-step or
+    similar-run median;
+  - 5 cancelled runs whose records do not show where they stopped: an
+    imputed zero.
+- **Supported zero (161 runs).** Runs that never started, or that stopped with
+  a recorded pre-model failure before the SDK agent started, at zero cost.
+
+The rows carry the session ids `backfill-events-2026-11-29` and
+`backfill-estimate-2026-11-29`, so they can be found and removed. Estimated
+dollars are not measured spend: about $173.29 of the $175.75 added is
+estimated. As with the earlier backfill, a later usage refold can revert a
+row, and uzi still does not backfill automatically.
+
 The UI shows metered zero as **$0.00**. A metered sub-label is
 "API-equivalent · Claude SDK", "API-equivalent · uzi price table" for Codex,
 or "API-equivalent" when the harness is unspecified. Legacy rows show
