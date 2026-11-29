@@ -1026,7 +1026,7 @@ func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if active > 0 {
-		httpx.JSON(w, http.StatusConflict, map[string]any{"error": "this repo has a run in progress; wait for it to finish before removing"})
+		httpx.Error(w, http.StatusConflict, errRepoHasActiveRuns.Error())
 		return
 	}
 	// PRD #1296 M4 (D3): refuse GRACEFULLY when the repo's runs still hold OPEN custody —
@@ -1100,9 +1100,22 @@ func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
 	// fetch above and this delete — that is the D6 `enabled = false` guard working, so
 	// treat 0 rows as an already-gone no-op and still return 204, never 500.
 	_, err = h.withEvalRemovalFence(r.Context(), user.ID, func(q *store.Queries) (int64, error) {
+		// Eval settlement or admission may have queued another trial while
+		// removal was waiting for the owner lock.
+		active, err := q.CountActiveRunsForRepo(r.Context(), id)
+		if err != nil {
+			return 0, fmt.Errorf("recheck active runs for delete: %w", err)
+		}
+		if active > 0 {
+			return 0, errRepoHasActiveRuns
+		}
 		return q.DeleteRepoForUser(r.Context(), store.DeleteRepoForUserParams{ID: id, UserID: user.ID})
 	})
 	if err != nil {
+		if errors.Is(err, errRepoHasActiveRuns) {
+			httpx.Error(w, http.StatusConflict, errRepoHasActiveRuns.Error())
+			return
+		}
 		// A sweep recorded a salvage row between the salvage count above and this delete:
 		// the RESTRICT FK refused the cascade. Same 409 as the guard, never a 500.
 		if isSalvageRestrict(err) {
@@ -1131,6 +1144,8 @@ func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
+
+var errRepoHasActiveRuns = errors.New("this repo has a run in progress; wait for it to finish before removing")
 
 const prerequisiteRestrictConstraint = "recovery_prerequisite_closures_live_run_id_fkey"
 
@@ -1710,7 +1725,11 @@ func writeEnableGuardBlocked(w http.ResponseWriter, res privcheck.GuardResult) {
 
 // Serialize with eval settlement before the delete query locks cross-check lead rows.
 func (h *Handler) withEvalRemovalFence(ctx context.Context, owner uuid.UUID, remove func(*store.Queries) (int64, error)) (int64, error) {
-	tx, err := h.pool.Begin(ctx)
+	begin := h.pool.BeginTx
+	if h.evalRemovalBeginTx != nil {
+		begin = h.evalRemovalBeginTx
+	}
+	tx, err := begin(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return 0, err
 	}

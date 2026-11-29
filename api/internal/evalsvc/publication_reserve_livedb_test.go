@@ -64,6 +64,23 @@ func TestEvalPublicationWaitsForSiblingSettlementLiveDB(t *testing.T) {
 	exec(`UPDATE eval_trials SET status='failed', finished_at=now() WHERE id=$1`, sibling.ID)
 	exec(`UPDATE evals SET status='grading' WHERE id=$1`, f.evalID)
 
+	due := func() bool {
+		t.Helper()
+		rows, err := f.q.ListDueEvalPublicationBatches(ctx, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			if row.ID == f.evalID && row.OwnerUserID == owner {
+				return true
+			}
+		}
+		return false
+	}
+	if due() {
+		t.Fatal("unsettled sibling entered the due queue")
+	}
+
 	runtime := publicationRuntime{Service: f.svc}
 	reserve := func() []store.EvalPublication {
 		t.Helper()
@@ -84,6 +101,11 @@ func TestEvalPublicationWaitsForSiblingSettlementLiveDB(t *testing.T) {
 
 	exec(`UPDATE eval_trials SET usage_finalized_at=finished_at, usage_snapshot='{}',
 		cost_status='unreported' WHERE id=$1`, sibling.ID)
+	// Undo the scheduler timestamp written by the deliberately direct early call.
+	exec(`UPDATE eval_publication_settings SET reservation_retry_at=now() WHERE eval_id=$1`, f.evalID)
+	if !due() {
+		t.Fatal("settled grading eval is missing from the due queue")
+	}
 	rows := reserve()
 	if len(rows) != 1 {
 		t.Fatalf("reserved %d publications after sibling settlement while grading, want 1", len(rows))
