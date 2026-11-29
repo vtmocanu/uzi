@@ -27,6 +27,7 @@ func TestTranslateClaimedGateErr(t *testing.T) {
 		uncertain    bool
 		unclassified bool
 		specific     error
+		notSpecific  error
 	}
 	for name, tc := range map[string]struct {
 		in   error
@@ -39,7 +40,7 @@ func TestTranslateClaimedGateErr(t *testing.T) {
 		"commit lock timeout pg":     {uncertain(&pgconn.PgError{Code: "55P03"}), want{uncertain: true}},
 		"commit wrapping a definite": {uncertain(workersvc.ErrRunTerminal), want{uncertain: true}},
 		"revision mismatch":          {mismatch, want{notWritten: true, specific: slacksvc.ErrGateRevisionMismatch}},
-		"milestones moved":           {workersvc.ErrApprovalMilestonesMoved, want{notWritten: true, specific: slacksvc.ErrGateRevisionMismatch}},
+		"milestones moved":           {workersvc.ErrApprovalMilestonesMoved, want{notWritten: true, notSpecific: slacksvc.ErrGateRevisionMismatch}},
 		"claim lost":                 {workersvc.ErrGateClaimLost, want{notWritten: true, specific: slacksvc.ErrGateClaimLost}},
 		"revision pending":           {workersvc.ErrPlanRevisionPending, want{notWritten: true, specific: slacksvc.ErrPlanRevisionPending}},
 		"revise cap":                 {workersvc.ErrReviseCapReached, want{notWritten: true, specific: slacksvc.ErrReviseCapReached}},
@@ -73,6 +74,9 @@ func TestTranslateClaimedGateErr(t *testing.T) {
 			}
 			if tc.want.specific != nil && !errors.Is(got, tc.want.specific) {
 				t.Fatalf("got %v, want it to match %v", got, tc.want.specific)
+			}
+			if tc.want.notSpecific != nil && errors.Is(got, tc.want.notSpecific) {
+				t.Fatalf("got %v, want it NOT to match %v (the claim must be restored, not kept)", got, tc.want.notSpecific)
 			}
 			if !errors.Is(got, tc.in) && !tc.want.notWritten {
 				t.Fatalf("got %v lost its cause %v", got, tc.in)

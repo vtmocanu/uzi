@@ -1951,11 +1951,10 @@ func (g gateSubmitter) GetRun(ctx context.Context, userID, runID uuid.UUID) (sto
 	return g.svc.GetRun(ctx, userID, runID)
 }
 
-// SubmitInput adapts the Slack gate's reject/revise paths (and the replier's follow_up) to the
-// run service. Approve goes through SubmitApproval (which carries the agent source); this
-// carries no selection (reject_plan / revise_plan / follow_up — never approve_plan from the
-// gate). expectedGateRevision is the revision of the Slack card the verdict came from (PRD
-// #1795 M5); nil (a legacy card, a follow_up) keeps the unbound pre-#1795 behaviour.
+// SubmitInput adapts the replier's non-verdict inputs (follow_up) to the run service.
+// No Slack gate verdict uses it: approve, reject and revise go through the claim
+// (SubmitClaimedGate, PRD #4847). It carries no selection. expectedGateRevision binds an input
+// to a card's revision (PRD #1795 M5); nil (a follow_up) keeps the unbound behaviour.
 func (g gateSubmitter) SubmitInput(ctx context.Context, userID, runID uuid.UUID, kind, body string, expectedGateRevision *int64) error {
 	_, err := g.svc.SubmitInputWithOptions(ctx, userID, runID, kind, body, nil,
 		workersvc.SubmitInputOptions{ExpectedGateRevision: expectedGateRevision})
@@ -2126,7 +2125,7 @@ func translateClaimedGateErr(err error) error {
 		return nil
 	case errors.Is(err, workersvc.ErrCommitUncertain):
 		return fmt.Errorf("%w: %w", slacksvc.ErrGateCommitUncertain, err)
-	case errors.As(err, &mismatch), errors.Is(err, workersvc.ErrApprovalMilestonesMoved):
+	case errors.As(err, &mismatch):
 		return notWritten(slacksvc.ErrGateRevisionMismatch)
 	case errors.Is(err, workersvc.ErrGateClaimLost):
 		return notWritten(slacksvc.ErrGateClaimLost)
@@ -2139,6 +2138,10 @@ func translateClaimedGateErr(err error) error {
 	case errors.Is(err, workersvc.ErrRunTerminal), errors.Is(err, workersvc.ErrRunNotFound),
 		errors.Is(err, workersvc.ErrCapabilityUnmet), errors.Is(err, workersvc.ErrReconciliationRequired),
 		errors.Is(err, workersvc.ErrSemanticGateMismatch), errors.Is(err, workersvc.ErrGateClaimNotApplicable),
+		// The plan's milestones moved under the approve: refused before COMMIT while the run can
+		// still be at the claimed revision, so the claim is restored (PRD #4847 D15), not kept as
+		// a superseded gate.
+		errors.Is(err, workersvc.ErrApprovalMilestonesMoved),
 		isStatementTimeout(err):
 		return notWritten(nil)
 	}
