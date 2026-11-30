@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/slack-go/slack"
 
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -36,7 +37,7 @@ func (n *Notifier) handleHealth(ctx context.Context, ev healthEvent) {
 	if isCrossCheckChild(rc) {
 		return
 	}
-	if ev.replay && (isTerminalStatus(rc.Status) || rc.Health != ev.health) {
+	if ev.replay && (isTerminalStatus(rc.Status) || rc.Health != ev.health || !sameEpisode(rc.HealthSince, ev.since)) {
 		return // the episode the nudge was for is over: it is not posted late
 	}
 	if isTerminalStatus(rc.Status) {
@@ -125,7 +126,7 @@ func (n *Notifier) handleHealth(ctx context.Context, ev healthEvent) {
 
 // keepNudgeForRelink keeps a nudge that nothing was sent for because the owner's verified DM is no
 // longer the anchor's. With the card on the drain never replaces a root, so the card writer's
-// replacement hands the nudge back through releaseNudge. Any other reason for the stop (an
+// replacement hands the nudge back through replayHeldNudge. Any other reason for the stop (an
 // undeliverable owner, an unproven DM) keeps nothing: that nudge is dropped as before.
 func (n *Notifier) keepNudgeForRelink(ctx context.Context, ev healthEvent, rc store.GetSlackRunContextRow, anchor store.SlackRunMessage) {
 	if !n.cardActive() || !ev.nudge {
@@ -136,8 +137,8 @@ func (n *Notifier) keepNudgeForRelink(ctx context.Context, ev healthEvent, rc st
 		return
 	}
 	const maxPendingNudges = 1024
+	ev.since = rc.HealthSince
 	n.nudgeMu.Lock()
-	defer n.nudgeMu.Unlock()
 	if n.pendingNudges == nil {
 		n.pendingNudges = make(map[uuid.UUID]healthEvent)
 	}
@@ -148,11 +149,21 @@ func (n *Notifier) keepNudgeForRelink(ctx context.Context, ev healthEvent, rc st
 		}
 	}
 	n.pendingNudges[ev.runID] = ev
+	n.nudgeMu.Unlock()
+	// No recheck against a replacement that finished first: the writer's replacement enqueues its
+	// reconcile on the same single drain this runs on, so that reconcile (and the replay it drives)
+	// is handled after this event returns, whether the replacement finished before or after the
+	// nudge was stored.
 }
 
-// releaseNudge re-drives the nudge kept for the run, once, after its root was created or replaced.
-// The queue is non-blocking: a full one drops the nudge (logged), never the card writer.
-func (n *Notifier) releaseNudge(runID uuid.UUID) {
+// sameEpisode reports whether two health_since stamps name one health episode.
+func sameEpisode(a, b pgtype.Timestamptz) bool {
+	return a.Valid == b.Valid && (!a.Valid || a.Time.Equal(b.Time))
+}
+
+// replayHeldNudge re-drives the nudge kept for the run, once, from the drain after its thread was
+// reconciled. A root that is still not the verified DM's holds it again.
+func (n *Notifier) replayHeldNudge(ctx context.Context, runID uuid.UUID) {
 	n.nudgeMu.Lock()
 	ev, ok := n.pendingNudges[runID]
 	delete(n.pendingNudges, runID)
@@ -161,11 +172,7 @@ func (n *Notifier) releaseNudge(runID uuid.UUID) {
 		return
 	}
 	ev.replay = true
-	select {
-	case n.healthCh <- ev:
-	default:
-		n.logger.Warn("slack notifier: queue full, dropping a health nudge held for a relink", "run", runID.String())
-	}
+	n.handleHealth(ctx, ev)
 }
 
 // redriveDecisions re-posts the run's pending plan gate and question against the anchor a

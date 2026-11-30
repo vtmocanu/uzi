@@ -888,7 +888,7 @@ func (q *Queries) GetSlackDeliveryForUser(ctx context.Context, id uuid.UUID) (pg
 const getSlackRunContext = `-- name: GetSlackRunContext :one
 SELECT r.id, r.user_id, r.status, r.issue_iid, r.issue_title,
        r.mr_iid, r.mr_web_url, r.branch, r.failure_reason, r.stop_kind, r.kind,
-       r.health, r.plan_md,
+       r.health, r.health_since, r.plan_md,
        r.rate_limit_type, r.retry_not_before, r.limit_wait_count, r.status_since,
        r.recovery_wait_cause, r.recovery_retry_not_before,
        r.provider_park_count, r.provider_park_streak_started_at,
@@ -959,6 +959,7 @@ type GetSlackRunContextRow struct {
 	StopKind                    pgtype.Text        `json:"stop_kind"`
 	Kind                        string             `json:"kind"`
 	Health                      string             `json:"health"`
+	HealthSince                 pgtype.Timestamptz `json:"health_since"`
 	PlanMd                      pgtype.Text        `json:"plan_md"`
 	RateLimitType               pgtype.Text        `json:"rate_limit_type"`
 	RetryNotBefore              pgtype.Timestamptz `json:"retry_not_before"`
@@ -1082,6 +1083,7 @@ func (q *Queries) GetSlackRunContext(ctx context.Context, id uuid.UUID) (GetSlac
 		&i.StopKind,
 		&i.Kind,
 		&i.Health,
+		&i.HealthSince,
 		&i.PlanMd,
 		&i.RateLimitType,
 		&i.RetryNotBefore,
