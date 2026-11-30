@@ -499,7 +499,7 @@ Full `test:api`, `test:web`, `test:web-browser`, `gate:repo`, `scan:secrets` and
   - **Not shipped / unproven by this delivery:** hosted owner acceptance (#4770 M2: a real gateway, two users, a revoke during a queued run then Resume, a rotation, the incident stop, a product-token job). The `POST /jobs` 409 text in `api/openapi/v1.yaml` (R10 surfaces) shipped in the m5 code commit of this delivery, and `check:api-v1-compat` reported no breaking change in-run.
 - **D31. M2 merge gate waived (owner decision, 2026-11-30).**
   - The owner waived D28's merge gate: M2 merges before #4770's M1 section passes. The owner was told that M2 opens the spending path and that the next release candidate deploys it to hosted before M1 is checked there.
-  - #4770's M1 and M2 sections run together on the first release candidate that contains M2. Until M1 passes, no organization-funded definition gets recipient grants on a hosted deployment.
+  - #4770's M1 and M2 sections run together on the first release candidate that contains M2. Until M1 passes, on a hosted deployment every organization-funded definition keeps no named grants and **All users** off; either one alone lets recipients spend the key.
   - Landing record: delivered manually from run `59439a12` (two commit subjects reworded so the delivery stays non-closing), rebased onto the eval-grade lane, which gained the binding argument M2 added to the finisher's locked re-check.
 - **History.**
   - v1 (re-anchor at `bc0348e1a`): Claude-only mode, the omitted mode CHECK, no endpoint mutation, mode-filtered admin queries, publication scans already shipped, the missing claim-time lock, the threat-model heading, the #4322 wording, the preview anchor.
