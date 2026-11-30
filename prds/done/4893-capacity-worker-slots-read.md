@@ -1,6 +1,7 @@
 # PRD #4893: Capacity analytics read the recorded worker slot samples
 
 **Issue**: #4893
+**Status**: Done (2026-11-30, #4893). Every section 5 test and section 6 milestone item is delivered and the section 4 measurement passed; the exact-head PR CI listed in section 5 runs at merge.
 **Builds on**: PRD 4693 (`prds/done/4693-worker-capacity-samples.md`), which records the samples and left "any read API" to a later issue. PRD 4731 (`prds/done/4731-scoped-run-capacity-api.md`) put reading them out of scope.
 
 ## 1. Problem
@@ -75,14 +76,14 @@ Acceptance examples:
 
 **All-time calendar: unchanged.**
 - The route's calendar, and with it the envelope's `history_start`, `from` and bucket widths, stays as it is: derived from the scope's runs (`handler/analytics.go` `d.historyStart`), including the empty-scope rule in `specs/human.md`.
-- `slots` carries its own `history_start` (the earliest retained sample in scope) and buckets only on the route's calendar.
+- `slots` carries its own `history_start` (the earliest retained sample visible at `now` in scope) and buckets only on the route's calendar.
 - Samples that fall before the calendar start, or a scope with samples but no runs (where the calendar has no buckets), are not bucketed. They are disclosed as `outside_calendar_samples` (a count) with `outside_calendar: true`, never invented into buckets.
 - Repo, harness and kind selectors already shape the run calendar. Samples cannot be selected by them, so they do not move the calendar either.
 
 **Gaps:**
 - `no_samples`;
 - `outside_retention` (bucket wholly older than the configured retention horizon, which the handler receives through the analytics dependencies from the value `parseHistoryRetention` in `config.go` parses);
-- `before_first_sample` (bucket wholly before the earliest retained sample in scope).
+- `before_first_sample` (bucket wholly before the earliest retained sample visible at `now` in scope).
 
 `before_first_sample` does not claim why; it can be pre-tracking or retention.
 
@@ -140,3 +141,26 @@ Acceptance examples:
 - **No rollup table.** The measurement decides first; a rollup is a new subsystem and gets its own PRD if needed.
 - **Split from provider headroom.** That is a separate outcome with its own volume risk (Codex jsonb rows up to 4 KiB), so it gets its own run.
 - **Replacing two `not_tracked` measures** changes shipped behaviour; confirmed with the maintainer (2026-11-30).
+- **Bucket mapping (2026-11-30, #4893 run).** `slots.buckets[].index` is 0-based. The reader returns one row per route bucket, or one scope-only row when the calendar is empty. The mapper returns an error on a missing, duplicate or out-of-range row instead of inventing zero buckets.
+- **Reason precedence (2026-11-30, #4893 run).** `zero_duration_bucket`, then `outside_retention` (including buckets whose samples linger), then `before_first_sample` or `no_samples`, then the per-value reasons. `occupancy_reason` is shared by the three occupancy means.
+- **Custom plans (2026-11-30, #4893 run).** The slots statement runs under `plan_cache_mode = force_custom_plan`, set immediately before it and restored to the previous value immediately after. This is confined to that statement because pgx's prepared statements switched to a 3 to 4 times slower generic plan after the 5th execution (DBA evidence). `RunAnalyticsSnapshot` is unchanged.
+- **Index shapes (2026-11-30, #4893 run).**
+  - The owner scope's `history_start` uses a `(user_id, bucket_start)` row-comparison range with `ORDER BY user_id, bucket_start LIMIT 1`.
+  - The owner outside-calendar count carries its `outside_before` bound as a row comparison. Both reads stay on `worker_capacity_samples_user_idx` instead of scanning fleet history through the `bucket_start` index (a planner flip the DBA reproduced).
+  - The plan-shape test pins this.
+  - This replaced the plan's "three identical owner-only lines" with six owner-only and two all-only tagged lines.
+- **Outside-calendar (2026-11-30, #4893 run).** Disclosed for `window=all` only. Fixed windows have a run-independent calendar, so they report 0 and false.
+- **Visibility (2026-11-30, #4893 run).** The scan, `history_start` and the outside count are half-open at `now` (owner plan review, r5).
+- **Legacy literals (2026-11-30, #4893 run).** The web `not_tracked` measure union keeps `slot_count` and `utilization` for stored documents built before the upgrade.
+- **Stored bytes (2026-11-30, #4893 run).** No new table, rows or columns. The stored Capacity document grows by `slots`: 30,193 to 64,182 bytes on the measurement seed. The DTO section anticipates this.
+- **Measurement, m3, section 4 (2026-11-30, #4893 run).** Run on a postgres:18.7 container this run created: the 120,000-run evidence seed plus 14,011,200 samples (500 workers x 90 days, and one owner x 10 workers x 1 year); 4 CPUs, `shared_buffers` 128MB, `max_parallel_workers_per_gather` 2, warm cache, 20 timed requests per case.
+  - **Live p95:** owner 7d 0.17 s, 30d 0.60 s, 90d 0.59 s, `window=all` 1.09 s; admin all-users 7d 0.39 s, 30d 1.58 s, 90d 2.73 s. All pass at 4 s or less.
+  - **Stored all-time pass, usage data folded (the production steady state):** 2m54s and 2m58s, against base 2m52s and 2m52s. Pass at 5 minutes or less. The Capacity section build took 3.9 s against 1.2 s on base (about 2.7 s more).
+  - **Unfolded seed:** 4m59s, dominated by Spend (4m40s), 0.6 s under the bound.
+  - **Caveats:** admin all-users 90d has the least headroom. Serial, without parallel workers, it took about 7.2 s; four concurrent admin 90d requests reached 3.98 s. Production parallelism was not measured.
+- **Deferred, non-blocking review notes (2026-11-30, #4893 run).**
+  - An all-users handler future-only test.
+  - Skipping the owner outside-calendar count when `outside_before` is `-infinity`.
+  - Test-only wording for `AnalyticsSnapshot.DB()`.
+  - A `RunBuild` plan-mode restore test.
+  - Two evidence-harness guard tests.
