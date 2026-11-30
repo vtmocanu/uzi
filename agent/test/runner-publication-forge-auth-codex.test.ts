@@ -10,6 +10,7 @@ import { Outbox } from "../src/outbox.js";
 import { RunRunner } from "../src/runner.js";
 import { ActiveRunRegistry } from "../src/active-run-registry.js";
 import { CodexBoundaryError } from "../src/codex/safety.js";
+import { RequestError } from "../src/client.js";
 import type { StateRequest } from "../src/protocol.js";
 import { api, client, fakeGitlab, fx, git, gitlabClaim, installHarness } from "./runner-harness.js";
 import { backendServer } from "./git-http-backend-server.js";
@@ -233,4 +234,38 @@ it("a Codex capture scope that expires after a 200 park ack that ownership then 
   assert.ok(journaled, "the retained clone is journaled");
   const clonePath = (JSON.parse(journaled![1]!) as { clonePath: string }).clonePath;
   assert.ok(fs.existsSync(clonePath), `the journaled clone directory survives teardown: ${clonePath}`);
+});
+
+it("a typed non-fence, non-cancel interruption thrown from the hold's park send after the capture scope expires still closes the flight batcher and never reports failed", async () => {
+  const batchers: Array<{ closed: boolean }> = [];
+  const deadline = manualDeadline("shutdown");
+  const realReport = client.reportState;
+  let thrown = 0;
+  try {
+    const h = await codexAuthRun(r => {
+      const real = client.reportState.bind(client);
+      client.reportState = (async (...a: Parameters<typeof client.reportState>) => {
+        if ((a[1] as StateRequest).publication_hold_reason === HOLD) {
+          thrown++;
+          // The scope's deadline fires, then the send fails with a typed RequestError (not the signal's own reason):
+          // the report catch rethrows it before the authHold arm and the capture region treats it as a canonical
+          // interruption that never reaches the hold's continuation.
+          deadline.fire();
+          throw new RequestError("PATCH", "/api/state", 503, "synthetic outage after the capture scope expired");
+        }
+        return real(...a);
+      }) as typeof client.reportState;
+      const handle = (r as unknown as Proto).handleRecoveryExhausted!.bind(r);
+      (r as unknown as Proto).handleRecoveryExhausted = async (...a) => { batchers.push(a[4] as { closed: boolean }); return handle(...a); };
+      // The typed interruption legitimately unwinds out of execute(); the flight teardown has run by then.
+      const execute = r.execute.bind(r);
+      r.execute = async claim => { try { await execute(claim); } catch (e) { if (!(e instanceof RequestError)) throw e; } };
+    }, deadline.armDeadline);
+    assert.equal(thrown, 1, "the hold's park send was driven to throw once");
+    assert.ok(batchers.length >= 1 && batchers.every(b => b.closed), "the flight batcher is closed");
+    assert.equal(failed(h.claim.run_id).length, 0, "an interruption never reports failed");
+    assert.equal(announced(h.claim.run_id), false, "no hold announcement without a park");
+  } finally {
+    client.reportState = realReport;
+  }
 });
