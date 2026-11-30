@@ -54,7 +54,7 @@ Acceptance examples:
 - Forge silence: a route-table test of every worker route (refused or allowed for `eval_trial`); an agent test that a trial reaching delivery with an empty `forge_pat` throws before any network call, including the park and shutdown paths, using the existing fake-forge and fake-git fixtures.
 - Guard mutation results at `6f25eaa86`: in a disposable export, removing the worker claim check for a non-empty `forge_pat` made the focused agent test fail with `Missing expected exception`. With the API guard intact, the API route-table and refusal tests passed. Removing the API guard from `POST /runs/{id}/publish` then made the route-table test fail for both routers. The original tests passed with both guards present.
 - Sequential admission, spend threshold and no-human endings: evalsvc unit tests with a fake clock and fake usage.
-- E2E: `e2e/forge-fake/` gains no route; a phase asserting zero forge writes for an eval is listed as owed in the PR, not run in-run.
+- E2E phase 78 `eval-zero-forge-writes` (issue #4863) adds one log line to the fake forge's label-create handler and no route. The hosted exact-head PASS and hosted M-git mutation dispatch are landing obligations.
 
 ## Milestones
 
@@ -80,7 +80,7 @@ Acceptance: examples 2 and 3; cancel stops admission and cancels the active tria
 - The bound legacy ephemeral worker could not claim. Reaping freed the slot, and the capable replacement claimed the trial.
 - The local `TestEvalWorkerFlowLiveDB` runtime was 4.42 seconds on the one-trial foundation and 6.10 seconds with the repeated-trial and restart cases on PostgreSQL 18. The expanded test covers two additional scenarios. CI critical-path, queue, rerun and cache effects remain unmeasured.
 - The PostgreSQL 18 repair checks also cover receipt replay after expiry and cap eviction, safe trial reasons, the spend-stop capacity release, progress past a contended owner, claim refusal after tool policy changes, and both cancel/delete orderings. A locally built CLI exercised control and human and JSON reports through the LiveDB-backed HTTP API.
-- The zero-forge-writes E2E phase remains owed as specified in Testing decisions. Exact-head CI and packaged Codex evidence remain landing checks. The local private-CA build stopped at the same Dockerfile step on the merged candidate and the pinned default-branch base.
+- Phase 78 `eval-zero-forge-writes` (issue #4863) is recorded under Testing decisions. Exact-head CI and packaged Codex evidence remain landing checks. The local private-CA build stopped at the same Dockerfile step on the merged candidate and the pinned default-branch base.
 
 ## Decision Log
 
