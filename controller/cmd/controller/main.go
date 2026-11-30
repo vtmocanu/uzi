@@ -1,7 +1,7 @@
 // Command controller is the uzi hosted-worker controller (PRD #58).
 //
-// It runs one loop: poll the api for the hosted fleet's desired state and drive
-// the cluster towards it. It listens on no port — every exchange is outbound to
+// It polls the api for the hosted fleet's desired state and applies it to the
+// cluster. It listens on no port — every exchange is outbound to
 // the api — and it is the only uzi component that holds kube-apiserver
 // credentials (Decision 1). Nothing here writes to the database; the api owns all
 // state, this process owns only the cluster.
@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -262,6 +263,54 @@ func main() {
 		timer.Stop()
 		log.Info("pod epoch initial subscription", "synced", synced)
 	}
+	if cfg.Holdout.Namespace != "" {
+		rawNamespace, err := os.ReadFile(serviceAccountNamespaceFile)
+		ownNamespace := strings.TrimSpace(string(rawNamespace))
+		if err != nil || ownNamespace == "" || ownNamespace == cfg.Holdout.Namespace || ownNamespace == cfg.Holdout.EvidenceNamespace {
+			log.Error("holdout namespaces must be separate from the controller")
+			os.Exit(1)
+		}
+		holdoutCfg := materializerCfg
+		holdoutCfg.DockerNamespace = cfg.Holdout.Namespace
+		creator, err := kube.NewHoldoutPodCreator(restCfg)
+		if err != nil {
+			log.Error("holdout Kubernetes client", "error", err)
+			os.Exit(1)
+		}
+		evidence := kube.HoldoutNodeEvidence{Client: kubeClient, Namespace: cfg.Holdout.EvidenceNamespace}
+		holdouts, err := kube.NewHoldoutReconciler(client, kubeClient, creator, holdoutCfg, cfg.Holdout.WorkerImage, evidence)
+		if err != nil {
+			log.Error("holdout controller configuration", "error", err)
+			os.Exit(1)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runHoldoutReconcile(ctx, cfg.PollInterval, holdouts, log)
+		}()
+		defer func() {
+			stop()
+			<-done
+		}()
+	}
 	loop.Run(ctx)
-	log.Info("controller stopped")
+	log.Info("controller stopping")
+}
+
+func runHoldoutReconcile(ctx context.Context, interval time.Duration, holdouts *kube.HoldoutReconciler, log *slog.Logger) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	var cursor string
+	for ctx.Err() == nil {
+		next, err := holdouts.Reconcile(ctx, cursor)
+		if err != nil && ctx.Err() == nil {
+			log.Warn("holdout reconcile did not complete")
+		}
+		cursor = next
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }

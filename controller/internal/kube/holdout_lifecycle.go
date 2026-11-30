@@ -351,7 +351,7 @@ func holdoutContainersMatch(want, got []corev1.Container) bool {
 	}
 	for i, a := range want {
 		b := got[i]
-		if a.Name != b.Name || a.Image != b.Image ||
+		if a.Name != b.Name || a.Image != b.Image || a.ImagePullPolicy != b.ImagePullPolicy ||
 			!apiequality.Semantic.DeepEqual(a.Command, b.Command) ||
 			!apiequality.Semantic.DeepEqual(a.Args, b.Args) ||
 			!apiequality.Semantic.DeepEqual(a.Env, b.Env) ||

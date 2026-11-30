@@ -24,7 +24,7 @@ const (
 	holdoutStageVolume       = "holdout-stage"
 	holdoutAcquisitionVolume = "holdout-acquisition"
 	holdoutJoinVolume        = "holdout-join"
-	holdoutDeadline          = int64(300)
+	holdoutDeadline          = int64(600)
 )
 
 var holdoutPinnedImage = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}$`)
@@ -70,10 +70,11 @@ func RenderHoldoutPod(attempt HoldoutPodSpec, cfg RenderConfig) (*corev1.Pod, er
 	socket := corev1.VolumeMount{Name: dindSocketVolume, MountPath: dindSocketDir}
 	secretPath := cfg.tokenPath()
 	worker := corev1.Container{
-		Name:    workerContainerName,
-		Image:   attempt.WorkerImage,
-		Command: slices.Clone(attempt.WorkerCommand),
-		Args:    slices.Clone(attempt.WorkerArgs),
+		Name:            workerContainerName,
+		Image:           attempt.WorkerImage,
+		ImagePullPolicy: corev1.PullNever,
+		Command:         slices.Clone(attempt.WorkerCommand),
+		Args:            slices.Clone(attempt.WorkerArgs),
 		Env: []corev1.EnvVar{
 			{Name: "DOCKER_HOST", Value: dockerHostValue},
 			{Name: "UZI_API_URL", Value: cfg.APIURL},
@@ -107,12 +108,21 @@ func RenderHoldoutPod(attempt HoldoutPodSpec, cfg RenderConfig) (*corev1.Pod, er
 		},
 	}
 
+	joinItems := []corev1.KeyToPath{{Key: tokenKey, Path: tokenKey}}
+	if len(cfg.APICAPEM) != 0 {
+		joinItems = append(joinItems, corev1.KeyToPath{Key: caCertKey, Path: caCertKey})
+		worker.Env = append(worker.Env, corev1.EnvVar{Name: "NODE_EXTRA_CA_CERTS", Value: cfg.caCertPath()})
+	}
+
 	// Keep the daemon's budget fixed for this profile. These are outer container
 	// resources. Nested PID, scratch and per-suite time limits belong to the
 	// execution contract and need live enforcement evidence.
 	cfg.DinDRequestCPU, cfg.DinDLimitCPU = "1", "1"
 	cfg.DinDRequestMemory, cfg.DinDLimitMemory = "2Gi", "2Gi"
 	daemon := dindContainer(cfg)
+	daemon.ImagePullPolicy = corev1.PullNever
+	helper := dindInitContainer(cfg)
+	helper.ImagePullPolicy = corev1.PullNever
 	daemon.VolumeMounts = []corev1.VolumeMount{
 		{Name: stage.Name, MountPath: stage.MountPath, ReadOnly: true},
 		socket,
@@ -151,7 +161,7 @@ func RenderHoldoutPod(attempt HoldoutPodSpec, cfg RenderConfig) (*corev1.Pod, er
 			Tolerations:                   slices.Clone(cfg.Tolerations),
 			PriorityClassName:             cfg.PriorityClassName,
 			Affinity:                      dockerNodeAntiAffinity(protocol.DesiredWorker{Docker: true}),
-			InitContainers:                []corev1.Container{dindInitContainer(cfg), daemon},
+			InitContainers:                []corev1.Container{helper, daemon},
 			Containers:                    []corev1.Container{worker},
 			Volumes: []corev1.Volume{
 				{Name: dindSocketVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
@@ -167,7 +177,7 @@ func RenderHoldoutPod(attempt HoldoutPodSpec, cfg RenderConfig) (*corev1.Pod, er
 				{Name: holdoutJoinVolume, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
 					SecretName:  attempt.JoinSecretName,
 					DefaultMode: ptr(int32(0440)),
-					Items:       []corev1.KeyToPath{{Key: tokenKey, Path: tokenKey}},
+					Items:       joinItems,
 				}}},
 			},
 		},

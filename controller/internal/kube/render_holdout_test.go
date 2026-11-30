@@ -26,6 +26,27 @@ func holdoutRenderInput() (HoldoutPodSpec, RenderConfig) {
 	}
 }
 
+func TestRenderHoldoutPodProjectsAPICA(t *testing.T) {
+	attempt, cfg := holdoutRenderInput()
+	cfg.APICAPEM = []byte("api CA")
+	pod, err := RenderHoldoutPod(attempt, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(pod.Spec.Containers[0].Env, func(v corev1.EnvVar) bool {
+		return v.Name == "NODE_EXTRA_CA_CERTS" && v.Value == cfg.caCertPath()
+	}) {
+		t.Fatal("worker lacks the projected API CA path")
+	}
+	for _, volume := range pod.Spec.Volumes {
+		if volume.Name == holdoutJoinVolume && volume.Secret != nil &&
+			slices.Contains(volume.Secret.Items, corev1.KeyToPath{Key: caCertKey, Path: caCertKey}) {
+			return
+		}
+	}
+	t.Fatal("join volume does not project the API CA")
+}
+
 func TestRenderHoldoutPodRefusesFallback(t *testing.T) {
 	attempt, cfg := holdoutRenderInput()
 	cfg.DinDNonRootless = true
@@ -56,7 +77,7 @@ func TestRenderHoldoutPodAttemptIdentityAndLifecycle(t *testing.T) {
 	}
 	spec := pod.Spec
 	if spec.RestartPolicy != corev1.RestartPolicyNever || spec.ActiveDeadlineSeconds == nil ||
-		*spec.ActiveDeadlineSeconds != 300 || spec.TerminationGracePeriodSeconds == nil ||
+		*spec.ActiveDeadlineSeconds != 600 || spec.TerminationGracePeriodSeconds == nil ||
 		*spec.TerminationGracePeriodSeconds != 10 {
 		t.Fatalf("unexpected Pod lifecycle: restart=%s deadline=%v grace=%v",
 			spec.RestartPolicy, spec.ActiveDeadlineSeconds, spec.TerminationGracePeriodSeconds)
@@ -148,6 +169,12 @@ func TestRenderHoldoutPodVolumeIsolation(t *testing.T) {
 	worker := pod.Spec.Containers[0]
 	helper, daemon := pod.Spec.InitContainers[0], pod.Spec.InitContainers[1]
 	stage := corev1.VolumeMount{Name: "holdout-stage", MountPath: "/var/lib/uzi-holdout/stage"}
+	for _, c := range []corev1.Container{worker, helper, daemon} {
+		if c.ImagePullPolicy != corev1.PullNever {
+			t.Fatal("holdout profile permits runtime Kubernetes image pulls")
+		}
+	}
+
 	readOnlyStage := stage
 	readOnlyStage.ReadOnly = true
 	socket := corev1.VolumeMount{Name: "dind-sock", MountPath: "/run/dind"}
