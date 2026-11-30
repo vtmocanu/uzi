@@ -67,15 +67,26 @@ func codeCrossCheckAdvisoryText(cc store.CrossCheck, rc store.GetSlackRunContext
 // and leaves the advisory absent — it never blocks the completion message nor reads as a
 // failed check.
 func (n *Notifier) codeCrossCheckAdvisory(ctx context.Context, rc store.GetSlackRunContextRow) string {
-	cc, err := n.store.GetCodeCrossCheckForOwner(ctx, store.GetCodeCrossCheckForOwnerParams{LeadRunID: rc.ID, UserID: rc.UserID})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ""
-	}
+	text, err := n.codeCrossCheckAdvisoryErr(ctx, rc)
 	if err != nil {
 		n.logf("load code cross-check summary", err)
 		return ""
 	}
-	return codeCrossCheckAdvisoryText(cc, rc)
+	return text
+}
+
+// codeCrossCheckAdvisoryErr is codeCrossCheckAdvisory with the read failure returned instead
+// of logged and swallowed, so the notification-class gate can treat an unreadable summary as
+// attention (PRD #4849 D-g). No row is ("", nil).
+func (n *Notifier) codeCrossCheckAdvisoryErr(ctx context.Context, rc store.GetSlackRunContextRow) (string, error) {
+	cc, err := n.store.GetCodeCrossCheckForOwner(ctx, store.GetCodeCrossCheckForOwnerParams{LeadRunID: rc.ID, UserID: rc.UserID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return codeCrossCheckAdvisoryText(cc, rc), nil
 }
 
 // withCodeCrossCheckAdvisory appends the advisory as its own context block (a distinct

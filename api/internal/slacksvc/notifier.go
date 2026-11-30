@@ -332,6 +332,9 @@ type notifyEvent struct {
 	// deliveryID is the notifications row of a durable delivery (issue #1675); handleNotify
 	// stamps it delivered on success. Zero for a non-durable notification.
 	deliveryID uuid.UUID
+	// kind is the notifications.kind of the notification (SlackRender.Kind); empty or unknown
+	// classifies as account (classOfKind, PRD #4849).
+	kind string
 }
 
 // healthEvent is a run-health flag change (PRD #47 M4). nudge is set only when the
@@ -397,7 +400,7 @@ func (n *Notifier) PublishNotification(userID uuid.UUID, r notifysvc.SlackRender
 		r.DeliveryID = uuid.Nil
 	}
 	select {
-	case n.notifyCh <- notifyEvent{userID: userID, title: r.Title, body: r.Body, link: r.Link, linkLabel: r.LinkLabel, emoji: r.Emoji, facts: r.Facts, deliveryTag: r.DeliveryTag, codexAccount: r.CodexAccount, credential: r.Credential, deliveryID: r.DeliveryID}:
+	case n.notifyCh <- notifyEvent{userID: userID, title: r.Title, body: r.Body, link: r.Link, linkLabel: r.LinkLabel, emoji: r.Emoji, facts: r.Facts, deliveryTag: r.DeliveryTag, codexAccount: r.CodexAccount, credential: r.Credential, deliveryID: r.DeliveryID, kind: r.Kind}:
 	default:
 		n.logger.Warn("slack: notifier queue full, dropping notification", "user", userID.String())
 	}

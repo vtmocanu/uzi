@@ -527,8 +527,8 @@ func parityRuns() []parityRunSpec {
 // --- notifications
 
 type parityNotification struct {
-	// kind is the notification kind the producer publishes. notifyEvent carries no kind yet, so it
-	// only labels the step; the notifier renders from the fields alone.
+	// kind is the notification kind the producer publishes. It labels the step and is passed to
+	// notifyEvent.kind; the rendered message does not depend on it.
 	kind string
 	ev   notifyEvent
 }
@@ -541,6 +541,7 @@ func parityNotifications() []parityNotification {
 	}
 	n := func(kind string, ev notifyEvent) parityNotification {
 		ev.userID = parityUser
+		ev.kind = kind
 		return parityNotification{kind: kind, ev: ev}
 	}
 	return []parityNotification{
