@@ -5,6 +5,8 @@ import (
 	"errors"
 	"math/big"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
+	"github.com/vtmocanu/uzi/api/internal/evalsvc/stats"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -119,7 +123,7 @@ func TestCompareIssuePairedLiveDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantExclusions := []ComparisonExclusion{{EvalID: mismatch, Reason: "fingerprint_mismatch"}, {EvalID: newerUnpaired, Reason: "superseded_snapshot"}}
+	wantExclusions := []apitypes.EvalComparisonExclusion{{EvalID: mismatch, Reason: "fingerprint_mismatch"}, {EvalID: newerUnpaired, Reason: "superseded_snapshot"}}
 	if all.PassRateDifferenceStatus != "not assessed" || all.Fingerprint != one.Fingerprint || len(all.EvalIDs) != 6 || !reflect.DeepEqual(all.ExcludedEvals, wantExclusions) {
 		t.Fatalf("unexpected eval selection: %+v", all)
 	}
@@ -134,7 +138,7 @@ func TestCompareIssuePairedLiveDB(t *testing.T) {
 		t.Fatalf("unexpected pass counts or exclusions: %+v %+v", a, b)
 	}
 	for _, tc := range []struct {
-		metric ComparisonMetric
+		metric apitypes.EvalComparisonMetric
 		issues int
 		diff   float64
 		better string
@@ -151,7 +155,7 @@ func TestCompareIssuePairedLiveDB(t *testing.T) {
 		}
 	}
 	found, err := f.svc.Compare(ctx, owner, nil, strings.ToUpper(all.Fingerprint))
-	if err != nil || !reflect.DeepEqual(found.Quality.Paired, all.Quality.Paired) || !reflect.DeepEqual(found.EvalIDs, all.EvalIDs) {
+	if err != nil || !reflect.DeepEqual(found.Quality.EvalPaired, all.Quality.EvalPaired) || !reflect.DeepEqual(found.EvalIDs, all.EvalIDs) {
 		t.Fatalf("fingerprint selection: %+v, %v", found, err)
 	}
 	for _, selection := range [][]uuid.UUID{{anchor}, {anchor, uuid.New()}} {
@@ -163,7 +167,7 @@ func TestCompareIssuePairedLiveDB(t *testing.T) {
 		t.Errorf("partial ID lookup error: %v", err)
 	}
 
-	checkCosts := func(result Comparison, knownIssues int) {
+	checkCosts := func(result apitypes.EvalComparison, knownIssues int) {
 		t.Helper()
 		if !reflect.DeepEqual(result.TradeOff.NonDominated, []string{"a"}) ||
 			!reflect.DeepEqual(result.TradeOff.UnknownCost, []string{"b"}) ||
@@ -208,31 +212,44 @@ func TestCompareIssuePairedLiveDB(t *testing.T) {
 }
 
 func TestCompareDiscoveryTimeoutLiveDB(t *testing.T) {
-	f := newArtifactFixture(t, strings.Repeat("b", 40), 0)
+	base := strings.Repeat("b", 40)
+	f := newArtifactFixture(t, base, 0)
 	ctx := t.Context()
+	var repo uuid.UUID
+	if err := f.pool.QueryRow(ctx, "SELECT repo_id FROM evals WHERE id=$1", f.evalID).Scan(&repo); err != nil {
+		t.Fatal(err)
+	}
+	id := seedComparisonCoverageEval(t, f, repo, 100, 1, base)
+	anchor := runComparisonCoverage(t, f, id)
 	tx, err := f.pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := setComparisonDiscoveryTimeout(ctx, tx, comparisonDiscoveryTimeout); err != nil {
-		t.Fatal(err)
-	}
+
 	var configured string
-	if err := tx.QueryRow(ctx, "SHOW statement_timeout").Scan(&configured); err != nil || configured != "2s" {
-		t.Fatalf("statement_timeout = %q, error = %v", configured, err)
+	probe := &comparisonQueryProbe{DBTX: tx, queryOverride: func(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+		if err := tx.QueryRow(ctx, "SHOW statement_timeout").Scan(&configured); err != nil {
+			return nil, err
+		}
+		return tx.Query(ctx, sql, args...)
+	}}
+	q := store.New(probe)
+	found, err := loadComparisonEvals(ctx, tx, q, f.worker.UserID, nil, anchor.Fingerprint)
+	if err != nil || len(found) != 1 || found[0].ID != id || configured != "2s" {
+		t.Fatalf("discovery control: found %v, statement_timeout=%q, error=%v", found, configured, err)
 	}
-	previous, err := setComparisonDiscoveryTimeout(ctx, tx, "5ms")
-	if err != nil || previous != configured {
-		t.Fatalf("previous timeout = %q, error = %v", previous, err)
+
+	probe.queryOverride = func(ctx context.Context, _ string, _ ...any) (pgx.Rows, error) {
+		// Exercise a real PostgreSQL timeout at the metadata query without a two-second wait.
+		if _, err := setComparisonDiscoveryTimeout(ctx, tx, "5ms"); err != nil {
+			return nil, err
+		}
+		return tx.Query(ctx, "SELECT pg_sleep(0.1)")
 	}
-	_, err = tx.Exec(ctx, "SELECT pg_sleep(0.1)")
-	if err == nil {
-		t.Fatal("discovery timeout did not cancel a statement")
-	}
-	mapped := comparisonDiscoveryError(err)
-	if !errors.Is(mapped, ErrInvalidRequest) || !strings.Contains(mapped.Error(), "discovery incomplete, use explicit eval IDs") {
-		t.Fatalf("timeout mapped to %v", mapped)
+	found, err = loadComparisonEvals(ctx, tx, q, f.worker.UserID, nil, anchor.Fingerprint)
+	if !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "discovery incomplete, use explicit eval IDs") || len(found) != 0 {
+		t.Fatalf("timed out discovery: found %v, error=%v", found, err)
 	}
 }
 
@@ -283,12 +300,16 @@ func TestCompareTrialClassification(t *testing.T) {
 
 type comparisonQueryProbe struct {
 	store.DBTX
-	query string
-	args  []any
+	query         string
+	args          []any
+	queryOverride func(context.Context, string, ...any) (pgx.Rows, error)
 }
 
 func (p *comparisonQueryProbe) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
 	p.query, p.args = sql, args
+	if p.queryOverride != nil {
+		return p.queryOverride(ctx, sql, args...)
+	}
 	return p.DBTX.Query(ctx, sql, args...)
 }
 
@@ -367,7 +388,7 @@ func TestCompareEqualDecimalCosts(t *testing.T) {
 	for range 3 {
 		differences = appendPairedDifference(differences, left.cost, right.cost)
 	}
-	metric := (&Comparison{}).metric(differences, [32]byte{}, false)
+	metric := comparisonMetric(&apitypes.EvalComparison{}, differences, [32]byte{}, false)
 	if metric.Mean == nil || *metric.Mean != 0 || metric.Status != "insufficient data" || metric.BetterCandidate != "" {
 		t.Fatalf("equal decimal means should tie: %+v", metric)
 	}
@@ -383,8 +404,62 @@ func TestCompareBootstrapExactZeroEndpoint(t *testing.T) {
 		right.add(big.NewRat(1, 1))
 		differences = appendPairedDifference(differences, left, right)
 	}
-	got := (&Comparison{Candidates: [2]ComparisonCandidate{{Label: "a"}, {Label: "b"}}}).metric(differences, comparisonSeed(ids), false)
+	got := comparisonMetric(&apitypes.EvalComparison{Candidates: [2]apitypes.EvalComparisonCandidate{{Label: "a"}, {Label: "b"}}}, differences, comparisonSeed(ids), false)
 	if got.Interval == nil || got.Interval.Lower != 0 || got.Status != "insufficient data" || got.BetterCandidate != "" {
 		t.Fatalf("expected an interval touching zero with no better candidate, got %+v (interval %+v)", got, got.Interval)
+	}
+}
+
+func TestCompareBootstrapIgnoresExcludedSnapshot(t *testing.T) {
+	candidates := []comparisonCandidate{
+		{ID: uuid.UUID{15: 20}, Label: "a", Fingerprint: "a"},
+		{ID: uuid.UUID{15: 21}, Label: "b", Fingerprint: "b"},
+	}
+	result := apitypes.EvalComparison{Candidates: [2]apitypes.EvalComparisonCandidate{
+		{Label: "a", Fingerprint: "a"}, {Label: "b", Fingerprint: "b"},
+	}}
+	evals := make(map[uuid.UUID]*comparisonEval)
+	var ids []uuid.UUID
+	for i, amount := range []int{1, 2, 4, 8, 16, 32, 64, 128} {
+		id := uuid.UUID{15: byte(i + 1)}
+		var cost, zero pgtype.Numeric
+		if err := cost.Scan(strconv.Itoa(amount)); err != nil {
+			t.Fatal(err)
+		}
+		if err := zero.Scan("0"); err != nil {
+			t.Fatal(err)
+		}
+		evals[id] = &comparisonEval{
+			ID: id, Issue: comparisonIssue{IID: int64(i + 1)}, Snapshot: comparisonSnapshot{Base: "current"},
+			Candidates: candidates,
+			Trials: []store.ListEvalComparisonTrialsRow{
+				{CandidateID: candidates[0].ID, Status: "completed", LeadVerdict: "pass", LeadScores: []byte("[3,3,3,3,3,3]"),
+					PatchSize: pgtype.Int8{Int64: 1, Valid: true}, CostStatus: pgtype.Text{String: "metered", Valid: true}, CostUsd: cost},
+				{CandidateID: candidates[1].ID, Status: "completed", LeadVerdict: "pass", LeadScores: []byte("[3,3,3,3,3,3]"),
+					PatchSize: pgtype.Int8{Int64: 1, Valid: true}, CostStatus: pgtype.Text{String: "metered", Valid: true}, CostUsd: zero},
+			},
+		}
+		ids = append(ids, id)
+	}
+	excludedID := uuid.UUID{15: 9}
+	excluded := *evals[ids[0]]
+	excluded.ID = excludedID
+	excluded.Snapshot.Base = "older"
+	evals[excludedID] = &excluded
+
+	want, err := compareIssues(result, evals, ids, stats.WeightUnits{}, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := compareIssues(result, evals, append(ids, excludedID), stats.WeightUnits{}, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.EvalIDs, want.EvalIDs) ||
+		!slices.Equal(got.ExcludedEvals, []apitypes.EvalComparisonExclusion{{EvalID: excludedID, Reason: "superseded_snapshot"}}) {
+		t.Fatalf("selected %v, excluded %v", got.EvalIDs, got.ExcludedEvals)
+	}
+	if want.CostUSD.Interval == nil || !reflect.DeepEqual(got.CostUSD.Interval, want.CostUSD.Interval) {
+		t.Fatalf("adding an excluded snapshot changed the cost interval from %v to %v", want.CostUSD.Interval, got.CostUSD.Interval)
 	}
 }

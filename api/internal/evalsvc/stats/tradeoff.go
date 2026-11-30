@@ -1,6 +1,10 @@
 package stats
 
-import "math/big"
+import (
+	"math/big"
+
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
+)
 
 const (
 	qualityTerm = iota
@@ -11,23 +15,6 @@ const (
 // WeightUnits stores each weight in hundredths of the requested 0–100 range.
 type WeightUnits [3]int16
 
-type Weights struct {
-	Quality    float64 `json:"quality"`
-	Cost       float64 `json:"cost"`
-	ActiveTime float64 `json:"active_time"`
-}
-
-type Estimate struct {
-	Value *float64 `json:"value"`
-	N     int      `json:"n"`
-}
-
-type Estimates struct {
-	Quality  Estimate `json:"quality"`
-	CostUSD  Estimate `json:"cost_usd"`
-	ActiveMS Estimate `json:"active_ms"`
-}
-
 // IssueValues holds trial means from the selected snapshot for one issue.
 type IssueValues struct {
 	Quality  *big.Rat
@@ -37,41 +24,24 @@ type IssueValues struct {
 	UnknownCost bool
 }
 
-type TradeOff struct {
-	Descriptive        bool     `json:"descriptive"`
-	NonDominated       []string `json:"non_dominated"`
-	UnknownCost        []string `json:"unknown_cost"`
-	UnavailableQuality []string `json:"unavailable_quality"`
-}
-
-type Composite struct {
-	Descriptive      bool        `json:"descriptive"`
-	Status           string      `json:"status"`
-	WeightSource     string      `json:"weight_source"`
-	Weights          Weights     `json:"weights"`
-	EffectiveWeights Weights     `json:"effective_weights"`
-	DroppedTerms     []string    `json:"dropped_terms"`
-	Scores           [2]*float64 `json:"scores"`
-}
-
 type termEstimate struct {
 	value *big.Rat
 	n     int
 }
 
-func (e termEstimate) display() Estimate {
+func (e termEstimate) display() apitypes.EvalEstimate {
 	if e.value == nil {
-		return Estimate{}
+		return apitypes.EvalEstimate{}
 	}
 	value, _ := e.value.Float64()
-	return Estimate{Value: &value, N: e.n}
+	return apitypes.EvalEstimate{Value: &value, N: e.n}
 }
 
 type terms [3][2]termEstimate
 
 // Describe computes equal-weight issue estimates and descriptive comparisons.
 // Labels and scores follow the same candidate order as each issue pair.
-func Describe(issues [][2]IssueValues, labels [2]string, units WeightUnits, source string) ([2]Estimates, TradeOff, Composite) {
+func Describe(issues [][2]IssueValues, labels [2]string, units WeightUnits, source string) ([2]apitypes.EvalEstimates, apitypes.EvalTradeOff, apitypes.EvalComposite) {
 	var unknownCost [2]bool
 	for _, issue := range issues {
 		for side, v := range issue {
@@ -88,9 +58,9 @@ func Describe(issues [][2]IssueValues, labels [2]string, units WeightUnits, sour
 		}),
 		estimateTerm(issues, func(_ int, v IssueValues) *big.Rat { return v.ActiveMS }),
 	}
-	var estimates [2]Estimates
+	var estimates [2]apitypes.EvalEstimates
 	for side := range estimates {
-		estimates[side] = Estimates{
+		estimates[side] = apitypes.EvalEstimates{
 			Quality: values[qualityTerm][side].display(), CostUSD: values[costTerm][side].display(),
 			ActiveMS: values[activeTimeTerm][side].display(),
 		}
@@ -132,8 +102,8 @@ func (e *termEstimate) add(value *big.Rat) {
 	e.n++
 }
 
-func tradeOff(values terms, labels [2]string) TradeOff {
-	result := TradeOff{
+func tradeOff(values terms, labels [2]string) apitypes.EvalTradeOff {
+	result := apitypes.EvalTradeOff{
 		Descriptive: true, NonDominated: []string{}, UnknownCost: []string{}, UnavailableQuality: []string{},
 	}
 	for side, label := range labels {
@@ -162,10 +132,10 @@ func tradeOff(values terms, labels [2]string) TradeOff {
 	return result
 }
 
-func composite(values terms, units WeightUnits, source string) Composite {
-	result := Composite{
+func composite(values terms, units WeightUnits, source string) apitypes.EvalComposite {
+	result := apitypes.EvalComposite{
 		Descriptive: true, Status: "unavailable", WeightSource: source, DroppedTerms: []string{},
-		Weights: Weights{Quality: float64(units[0]) / 100, Cost: float64(units[1]) / 100, ActiveTime: float64(units[2]) / 100},
+		Weights: apitypes.EvalWeights{Quality: float64(units[0]) / 100, Cost: float64(units[1]) / 100, ActiveTime: float64(units[2]) / 100},
 	}
 	var sum int
 	for term, name := range [...]string{"quality", "cost", "active_time"} {
@@ -199,7 +169,7 @@ func composite(values terms, units WeightUnits, source string) Composite {
 			scores[side] += weight * normalized
 		}
 	}
-	result.EffectiveWeights = Weights{Quality: effective[0], Cost: effective[1], ActiveTime: effective[2]}
+	result.EffectiveWeights = apitypes.EvalWeights{Quality: effective[0], Cost: effective[1], ActiveTime: effective[2]}
 	result.Scores = [2]*float64{&scores[0], &scores[1]}
 	return result
 }

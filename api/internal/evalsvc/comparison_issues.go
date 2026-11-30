@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/evalgrade"
 	"github.com/vtmocanu/uzi/api/internal/evalsvc/stats"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -24,7 +25,7 @@ type comparisonSide struct {
 	graded      bool
 	infra       []uuid.UUID
 	noQuality   []uuid.UUID
-	stopped     []ComparisonStoppedTrial
+	stopped     []apitypes.EvalComparisonStoppedTrial
 	quality     comparisonMean
 	cost        comparisonMean
 	unknownCost bool
@@ -41,7 +42,7 @@ func (m *comparisonMean) add(value *big.Rat) {
 	m.n++
 }
 
-func compareIssues(result Comparison, evals map[uuid.UUID]*comparisonEval, ids []uuid.UUID, weights stats.WeightUnits, weightSource string) (Comparison, error) {
+func compareIssues(result apitypes.EvalComparison, evals map[uuid.UUID]*comparisonEval, ids []uuid.UUID, weights stats.WeightUnits, weightSource string) (apitypes.EvalComparison, error) {
 	// Preserve the query order for snapshot recency and deterministic bootstrap inputs.
 	snapshotsByIssue := make(map[comparisonIssue][]*comparisonSnapshotTrials)
 	var issues []comparisonIssue
@@ -64,7 +65,7 @@ func compareIssues(result Comparison, evals map[uuid.UUID]*comparisonEval, ids [
 		}
 		snapshot.evals = append(snapshot.evals, e)
 		if err := snapshot.add(e, result.Candidates[0].Fingerprint); err != nil {
-			return Comparison{}, err
+			return apitypes.EvalComparison{}, err
 		}
 	}
 
@@ -85,7 +86,7 @@ func compareIssues(result Comparison, evals map[uuid.UUID]*comparisonEval, ids [
 	var issueValues [][2]stats.IssueValues
 	passPairs := 0
 	for _, issue := range issues {
-		snapshot := result.chooseSnapshot(snapshotsByIssue[issue])
+		snapshot := chooseComparisonSnapshot(&result, snapshotsByIssue[issue])
 		if snapshot == nil {
 			continue
 		}
@@ -129,10 +130,10 @@ func compareIssues(result Comparison, evals map[uuid.UUID]*comparisonEval, ids [
 	if passPairs < 3 {
 		result.PassRateDifferenceStatus = "insufficient data"
 	}
-	seed := comparisonSeed(ids)
-	result.Quality = result.metric(quality, seed, true)
-	result.CostUSD = result.metric(cost, seed, false)
-	result.ActiveMS = result.metric(active, seed, false)
+	seed := comparisonSeed(result.EvalIDs)
+	result.Quality = comparisonMetric(&result, quality, seed, true)
+	result.CostUSD = comparisonMetric(&result, cost, seed, false)
+	result.ActiveMS = comparisonMetric(&result, active, seed, false)
 	labels := [2]string{result.Candidates[0].Label, result.Candidates[1].Label}
 	estimates, tradeOff, composite := stats.Describe(issueValues, labels, weights, weightSource)
 	result.TradeOff, result.Composite = tradeOff, composite
@@ -142,7 +143,7 @@ func compareIssues(result Comparison, evals map[uuid.UUID]*comparisonEval, ids [
 	return result, nil
 }
 
-func (c *Comparison) chooseSnapshot(snapshots []*comparisonSnapshotTrials) *comparisonSnapshotTrials {
+func chooseComparisonSnapshot(c *apitypes.EvalComparison, snapshots []*comparisonSnapshotTrials) *comparisonSnapshotTrials {
 	if len(snapshots) == 1 {
 		return snapshots[0]
 	}
@@ -162,7 +163,7 @@ func (c *Comparison) chooseSnapshot(snapshots []*comparisonSnapshotTrials) *comp
 			if chosen == nil {
 				reason = "no_paired_graded_snapshot"
 			}
-			c.exclude(e, reason)
+			excludeComparisonEval(c, e, reason)
 		}
 	}
 	return chosen
@@ -204,7 +205,7 @@ func (s *comparisonSide) addTrial(row store.ListEvalComparisonTrialsRow, cross b
 		reason := publicTrialFailureReason(row.FailureReason.String)
 		trial.FailureReason = &reason
 		if trial.Status == "not_started" {
-			s.stopped = append(s.stopped, ComparisonStoppedTrial{ID: row.ID, Reason: reason})
+			s.stopped = append(s.stopped, apitypes.EvalComparisonStoppedTrial{ID: row.ID, Reason: reason})
 		}
 	}
 	countGradedTrial(&s.count, trial, verdict)
@@ -276,9 +277,10 @@ func appendPairedDifference(differences []*big.Rat, a, b comparisonMean) []*big.
 	return append(differences, aMean.Sub(aMean, bMean))
 }
 
-func (c *Comparison) metric(differences []*big.Rat, seed [32]byte, higherIsBetter bool) ComparisonMetric {
-	metric := ComparisonMetric{Paired: stats.Bootstrap(differences, seed), Status: "insufficient data"}
-	if direction := metric.Direction(); direction != 0 {
+func comparisonMetric(c *apitypes.EvalComparison, differences []*big.Rat, seed [32]byte, higherIsBetter bool) apitypes.EvalComparisonMetric {
+	paired := stats.Bootstrap(differences, seed)
+	metric := apitypes.EvalComparisonMetric{EvalPaired: paired.EvalPaired, Status: "insufficient data"}
+	if direction := paired.Direction(); direction != 0 {
 		metric.Status = "separated"
 		better := 1
 		if (direction > 0) == higherIsBetter {

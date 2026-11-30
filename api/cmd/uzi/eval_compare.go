@@ -11,8 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/vtmocanu/uzi/api/internal/evalsvc"
-	"github.com/vtmocanu/uzi/api/internal/evalsvc/stats"
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/termsafe"
 	"github.com/vtmocanu/uzi/api/internal/uzicli"
 )
@@ -75,7 +74,7 @@ func evalCompareQuery(args []string, fingerprint string, hasFingerprint bool) (u
 }
 
 func renderEvalComparison(p *uzicli.Printer, body []byte) error {
-	var view evalsvc.Comparison
+	var view apitypes.EvalComparison
 	if err := json.Unmarshal(body, &view); err != nil {
 		return uzicli.Exitf(uzicli.ExitGeneric, "malformed eval comparison response")
 	}
@@ -107,7 +106,7 @@ func renderEvalComparison(p *uzicli.Printer, body []byte) error {
 	}
 	for _, item := range []struct {
 		name   string
-		metric evalsvc.ComparisonMetric
+		metric apitypes.EvalComparisonMetric
 	}{
 		{"Quality", view.Quality}, {"Metered cost (USD)", view.CostUSD}, {"Active time (ms)", view.ActiveMS},
 	} {
@@ -138,7 +137,7 @@ func renderEvalComparison(p *uzicli.Printer, body []byte) error {
 	return nil
 }
 
-func renderEvalTradeOffs(p *uzicli.Printer, view *evalsvc.Comparison) {
+func renderEvalTradeOffs(p *uzicli.Printer, view *apitypes.EvalComparison) {
 	if !view.TradeOff.Descriptive {
 		return
 	}
@@ -174,11 +173,11 @@ func renderEvalTradeOffs(p *uzicli.Printer, view *evalsvc.Comparison) {
 	}
 }
 
-func evalWeightsText(w stats.Weights) string {
+func evalWeightsText(w apitypes.EvalWeights) string {
 	return fmt.Sprintf("quality %.4g, cost %.4g, active time %.4g", w.Quality, w.Cost, w.ActiveTime)
 }
 
-func evalEstimateText(estimate stats.Estimate, fallback string) string {
+func evalEstimateText(estimate apitypes.EvalEstimate, fallback string) string {
 	if estimate.Value == nil {
 		return fallback
 	}

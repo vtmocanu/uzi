@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/clitoken"
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
@@ -157,7 +158,7 @@ func (h *Handler) setEvalWeights(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusForbidden, "eval weights require a user-scoped CLI token")
 		return
 	}
-	var req evalsvc.WeightRequest
+	var req apitypes.EvalWeightRequest
 	if err := httpx.DecodeJSONStrictBounded(r, &req, 1024); err != nil {
 		httpx.RespondDecodeError(w, err, "invalid eval weights")
 		return

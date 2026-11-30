@@ -10,38 +10,14 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/evalsvc/stats"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// WeightNumber keeps the exact JSON number for conversion to hundredths.
-type WeightNumber json.Number
-
-func (n *WeightNumber) UnmarshalJSON(raw []byte) error {
-	if len(raw) == 0 || raw[0] != '-' && (raw[0] < '0' || raw[0] > '9') {
-		return errors.New("expected a numeric weight")
-	}
-	var value json.Number
-	if err := json.Unmarshal(raw, &value); err != nil {
-		return err
-	}
-	*n = WeightNumber(value)
-	return nil
-}
-
-func (n WeightNumber) MarshalJSON() ([]byte, error) {
-	return json.Marshal(json.Number(n))
-}
-
-type WeightRequest struct {
-	Quality    WeightNumber `json:"quality"`
-	Cost       WeightNumber `json:"cost"`
-	ActiveTime WeightNumber `json:"active_time"`
-}
-
-func (s *Service) SetWeights(ctx context.Context, owner uuid.UUID, req WeightRequest) error {
+func (s *Service) SetWeights(ctx context.Context, owner uuid.UUID, req apitypes.EvalWeightRequest) error {
 	var weights stats.WeightUnits
-	for i, value := range [...]WeightNumber{req.Quality, req.Cost, req.ActiveTime} {
+	for i, value := range [...]apitypes.EvalWeightNumber{req.Quality, req.Cost, req.ActiveTime} {
 		units, ok := weightUnits(json.Number(value))
 		if !ok {
 			return ErrInvalidRequest

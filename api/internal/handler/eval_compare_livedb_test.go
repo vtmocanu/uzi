@@ -12,9 +12,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/auth"
 	"github.com/vtmocanu/uzi/api/internal/clitoken"
-	"github.com/vtmocanu/uzi/api/internal/evalsvc"
+
 	"github.com/vtmocanu/uzi/api/internal/forgesvc"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
 )
@@ -158,6 +159,10 @@ func testEvalWeightsRoute(t *testing.T, router http.Handler, pool *pgxpool.Pool,
 		t.Fatalf("equal weights did not round-trip: %+v", saved.Composite)
 	}
 	assertCode(put(otherToken, other), http.StatusNoContent)
+	afterOther := decodeEvalWeightsComparison(t, bearerReq(router, http.MethodGet, comparePath, token))
+	if afterOther.Composite.WeightSource != saved.Composite.WeightSource || afterOther.Composite.Weights != saved.Composite.Weights {
+		t.Fatalf("another owner's write changed the saved weights: %+v", afterOther.Composite)
+	}
 	assertCode(cookieReq(t, router, http.MethodPut, updatePath, jwt, custom), http.StatusNoContent)
 	baseline := bearerReq(router, http.MethodGet, comparePath, token)
 	assertCode(baseline, http.StatusOK)
@@ -205,7 +210,7 @@ func testEvalWeightsRoute(t *testing.T, router http.Handler, pool *pgxpool.Pool,
 	}
 }
 
-func assertEvalUnknownCost(t *testing.T, view *evalsvc.Comparison) {
+func assertEvalUnknownCost(t *testing.T, view *apitypes.EvalComparison) {
 	t.Helper()
 	if !view.TradeOff.Descriptive || !slices.Equal(view.TradeOff.NonDominated, []string{"a"}) ||
 		!slices.Equal(view.TradeOff.UnknownCost, []string{"b"}) ||
@@ -225,9 +230,9 @@ func assertEvalUnknownCost(t *testing.T, view *evalsvc.Comparison) {
 	}
 }
 
-func decodeEvalWeightsComparison(t *testing.T, rec *httptest.ResponseRecorder) evalsvc.Comparison {
+func decodeEvalWeightsComparison(t *testing.T, rec *httptest.ResponseRecorder) apitypes.EvalComparison {
 	t.Helper()
-	var view evalsvc.Comparison
+	var view apitypes.EvalComparison
 	if err := json.Unmarshal(rec.Body.Bytes(), &view); rec.Code != http.StatusOK || err != nil {
 		t.Fatalf("comparison status=%d body=%s (%v)", rec.Code, rec.Body.String(), err)
 	}

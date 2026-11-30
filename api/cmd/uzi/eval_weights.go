@@ -5,7 +5,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/vtmocanu/uzi/api/internal/evalsvc"
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/uzicli"
 )
 
@@ -20,8 +20,8 @@ func newEvalWeightsCmd(env Env, gf *globalFlags) *cobra.Command {
 			if quality == "" || cost == "" || activeTime == "" {
 				return uzicli.Exitf(uzicli.ExitUsage, "provide all three eval comparison weights")
 			}
-			req := evalsvc.WeightRequest{
-				Quality: evalsvc.WeightNumber(quality), Cost: evalsvc.WeightNumber(cost), ActiveTime: evalsvc.WeightNumber(activeTime),
+			req := apitypes.EvalWeightRequest{
+				Quality: apitypes.EvalWeightNumber(quality), Cost: apitypes.EvalWeightNumber(cost), ActiveTime: apitypes.EvalWeightNumber(activeTime),
 			}
 			_, err := evalRequest(cmd.Context(), env, gf, http.MethodPut, evalPath+"/weights", req, false)
 			if err != nil {

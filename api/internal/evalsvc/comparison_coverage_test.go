@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -114,7 +115,7 @@ func assertComparisonFingerprintMismatch(t *testing.T, f artifactFixture, anchor
 	}
 	got := runComparisonCoverage(t, f, anchor, id)
 	if got.Fingerprint != fingerprint || !slices.Equal(got.EvalIDs, []uuid.UUID{anchor}) ||
-		!slices.Equal(got.ExcludedEvals, []ComparisonExclusion{{EvalID: id, Reason: "fingerprint_mismatch"}}) {
+		!slices.Equal(got.ExcludedEvals, []apitypes.EvalComparisonExclusion{{EvalID: id, Reason: "fingerprint_mismatch"}}) {
 		t.Fatalf("anchored selection = %v, exclusions = %v, fingerprint = %q", got.EvalIDs, got.ExcludedEvals, got.Fingerprint)
 	}
 }
@@ -195,7 +196,7 @@ func TestCompareSnapshotEligibilityLiveDB(t *testing.T) {
 			t.Errorf("purged candidate %s: N=%d passes=%d ungraded=%d", c.Label, c.N, c.Passes, c.Ungraded)
 		}
 	}
-	for _, want := range []ComparisonExclusion{
+	for _, want := range []apitypes.EvalComparisonExclusion{
 		{EvalID: newerFailed, Reason: "superseded_snapshot"},
 		{EvalID: older, Reason: "superseded_snapshot"},
 		{EvalID: oneSidedA, Reason: "no_paired_graded_snapshot"},
@@ -299,7 +300,7 @@ func seedComparisonCoverageGrades(t *testing.T, f artifactFixture, id uuid.UUID,
 		WHERE t.eval_id=$1 AND v.score>0`, id, a, b)
 }
 
-func runComparisonCoverage(t *testing.T, f artifactFixture, ids ...uuid.UUID) Comparison {
+func runComparisonCoverage(t *testing.T, f artifactFixture, ids ...uuid.UUID) apitypes.EvalComparison {
 	t.Helper()
 	got, err := f.svc.Compare(t.Context(), f.worker.UserID, ids, "")
 	if err != nil {

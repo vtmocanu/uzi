@@ -6,15 +6,12 @@ import (
 	"math/big"
 	"math/rand/v2"
 	"slices"
+
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 )
 
-type Interval struct {
-	Lower float64 `json:"lower"`
-	Upper float64 `json:"upper"`
-}
-
 // Wilson returns the two-sided 95% Wilson score interval for a binomial rate.
-func Wilson(passes, n int) *Interval {
+func Wilson(passes, n int) *apitypes.EvalInterval {
 	if n == 0 {
 		return nil
 	}
@@ -30,13 +27,11 @@ func Wilson(passes, n int) *Interval {
 	if passes == n {
 		upper = 1
 	}
-	return &Interval{Lower: lower, Upper: upper}
+	return &apitypes.EvalInterval{Lower: lower, Upper: upper}
 }
 
 type Paired struct {
-	N         int       `json:"n"`
-	Mean      *float64  `json:"mean"`
-	Interval  *Interval `json:"interval"`
+	apitypes.EvalPaired
 	direction int
 }
 
@@ -47,7 +42,7 @@ func (p Paired) Direction() int {
 
 // Bootstrap resamples whole paired issue differences with replacement.
 func Bootstrap(differences []*big.Rat, seed [32]byte) Paired {
-	result := Paired{N: len(differences)}
+	result := Paired{EvalPaired: apitypes.EvalPaired{N: len(differences)}}
 	if len(differences) == 0 {
 		return result
 	}
@@ -83,7 +78,7 @@ func Bootstrap(differences []*big.Rat, seed [32]byte) Paired {
 	}
 	lowerDisplay, _ := lower.Quo(lower, n).Float64()
 	upperDisplay, _ := upper.Quo(upper, n).Float64()
-	result.Interval = &Interval{Lower: lowerDisplay, Upper: upperDisplay}
+	result.Interval = &apitypes.EvalInterval{Lower: lowerDisplay, Upper: upperDisplay}
 	return result
 }
 

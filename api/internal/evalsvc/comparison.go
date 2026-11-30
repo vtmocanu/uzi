@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/vtmocanu/uzi/api/internal/evalsvc/stats"
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -25,50 +25,6 @@ const (
 	maxComparisonEvals         = 50
 	comparisonDiscoveryTimeout = "2s"
 )
-
-type Comparison struct {
-	PassRateDifferenceStatus string                 `json:"pass_rate_difference_status"`
-	Fingerprint              string                 `json:"fingerprint"`
-	EvalIDs                  []uuid.UUID            `json:"eval_ids"`
-	ExcludedEvals            []ComparisonExclusion  `json:"excluded_evals"`
-	Candidates               [2]ComparisonCandidate `json:"candidates"`
-	Quality                  ComparisonMetric       `json:"quality"`
-	CostUSD                  ComparisonMetric       `json:"cost_usd"`
-	ActiveMS                 ComparisonMetric       `json:"active_ms"`
-	TradeOff                 stats.TradeOff         `json:"trade_off"`
-	Composite                stats.Composite        `json:"composite"`
-}
-
-type ComparisonExclusion struct {
-	EvalID uuid.UUID `json:"eval_id"`
-	Reason string    `json:"reason"`
-}
-
-type ComparisonCandidate struct {
-	Label                  string                   `json:"label"`
-	Fingerprint            string                   `json:"fingerprint"`
-	Passes                 int                      `json:"passes"`
-	N                      int                      `json:"n"`
-	Ungraded               int                      `json:"ungraded"`
-	Pending                int                      `json:"pending"`
-	PassRate               *float64                 `json:"pass_rate"`
-	PassInterval           *stats.Interval          `json:"pass_interval"`
-	InfrastructureFailures []uuid.UUID              `json:"infrastructure_failures"`
-	StoppedTrials          []ComparisonStoppedTrial `json:"stopped_trials"`
-	QualityExcludedTrials  []uuid.UUID              `json:"quality_excluded_trials"`
-	Estimates              stats.Estimates          `json:"estimates"`
-}
-
-type ComparisonStoppedTrial struct {
-	ID     uuid.UUID `json:"id"`
-	Reason string    `json:"reason"`
-}
-
-type ComparisonMetric struct {
-	stats.Paired
-	Status          string `json:"status"`
-	BetterCandidate string `json:"better_candidate,omitempty"`
-}
 
 type comparisonEval struct {
 	ID          uuid.UUID
@@ -102,13 +58,13 @@ type comparisonSnapshot struct {
 // Compare accepts either 1–50 eval IDs or a SHA-256 configuration fingerprint.
 // The first eligible explicit ID supplies labels. Candidate fingerprints
 // establish the subtraction order independently of those labels.
-func (s *Service) Compare(ctx context.Context, owner uuid.UUID, ids []uuid.UUID, fingerprint string) (Comparison, error) {
+func (s *Service) Compare(ctx context.Context, owner uuid.UUID, ids []uuid.UUID, fingerprint string) (apitypes.EvalComparison, error) {
 	if (len(ids) == 0) == (fingerprint == "") || len(ids) > maxComparisonEvals || slices.Contains(ids, uuid.Nil) {
-		return Comparison{}, ErrInvalidRequest
+		return apitypes.EvalComparison{}, ErrInvalidRequest
 	}
 	if fingerprint != "" {
 		if _, err := hex.DecodeString(fingerprint); err != nil || len(fingerprint) != sha256.Size*2 {
-			return Comparison{}, ErrInvalidRequest
+			return apitypes.EvalComparison{}, ErrInvalidRequest
 		}
 		fingerprint = strings.ToLower(fingerprint)
 	}
@@ -116,39 +72,39 @@ func (s *Service) Compare(ctx context.Context, owner uuid.UUID, ids []uuid.UUID,
 	defer cancel()
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		return Comparison{}, err
+		return apitypes.EvalComparison{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"); err != nil {
-		return Comparison{}, err
+		return apitypes.EvalComparison{}, err
 	}
 	q := s.q.WithTx(tx)
 	evals, err := loadComparisonEvals(ctx, tx, q, owner, ids, fingerprint)
 	if err != nil {
-		return Comparison{}, err
+		return apitypes.EvalComparison{}, err
 	}
 	weights, weightSource, err := loadComparisonWeights(ctx, q, owner)
 	if err != nil {
-		return Comparison{}, err
+		return apitypes.EvalComparison{}, err
 	}
-	comparison := Comparison{EvalIDs: []uuid.UUID{}, ExcludedEvals: []ComparisonExclusion{}}
+	comparison := apitypes.EvalComparison{EvalIDs: []uuid.UUID{}, ExcludedEvals: []apitypes.EvalComparisonExclusion{}}
 	matching := make(map[uuid.UUID]*comparisonEval, len(evals))
 	selected := make([]uuid.UUID, 0, len(evals))
 	for i := range evals {
 		e := &evals[i]
 		if e.Exclusion != "" {
-			comparison.exclude(e, e.Exclusion)
+			excludeComparisonEval(&comparison, e, e.Exclusion)
 			continue
 		}
 		if comparison.Fingerprint == "" {
 			comparison.Fingerprint = e.Fingerprint
 			for j, candidate := range e.Candidates {
-				comparison.Candidates[j] = ComparisonCandidate{Label: candidate.Label, Fingerprint: candidate.Fingerprint,
-					InfrastructureFailures: []uuid.UUID{}, QualityExcludedTrials: []uuid.UUID{}, StoppedTrials: []ComparisonStoppedTrial{}}
+				comparison.Candidates[j] = apitypes.EvalComparisonCandidate{Label: candidate.Label, Fingerprint: candidate.Fingerprint,
+					InfrastructureFailures: []uuid.UUID{}, QualityExcludedTrials: []uuid.UUID{}, StoppedTrials: []apitypes.EvalComparisonStoppedTrial{}}
 			}
 		}
 		if e.Fingerprint != comparison.Fingerprint {
-			comparison.exclude(e, "fingerprint_mismatch")
+			excludeComparisonEval(&comparison, e, "fingerprint_mismatch")
 			continue
 		}
 		matching[e.ID] = e
@@ -159,21 +115,21 @@ func (s *Service) Compare(ctx context.Context, owner uuid.UUID, ids []uuid.UUID,
 	}
 	rows, err := q.ListEvalComparisonTrials(ctx, store.ListEvalComparisonTrialsParams{OwnerID: owner, Ids: selected})
 	if err != nil {
-		return Comparison{}, err
+		return apitypes.EvalComparison{}, err
 	}
 	for _, row := range rows {
 		e := matching[row.EvalID]
 		e.Trials = append(e.Trials, row)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return Comparison{}, err
+		return apitypes.EvalComparison{}, err
 	}
 	slices.SortFunc(selected, func(a, b uuid.UUID) int { return compareEvalRecency(*matching[a], *matching[b]) })
 	return compareIssues(comparison, matching, selected, weights, weightSource)
 }
 
-func (c *Comparison) exclude(e *comparisonEval, reason string) {
-	c.ExcludedEvals = append(c.ExcludedEvals, ComparisonExclusion{EvalID: e.ID, Reason: reason})
+func excludeComparisonEval(c *apitypes.EvalComparison, e *comparisonEval, reason string) {
+	c.ExcludedEvals = append(c.ExcludedEvals, apitypes.EvalComparisonExclusion{EvalID: e.ID, Reason: reason})
 }
 
 // setComparisonDiscoveryTimeout returns the previous setting so only the

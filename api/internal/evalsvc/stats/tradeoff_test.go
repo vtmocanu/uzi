@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/evalsvc/stats"
 )
 
@@ -24,7 +25,7 @@ func TestDescribeScalesAndCommonSupport(t *testing.T) {
 		t.Fatalf("trade-off: %+v", tradeOff)
 	}
 	for i, want := range [2][3]float64{{4, 2, 20}, {2, 4, 40}} {
-		for j, got := range [...]stats.Estimate{estimates[i].Quality, estimates[i].CostUSD, estimates[i].ActiveMS} {
+		for j, got := range [...]apitypes.EvalEstimate{estimates[i].Quality, estimates[i].CostUSD, estimates[i].ActiveMS} {
 			if got.Value == nil || *got.Value != want[j] || got.N != 2 {
 				t.Fatalf("side %d term %d = %+v, want %g over 2 issues", i, j, got, want[j])
 			}
@@ -70,14 +71,14 @@ func TestDescribeMissingAndZeroWeights(t *testing.T) {
 		!slices.Equal(tradeOff.NonDominated, []string{"a"}) || !slices.Equal(tradeOff.UnknownCost, []string{"b"}) {
 		t.Fatalf("mixed cost: a=%+v b=%+v trade-off=%+v", a, b, tradeOff)
 	}
-	if composite.Weights.Quality != 0.01 || composite.EffectiveWeights != (stats.Weights{Quality: 1}) ||
+	if composite.Weights.Quality != 0.01 || composite.EffectiveWeights != (apitypes.EvalWeights{Quality: 1}) ||
 		!slices.Equal(composite.DroppedTerms, []string{"cost", "active_time"}) {
 		t.Fatalf("only 0.01 retained: %+v", composite)
 	}
 	checkScores(t, composite, 1, 0.5)
 	_, _, composite = stats.Describe(issues, labels, stats.WeightUnits{0, 1, 1}, "saved")
 	if composite.Status != "unavailable" || composite.Scores != [2]*float64{} ||
-		composite.EffectiveWeights != (stats.Weights{}) || !slices.Equal(composite.DroppedTerms, []string{"cost", "active_time"}) {
+		composite.EffectiveWeights != (apitypes.EvalWeights{}) || !slices.Equal(composite.DroppedTerms, []string{"cost", "active_time"}) {
 		t.Fatalf("zero retained sum: %+v", composite)
 	}
 	_, _, composite = stats.Describe(nil, labels, stats.WeightUnits{1, 1, 1}, "saved")
@@ -95,7 +96,7 @@ func TestDescribeGenuineZero(t *testing.T) {
 	checkScores(t, composite, 1, 0.5)
 }
 
-func checkScores(t *testing.T, composite stats.Composite, a, b float64) {
+func checkScores(t *testing.T, composite apitypes.EvalComposite, a, b float64) {
 	t.Helper()
 	for i, want := range [...]float64{a, b} {
 		got := composite.Scores[i]
