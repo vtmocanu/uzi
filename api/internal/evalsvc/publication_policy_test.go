@@ -305,6 +305,9 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	}{
 		{publicationRefusalCase, 3},
 		{publicationLostResponsesCase, 4},
+		{publicationRenamedRecoveryCase, 4},
+		{publicationUnknownDeleteCase, 4},
+		{publicationMovedBeforeDraftCase, 3},
 		{publicationMovedRefCase, 6},
 	}
 	for _, tc := range runtimeCases {
@@ -417,6 +420,8 @@ type publicationForgeFixture struct {
 	labelled       int
 	lists          int
 	hideOnNextList bool
+	beforeList     func(int) error
+	readErrors     int
 	expected       *forge.DraftMergeRequest
 	route          func(forge.DraftRepository, string) error
 	create         func(forge.DraftRepository, forge.DraftMergeRequestInput) (forge.DraftMergeRequest, error)
@@ -447,6 +452,11 @@ func (f *publicationForgeFixture) AddEvaluationLabel(_ context.Context, repo for
 
 func (f *publicationForgeFixture) ListMergeRequestsBySourceHead(_ context.Context, repo forge.DraftRepository, ref string) ([]forge.DraftMergeRequest, error) {
 	f.lists++
+	if f.beforeList != nil {
+		if err := f.beforeList(f.lists); err != nil {
+			return nil, err
+		}
+	}
 	if f.expected != nil && (repo.ID != f.expected.SourceRepositoryID || ref != f.expected.SourceRef) {
 		return nil, forge.ErrDraftEvidence
 	}
@@ -464,6 +474,10 @@ func (f *publicationForgeFixture) GetDraftMergeRequest(_ context.Context, repo f
 	if f.expected != nil && (repo.ID != f.expected.TargetRepositoryID || iid != f.expected.IID) {
 		return forge.DraftMergeRequest{}, forge.ErrDraftEvidence
 	}
+	if f.readErrors > 0 {
+		f.readErrors--
+		return forge.DraftMergeRequest{}, errors.New("fixture read unavailable")
+	}
 	return f.pr, nil
 }
 
@@ -477,9 +491,12 @@ func (f *publicationForgeFixture) CloseMergeRequest(_ context.Context, repo forg
 }
 
 const (
-	publicationRefusalCase       = "definitive draft refusal"
-	publicationLostResponsesCase = "lost draft create and expiry close responses after route change"
-	publicationMovedRefCase      = "ref moved after verified close"
+	publicationRefusalCase          = "definitive draft refusal"
+	publicationLostResponsesCase    = "lost draft create and expiry close responses after route change"
+	publicationRenamedRecoveryCase  = "lost draft create after consented route changes"
+	publicationMovedBeforeDraftCase = "ref moved during pre-create draft listing"
+	publicationUnknownDeleteCase    = "ambiguous delete is reconciled without a second send"
+	publicationMovedRefCase         = "ref moved after verified close"
 )
 
 func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, intent store.EvalPublication, scenario string,
@@ -487,11 +504,13 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 ) {
 	t.Helper()
 	ctx := t.Context()
-	git := newPublicationGitFixture(t, intent, scenario != publicationMovedRefCase)
+	git := newPublicationGitFixture(t, intent, scenario != publicationMovedRefCase && scenario != publicationMovedBeforeDraftCase)
 	stableRoute := forge.DraftRepository{ID: intent.ForgeProjectID, Visibility: forge.RepositoryPrivate}
 	createRoute := stableRoute
 	createRoute.Path, createRoute.TargetRef = "g/moved", intent.TargetRef
 	routeChanged := false
+	lostCreate := scenario == publicationLostResponsesCase || scenario == publicationRenamedRecoveryCase
+	foreign := strings.Repeat("9", 40)
 	lostResponse := errors.New("fixture response lost")
 	// Give the draft an already elapsed lifetime so cleanup requires no timer.
 	createdAt := time.Now().UTC().Truncate(time.Second).Add(-time.Duration(intent.ReviewLifetimeSeconds+60) * time.Second)
@@ -516,7 +535,7 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 			return forge.DraftMergeRequest{}, forge.ErrDraftRefused
 		}
 		host.pr = expectedPR
-		if scenario == publicationLostResponsesCase {
+		if lostCreate {
 			host.hideOnNextList = true
 			return forge.DraftMergeRequest{}, lostResponse
 		}
@@ -527,9 +546,23 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 			t.Fatalf("close routed to %+v for draft %+v, want %+v", repo, pr, expectedPR)
 		}
 		host.pr.State = forge.MRStateClosed
+		host.readErrors = 1
 		return lostResponse
 	}
 	host.expected = &expectedPR
+	if scenario == publicationRefusalCase {
+		git.uploadErrors.Store(1)
+		git.discoveryErrors.Store(1)
+	}
+	host.beforeList = func(attempt int) error {
+		if attempt == 1 && scenario == publicationRefusalCase {
+			return errors.New("fixture list unavailable")
+		}
+		if scenario == publicationMovedBeforeDraftCase {
+			git.tip.Store(foreign)
+		}
+		return nil
+	}
 	runtime.credential = func(conn store.ForgeConnection) (forge.CodeHost, string, error) {
 		if conn.ID != intent.ConnectionID {
 			t.Fatalf("credential lookup for %s, want %s", conn.ID, intent.ConnectionID)
@@ -562,18 +595,29 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 		t.Fatal(err)
 	}
 	row := load()
+	if scenario == publicationMovedBeforeDraftCase {
+		if row.Stage != pubManual || row.Reason.String != "draft_ref_unverified" ||
+			host.creates != 0 || host.closed != 0 || host.labelled != 0 ||
+			git.tip.Load() != foreign || git.deletes.Load() != 0 || row.Slot != intent.Slot {
+			t.Fatalf("moved source was not held before create: %+v, creates=%d", row, host.creates)
+		}
+		return
+	}
 	if host.creates != 1 || host.closed != 0 || row.Slot != intent.Slot || row.AuthorityRevokedAt.Valid {
 		t.Fatalf("draft attempt: %+v, creates=%d closes=%d", row, host.creates, host.closed)
 	}
 	if scenario == publicationRefusalCase {
 		if row.Stage != pubCleanup || row.Reason.String != "draft_unavailable" || row.PrID.Valid ||
-			row.PrNumber.Valid || row.PrNodeID.Valid || host.lists != 2 || host.labelled != 0 {
+			row.PrNumber.Valid || row.PrNodeID.Valid || host.lists != 3 || host.labelled != 0 {
 			t.Fatalf("definitive refusal: %+v, source searches=%d", row, host.lists)
 		}
 	} else {
-		if scenario == publicationLostResponsesCase {
+		if lostCreate {
 			if row.Stage != pubDraftPending || row.PrID.Valid || host.labelled != 0 {
 				t.Fatalf("lost create before readback: %+v", row)
+			}
+			if scenario == publicationRenamedRecoveryCase {
+				routeChanged = true
 			}
 			row = advance(row, pubPublished, false)
 			if row.PublishedBaseSha.Valid {
@@ -585,7 +629,7 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 		assertDraft(row)
 		expiry := createdAt.Add(time.Duration(intent.ReviewLifetimeSeconds) * time.Second)
 		wantLabels := 1
-		if scenario == publicationLostResponsesCase {
+		if scenario == publicationRenamedRecoveryCase {
 			wantLabels = 0
 		}
 		if row.Stage != pubPublished || !row.ReviewExpiresAt.Valid || !row.ReviewExpiresAt.Time.Equal(expiry) ||
@@ -595,13 +639,16 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 		row = advance(row, pubCleanup, false)
 	}
 
+	if scenario == publicationRefusalCase {
+		git.uploadErrors.Store(1)
+	}
 	verified := advance(row, pubCleanup, true)
 	if git.deletes.Load() != 0 || git.tip.Load() != intent.NeutralSha || host.creates != 1 {
 		t.Fatalf("ref changed before verified cleanup committed: tip=%v deletes=%d creates=%d",
 			git.tip.Load(), git.deletes.Load(), host.creates)
 	}
 	if scenario == publicationRefusalCase {
-		if host.closed != 0 || host.lists != 3 {
+		if host.closed != 0 || host.lists != 4 {
 			t.Fatalf("cleanup after refusal: closes=%d source searches=%d", host.closed, host.lists)
 		}
 	} else {
@@ -621,7 +668,28 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 		}
 		return
 	}
-	released := advance(verified, pubReleased, true)
+	if scenario == publicationUnknownDeleteCase {
+		git.unknownDelete.Store(true)
+	}
+	if err := runtime.process(ctx, verified); err != nil {
+		t.Fatal(err)
+	}
+	released := load()
+	if scenario == publicationUnknownDeleteCase {
+		if released.Stage != pubCleanup || git.deleteAttempts.Load() != 1 ||
+			!released.NextAttemptAt.Time.After(time.Now()) {
+			t.Fatalf("unresolved delete was not scheduled for readback: %+v, sends=%d", released, git.deleteAttempts.Load())
+		}
+		held := advance(released, pubManual, true)
+		if held.Reason.String != "cleanup_delete_unverified" || git.deleteAttempts.Load() != 1 ||
+			git.tip.Load() != intent.NeutralSha {
+			t.Fatalf("unresolved delete was replayed or lost custody: %+v, sends=%d", held, git.deleteAttempts.Load())
+		}
+		return
+	}
+	if released.Stage != pubReleased || released.Slot.Valid || !released.CleanupVerified {
+		t.Fatalf("delete did not release verified custody: %+v", released)
+	}
 	wantReason := "draft_unavailable"
 	if scenario != publicationRefusalCase {
 		assertDraft(released)
@@ -634,9 +702,13 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 }
 
 type publicationGitFixture struct {
-	url     string
-	tip     atomic.Value // string, empty after deletion
-	deletes atomic.Int32
+	url             string
+	tip             atomic.Value // string, empty after deletion
+	deletes         atomic.Int32
+	uploadErrors    atomic.Int32
+	discoveryErrors atomic.Int32
+	deleteAttempts  atomic.Int32
+	unknownDelete   atomic.Bool
 }
 
 func newPublicationGitFixture(t *testing.T, row store.EvalPublication, allowDelete bool) *publicationGitFixture {
@@ -648,6 +720,11 @@ func newPublicationGitFixture(t *testing.T, row store.EvalPublication, allowDele
 		enc := pktline.NewEncoder(w)
 		if r.Method == http.MethodGet && r.URL.Path == "/info/refs" &&
 			(service == "git-upload-pack" || allowDelete && service == "git-receive-pack") {
+			if service == "git-upload-pack" && f.uploadErrors.CompareAndSwap(1, 0) ||
+				service == "git-receive-pack" && f.discoveryErrors.CompareAndSwap(1, 0) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			w.Header().Set("Content-Type", "application/x-"+service+"-advertisement")
 			_ = enc.EncodeString("# service=" + service + "\n")
 			_ = enc.Flush()
@@ -659,6 +736,11 @@ func newPublicationGitFixture(t *testing.T, row store.EvalPublication, allowDele
 			return
 		}
 		if allowDelete && r.Method == http.MethodPost && r.URL.Path == "/git-receive-pack" {
+			f.deleteAttempts.Add(1)
+			if f.unknownDelete.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			scan := pktline.NewScanner(r.Body)
 			want := row.NeutralSha + " " + strings.Repeat("0", 40) + " " + row.SourceRef
 			if !scan.Scan() || strings.TrimSpace(strings.SplitN(string(scan.Bytes()), "\x00", 2)[0]) != want ||
@@ -833,6 +915,73 @@ func TestConfigurePublicationPolicyRejectsInvalidChecks(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := svc.ConfigurePublicationPolicy(t.Context(), uuid.New(), uuid.New(), 0, true, tc.checks); !errors.Is(err, ErrInvalidRequest) {
 				t.Fatalf("error = %v, want ErrInvalidRequest", err)
+			}
+		})
+	}
+}
+
+func TestPublicationReplicaRevocationBeforeSendLiveDB(t *testing.T) {
+	for _, action := range []string{"cancel", "remove"} {
+		t.Run(action, func(t *testing.T) {
+			f := newPublicationCIFixture(t, time.Minute)
+			ctx := t.Context()
+			peer, err := store.OpenPool(ctx, os.Getenv("UZI_TEST_DATABASE_URL"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(peer.Close)
+			peerService := New(peer, nil, nil)
+			replica := publicationRuntime{Service: peerService, credential: func(store.ForgeConnection) (forge.CodeHost, string, error) {
+				t.Fatal("stale replica reached forge credentials")
+				return nil, "", nil
+			}}
+			f.exec(t, `UPDATE evals SET status='grading' WHERE id=$1`, f.evalID)
+			f.exec(t, `UPDATE eval_publications SET stage='ref_created' WHERE id=$1`, f.draft.ID)
+			pending, send, err := f.runtime.advance(ctx, f.currentDraft(t), false)
+			if err != nil || !send || pending.Stage != pubDraftPending {
+				t.Fatalf("commit draft pending: %+v, send=%v, err=%v", pending, send, err)
+			}
+			if action == "cancel" {
+				if _, err := peerService.Cancel(ctx, pending.OwnerUserID, pending.EvalID); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// Execute the storage seam used by repository removal under its
+				// owner fence. Disable and remove before the sender reacquires it.
+				f.exec(t, `UPDATE runs SET status='completed', finished_at=now() WHERE id=$1`, f.runID)
+				tx, err := peer.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = tx.Rollback(ctx) }()
+				q := store.New(tx)
+				if err := q.LockEvalOwner(ctx, pending.OwnerUserID); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tx.Exec(ctx, `UPDATE repos SET enabled=false WHERE id=$1`, pending.RepoID); err != nil {
+					t.Fatal(err)
+				}
+				if n, err := q.DeleteRepoForUser(ctx, store.DeleteRepoForUserParams{ID: pending.RepoID, UserID: pending.OwnerUserID}); err != nil || n != 1 {
+					t.Fatalf("remove repo: rows=%d, err=%v", n, err)
+				}
+				if err := tx.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stale, send, err := replica.advance(ctx, pending, true)
+			if err != nil || send || stale.ID != uuid.Nil {
+				t.Fatalf("stale generation crossed the fence: %+v, send=%v, err=%v", stale, send, err)
+			}
+			rows, err := f.q.ListEvalPublicationsForOwner(ctx, store.ListEvalPublicationsForOwnerParams{
+				EvalID: pending.EvalID, OwnerUserID: pending.OwnerUserID,
+			})
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("read preserved custody: %d rows, err=%v", len(rows), err)
+			}
+			revoked := rows[0]
+			if !revoked.AuthorityRevokedAt.Valid || revoked.Generation <= pending.Generation ||
+				revoked.Stage != pubDraftPending || revoked.Slot != pending.Slot {
+				t.Fatalf("revocation did not preserve fenced custody: %+v", revoked)
 			}
 		})
 	}

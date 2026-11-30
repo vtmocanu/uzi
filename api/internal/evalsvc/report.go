@@ -269,7 +269,7 @@ func addPublicationReport(ctx context.Context, q *store.Queries, owner uuid.UUID
 	}
 	for _, row := range rows {
 		entry := PublicationReport{
-			TrialID: row.TrialID, Stage: row.Stage, Reason: row.Reason.String, DraftURL: publicationReportURL(row),
+			TrialID: row.TrialID, Stage: row.Stage, Reason: strings.TrimPrefix(row.Reason.String, deletePending), DraftURL: publicationReportURL(row),
 		}
 		if len(expected) != 0 && hasPublicationDraft(row) {
 			entry.CIOnLiveTarget = publicationCIReport(row, expected, checksByPublication[row.ID])

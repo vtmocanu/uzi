@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/vtmocanu/uzi/api/internal/evalartifact"
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/pushbroker"
@@ -17,14 +18,16 @@ import (
 )
 
 const (
-	pubReserved     = "reserved"
-	pubRefPending   = "ref_pending"
-	pubRefCreated   = "ref_created"
-	pubDraftPending = "draft_pending"
-	pubPublished    = "published"
-	pubCleanup      = "cleanup_pending"
-	pubManual       = "manual_cleanup"
-	pubReleased     = "released"
+	pubReserved          = "reserved"
+	pubRefPending        = "ref_pending"
+	pubRefCreated        = "ref_created"
+	pubDraftPending      = "draft_pending"
+	pubPublished         = "published"
+	pubCleanup           = "cleanup_pending"
+	pubManual            = "manual_cleanup"
+	pubReleased          = "released"
+	deletePending        = "cleanup_delete_pending:"
+	publicationReadLimit = 10 * time.Second
 )
 
 type publicationResult struct {
@@ -33,6 +36,7 @@ type publicationResult struct {
 	pr              forge.DraftMergeRequest
 	base            string
 	cleanupVerified bool
+	readUnresolved  bool
 	baseDrift       bool
 	invalidateCI    bool
 	send            bool
@@ -52,6 +56,37 @@ func publicationPending(stage string) publicationResult {
 	result := publicationWait(stage, "", publicationPendingLease)
 	result.send = true
 	return result
+}
+
+// retryPublicationRead allows three attempts with 100ms then 200ms backoff.
+// The operation context bounds total time, and limit bounds each attempt.
+// Callers must only pass reads or operations whose retryable errors prove no send.
+func retryPublicationRead[T any](ctx context.Context, limit time.Duration, op func(context.Context) (T, error), terminal ...error) (T, error) {
+	for attempt := 0; ; attempt++ {
+		readCtx, cancel := context.WithTimeout(ctx, limit)
+		value, err := op(readCtx)
+		cancel()
+		if err == nil || attempt == 2 || errors.Is(err, forge.ErrDraftEvidence) {
+			return value, err
+		}
+		for _, stop := range terminal {
+			if errors.Is(err, stop) {
+				return value, err
+			}
+		}
+		timer := time.NewTimer(100 * time.Millisecond << attempt)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return value, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func retryablePublicationObservation(err error) bool {
+	return err != nil && !errors.Is(err, forge.ErrDraftEvidence) && !errors.Is(err, forge.ErrUnsupported) &&
+		!errors.Is(err, pushbroker.ErrInvalidRef) && !errors.Is(err, pushbroker.ErrRefAdvertisementTooLarge)
 }
 
 func (r publicationRuntime) process(ctx context.Context, row store.EvalPublication) error {
@@ -191,27 +226,48 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 	if !ok {
 		return publicationNext(pubManual, "draft_unavailable"), row, nil
 	}
+	// Leave time to commit the result after the remote operation budget expires.
+	ctx, cancel := context.WithTimeout(ctx, publicationOperationLimit-5*time.Second)
+	defer cancel()
 	repo := forge.DraftRepository{ID: row.ForgeProjectID, Visibility: forge.RepositoryVisibility(row.RepositoryVisibility.String)}
-	if authorized && send && (row.Stage == pubRefPending || row.Stage == pubDraftPending) {
+	var consented forge.DraftRepository
+	if authorized && (row.Stage == pubRefPending && send || row.Stage == pubDraftPending) {
 		var admission storedAdmission
-		if err := json.Unmarshal(eval.AdmissionSummary, &admission); err != nil {
+		if err := json.Unmarshal(eval.AdmissionSummary, &admission); err != nil && send {
 			return publicationResult{}, row, err
 		}
-		if admission.Publication == nil || admission.Publication.Repository == "" {
-			return publicationNext(pubManual, "repository_evidence_unavailable"), row, nil
+		if disclosure := admission.Publication; disclosure != nil && disclosure.Mode == publishDraftPR &&
+			disclosure.RepoID == row.RepoID && disclosure.PolicyRevision == row.PolicyRevision &&
+			disclosure.Audience == repo.Visibility && disclosure.TargetRef == row.TargetRef && disclosure.Repository != "" {
+			consented = repo
+			consented.Path, consented.TargetRef = disclosure.Repository, disclosure.TargetRef
 		}
-		repo.Path = admission.Publication.Repository
-		repo.TargetRef = row.TargetRef
+		if send {
+			if consented.Path == "" {
+				return publicationNext(pubManual, "repository_evidence_unavailable"), row, nil
+			}
+			repo = consented
+		}
 	}
-	clone, err := resolver.ResolveEvalGitURL(ctx, repo, row.ForgeOrigin)
+	clone, err := resolvePublicationGitURL(ctx, resolver, repo, row.ForgeOrigin)
 	if err != nil || clone == "" {
+		if retryablePublicationObservation(err) {
+			stage := row.Stage
+			if send && authorized && stage == pubRefPending {
+				stage = pubReserved
+			}
+			if send && authorized && stage == pubDraftPending {
+				stage = pubRefCreated
+			}
+			return publicationWait(stage, row.Reason.String, publicationRetry), row, nil
+		}
 		if row.Stage == pubRefPending && send && authorized {
 			return publicationNext(pubReleased, "draft_unavailable"), row, nil
 		}
 		return publicationNext(pubManual, "repository_evidence_unavailable"), row, nil
 	}
 	effect := publicationEffect{
-		row: row, code: code, repo: repo,
+		row: row, code: code, repo: repo, consented: consented,
 		remote: pushbroker.ListRefsOptions{CloneURL: clone, Username: "x-access-token", PAT: token},
 	}
 	switch row.Stage {
@@ -227,7 +283,7 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 		}
 		return effect.reconcileDraft(ctx, forge.DraftMergeRequest{}, !authorized), row, nil
 	case pubCleanup:
-		return effect.cleanup(ctx), row, nil
+		return effect.cleanup(ctx, send), row, nil
 	default:
 		return publicationResult{}, row, nil
 	}
@@ -238,14 +294,41 @@ type evalGitResolver interface {
 }
 
 type publicationEffect struct {
-	row    store.EvalPublication
-	code   forge.CodeHost
-	repo   forge.DraftRepository
-	remote pushbroker.ListRefsOptions
+	row       store.EvalPublication
+	code      forge.CodeHost
+	repo      forge.DraftRepository
+	consented forge.DraftRepository
+	remote    pushbroker.ListRefsOptions
 }
 
 func (e publicationEffect) tip(ctx context.Context) (string, bool, error) {
-	return pushbroker.ReadEvalTip(ctx, e.remote, e.row.SourceRef)
+	type refTip struct {
+		sha     string
+		present bool
+	}
+	tip, err := retryPublicationRead(ctx, publicationReadLimit, func(ctx context.Context) (refTip, error) {
+		sha, present, err := pushbroker.ReadEvalTip(ctx, e.remote, e.row.SourceRef)
+		return refTip{sha, present}, err
+	}, pushbroker.ErrInvalidRef, pushbroker.ErrRefAdvertisementTooLarge)
+	return tip.sha, tip.present, err
+}
+
+func resolvePublicationGitURL(ctx context.Context, resolver evalGitResolver, repo forge.DraftRepository, origin string) (string, error) {
+	return retryPublicationRead(ctx, publicationReadLimit, func(ctx context.Context) (string, error) {
+		return resolver.ResolveEvalGitURL(ctx, repo, origin)
+	})
+}
+
+func (e publicationEffect) listDrafts(ctx context.Context) ([]forge.DraftMergeRequest, error) {
+	return retryPublicationRead(ctx, publicationReadLimit, func(ctx context.Context) ([]forge.DraftMergeRequest, error) {
+		return e.code.ListMergeRequestsBySourceHead(ctx, e.repo, e.row.SourceRef)
+	})
+}
+
+func (e publicationEffect) getDraft(ctx context.Context, number int64) (forge.DraftMergeRequest, error) {
+	return retryPublicationRead(ctx, publicationReadLimit, func(ctx context.Context) (forge.DraftMergeRequest, error) {
+		return e.code.GetDraftMergeRequest(ctx, e.repo, number)
+	})
 }
 
 func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPaths []string) (publicationResult, error) {
@@ -265,12 +348,15 @@ func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPa
 	if !trial.PublicationScannedAt.Valid || !trial.PublicationScanDigest.Valid || trial.PublicationScanDigest.String != row.ArtifactDigest {
 		return publicationNext(pubReleased, "publication_scan_unverified"), nil
 	}
-	prepared, err := pushbroker.PrepareEvalCreate(ctx, pushbroker.EvalCreateOptions{
+	options := pushbroker.EvalCreateOptions{
 		CloneURL: e.remote.CloneURL, Username: e.remote.Username, PAT: e.remote.PAT,
 		Ref: row.SourceRef, TargetBranch: strings.TrimPrefix(row.TargetRef, "refs/heads/"),
 		BaseSHA: row.BaseSha, TreeSHA: row.TreeSha, NeutralSHA: row.NeutralSha,
 		Patch: trial.Patch, Pack: trial.NeutralPack, CIConfigPaths: ciPaths,
-	})
+	}
+	prepared, err := retryPublicationRead(ctx, pushbroker.MaxCreateRefDuration, func(ctx context.Context) (*pushbroker.PreparedEvalCreate, error) {
+		return pushbroker.PrepareEvalCreate(ctx, options)
+	}, pushbroker.ErrRefExists, pushbroker.ErrInvalidRef, evalartifact.ErrInvalid, evalartifact.ErrTooLarge)
 	switch {
 	case errors.Is(err, pushbroker.ErrRefExists):
 		return publicationNext(pubManual, "ref_already_present"), nil
@@ -282,7 +368,7 @@ func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPa
 	// Check the fresh ID/visibility binding again after the potentially long
 	// pack fetch and reconstruction. The prepared request is tied to this URL.
 	resolver := e.code.(evalGitResolver)
-	clone, err := resolver.ResolveEvalGitURL(ctx, e.repo, row.ForgeOrigin)
+	clone, err := resolvePublicationGitURL(ctx, resolver, e.repo, row.ForgeOrigin)
 	if err != nil || clone != e.remote.CloneURL {
 		return publicationNext(pubReleased, "repository_evidence_unavailable"), nil
 	}
@@ -339,18 +425,34 @@ func matchesStoredPublicationPR(row store.EvalPublication, pr forge.DraftMergeRe
 func (e publicationEffect) createDraft(ctx context.Context) publicationResult {
 	row := e.row
 	tip, exists, err := e.tip(ctx)
+	if retryablePublicationObservation(err) {
+		return publicationWait(pubRefCreated, "draft_read_retry", publicationRetry)
+	}
 	if err != nil || !exists || tip != row.NeutralSha {
 		return publicationNext(pubManual, "draft_ref_unverified")
 	}
-	before, err := e.code.ListMergeRequestsBySourceHead(ctx, e.repo, row.SourceRef)
+	before, err := e.listDrafts(ctx)
+	if retryablePublicationObservation(err) {
+		return publicationWait(pubRefCreated, "draft_read_retry", publicationRetry)
+	}
 	if err != nil || len(before) != 0 {
 		return publicationNext(pubManual, "draft_preexisting_or_unverified")
+	}
+	tip, exists, err = e.tip(ctx)
+	if retryablePublicationObservation(err) {
+		return publicationWait(pubRefCreated, "draft_read_retry", publicationRetry)
+	}
+	if err != nil || !exists || tip != row.NeutralSha {
+		return publicationNext(pubManual, "draft_ref_unverified")
 	}
 	created, err := e.code.CreateDraftMergeRequest(ctx, e.repo, forge.DraftMergeRequestInput{
 		SourceRef: row.SourceRef, TargetRef: row.TargetRef, HeadSHA: row.NeutralSha, PublicationID: row.ID,
 	})
 	if errors.Is(err, forge.ErrDraftRefused) {
-		after, readErr := e.code.ListMergeRequestsBySourceHead(ctx, e.repo, row.SourceRef)
+		after, readErr := e.listDrafts(ctx)
+		if retryablePublicationObservation(readErr) {
+			return publicationWait(pubCleanup, "draft_unavailable", publicationRetry)
+		}
 		if readErr == nil && len(after) == 0 {
 			return publicationNext(pubCleanup, "draft_unavailable")
 		}
@@ -360,7 +462,7 @@ func (e publicationEffect) createDraft(ctx context.Context) publicationResult {
 		created = forge.DraftMergeRequest{}
 	}
 	result := e.reconcileDraft(ctx, created, false)
-	if result.stage != pubManual {
+	if !result.readUnresolved {
 		return result
 	}
 	// Allow one delayed readback. Persist a positive create response even if
@@ -375,11 +477,16 @@ func (e publicationEffect) createDraft(ctx context.Context) publicationResult {
 
 func (e publicationEffect) reconcileDraft(ctx context.Context, ack forge.DraftMergeRequest, revoked bool) publicationResult {
 	row := e.row
-	refs, err := e.code.ListMergeRequestsBySourceHead(ctx, e.repo, row.SourceRef)
-	if err != nil || len(refs) != 1 || !e.matchesPR(refs[0]) {
-		return publicationNext(pubManual, "draft_create_unacknowledged")
+	if ack.ID > 0 && (!e.matchesPR(ack) || ack.State != forge.MRStateOpened) {
+		return publicationNext(pubManual, "draft_ack_conflict")
 	}
-	if ack.ID > 0 && (!e.matchesPR(ack) || !samePublicationPR(refs[0], ack) || ack.State != forge.MRStateOpened) {
+	refs, err := e.listDrafts(ctx)
+	if err != nil || len(refs) != 1 || !e.matchesPR(refs[0]) {
+		result := publicationNext(pubManual, "draft_create_unacknowledged")
+		result.readUnresolved = !errors.Is(err, forge.ErrDraftEvidence) && (err != nil || len(refs) == 0)
+		return result
+	}
+	if ack.ID > 0 && !samePublicationPR(refs[0], ack) {
 		return publicationNext(pubManual, "draft_ack_conflict")
 	}
 	if row.PrID.Valid && !matchesStoredPublicationPR(row, refs[0]) {
@@ -390,10 +497,11 @@ func (e publicationEffect) reconcileDraft(ctx context.Context, ack forge.DraftMe
 		base = ack.BaseSHA
 	}
 	drift := publicationBaseChanged(base, refs[0].BaseSHA)
-	pr, err := e.code.GetDraftMergeRequest(ctx, e.repo, refs[0].IID)
+	pr, err := e.getDraft(ctx, refs[0].IID)
 	if err != nil || !e.matchesPR(pr) || !samePublicationPR(pr, refs[0]) ||
 		(pr.State != forge.MRStateOpened && pr.State != forge.MRStateClosed) {
 		result := publicationNext(pubManual, "draft_identity_unverified")
+		result.readUnresolved = err != nil && !errors.Is(err, forge.ErrDraftEvidence)
 		result.baseDrift = drift
 		return result
 	}
@@ -401,6 +509,7 @@ func (e publicationEffect) reconcileDraft(ctx context.Context, ack forge.DraftMe
 	tip, exists, err := e.tip(ctx)
 	if err != nil || !exists || tip != row.NeutralSha {
 		result := publicationNext(pubManual, "draft_ref_unverified")
+		result.readUnresolved = err != nil
 		result.baseDrift = drift
 		return result
 	}
@@ -410,10 +519,14 @@ func (e publicationEffect) reconcileDraft(ctx context.Context, ack forge.DraftMe
 	if revoked || pr.State == forge.MRStateClosed {
 		result.stage = pubCleanup
 		result.next = time.Now()
-	} else if e.repo.Path != "" {
-		// The driver applies only an existing label ID and rechecks draft
-		// identity before mutation. Label errors do not affect custody.
-		_ = e.code.AddEvaluationLabel(ctx, e.repo, pr)
+	} else if e.consented.Path != "" {
+		// Recovery proves custody by stable ID. Labeling additionally requires
+		// the original consented route, revalidated under the authority fence.
+		resolver := e.code.(evalGitResolver)
+		clone, err := resolvePublicationGitURL(ctx, resolver, e.consented, row.ForgeOrigin)
+		if err == nil && clone == e.remote.CloneURL {
+			_ = e.code.AddEvaluationLabel(ctx, e.consented, pr)
+		}
 	}
 	return result
 }
@@ -422,7 +535,7 @@ func publicationBaseChanged(createBase, observedBase string) bool {
 	return createBase != "" && observedBase != "" && createBase != observedBase
 }
 
-func (e publicationEffect) cleanup(ctx context.Context) (result publicationResult) {
+func (e publicationEffect) cleanup(ctx context.Context, send bool) (result publicationResult) {
 	var drift, invalidate bool
 	defer func() {
 		result.baseDrift = drift
@@ -431,14 +544,20 @@ func (e publicationEffect) cleanup(ctx context.Context) (result publicationResul
 	row := e.row
 	tip, exists, err := e.tip(ctx)
 	invalidate = err == nil && exists && tip != row.NeutralSha
+	if retryablePublicationObservation(err) {
+		return publicationWait(pubCleanup, row.Reason.String, publicationRetry)
+	}
 	if err != nil || invalidate {
 		return publicationNext(pubManual, "cleanup_ref_unverified")
 	}
 	if row.PrNumber.Valid {
-		pr, err := e.code.GetDraftMergeRequest(ctx, e.repo, row.PrNumber.Int64)
+		pr, err := e.getDraft(ctx, row.PrNumber.Int64)
 		if err == nil {
 			drift = publicationCIBaseDrift(row, pr)
 			invalidate = matchesStoredPublicationPR(row, pr) && !e.matchesPR(pr)
+		}
+		if retryablePublicationObservation(err) {
+			return publicationWait(pubCleanup, row.Reason.String, publicationRetry)
 		}
 		if err != nil || !e.matchesPR(pr) || !matchesStoredPublicationPR(row, pr) {
 			return publicationNext(pubManual, "cleanup_draft_changed")
@@ -459,7 +578,10 @@ func (e publicationEffect) cleanup(ctx context.Context) (result publicationResul
 			return publicationNext(pubManual, "cleanup_draft_changed")
 		}
 	} else {
-		prs, err := e.code.ListMergeRequestsBySourceHead(ctx, e.repo, row.SourceRef)
+		prs, err := e.listDrafts(ctx)
+		if retryablePublicationObservation(err) {
+			return publicationWait(pubCleanup, row.Reason.String, publicationRetry)
+		}
 		if err != nil || len(prs) != 0 {
 			return publicationNext(pubManual, "cleanup_draft_absence_unverified")
 		}
@@ -470,18 +592,39 @@ func (e publicationEffect) cleanup(ctx context.Context) (result publicationResul
 		result.cleanupVerified = true
 		return result
 	}
-	resolver := e.code.(evalGitResolver)
-	clone, err := resolver.ResolveEvalGitURL(ctx, e.repo, row.ForgeOrigin)
-	if err != nil || clone != e.remote.CloneURL {
-		return publicationNext(pubManual, "repository_evidence_unavailable")
+	reason, pending := strings.CutPrefix(row.Reason.String, deletePending)
+	if exists {
+		if !pending {
+			// Commit a one-shot send generation. After a lost transaction or
+			// response, only a fresh read proving absence can settle it.
+			result := publicationPending(pubCleanup)
+			result.reason = deletePending + reason
+			return result
+		}
+		if !send {
+			return publicationNext(pubManual, "cleanup_delete_unverified")
+		}
+		resolver := e.code.(evalGitResolver)
+		clone, err := resolvePublicationGitURL(ctx, resolver, e.repo, row.ForgeOrigin)
+		if err != nil || clone != e.remote.CloneURL {
+			return publicationNext(pubManual, "repository_evidence_unavailable")
+		}
+		options := pushbroker.DeleteOptions{
+			CloneURL: clone, Username: e.remote.Username, PAT: e.remote.PAT,
+			Ref: row.SourceRef, ExpectedOldTip: row.NeutralSha,
+		}
+		// The broker returns ErrEvalDeleteUnknown for every unresolved
+		// post-send outcome. Only discovery failures can be retried here.
+		_, err = retryPublicationRead(ctx, pushbroker.MaxDeleteDuration, func(ctx context.Context) (struct{}, error) {
+			return struct{}{}, pushbroker.DeleteEvalRef(ctx, options)
+		}, pushbroker.ErrEvalDeleteUnknown, pushbroker.ErrEvalForeignTip, pushbroker.ErrInvalidRef)
+		switch {
+		case errors.Is(err, pushbroker.ErrEvalDeleteUnknown):
+			return publicationWait(pubCleanup, row.Reason.String, publicationPendingLease)
+		case err != nil:
+			return publicationNext(pubManual, "cleanup_delete_unverified")
+		}
 	}
-	if err := pushbroker.DeleteEvalRef(ctx, pushbroker.DeleteOptions{
-		CloneURL: clone, Username: e.remote.Username, PAT: e.remote.PAT,
-		Ref: row.SourceRef, ExpectedOldTip: row.NeutralSha,
-	}); err != nil {
-		return publicationNext(pubManual, "cleanup_delete_unverified")
-	}
-	reason := row.Reason.String
 	if reason == "" {
 		reason = "review_ended"
 	}
@@ -491,6 +634,6 @@ func (e publicationEffect) cleanup(ctx context.Context) (result publicationResul
 func (e publicationEffect) closeDraft(ctx context.Context, pr forge.DraftMergeRequest) (bool, forge.DraftMergeRequest, bool) {
 	// The close may have completed even after an error. Require positive readback.
 	_, _ = e.code.CloseMergeRequest(ctx, e.repo, pr)
-	closed, err := e.code.GetDraftMergeRequest(ctx, e.repo, pr.IID)
+	closed, err := e.getDraft(ctx, pr.IID)
 	return err == nil && e.matchesPR(closed) && samePublicationPR(pr, closed) && closed.State == forge.MRStateClosed, closed, err == nil
 }
