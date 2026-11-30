@@ -201,3 +201,74 @@ test("waits only on definitive pre-claim responses and bounds the number of atte
   assert.equal(busy.events.length, 119);
   assert.equal(busy.events.at(-1), "claim");
 });
+
+test("an uncertain claim or an inexact receipt stops the pod without proceeding", async () => {
+  for (const claim of [
+    () => { throw new Error("lost reply"); },
+    () => reply(409, '{"error":"holdout custody refused"}'),
+    () => reply(401, undefined, { "cache-control": "public" }),
+    () => reply(307),
+    () => reply(200, "x".repeat(16 * 1024 + 1)),
+    () => claimReply({ worker_id: attemptId }),
+    () => claimReply({ claim_generation: 2 }),
+    () => claimReply({ deadline_at: "2025-01-01T00:00:00Z" }),
+  ]) {
+    const { deps, events, results } = fixture({ claim });
+    assert.equal(await runHoldoutWorker(args, env, deps), 1);
+    assert.deepEqual(events, ["claim"]);
+    assert.deepEqual(results, []);
+  }
+});
+
+test("refuses missing, unapproved, and volume-bearing images before both acquisition and bundle release", async () => {
+  for (const image of ["missing", "wrong-digest", "volume"] as const) {
+    const { deps, events } = fixture({ image });
+    assert.equal(await runHoldoutWorker(args, env, deps), 0);
+    assert.deepEqual(events, ["claim", "inspect", "result"]);
+  }
+});
+
+test("refuses bundle release if the preloaded image disappears during acquisition", async () => {
+  const { deps, events } = fixture({ image: "removed-during-fetch" });
+  assert.equal(await runHoldoutWorker(args, env, deps), 0);
+  assert.deepEqual(events, ["claim", "inspect", "acquire", "inspect", "result"]);
+});
+
+test("a refused or ambiguous launch or bundle response never starts a container or submits a result", async () => {
+  for (const launch of [() => reply(409), () => { throw new Error("lost reply"); }]) {
+    const { deps, events } = fixture({ launch });
+    assert.equal(await runHoldoutWorker(args, env, deps), 1);
+    assert.deepEqual(events, ["claim", "inspect", "acquire", "inspect", "bundle", "stage", "launch"]);
+  }
+  for (const bundle of [
+    () => reply(401),
+    () => reply(200, "oversized".repeat(256 * 1024)),
+    () => reply(200, "{}", { "cache-control": "public" }),
+  ]) {
+    const { deps, events } = fixture({ bundle });
+    assert.equal(await runHoldoutWorker(args, env, deps), 1);
+    assert.deepEqual(events, ["claim", "inspect", "acquire", "inspect", "bundle"]);
+  }
+});
+
+test("rejects a wrong bundle hash before staging", async () => {
+  const { deps, events, results } = fixture({ bundle: () => reply(200, "{}") });
+  assert.equal(await runHoldoutWorker(args, env, deps), 0);
+  assert.deepEqual(events, ["claim", "inspect", "acquire", "inspect", "bundle", "result"]);
+  assert.deepEqual(results, [{ verdict: "ungradable", reason: "base_setup_failed", elapsed_ms: 0 }]);
+});
+
+test("rejects untrusted invocation inputs and header injection before fetching", async () => {
+  const { deps, events } = fixture();
+  for (const [invocation, environment] of [
+    [[...args, token], env],
+    [args, { ...env, UZI_API_URL: "https://user:password@api.example/" }],
+    [args, { ...env, DOCKER_HOST: "unix:///var/run/docker.sock" }],
+    [args, { ...env, UZI_POD_UID: "pod\r\nX-Other: injected" }],
+    [args, { ...env, UZI_POD_UID: "pod\n" }],
+  ] as const) {
+    assert.equal(await runHoldoutWorker(invocation, environment, deps), 1);
+  }
+  assert.equal(await runHoldoutWorker(args, env, { ...deps, readToken: async () => "bad\r\nvalue" }), 1);
+  assert.deepEqual(events, []);
+});
