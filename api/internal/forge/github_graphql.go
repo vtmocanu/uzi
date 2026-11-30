@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -29,16 +30,18 @@ import (
 //     intercept the GraphQL route. See graphqlEndpoint.
 
 // graphqlEndpoint maps go-github's REST base URL onto the matching GraphQL
-// endpoint. go-github's BaseURL() is "https://api.github.com/" for the default
-// host and "<X>/api/v3/" for an enterprise/httptest base set via
-// WithEnterpriseURLs. The default host's GraphQL lives at
-// https://api.github.com/graphql; an enterprise/httptest base "<X>/api/v3" maps
-// to "<X>/api/graphql" (GitHub's documented GHES convention), which is exactly
-// what lets the mock mux intercept it.
+// endpoint. GitHub Cloud serves /graphql on api.github.com and on the tenant
+// API host (api.<tenant>.ghe.com) for data residency. GitHub Enterprise Server
+// and its test mocks map <host>/api/v3/ to <host>/api/graphql.
 func graphqlEndpoint(restBase string) string {
 	base := strings.TrimRight(strings.TrimSpace(restBase), "/")
 	if base == "" || base == "https://api.github.com" {
 		return "https://api.github.com/graphql"
+	}
+	if restURL, err := url.Parse(base); err == nil {
+		if isGHECloudAPIHost(restURL) {
+			return restURL.Scheme + "://" + restURL.Host + "/graphql"
+		}
 	}
 	base = strings.TrimSuffix(base, "/api/v3")
 	return base + "/api/graphql"

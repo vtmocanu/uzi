@@ -155,7 +155,7 @@ func (g *github) ResolveEvalGitURL(ctx context.Context, repo DraftRepository, ap
 	switch {
 	case wantHost == "api.github.com":
 		wantHost = "github.com"
-	case strings.HasPrefix(wantHost, "api.") && strings.HasSuffix(api.Hostname(), ".ghe.com"):
+	case isGHECloudAPIHost(api):
 		wantHost = strings.TrimPrefix(wantHost, "api.")
 	}
 	if !strings.EqualFold(web.Host, wantHost) {
@@ -163,6 +163,11 @@ func (g *github) ResolveEvalGitURL(ctx context.Context, repo DraftRepository, ap
 	}
 	web.Path += ".git"
 	return web.String(), nil
+}
+
+func isGHECloudAPIHost(api *url.URL) bool {
+	tenantHost, ok := strings.CutPrefix(strings.ToLower(api.Hostname()), "api.")
+	return ok && strings.HasSuffix(tenantHost, ".ghe.com")
 }
 
 type githubDraftSide struct {
