@@ -571,7 +571,9 @@ their default.
   before that still lists them until the next build.
 - `filters` echoes `repo` (null when absent), `harness` (null when absent) and
   `kinds`, the run kinds measured. `kinds` never lists `chat`. With `kind=chat`
-  the measures are empty and `excluded_kind_selected` is `chat` (else null).
+  the run measures (occupancy and usage wait) are empty and
+  `excluded_kind_selected` is `chat` (else null); `slots` is not partitioned by
+  kind (see [Sampled slots](#sampled-slots)).
 - `selected_user` is `all` or the user id, as in Spend.
 
 ### Provider gauges
@@ -631,7 +633,7 @@ raw provider identifiers or poll-error text.
 Measured for [Sampled slots](#sampled-slots) on a PostgreSQL 18.7 container with
 a 120,000-run seed plus 14,011,200 worker samples (500 workers x 90 days, and
 one owner with 10 workers x one year, since `window=all` reads every retained
-sample). The database had 4 CPUs, `shared_buffers` 128MB and
+sample). The database had `shared_buffers` 128MB and
 `max_parallel_workers_per_gather` 2, with a warm cache and 20 timed requests per
 case. The requests went through the mounted router, so they exclude the network.
 The bound was a p95 of at most 4 s per live case.
@@ -655,8 +657,10 @@ The bound was a p95 of at most 4 s per live case.
 - **Stored document size.** The stored Capacity document grew from 30,193 to
   64,182 bytes on the seed. No table, row or column was added.
 - **Least headroom.** Admin all-users `90d` is the closest to the bound. Without
-  parallel workers it took about 7.2 s serially, and four concurrent admin `90d`
-  requests reached 3.98 s. Production parallelism was not measured.
+  parallel workers the slots statement alone took about 7.2 s, close to the
+  route's 8 second budget before the rest of the Capacity work, and four
+  concurrent admin `90d` requests reached 3.98 s. Production parallelism was not
+  measured.
 
 The harness is opt-in (build tag `analyticsevidence`) and the write-up is in
 [PRD #4893](../prds/done/4893-capacity-worker-slots-read.md).

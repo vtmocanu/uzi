@@ -55,7 +55,7 @@ const (
 	// AnalyticsReasonOutsideRetention marks a slots bucket wholly older than the retention horizon.
 	AnalyticsReasonOutsideRetention = "outside_retention"
 	// AnalyticsReasonBeforeFirstSample marks a slots bucket wholly before the earliest retained
-	// sample in scope.
+	// sample visible at now in scope.
 	AnalyticsReasonBeforeFirstSample = "before_first_sample"
 	// AnalyticsReasonWorkerSamplesNotAttributable marks the repo, harness and kind selectors,
 	// which cannot partition worker samples.

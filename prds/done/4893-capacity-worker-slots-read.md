@@ -1,7 +1,7 @@
 # PRD #4893: Capacity analytics read the recorded worker slot samples
 
 **Issue**: #4893
-**Status**: Done (2026-11-30, #4893). Every section 5 test and section 6 milestone item is delivered and the section 4 measurement passed; the exact-head PR CI listed in section 5 runs at merge.
+**Status**: Done (2026-11-30, #4893). Every section 5 test and mutation and every section 6 milestone item is delivered and the section 4 measurement passed; the exact-head PR CI listed in section 5 runs at merge.
 **Builds on**: PRD 4693 (`prds/done/4693-worker-capacity-samples.md`), which records the samples and left "any read API" to a later issue. PRD 4731 (`prds/done/4731-scoped-run-capacity-api.md`) put reading them out of scope.
 
 ## 1. Problem
@@ -153,11 +153,12 @@ Acceptance examples:
 - **Visibility (2026-11-30, #4893 run).** The scan, `history_start` and the outside count are half-open at `now` (owner plan review, r5).
 - **Legacy literals (2026-11-30, #4893 run).** The web `not_tracked` measure union keeps `slot_count` and `utilization` for stored documents built before the upgrade.
 - **Stored bytes (2026-11-30, #4893 run).** No new table, rows or columns. The stored Capacity document grows by `slots`: 30,193 to 64,182 bytes on the measurement seed. The DTO section anticipates this.
-- **Measurement, m3, section 4 (2026-11-30, #4893 run).** Run on a postgres:18.7 container this run created: the 120,000-run evidence seed plus 14,011,200 samples (500 workers x 90 days, and one owner x 10 workers x 1 year); 4 CPUs, `shared_buffers` 128MB, `max_parallel_workers_per_gather` 2, warm cache, 20 timed requests per case.
+- **Measurement, m3, section 4 (2026-11-30, #4893 run).** Run on a postgres:18.7 container this run created: the 120,000-run evidence seed plus 14,011,200 samples (500 workers x 90 days, and one owner x 10 workers x 1 year); `shared_buffers` 128MB, `max_parallel_workers_per_gather` 2, warm cache, 20 timed requests per case.
   - **Live p95:** owner 7d 0.17 s, 30d 0.60 s, 90d 0.59 s, `window=all` 1.09 s; admin all-users 7d 0.39 s, 30d 1.58 s, 90d 2.73 s. All pass at 4 s or less.
   - **Stored all-time pass, usage data folded (the production steady state):** 2m54s and 2m58s, against base 2m52s and 2m52s. Pass at 5 minutes or less. The Capacity section build took 3.9 s against 1.2 s on base (about 2.7 s more).
   - **Unfolded seed:** 4m59s, dominated by Spend (4m40s), 0.6 s under the bound.
-  - **Caveats:** admin all-users 90d has the least headroom. Serial, without parallel workers, it took about 7.2 s; four concurrent admin 90d requests reached 3.98 s. Production parallelism was not measured.
+  - **Caveats:** admin all-users 90d has the least headroom. Without parallel workers the slots statement alone took about 7.2 s, close to the route's 8 s budget before the rest of the Capacity work; four concurrent admin 90d requests reached 3.98 s. Production parallelism was not measured.
+- **Mutations, section 5 (2026-11-30, #4893 run).** Run by the tester in a scratch export of the m2 commit (the slots handler and store tests, without `-race`); each turned a named test red: stale or offline caps counted as capacity (`TestAnalyticsCapacitySlotsOfflineHalfDayLiveDB`, `...StaleOrOfflineOnlyLiveDB`); `unavailable` samples counted in `slot_use_pct` (`...UnattributedSampleLiveDB`, `slot_use_pct` 29.508197 instead of 50); unattributed caps dropped from `online_slots` (`...UnattributedSampleLiveDB`, 4 instead of 6.777778); `slot_use_pct` clamped (`...OverCapLiveDB` and `TestMapCapacitySlotsRoundingAndNoClamp`, 100 instead of 125); a missing bucket rendered as 0 (`...GapBucketLiveDB` and six other slots tests, plus `TestMapCapacitySlotsRowPlacement` for a zero-filled missing row). Removing the custom-plan set or restore turned `...ForceCustomPlanOnlyForTheStatementLiveDB` red, and the `history_start` visibility mutations turned the store future-only, text and plan-guard tests red (the all-users variant only at store level). The point-level `attribution = 'owner'` filter on the use sums is an equivalent mutant (attribution is only `owner` or `unavailable`), pinned by a text test only.
 - **Deferred, non-blocking review notes (2026-11-30, #4893 run).**
   - An all-users handler future-only test.
   - Skipping the owner outside-calendar count when `outside_before` is `-infinity`.
