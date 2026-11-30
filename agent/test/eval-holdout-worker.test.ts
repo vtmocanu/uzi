@@ -138,6 +138,9 @@ function fixture(options: {
       events.push("acquire");
       assert.deepEqual(input, { repoUrl, authorization, sha: commit });
     },
+    async retireAcquisition() {
+      events.push("retire-acquisition");
+    },
     async stage(input, timeoutMs) {
       events.push("stage");
       assert.deepEqual(input, { commit, files: manifest.files });
@@ -168,7 +171,7 @@ test("executes exactly one stage and reservation and submits only fixed launcher
   ] as const) {
     const { deps, events, results } = fixture({ frame });
     assert.equal(await runHoldoutWorker(args, env, deps), 0);
-    assert.deepEqual(events, ["claim", "inspect", "acquire", "inspect", "bundle", "stage", "launch", "create", "start", "result"]);
+    assert.deepEqual(events, ["claim", "inspect", "acquire", "inspect", "bundle", "stage", "retire-acquisition", "launch", "create", "start", "result"]);
     assert.equal(results.length, 1);
     const { elapsed_ms, ...outcome } = results[0] as { elapsed_ms: number };
     assert.ok(Number.isInteger(elapsed_ms) && elapsed_ms >= 0 && elapsed_ms <= 180_000);
@@ -184,7 +187,7 @@ test("uses the reserved result window after the preparation deadline has passed"
     onStart: () => { clock += 11_000; },
   });
   assert.equal(await runHoldoutWorker(args, env, { ...deps, now: () => clock }), 0);
-  assert.deepEqual(events, ["claim", "inspect", "acquire", "inspect", "bundle", "stage", "launch", "create", "start", "result"]);
+  assert.deepEqual(events, ["claim", "inspect", "acquire", "inspect", "bundle", "stage", "retire-acquisition", "launch", "create", "start", "result"]);
 });
 
 test("waits only on definitive pre-claim responses and bounds the number of attempts", async () => {
@@ -234,11 +237,22 @@ test("refuses bundle release if the preloaded image disappears during acquisitio
   assert.deepEqual(events, ["claim", "inspect", "acquire", "inspect", "result"]);
 });
 
+test("a failed acquisition retirement prevents launch", async () => {
+  const { deps, events, results } = fixture();
+  deps.retireAcquisition = async () => {
+    events.push("retire-acquisition");
+    throw new Error("retirement failed");
+  };
+  assert.equal(await runHoldoutWorker(args, env, deps), 0);
+  assert.deepEqual(events, ["claim", "inspect", "acquire", "inspect", "bundle", "stage", "retire-acquisition", "result"]);
+  assert.equal((results[0] as { reason: string }).reason, "base_setup_failed");
+});
+
 test("a refused or ambiguous launch or bundle response never starts a container or submits a result", async () => {
   for (const launch of [() => reply(409), () => { throw new Error("lost reply"); }]) {
     const { deps, events } = fixture({ launch });
     assert.equal(await runHoldoutWorker(args, env, deps), 1);
-    assert.deepEqual(events, ["claim", "inspect", "acquire", "inspect", "bundle", "stage", "launch"]);
+    assert.deepEqual(events, ["claim", "inspect", "acquire", "inspect", "bundle", "stage", "retire-acquisition", "launch"]);
   }
   for (const bundle of [
     () => reply(401),

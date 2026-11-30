@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { open } from "node:fs/promises";
+import { open, rm } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -11,6 +11,7 @@ import { createHoldoutRunner } from "./eval-holdout-runner.js";
 import type { HoldoutDockerClient } from "./eval-holdout-runner.js";
 import { createHoldoutStager } from "./eval-holdout-stage.js";
 
+const acquisitionGitPath = "/var/lib/uzi-holdout/acquisition/git";
 const socketPath = "/run/dind/docker.sock";
 const executionMs = 180_000;
 const preparationMs = 120_000;
@@ -63,6 +64,7 @@ interface Dependencies {
   docker(reserve: ReserveLaunch): HoldoutDockerClient;
   acquire(input: Acquisition, signal: AbortSignal): Promise<void>;
   stage(input: StageInput, timeoutMs: number): Promise<string>;
+  retireAcquisition(): Promise<void>;
 }
 
 function refused(): never {
@@ -147,9 +149,10 @@ const production: Dependencies = {
   wait: (ms, signal) => sleep(ms, undefined, { signal }),
   docker: reserveLaunch => createHoldoutDockerClient({ socketPath, reserveLaunch }),
   acquire,
-  stage: (input, timeoutMs) => createHoldoutStager("/var/lib/uzi-holdout/acquisition/git", {
+  stage: (input, timeoutMs) => createHoldoutStager(acquisitionGitPath, {
     limits: { timeoutMs },
   })(input),
+  retireAcquisition: () => rm(acquisitionGitPath, { recursive: true, force: true }),
 };
 
 /** Return the exit status for a single execution of the dedicated pod command. */
@@ -290,6 +293,7 @@ export async function runHoldoutWorker(
       if (stageBudget < 1) refused();
       preparation.throwIfAborted();
       const stagePath = await deps.stage({ commit: claim.base_sha, files: manifest.files }, stageBudget);
+      await deps.retireAcquisition();
       preparation.throwIfAborted();
 
       const run = createHoldoutRunner({
@@ -307,8 +311,8 @@ export async function runHoldoutWorker(
       const result = await run({
         manifest,
         stagePath,
-        // These ceilings are attested by the controller and enforced by the
-        // API on claim, bundle release, launch reservation, and settlement.
+        // Fixed profile ceilings. The API checks controller evidence before
+        // launch. Results are fenced by custody, policy and result deadline.
         outerLimits: { cpuMillis: 1000, memoryBytes: 2 * 1024 ** 3, pids: 128 },
       });
       elapsed = Math.min(executionMs, Math.floor(performance.now() - started));

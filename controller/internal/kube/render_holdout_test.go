@@ -222,6 +222,10 @@ func TestRenderHoldoutPodVolumeIsolation(t *testing.T) {
 	if len(pod.Spec.Volumes) != 6 || volumes["dind-sock"].EmptyDir == nil || volumes["dind-data"].EmptyDir == nil {
 		t.Fatal("socket and daemon data must be per-Pod emptyDirs")
 	}
+	daemonData := volumes["dind-data"].EmptyDir
+	if daemonData.SizeLimit == nil || daemonData.SizeLimit.Cmp(resource.MustParse("6Gi")) != 0 {
+		t.Errorf("daemon data size limit = %v, want 6Gi", daemonData.SizeLimit)
+	}
 	host := volumes[holdoutSeedVolume].HostPath
 	if host == nil || host.Type == nil || *host.Type != corev1.HostPathDirectory ||
 		host.Path != holdoutSeedRoot+"/"+strings.Repeat("c", 64) {

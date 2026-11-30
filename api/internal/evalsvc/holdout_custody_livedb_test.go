@@ -227,6 +227,12 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 		if err != nil || got.Verification != "red" || got.ElapsedMS == nil || *got.ElapsedMS != 123 {
 			t.Fatalf("verification metadata=%+v, err=%v", got, err)
 		}
+		wantError(t, SetHoldoutImage(ctx, pool, owner, image, false), nil)
+		defer func() { wantError(t, SetHoldoutImage(ctx, pool, owner, image, true), nil) }()
+		got, err = svc.GetHoldoutAttempt(ctx, owner, evalID, id.AttemptID)
+		if err != nil || got.Verification != "red" || got.ElapsedMS == nil || *got.ElapsedMS != 123 {
+			t.Fatalf("revocation changed committed verification metadata=%+v, err=%v", got, err)
+		}
 		work, err := svc.ListHoldoutControllerWork(ctx, HoldoutPlacementProfile, uuid.Nil)
 		if err != nil {
 			t.Fatal(err)

@@ -23,4 +23,4 @@ The helper emits no stdout or stderr diagnostics. The exit statuses are:
 | 4 | Git ingestion, pin verification or publication failed |
 | 5 | Partial workspace cleanup failed |
 
-The focused Go tests use the real local Bash and Git binaries with synthetic packs. They run without a forge or Kubernetes. Worker image installation and the production invocation and teardown lifecycle require separate wiring.
+The focused Go tests use the real local Bash and Git binaries with synthetic packs. They run without a forge or Kubernetes. The hosted worker images install the helper, and the one-shot holdout worker invokes it. The controller reconciles the private volumes during teardown.

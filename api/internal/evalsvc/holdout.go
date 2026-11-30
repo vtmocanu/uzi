@@ -52,6 +52,7 @@ func (s *Service) GetHoldout(ctx context.Context, owner, id uuid.UUID) (HoldoutM
 func (s *Service) GetHoldoutAttempt(ctx context.Context, owner, id, attempt uuid.UUID) (HoldoutMetadata, error) {
 	// A reservation or result transaction can commit after the previously
 	// visible deadline. Only committed transitions are terminal for polling.
+	// A committed result remains visible even if custody is later revoked.
 	var out HoldoutMetadata
 	err := s.db.QueryRow(ctx, `SELECT latest.id, h.version, e.revision, h.bundle_digest, h.image_digest, h.base_sha,
 		COALESCE(latest.verification, 'unverified'), COALESCE(latest.reason, ''), latest.elapsed_ms
@@ -60,7 +61,7 @@ func (s *Service) GetHoldoutAttempt(ctx context.Context, owner, id, attempt uuid
 			SELECT a.id, COALESCE(r.verdict,a.state) AS verification,
 			       r.reason, r.elapsed_ms
 			FROM eval_holdout_attempts a LEFT JOIN eval_holdout_results r
-			  ON r.attempt_id=a.id AND a.state='finished'
+			  ON r.attempt_id=a.id
 			WHERE a.eval_id=h.eval_id AND a.version=h.version
 			  AND ($3='00000000-0000-0000-0000-000000000000'::uuid OR a.id=$3)
 			ORDER BY a.created_at DESC,a.id DESC LIMIT 1

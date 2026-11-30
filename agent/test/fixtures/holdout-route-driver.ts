@@ -16,6 +16,7 @@ const result = await runHoldoutWorker(args, process.env, {
     assert.equal(input.sha, "2".repeat(40));
     return Promise.resolve();
   },
+  retireAcquisition: () => Promise.resolve(),
   stage: input => {
     assert.equal(input.commit, "2".repeat(40));
     assert.equal(input.files.length, 1);

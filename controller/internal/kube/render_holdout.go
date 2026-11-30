@@ -182,7 +182,8 @@ docker -H unix://` + dindSocketPath + ` image ls --digests --format '{{.Digest}}
 				}}},
 				{Name: dindSocketVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 				{Name: dindDataVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
-					SizeLimit: ptr(resource.MustParse("4Gi")),
+					// Allow two seed transfers of up to 2Gi each plus 2Gi of headroom.
+					SizeLimit: ptr(resource.MustParse("6Gi")),
 				}}},
 				{Name: holdoutStageVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
 					Medium: corev1.StorageMediumMemory, SizeLimit: ptr(resource.MustParse("256Mi")),
