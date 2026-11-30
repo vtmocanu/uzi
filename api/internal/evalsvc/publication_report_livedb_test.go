@@ -72,7 +72,8 @@ func TestPublicationReportLiveDB(t *testing.T) {
 	}
 	raw, err := json.Marshal(report)
 	if err != nil || strings.Contains(string(raw), unsafe) || strings.Contains(string(raw), "bad=1") ||
-		report.Publications[0].CIOnLiveTarget.Checks[0].Status != "ungraded" {
+		report.Publications[0].CIOnLiveTarget.Checks[0].Status != "ungraded" ||
+		report.Publications[0].CIOnLiveTarget.Checks[0].ObservedAt != nil {
 		t.Fatalf("unsafe evidence: %s (%v)", raw, err)
 	}
 	if _, err := good.svc.Report(ctx, good.worker.UserID, uuid.New()); !errors.Is(err, ErrNotFound) {

@@ -514,7 +514,9 @@ type CodeHost interface {
 	ResolveDraftRepository(ctx context.Context, projectID int64) (DraftRepository, error)
 	CreateDraftMergeRequest(ctx context.Context, repo DraftRepository, req DraftMergeRequestInput) (DraftMergeRequest, error)
 	GetDraftMergeRequest(ctx context.Context, repo DraftRepository, iid int64) (DraftMergeRequest, error)
-	// ListDraftCheckRuns returns a complete bounded snapshot for a full commit SHA.
+	// ListDraftCheckRuns returns a bounded listing for a full commit SHA.
+	// Pages are separate reads and can reflect different points in time.
+	// An AppID of zero indicates an app-less run, ineligible for app attribution.
 	ListDraftCheckRuns(ctx context.Context, repo DraftRepository, headSHA string) ([]DraftCheckRun, error)
 	ListMergeRequestsBySourceHead(ctx context.Context, repo DraftRepository, sourceRef string) ([]DraftMergeRequest, error)
 	CloseMergeRequest(ctx context.Context, repo DraftRepository, expected DraftMergeRequest) (DraftMergeRequest, error)

@@ -97,7 +97,8 @@ type PublicationDisclosure struct {
 	MaxDrafts             int32                      `json:"max_drafts"`
 	AutomationNotice      string                     `json:"automation_notice,omitempty"`
 	ReviewLifetimeSeconds int                        `json:"review_lifetime_seconds,omitempty"`
-	ExpectedChecks        []ExpectedPublicationCheck `json:"expected_checks"`
+	// M1 readers expect strings under expected_checks.
+	ExpectedChecks []ExpectedPublicationCheck `json:"expected_check_pairs,omitempty"`
 }
 
 func (s *Service) GetPublicationPolicy(ctx context.Context, owner, repo uuid.UUID) (PublicationPolicy, error) {
@@ -113,24 +114,25 @@ func readPublicationPolicy(ctx context.Context, q *store.Queries, owner, repo uu
 	return PublicationPolicy{RepoID: repo, Revision: policy.Revision, DraftPREnabled: policy.DraftPrEnabled, ExpectedChecks: checks}, err
 }
 
-// Read under the owner fence shared with ConfigurePublicationPolicy. An explicit
-// draft override can bypass the opt-out that was disclosed at confirmation.
+// Call under the owner fence after checking the frozen settings' cancellation
+// marker. Disabling drafts revokes confirmed authority through that marker.
+// Check policy updates can advance the policy revision without revoking consent.
 func publicationPolicyAllows(ctx context.Context, q *store.Queries, eval store.Eval, frozenRevision int64) (bool, error) {
-	current, err := readPublicationPolicy(ctx, q, eval.OwnerUserID, eval.RepoID)
+	current, err := q.GetEvalPublicationPolicy(ctx, store.GetEvalPublicationPolicyParams{
+		OwnerUserID: eval.OwnerUserID, RepoID: eval.RepoID,
+	})
 	if err != nil {
-		return false, err
+		return false, mapNotFound(err)
 	}
-	if current.DraftPREnabled {
+	if current.DraftPrEnabled {
 		return true, nil
-	}
-	if current.Revision != frozenRevision {
-		return false, nil
 	}
 	var admission storedAdmission
 	if err := json.Unmarshal(eval.AdmissionSummary, &admission); err != nil {
 		return false, err
 	}
-	return admission.RequestedPublication == publishDraftPR, nil
+	return admission.RequestedPublication == publishDraftPR && admission.Publication != nil &&
+		admission.Publication.Mode == publishDraftPR && admission.Publication.PolicyRevision == frozenRevision, nil
 }
 
 func (s *Service) ConfigurePublicationPolicy(ctx context.Context, owner, repo uuid.UUID, revision int64, enabled bool, checks []ExpectedPublicationCheck) (PublicationPolicy, error) {
@@ -171,7 +173,7 @@ func (s *Service) ConfigurePublicationPolicy(ctx context.Context, owner, repo uu
 	if err != nil {
 		return PublicationPolicy{}, mapNotFound(err)
 	}
-	if !enabled {
+	if current.DraftPREnabled && !enabled {
 		const revoke = `WITH revoked AS (
 		    UPDATE eval_publication_settings s SET cancelled_at = clock_timestamp()
 		    FROM evals e WHERE s.eval_id=e.id AND e.owner_user_id=$1 AND e.repo_id=$2
@@ -282,7 +284,7 @@ func resolvePublication(ctx context.Context, q *store.Queries, owner, repo uuid.
 	}
 	disclosure := &PublicationDisclosure{
 		Mode: publishLocal, Reason: observed.reason, RepoID: repo, Repository: scope.PathWithNamespace,
-		PolicyRevision: policy.Revision, ExpectedChecks: []ExpectedPublicationCheck{}, ImplicitBase: implicit,
+		PolicyRevision: policy.Revision, ImplicitBase: implicit,
 	}
 	if observed.reason != "" {
 		return disclosure, nil
@@ -292,7 +294,9 @@ func resolvePublication(ctx context.Context, q *store.Queries, owner, repo uuid.
 		return disclosure, nil
 	}
 	disclosure.Mode = publishDraftPR
-	disclosure.ExpectedChecks = policy.ExpectedChecks
+	if len(policy.ExpectedChecks) > 0 {
+		disclosure.ExpectedChecks = policy.ExpectedChecks
+	}
 	disclosure.Repository = observed.repository.Path
 	disclosure.Audience = observed.repository.Visibility
 	disclosure.TargetRef = observed.repository.TargetRef
@@ -307,7 +311,8 @@ func freezePublication(ctx context.Context, q *store.Queries, row store.Eval, di
 	if disclosure.Mode == publishLocal {
 		return nil
 	}
-	checks, err := json.Marshal(disclosure.ExpectedChecks)
+	// The settings column requires a JSON array even when the disclosure omits it.
+	checks, err := json.Marshal(append([]ExpectedPublicationCheck{}, disclosure.ExpectedChecks...))
 	if err != nil {
 		return err
 	}

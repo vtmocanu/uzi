@@ -304,10 +304,6 @@ func publicationCIReport(row store.EvalPublication, expected []ExpectedPublicati
 	for _, identity := range expected {
 		check := checks[identity]
 		result := PublicationCheckReport{ExpectedPublicationCheck: identity, Status: "ungraded"}
-		if check.ObservedAt.Valid {
-			at := check.ObservedAt.Time
-			result.ObservedAt = &at
-		}
 		coordinatesMatch := ci.SourceRef != "" && ci.TargetRef != "" && ci.HeadSHA != "" &&
 			check.ObservedPrID == row.PrID && check.ObservedPrNumber == row.PrNumber &&
 			check.ObservedSourceRepositoryID == positiveID(row.ForgeProjectID) &&
@@ -318,8 +314,12 @@ func publicationCIReport(row store.EvalPublication, expected []ExpectedPublicati
 		if coordinatesMatch && check.ObservedBaseSha.Valid {
 			result.ObservedBaseSHA = observedCICommit(check.ObservedBaseSha.String).String
 		}
-		if !row.CiBaseDrift && coordinatesMatch && ci.BaselineSHA != "" && result.ObservedBaseSHA == ci.BaselineSHA &&
-			check.CheckRunID.Valid && check.CheckRunID.Int64 > 0 && check.ObservedAt.Valid {
+		if result.ObservedBaseSHA != "" && check.ObservedAt.Valid {
+			at := check.ObservedAt.Time
+			result.ObservedAt = &at
+		}
+		if !row.CiBaseDrift && result.ObservedAt != nil && result.ObservedBaseSHA == ci.BaselineSHA &&
+			check.CheckRunID.Valid && check.CheckRunID.Int64 > 0 {
 			switch check.State {
 			case "pending", "passed", "failed":
 				result.Status = check.State

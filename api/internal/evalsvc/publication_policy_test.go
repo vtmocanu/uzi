@@ -80,7 +80,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 		disclosure.Audience != forge.RepositoryPrivate || disclosure.TargetRef != "refs/heads/main" ||
 		disclosure.Repository != "g/eval" || disclosure.RepoID != repo || disclosure.BaseSHA != src.base ||
 		disclosure.PolicyRevision != 0 || disclosure.ReviewLifetimeSeconds != 604800 ||
-		disclosure.ExpectedChecks == nil || !strings.Contains(disclosure.AutomationNotice, "CI and installed apps and bots") {
+		len(disclosure.ExpectedChecks) != 0 || !strings.Contains(disclosure.AutomationNotice, "CI and installed apps and bots") {
 		t.Fatalf("default draft disclosure: %+v", disclosure)
 	}
 	// The forge changes independently of the cached repo metadata.
@@ -323,7 +323,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 		})
 		exec(`UPDATE evals SET status='completed', finished_at=now() WHERE id=$1`, eval.ID)
 	}
-	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 5, false, []ExpectedPublicationCheck{}); err != nil {
+	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 5, false, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -333,8 +333,29 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	}
 
 	optedOutOverride := create("draft-pr")
+	confirmedOverride, err := svc.Confirm(ctx, owner, optedOutOverride.ID, optedOutOverride.Revision)
+	if err != nil || confirmedOverride.Status != "running" {
+		t.Fatalf("confirm override with drafts disabled: %+v, %v", confirmedOverride, err)
+	}
 	settle(optedOutOverride.ID)
 	ref := seedIntent(optedOutOverride.ID, 5, pubRefCreated)
+	updatedPolicy, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 6, false, []ExpectedPublicationCheck{})
+	if err != nil || updatedPolicy.DraftPREnabled || updatedPolicy.Revision != 7 || len(updatedPolicy.ExpectedChecks) != 0 {
+		t.Fatalf("check-only update: %+v, %v", updatedPolicy, err)
+	}
+	overrideKey := store.GetEvalPublicationSettingsParams{EvalID: optedOutOverride.ID, OwnerUserID: owner}
+	frozenOverride, err := q.GetEvalPublicationSettings(ctx, overrideKey)
+	overrideChecks, checksErr := readExpectedPublicationChecks(frozenOverride.ExpectedChecks)
+	if err != nil || checksErr != nil || frozenOverride.CancelledAt.Valid ||
+		frozenOverride.PolicyRevision != 6 || !slices.Equal(overrideChecks, wantChecks) {
+		t.Fatalf("check-only update changed confirmed override settings: %+v, checks=%v, errors=%v/%v", frozenOverride, overrideChecks, err, checksErr)
+	}
+	replay, err = svc.Confirm(ctx, owner, optedOutOverride.ID, optedOutOverride.Revision)
+	if err != nil || replay.Revision != optedOutOverride.Revision ||
+		replay.AdmissionSummary.Publication.PolicyRevision != 6 ||
+		!slices.Equal(replay.AdmissionSummary.Publication.ExpectedChecks, wantChecks) {
+		t.Fatalf("check-only update changed confirmed override consent: %+v, %v", replay, err)
+	}
 	draftPending, send, err := runtime.advance(ctx, ref, false)
 	if err != nil || !send || draftPending.Stage != pubDraftPending {
 		t.Fatalf("explicit draft override: %q, %v, %v", draftPending.Stage, send, err)
@@ -742,6 +763,53 @@ func assertPublicationParentLockedFirst(t *testing.T, pool *pgxpool.Pool, repo, 
 	}
 	if _, err := tx.Exec(ctx, `SELECT id FROM evals WHERE id=$1 FOR UPDATE NOWAIT`, eval); err != nil {
 		t.Fatalf("runtime locked eval before the repository: %v", err)
+	}
+}
+
+func TestPublicationAdmissionJSONCompatibility(t *testing.T) {
+	const legacy = `{"request_digest":"digest","requested_publication":"draft_pr","publication":{"mode":"draft_pr","policy_revision":3,"expected_checks":["unit"]}}`
+	var admission storedAdmission
+	if err := json.Unmarshal([]byte(legacy), &admission); err != nil {
+		t.Fatal(err)
+	}
+	if admission.Publication == nil || admission.Publication.Mode != publishDraftPR ||
+		admission.Publication.PolicyRevision != 3 || len(admission.Publication.ExpectedChecks) != 0 ||
+		admission.RequestedPublication != publishDraftPR || admission.RequestDigest != "digest" {
+		t.Fatalf("legacy admission: %+v, publication=%+v", admission, admission.Publication)
+	}
+	want := []ExpectedPublicationCheck{{AppID: 7, Name: "unit"}}
+	admission.Publication.ExpectedChecks = want
+	raw, err := json.Marshal(admission)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The M1 reader ignores the optional key it does not recognize.
+	var old struct {
+		RequestedPublication string `json:"requested_publication"`
+		Publication          struct {
+			Mode           string   `json:"mode"`
+			PolicyRevision int64    `json:"policy_revision"`
+			ExpectedChecks []string `json:"expected_checks"`
+		} `json:"publication"`
+	}
+	if err := json.Unmarshal(raw, &old); err != nil {
+		t.Fatal(err)
+	}
+	if old.RequestedPublication != publishDraftPR || old.Publication.Mode != publishDraftPR ||
+		old.Publication.PolicyRevision != 3 || len(old.Publication.ExpectedChecks) != 0 {
+		t.Fatalf("M1 reader: %+v", old)
+	}
+
+	var current storedAdmission
+	if err := json.Unmarshal(raw, &current); err != nil || current.Publication == nil ||
+		!slices.Equal(current.Publication.ExpectedChecks, want) {
+		t.Fatalf("typed pairs lost on round trip: %s, %v", raw, err)
+	}
+	admission.Publication.ExpectedChecks = nil
+	raw, err = json.Marshal(admission)
+	if err != nil || strings.Contains(string(raw), "expected_check") {
+		t.Fatalf("empty frozen checks were not omitted: %s, %v", raw, err)
 	}
 }
 

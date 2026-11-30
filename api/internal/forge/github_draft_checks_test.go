@@ -31,9 +31,10 @@ func TestGitHubListDraftCheckRuns(t *testing.T) {
 			if r.Method != http.MethodGet || r.URL.RawQuery != "filter=all&page=1&per_page=100" {
 				t.Errorf("unexpected check request %s %s", r.Method, r.URL)
 			}
-			_, _ = fmt.Fprintf(w, `{"total_count":2,"check_runs":[%s,%s]}`,
+			appLess := strings.Replace(draftTestCheckRun(12, "completed", `"success"`, prs), `"app":{"id":42}`, `"app":null`, 1)
+			_, _ = fmt.Fprintf(w, `{"total_count":3,"check_runs":[%s,%s,%s]}`,
 				draftTestCheckRun(10, "completed", `"success"`, prs),
-				draftTestCheckRun(11, "in_progress", "null", "[]"))
+				draftTestCheckRun(11, "in_progress", "null", "[]"), appLess)
 		},
 	})
 	g.slugs[7] = repoSlug{owner: "old", repo: "stale"}
@@ -49,6 +50,9 @@ func TestGitHubListDraftCheckRuns(t *testing.T) {
 			}},
 		{ID: 11, AppID: 42, HeadSHA: draftTestHead, Name: " build / Linux ", Status: "in_progress", PullRequests: []DraftCheckPullRequest{}},
 	}
+	appLess := want[0]
+	appLess.ID, appLess.AppID = 12, 0
+	want = append(want, appLess)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("check runs = %+v, %v, want %+v", got, err, want)
 	}
@@ -119,6 +123,8 @@ func TestGitHubListDraftCheckRunsRejectsIncompleteEvidence(t *testing.T) {
 		{"null run", `{"total_count":1,"check_runs":[null]}`},
 		{"wrong head", draftCheckTestPayload(strings.Replace(run, draftTestHead, draftTestBase, 1))},
 		{"missing app", draftCheckTestPayload(strings.Replace(run, `"app":{"id":42},`, "", 1))},
+		{"missing app ID", draftCheckTestPayload(strings.Replace(run, `"app":{"id":42}`, `"app":{}`, 1))},
+		{"null app ID", draftCheckTestPayload(strings.Replace(run, `"app":{"id":42}`, `"app":{"id":null}`, 1))},
 		{"missing name", draftCheckTestPayload(strings.Replace(run, `"name":" build / Linux ",`, "", 1))},
 		{"missing status", draftCheckTestPayload(strings.Replace(run, `"status":"completed",`, "", 1))},
 		{"missing conclusion", draftCheckTestPayload(strings.Replace(run, `"conclusion":"success",`, "", 1))},

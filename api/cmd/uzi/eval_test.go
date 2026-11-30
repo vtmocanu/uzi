@@ -316,7 +316,7 @@ func TestEvalConfirmRefreshedPublication(t *testing.T) {
 }
 
 func TestEvalPublicationReportRendering(t *testing.T) {
-	const summary = `{"publication":{"expected_checks":[{"app_id":7,"name":"unit tests"}]}}`
+	const summary = `{"publication":{"expected_check_pairs":[{"app_id":7,"name":"unit tests"}]}}`
 	for _, jsonOutput := range []bool{false, true} {
 		code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/api/evals/"+evalTestID+"/report" {
@@ -328,7 +328,7 @@ func TestEvalPublicationReportRendering(t *testing.T) {
 		if code != uzicli.ExitOK {
 			t.Fatalf("code=%d stderr=%q", code, stderr)
 		}
-		for _, want := range []string{"expected_checks", "unit tests", "published_base_sha", "ungraded", "CI on live target", "between polls"} {
+		for _, want := range []string{"expected_check_pairs", "unit tests", "published_base_sha", "ungraded", "CI on live target", "between polls"} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("missing %q in %q", want, out)
 			}

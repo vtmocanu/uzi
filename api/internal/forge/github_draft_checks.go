@@ -2,6 +2,7 @@ package forge
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -16,7 +17,7 @@ type githubDraftCheckRun struct {
 	Name         string
 	Status       string
 	Conclusion   string
-	App          *struct{ ID int64 }
+	App          json.RawMessage
 	PullRequests []*struct {
 		ID, Number int64
 		Head, Base *githubDraftSide
@@ -36,7 +37,7 @@ func (g *github) ListDraftCheckRuns(ctx context.Context, repo DraftRepository, h
 	if err != nil {
 		return nil, err
 	}
-	// Recheck the routing before treating the snapshot as complete for this repo.
+	// Recheck the routing after collecting the pages for this repo.
 	after, err := g.draftRoute(ctx, repo)
 	if err != nil {
 		return nil, err
@@ -49,6 +50,8 @@ func (g *github) ListDraftCheckRuns(ctx context.Context, repo DraftRepository, h
 
 func (g *github) draftCheckPages(ctx context.Context, path, headSHA string) ([]DraftCheckRun, error) {
 	const limit = draftCheckPageLimit * githubPerPage
+	// Each page is a separate read. The pagination checks detect some changes
+	// during traversal, while the forge can still change between reads.
 	// The latest-only view can hide same-name runs with different PR associations.
 	query := url.Values{"filter": {"all"}, "per_page": {strconv.Itoa(githubPerPage)}}
 	total, knownLast := -1, 0
@@ -90,13 +93,19 @@ func (g *github) draftCheckPages(ctx context.Context, path, headSHA string) ([]D
 }
 
 func (r *githubDraftCheckRun) evidence(headSHA string) (DraftCheckRun, error) {
-	if r == nil || r.ID <= 0 || r.HeadSHA != headSHA || r.App == nil || r.App.ID <= 0 ||
+	if r == nil || r.ID <= 0 || r.HeadSHA != headSHA || len(r.App) == 0 ||
 		strings.TrimSpace(r.Name) == "" || strings.TrimSpace(r.Status) == "" ||
 		(r.Status == "completed" && strings.TrimSpace(r.Conclusion) == "") || r.PullRequests == nil {
 		return DraftCheckRun{}, ErrDraftEvidence
 	}
+	var app struct{ ID int64 }
+	if string(r.App) != "null" {
+		if err := json.Unmarshal(r.App, &app); err != nil || app.ID <= 0 {
+			return DraftCheckRun{}, ErrDraftEvidence
+		}
+	}
 	run := DraftCheckRun{
-		ID: r.ID, HeadSHA: r.HeadSHA, AppID: r.App.ID, Name: r.Name,
+		ID: r.ID, HeadSHA: r.HeadSHA, AppID: app.ID, Name: r.Name,
 		Status: r.Status, Conclusion: r.Conclusion,
 		PullRequests: make([]DraftCheckPullRequest, 0, len(r.PullRequests)),
 	}
