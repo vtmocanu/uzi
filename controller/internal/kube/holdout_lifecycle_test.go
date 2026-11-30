@@ -50,6 +50,12 @@ func (fn holdoutTestFence) HoldoutPodFenced(ctx context.Context, pod HoldoutPodI
 	return fn(ctx, pod)
 }
 
+type holdoutTestVolumeFence func(context.Context, HoldoutPodIdentity) (bool, error)
+
+func (fn holdoutTestVolumeFence) HoldoutVolumesRemoved(ctx context.Context, pod HoldoutPodIdentity) (bool, error) {
+	return fn(ctx, pod)
+}
+
 func holdoutLifecycleFixture() (HoldoutLifecycle, *fake.Clientset, *holdoutTestStore) {
 	spec, cfg := holdoutRenderInput()
 	store := &holdoutTestStore{intent: HoldoutIntent{Spec: spec, Namespace: cfg.DockerNamespace, JoinSecretUID: "secret-uid"}}
@@ -58,6 +64,7 @@ func holdoutLifecycleFixture() (HoldoutLifecycle, *fake.Clientset, *holdoutTestS
 	}})
 	lifecycle := HoldoutLifecycle{
 		Client: client, Config: cfg, Store: store,
+		Volumes: holdoutTestVolumeFence(func(context.Context, HoldoutPodIdentity) (bool, error) { return true, nil }),
 		createPod: func(ctx context.Context, pod *corev1.Pod) (*corev1.Pod, error) {
 			return client.CoreV1().Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 		},
@@ -328,5 +335,51 @@ func TestHoldoutLifecycleBoundsOutcomeCAS(t *testing.T) {
 		if !action.Matches("get", "pods") {
 			t.Fatalf("unexpected action after failed outcome write: %s", action.GetVerb())
 		}
+	}
+}
+
+func TestHoldoutLifecycleRequestsStopAndWaitsForVolumeEvidence(t *testing.T) {
+	l, client, store := holdoutLifecycleFixture()
+	client.PrependReactor("create", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		pod := action.(ktesting.CreateAction).GetObject().(*corev1.Pod).DeepCopy()
+		pod.UID = "live-uid"
+		pod.Spec.NodeName = "trusted-node"
+		pod.Status.Phase = corev1.PodRunning
+		return true, pod, client.Tracker().Add(pod)
+	})
+	requireHoldoutPending(t, holdoutPass(t, l, store, false))
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	requested := false
+	for _, action := range client.Actions() {
+		if action.Matches("delete", "pods") {
+			opts := action.(ktesting.DeleteAction).GetDeleteOptions()
+			requested = opts.Preconditions != nil && opts.Preconditions.UID != nil && *opts.Preconditions.UID == "live-uid"
+		}
+	}
+	if !requested || store.intent.Stopped {
+		t.Fatal("expected a UID-scoped stop request without proof")
+	}
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	if store.intent.Stopped {
+		t.Fatal("pod object disappearance counted as a node stop")
+	}
+	l.Fence = holdoutTestFence(func(_ context.Context, id HoldoutPodIdentity) (bool, error) {
+		return id.UID == "live-uid" && id.NodeName == "trusted-node", nil
+	})
+	l.Volumes = nil
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	for _, action := range client.Actions() {
+		if action.Matches("delete", "secrets") {
+			t.Fatal("cleanup retired the join Secret before volume evidence")
+		}
+	}
+	l.Volumes = holdoutTestVolumeFence(func(_ context.Context, id HoldoutPodIdentity) (bool, error) {
+		return id.UID == "live-uid" && id.NodeName == "trusted-node", nil
+	})
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	if !holdoutPass(t, l, store, true).Cleaned {
+		t.Fatal("complete exact evidence did not permit cleanup")
 	}
 }

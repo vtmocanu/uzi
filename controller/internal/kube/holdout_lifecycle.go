@@ -66,6 +66,12 @@ type HoldoutNodeFence interface {
 	HoldoutPodFenced(context.Context, HoldoutPodIdentity) (bool, error)
 }
 
+// HoldoutVolumeFence reports observed removal of the scoped volumes for the
+// exact pod, including the private stage, daemon state and projected join data.
+type HoldoutVolumeFence interface {
+	HoldoutVolumesRemoved(context.Context, HoldoutPodIdentity) (bool, error)
+}
+
 // HoldoutLifecycle uses a controller-owned namespace where only trusted
 // controllers can create the reserved pod name or modify pod identity/status.
 // The client must not replay an ambiguous POST. Dependencies must honor context
@@ -75,6 +81,7 @@ type HoldoutLifecycle struct {
 	Config    RenderConfig
 	Store     HoldoutIntentStore
 	Fence     HoldoutNodeFence
+	Volumes   HoldoutVolumeFence
 	createPod func(context.Context, *corev1.Pod) (*corev1.Pod, error)
 }
 
@@ -244,21 +251,39 @@ func (l HoldoutLifecycle) observe(ctx context.Context, intent HoldoutIntent, exp
 		}
 		return HoldoutProgress{}, nil
 	}
-	if intent.PodUID != "" && !intent.Stopped {
-		return HoldoutProgress{}, l.proveStopped(ctx, intent, expected.Name, pod, present)
-	}
 	if intent.Create == HoldoutCreateOutstanding {
 		return HoldoutProgress{}, nil
 	}
-	if present {
-		err := pods.Delete(ctx, expected.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &intent.PodUID}})
-		if err != nil && !apierrors.IsNotFound(err) {
-			return HoldoutProgress{}, errors.New("delete stopped holdout pod")
-		}
-		return HoldoutProgress{}, nil
+	identity := HoldoutPodIdentity{
+		Namespace: intent.Namespace, Name: expected.Name, UID: intent.PodUID, NodeName: intent.NodeName,
 	}
-	// There is no dispatch from a stopped Unissued intent. For an issued
-	// intent, absence can only reach here after resolution and any stop proof.
+	if intent.PodUID != "" && !intent.Stopped {
+		stopped, err := l.proveStopped(ctx, intent, identity, pod, present)
+		if err != nil || stopped || !present || pod.DeletionTimestamp != nil ||
+			pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+			return HoldoutProgress{}, err
+		}
+		// Request graceful stop while retaining the exact identity. This
+		// request, even when successful, confers no teardown evidence.
+		return HoldoutProgress{}, l.requestHoldoutPodStop(ctx, identity)
+	}
+	if present {
+		return HoldoutProgress{}, l.requestHoldoutPodStop(ctx, identity)
+	}
+	if intent.PodUID != "" {
+		if l.Volumes == nil {
+			return HoldoutProgress{}, nil
+		}
+		removed, err := l.Volumes.HoldoutVolumesRemoved(ctx, identity)
+		if err != nil {
+			return HoldoutProgress{}, errors.New("verify removal of holdout volumes")
+		}
+		if !removed {
+			return HoldoutProgress{}, nil
+		}
+	}
+	// Absence can only reach here after create resolution, stop proof and
+	// volume removal, or proof we never created a pod.
 	secrets := l.Client.CoreV1().Secrets(intent.Namespace)
 	secret, err := secrets.Get(ctx, intent.Spec.JoinSecretName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -317,21 +342,28 @@ func holdoutContainersMatch(want, got []corev1.Container) bool {
 	return true
 }
 
-func (l HoldoutLifecycle) proveStopped(ctx context.Context, intent HoldoutIntent, name string, pod *corev1.Pod, present bool) error {
+func (l HoldoutLifecycle) requestHoldoutPodStop(ctx context.Context, identity HoldoutPodIdentity) error {
+	err := l.Client.CoreV1().Pods(identity.Namespace).Delete(ctx, identity.Name,
+		metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &identity.UID}})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return errors.New("request holdout pod stop")
+	}
+	return nil
+}
+
+func (l HoldoutLifecycle) proveStopped(ctx context.Context, intent HoldoutIntent, identity HoldoutPodIdentity, pod *corev1.Pod, present bool) (bool, error) {
 	stopped := present && podStopped(*pod)
 	if !stopped && l.Fence != nil && intent.NodeName != "" {
 		var err error
-		stopped, err = l.Fence.HoldoutPodFenced(ctx, HoldoutPodIdentity{
-			Namespace: intent.Namespace, Name: name, UID: intent.PodUID, NodeName: intent.NodeName,
-		})
+		stopped, err = l.Fence.HoldoutPodFenced(ctx, identity)
 		if err != nil {
-			return errors.New("check holdout node fence")
+			return false, errors.New("check holdout node fence")
 		}
 	}
 	if !stopped {
-		return nil
+		return false, nil
 	}
 	intent.Stopped = true
 	_, err := l.save(ctx, intent)
-	return err
+	return true, err
 }
