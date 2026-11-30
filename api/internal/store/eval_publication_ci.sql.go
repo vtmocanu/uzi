@@ -64,42 +64,59 @@ func (q *Queries) InvalidateEvalPublicationCI(ctx context.Context, arg Invalidat
 }
 
 const listDueEvalPublicationCI = `-- name: ListDueEvalPublicationCI :many
-SELECT p.id, p.eval_id, p.trial_id, p.owner_user_id, p.repo_id, p.connection_id, p.eval_revision, p.policy_revision, p.forge_origin, p.forge_project_id, p.artifact_receipt_id, p.artifact_digest, p.base_sha, p.original_head_sha, p.tree_sha, p.neutral_sha, p.source_ref, p.target_ref, p.review_lifetime_seconds, p.slot, p.generation, p.stage, p.authority_revoked_at, p.next_attempt_at, p.created_at, p.review_expires_at, p.pr_number, p.pr_url, p.guarded_target_sha, p.published_base_sha, p.reason, p.repository_visibility, p.pr_id, p.pr_node_id, p.cleanup_verified, p.ci_deadline_at, p.ci_next_poll_at, p.ci_last_polled_at, p.ci_poll_count, p.ci_base_drift FROM eval_publications p
-WHERE p.stage = 'published'
-  AND p.id <> ALL(COALESCE($1::uuid[], '{}'::uuid[]))
-  -- The second pass skips owners currently holding the lock class from
-  -- LockEvalOwner. This is a scheduling hint; each poll still takes the lock.
-  AND (NOT $2::boolean OR NOT EXISTS (
-      SELECT 1 FROM pg_catalog.pg_locks l
-      WHERE l.locktype = 'advisory' AND l.granted AND l.classid = 1970955638
-        AND l.objsubid = 2 AND l.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
-        AND l.objid::bigint = (hashtext(p.owner_user_id::text)::bigint & 4294967295)
-  ))
-  AND (
-    p.ci_next_poll_at <= $3 OR (
-        p.ci_next_poll_at IS NULL AND p.ci_deadline_at IS NULL AND p.review_expires_at IS NOT NULL AND EXISTS (
-            SELECT 1 FROM eval_publication_settings s
-            WHERE s.eval_id = p.eval_id AND s.eval_revision = p.eval_revision
-              AND jsonb_array_length(s.expected_checks) > 0
-        )
-    )
+WITH due AS (
+    SELECT p.id, p.ci_next_poll_at,
+           COALESCE(p.ci_deadline_at, p.review_expires_at
+               - make_interval(secs => p.review_lifetime_seconds)
+               + $1::interval) AS deadline
+    FROM eval_publications p
+    WHERE p.stage = 'published'
+      AND p.id <> ALL(COALESCE($2::uuid[], '{}'::uuid[]))
+      -- This is a scheduling hint. Each poll still takes the owner lock.
+      AND (NOT $3::boolean OR NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_locks l
+          WHERE l.locktype = 'advisory' AND l.granted AND l.classid = 1970955638
+            AND l.objsubid = 2 AND l.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+            AND l.objid::bigint = (hashtext(p.owner_user_id::text)::bigint & 4294967295)
+      ))
+      AND (
+          p.ci_next_poll_at <= $4 OR (
+              p.ci_next_poll_at IS NULL AND p.ci_deadline_at IS NULL AND p.review_expires_at IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM eval_publication_settings s
+                  WHERE s.eval_id = p.eval_id AND s.eval_revision = p.eval_revision
+                    AND jsonb_array_length(s.expected_checks) > 0
+              )
+          )
+      )
+),
+batch AS (
+    SELECT due.id, due.deadline, due.ci_next_poll_at
+    FROM due
+    WHERE ((due.deadline <= $4) = $5::boolean)
+    ORDER BY due.deadline, due.ci_next_poll_at NULLS FIRST, due.id
+    LIMIT $6::int
 )
-ORDER BY p.ci_next_poll_at NULLS FIRST, p.id
-LIMIT $4::int
+SELECT p.id, p.eval_id, p.trial_id, p.owner_user_id, p.repo_id, p.connection_id, p.eval_revision, p.policy_revision, p.forge_origin, p.forge_project_id, p.artifact_receipt_id, p.artifact_digest, p.base_sha, p.original_head_sha, p.tree_sha, p.neutral_sha, p.source_ref, p.target_ref, p.review_lifetime_seconds, p.slot, p.generation, p.stage, p.authority_revoked_at, p.next_attempt_at, p.created_at, p.review_expires_at, p.pr_number, p.pr_url, p.guarded_target_sha, p.published_base_sha, p.reason, p.repository_visibility, p.pr_id, p.pr_node_id, p.cleanup_verified, p.ci_deadline_at, p.ci_next_poll_at, p.ci_last_polled_at, p.ci_poll_count, p.ci_base_drift FROM batch
+JOIN eval_publications p ON p.id = batch.id
+ORDER BY batch.deadline, batch.ci_next_poll_at NULLS FIRST, batch.id
 `
 
 type ListDueEvalPublicationCIParams struct {
+	EvidenceWindow pgtype.Interval    `json:"evidence_window"`
 	Excluded       []uuid.UUID        `json:"excluded"`
 	SkipBusyOwners bool               `json:"skip_busy_owners"`
 	DueAt          pgtype.Timestamptz `json:"due_at"`
+	ExpiredOnly    bool               `json:"expired_only"`
 	BatchLimit     int32              `json:"batch_limit"`
 }
 
 func (q *Queries) ListDueEvalPublicationCI(ctx context.Context, arg ListDueEvalPublicationCIParams) ([]EvalPublication, error) {
 	rows, err := q.db.Query(ctx, listDueEvalPublicationCI,
+		arg.EvidenceWindow,
 		arg.Excluded,
 		arg.SkipBusyOwners,
 		arg.DueAt,
+		arg.ExpiredOnly,
 		arg.BatchLimit,
 	)
 	if err != nil {

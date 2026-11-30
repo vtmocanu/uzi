@@ -20,28 +20,41 @@ WHERE id = @id
 RETURNING *;
 
 -- name: ListDueEvalPublicationCI :many
-SELECT p.* FROM eval_publications p
-WHERE p.stage = 'published'
-  AND p.id <> ALL(COALESCE(sqlc.narg(excluded)::uuid[], '{}'::uuid[]))
-  -- The second pass skips owners currently holding the lock class from
-  -- LockEvalOwner. This is a scheduling hint; each poll still takes the lock.
-  AND (NOT sqlc.arg(skip_busy_owners)::boolean OR NOT EXISTS (
-      SELECT 1 FROM pg_catalog.pg_locks l
-      WHERE l.locktype = 'advisory' AND l.granted AND l.classid = 1970955638
-        AND l.objsubid = 2 AND l.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
-        AND l.objid::bigint = (hashtext(p.owner_user_id::text)::bigint & 4294967295)
-  ))
-  AND (
-    p.ci_next_poll_at <= @due_at OR (
-        p.ci_next_poll_at IS NULL AND p.ci_deadline_at IS NULL AND p.review_expires_at IS NOT NULL AND EXISTS (
-            SELECT 1 FROM eval_publication_settings s
-            WHERE s.eval_id = p.eval_id AND s.eval_revision = p.eval_revision
-              AND jsonb_array_length(s.expected_checks) > 0
-        )
-    )
+WITH due AS (
+    SELECT p.id, p.ci_next_poll_at,
+           COALESCE(p.ci_deadline_at, p.review_expires_at
+               - make_interval(secs => p.review_lifetime_seconds)
+               + sqlc.arg(evidence_window)::interval) AS deadline
+    FROM eval_publications p
+    WHERE p.stage = 'published'
+      AND p.id <> ALL(COALESCE(sqlc.narg(excluded)::uuid[], '{}'::uuid[]))
+      -- This is a scheduling hint. Each poll still takes the owner lock.
+      AND (NOT sqlc.arg(skip_busy_owners)::boolean OR NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_locks l
+          WHERE l.locktype = 'advisory' AND l.granted AND l.classid = 1970955638
+            AND l.objsubid = 2 AND l.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+            AND l.objid::bigint = (hashtext(p.owner_user_id::text)::bigint & 4294967295)
+      ))
+      AND (
+          p.ci_next_poll_at <= @due_at OR (
+              p.ci_next_poll_at IS NULL AND p.ci_deadline_at IS NULL AND p.review_expires_at IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM eval_publication_settings s
+                  WHERE s.eval_id = p.eval_id AND s.eval_revision = p.eval_revision
+                    AND jsonb_array_length(s.expected_checks) > 0
+              )
+          )
+      )
+),
+batch AS (
+    SELECT due.id, due.deadline, due.ci_next_poll_at
+    FROM due
+    WHERE ((due.deadline <= @due_at) = sqlc.arg(expired_only)::boolean)
+    ORDER BY due.deadline, due.ci_next_poll_at NULLS FIRST, due.id
+    LIMIT sqlc.arg(batch_limit)::int
 )
-ORDER BY p.ci_next_poll_at NULLS FIRST, p.id
-LIMIT sqlc.arg(batch_limit)::int;
+SELECT p.* FROM batch
+JOIN eval_publications p ON p.id = batch.id
+ORDER BY batch.deadline, batch.ci_next_poll_at NULLS FIRST, batch.id;
 
 -- name: DeferEvalPublicationCI :exec
 UPDATE eval_publications

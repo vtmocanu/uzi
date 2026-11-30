@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/forge/forgetest"
@@ -576,7 +577,7 @@ func TestPublicationCIBusyOwnerDefersWholeBatchLiveDB(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	free.exec(t, `UPDATE eval_publications SET ci_deadline_at=clock_timestamp() + interval '4 seconds' WHERE id=$1`, free.draft.ID)
+	free.exec(t, `UPDATE eval_publications SET ci_deadline_at=clock_timestamp() + interval '2 hours' WHERE id=$1`, free.draft.ID)
 	runtime := free.runtime
 	runtime.ciClock = func() time.Time { return now }
 	lock, err := blocked.pool.Begin(ctx)
@@ -589,6 +590,7 @@ func TestPublicationCIBusyOwnerDefersWholeBatchLiveDB(t *testing.T) {
 	}
 	due, err := blocked.q.ListDueEvalPublicationCI(ctx, store.ListDueEvalPublicationCIParams{
 		DueAt: publicationTime(time.Now()), BatchLimit: 6,
+		EvidenceWindow: pgtype.Interval{Microseconds: publicationCIWindow.Microseconds(), Valid: true},
 	})
 	if err != nil || len(due) != 6 {
 		t.Fatalf("initial due batch=%d err=%v", len(due), err)
@@ -851,5 +853,48 @@ func TestPublicationCICloseConflictInvalidatesEvidenceLiveDB(t *testing.T) {
 				t.Fatalf("close conflict CI evidence: %+v, want %s", check, tc.want)
 			}
 		})
+	}
+}
+
+func TestPublicationCIPrioritizesLastUsableWindowLiveDB(t *testing.T) {
+	ctx := t.Context()
+	urgent := newPublicationCIFixture(t, time.Minute)
+	now := time.Now().Truncate(time.Microsecond)
+	urgent.exec(t, `UPDATE eval_publications SET ci_deadline_at=$2 WHERE id=$1`, urgent.draft.ID, now.Add(8*time.Second))
+	credentials := map[uuid.UUID]PublicationCredential{urgent.draft.ConnectionID: urgent.runtime.credential}
+	slowRows := make([]publicationCIFixture, 0, publicationCIBatchLimit)
+	for range publicationCIBatchLimit {
+		f := newPublicationCIFixture(t, time.Minute)
+		f.exec(t, `UPDATE eval_publications SET ci_next_poll_at=$2 WHERE id=$1`, f.draft.ID, now.Add(-time.Minute))
+		f.code.beforeRead = func(context.Context) { now = now.Add(2 * time.Second) }
+		credentials[f.draft.ConnectionID] = f.runtime.credential
+		slowRows = append(slowRows, f)
+	}
+	expired := newPublicationCIFixture(t, time.Minute)
+	expired.exec(t, `UPDATE eval_publications SET ci_deadline_at=$2 WHERE id=$1`, expired.draft.ID, now.Add(-time.Second))
+	runtime := urgent.runtime
+	runtime.ciClock = func() time.Time { return now }
+	runtime.credential = func(conn store.ForgeConnection) (forge.CodeHost, string, error) {
+		credential, ok := credentials[conn.ID]
+		if !ok {
+			t.Fatalf("unexpected forge read for %s", conn.ID)
+		}
+		return credential(conn)
+	}
+	runtime.tickCI(ctx)
+	if got := urgent.check(t); urgent.code.reads != 1 || got.State != "passed" {
+		t.Fatalf("urgent draft missed the evidence window: reads=%d state=%s", urgent.code.reads, got.State)
+	}
+	if got := expired.check(t); expired.code.reads != 0 || got.State != "no_evidence" {
+		t.Fatalf("expired draft was not settled separately: reads=%d state=%s", expired.code.reads, got.State)
+	}
+	pending := 0
+	for _, f := range slowRows {
+		if f.check(t).State == "pending" && f.currentDraft(t).CiNextPollAt.Valid {
+			pending++
+		}
+	}
+	if pending != 1 {
+		t.Fatalf("want one ordinary draft still pending after the bounded pass, got %d", pending)
 	}
 }

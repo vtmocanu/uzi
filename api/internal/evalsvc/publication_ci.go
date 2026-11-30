@@ -59,16 +59,21 @@ func (r publicationRuntime) runCIOnTicks(ctx context.Context, ticks <-chan time.
 func (r publicationRuntime) tickCI(ctx context.Context) {
 	// Keep the first pass in deadline order. If contention fills that batch,
 	// give other owners a bounded turn even when busy rows must stay eligible.
-	if attempted := r.pollDueCI(ctx, nil); len(attempted) > 0 && ctx.Err() == nil {
-		r.pollDueCI(ctx, attempted)
+	if attempted := r.pollDueCI(ctx, nil, false); len(attempted) > 0 && ctx.Err() == nil {
+		r.pollDueCI(ctx, attempted, false)
+	}
+	// Expired drafts use a separate quota and never delay the live evidence pass.
+	if ctx.Err() == nil {
+		r.pollDueCI(ctx, nil, true)
 	}
 }
 
-func (r publicationRuntime) pollDueCI(ctx context.Context, exclude []uuid.UUID) []uuid.UUID {
+func (r publicationRuntime) pollDueCI(ctx context.Context, exclude []uuid.UUID, expired bool) []uuid.UUID {
 	listCtx, cancel := context.WithTimeout(ctx, publicationPoll)
 	rows, err := r.q.ListDueEvalPublicationCI(listCtx, store.ListDueEvalPublicationCIParams{
-		DueAt: publicationTime(time.Now()), BatchLimit: publicationCIBatchLimit,
-		Excluded: exclude, SkipBusyOwners: len(exclude) > 0,
+		DueAt: publicationTime(r.ciNow()), BatchLimit: publicationCIBatchLimit,
+		EvidenceWindow: pgtype.Interval{Microseconds: publicationCIWindow.Microseconds(), Valid: true},
+		Excluded:       exclude, SkipBusyOwners: expired || len(exclude) > 0, ExpiredOnly: expired,
 	})
 	cancel()
 	if err != nil {
