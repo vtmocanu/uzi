@@ -50,7 +50,10 @@ import (
 //     fails closed. During a roll, old replicas back off only on the shared state-row failure_count,
 //     which new replicas no longer increment, so old replicas do not back off on a new replica's
 //     failures: extra build attempts during the roll, never wrong data. An old replica's publish
-//     deletes the section row, which can reset a revision; see migration 00566 for that accepted risk.
+//     does not advance the revision correctly: a released version (rc.31 or earlier) publishes only
+//     Spend and never touches the section row, and a build with #4860 but without the fence deletes
+//     the section row on publish, which can reset a revision; see migration 00566 for that accepted
+//     risk.
 
 // Phase names reported to an observer (RunBuildObserved, PublishObserved) at the point of failure.
 const (

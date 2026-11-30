@@ -22,9 +22,9 @@
 //     began building. It is recorded on that section's own failure row (so every replica backs off
 //     for it together) and delays this process's next attempt at it by 5 minutes doubling to 1 hour.
 //     Recording is best effort: if it cannot be written (the database is unreachable) only the local
-//     backoff applies. The write is fenced by the section's publish revision as the attempt last
-//     read it under the lock (the pre-open read until the locked recheck succeeds; a status or open
-//     failure holds no lock and is unfenced). When the store reports the section was published
+//     backoff applies. The write is fenced by the section's publish revision the attempt last
+//     read, once it holds the lock (the pre-open read until the locked recheck succeeds, then the
+//     recheck's; a status or open failure holds no lock and is unfenced). When the store reports the section was published
 //     since, the failure is stale: nothing is recorded, no backoff applies (local state resets as
 //     after a publish) and the section is looked at again on the next tick;
 //   - busy lock (another replica builds): the loop goes on; only that section waits a minute.
@@ -246,7 +246,7 @@ const (
 	outFresh                          // the stored set is current: nothing to build
 	outBackedOff                      // due, but the section's stored failure status forbids a build until deferUntil
 	outPublished                      // a generation was published
-	outFailed                         // a failure, recorded on the section (counts toward its backoff)
+	outFailed                         // a failure: recorded on the section (counts toward its backoff), or its record failed or was not attempted on shutdown; not a superseded skip
 	outSuperseded                     // a failure the store refused to record because the section was published since the attempt read its status: not a failure, no backoff
 	outInvalidated                    // a delete committed mid-build: short local retry, not recorded
 	outUnresolved                     // publish commit result unknown: short local retry, not recorded

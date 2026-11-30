@@ -24,13 +24,20 @@ SET LOCAL lock_timeout = '5s';
 -- the section table first, so a new-code publish cannot commit a count-0 row between its DELETE and
 -- the CHECK re-validation.
 --
--- ACCEPTED ROLLOUT RISK. The previous release (#4860) deletes the section row on every publish, for
--- all five sections. During a mixed-version roll, an old replica's publish can erase a nonzero
--- revision. The next new publish then restarts at 1, so a revision number can be reset and reused.
--- While that lasts, a new replica's attempt can match a reset or reused revision and write a stale
--- failure. The impact is the same as the bug being fixed, bounded by backoff. It ends once every old
--- publisher has stopped and every attempt that spans the roll has finished. A Down followed by a
--- re-Up (rollback and re-roll) likewise resets surviving rows to revision 0, the same accepted class.
+-- ACCEPTED ROLLOUT RISK. #4860 is in no release tag, so a fleet can roll to this change from either
+-- kind of old replica, and neither advances publish_revision correctly:
+--   (A) A released version (rc.31 or earlier) publishes only Spend and never reads or writes this
+--       table. Its Spend publish does not advance publish_revision, so a new replica's attempt that
+--       spans an old Spend publish still matches its fence and can write a stale Spend failure. Its
+--       publish also never clears a new replica's Spend failure row; that needs a successful
+--       publish by a new replica, which may come after the last old replica is gone.
+--   (B) A build containing #4860 but not this change deletes the section row on every publish, for
+--       all five sections. That can erase a nonzero revision, so a revision can be reset and
+--       reused, and a new replica's attempt can match it and write a stale failure.
+-- In both cases the impact is the same as the bug being fixed: the row only delays new replicas' own
+-- rebuilds, bounded by backoff (capped at 1 hour from the last failure). The risk ends once every
+-- old publisher has stopped and every attempt that spans the roll has finished. A Down followed by
+-- a re-Up (rollback and re-roll) likewise resets surviving rows to revision 0, the same class.
 ALTER TABLE analytics_precomputed_section_state
     ADD COLUMN publish_revision bigint NOT NULL DEFAULT 0,
     DROP CONSTRAINT analytics_precomputed_section_state_failure_count_check,

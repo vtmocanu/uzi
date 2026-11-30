@@ -875,16 +875,24 @@ covers Spend, Reliability, Capacity, Quality and Flow, and is controlled by
   Spend: an old replica's successful Spend publish does restore a pending
   response or replace a stale document (serving reads the document, and the
   scheduler checks freshness before any backoff). Old replicas never read the
-  publish revision, and the previous release deletes the section row on every
-  publish, for all five sections. During a mixed-version roll an old replica's
-  publish can therefore erase a nonzero revision, so a revision can be reset
-  and reused, and a new replica's attempt can then match a reused revision and
-  write a stale failure. The impact is the same as before the fence: the row
-  only delays new replicas' own rebuilds, by its backoff, capped at 1 hour
-  from the last failure. It ends once every old publisher has stopped and
-  every attempt spanning the roll has finished. A rollback followed by a
-  re-roll (migration Down then Up) also resets revisions to 0, the same
-  accepted class.
+  publish revision, and what they do to it depends on the version.
+  - A released version (rc.31 or earlier) publishes only Spend and never reads
+    or writes the section state table. Its Spend publish does not advance the
+    revision, so a new replica's attempt that spans an old Spend publish still
+    matches its fence and can write a stale Spend failure. Its publish also
+    never clears a new replica's Spend failure row, which then waits for a
+    successful publish by a new replica.
+  - A build that contains the four new sections but not the revision fence
+    deletes the section row on every publish, for all five sections. That can
+    erase a nonzero revision, so a revision can be reset and reused, and a new
+    replica's attempt can match a reused revision and write a stale failure.
+
+  In both cases the impact is the same as before the fence: the row only
+  delays new replicas' own rebuilds, by its backoff, capped at 1 hour from the
+  last failure. The risk ends once every old publisher has stopped and every
+  attempt spanning the roll has finished. A rollback followed by a re-roll
+  (migration Down then Up) also resets revisions to 0, the same accepted
+  class.
 - **Deletion.** Deleting a user or a repo (a run goes with its repo, and deleting
   a forge connection cascades to its repos) removes every stored snapshot
   document of all five sections in the same transaction, through deferred
