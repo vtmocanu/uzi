@@ -28,19 +28,24 @@ import (
 //	(iv)  RefoldRunUsage takes the run lock (LockRunForUsageRefold) before DeleteRunUsage.
 //
 // The SQL is parsed with lexSQL (sql_lexer_test.go): comments, strings, quoted identifiers and
-// dollar quotes are lexed away before any keyword is looked for. A DELETE of run_usage must also be
+// dollar-quoted literals are lexed away before any keyword is looked for, while a routine or DO
+// body in dollar quotes is scanned as code. A DELETE of run_usage must also be
 // scoped to the locked run (a top-level AND conjunct run_id = <the lock argument>, no top-level OR).
 // An alias hides the table name, so after ONLY (run_usage) or a quoted alias (with or without AS)
 // only <alias>.run_id qualifies; the ONLY-paren and quoted-alias forms are covered.
 //
 // Recorded limits (not detected): the "reads lk" rules match `FROM lk` textually, so
 // `FROM lk.lk` or `FROM lk(...)` would still pass them (it needs a schema or function named lk);
-// dynamic SQL built and run through EXECUTE format(...); COPY
+// dynamic SQL built and run through EXECUTE format(...), including a dollar-quoted literal run by
+// EXECUTE inside a body (EXECUTE $q$...$q$, q := $q$...$q$; EXECUTE q), which the migration and
+// query scans read as text (the Go-literal scan still reads it); a DO or routine body reached
+// through a prefix other than a leading DO / CREATE ... AS, which is read as a literal; a quote or
+// dollar opener in a sqlc annotation tail; a line starting "-- name:" inside a multiline dollar
+// literal in a query file, which splits the query there; COPY
 // run_usage FROM; U&"..." identifiers; functions defined at or below migration 00549; the scope of
 // UPDATE, INSERT and MERGE (checked for the lock only); TRUNCATE ... CASCADE on a table that
 // run_usage references, which empties run_usage through its foreign key (migration 00062);
-// DELETE FROM runs, which cascades to run_usage through the same foreign key; a dollar quote used
-// as a string literal, which is lexed as code; ALTER TABLE ... USING, DROP TABLE, DML through views
+// DELETE FROM runs, which cascades to run_usage through the same foreign key; ALTER TABLE ... USING, DROP TABLE, DML through views
 // or rules, and triggers at or below migration 00549; a function or DO body given as a
 // single-quoted string (AS 'DELETE FROM run_usage'); a catalog-qualified db.schema.run_usage (only
 // one qualifier is matched); a plpgsql #variable_conflict use_variable directive with a variable named run_id; the refold check
@@ -69,7 +74,9 @@ var (
 	// follow ONLY, with or without a parenthesis. Group 1 is the statement keyword, group 2 the
 	// byte after the name (empty at the end of the text).
 	// It runs on the comment-stripped text WITH quoted identifiers intact (norm), and a match only
-	// counts when its keyword is also visible in the mask, i.e. is not inside a string.
+	// counts when its keyword is also visible in the mask, i.e. is not inside a string. A discarded
+	// match does not consume its span: runUsageWrites resumes one byte after its start, so a match
+	// that opens inside a string cannot swallow a real writer after it.
 	runUsageDMLRE = regexp.MustCompile(`(?is)\b(INSERT\s+INTO|MERGE\s+INTO|UPDATE|DELETE\s+FROM)\s*(?:ONLY\b\s*\(?\s*)?` + usageQual + usageRel + `([^A-Za-z0-9_$.\x{80}-\x{10FFFF}]|$)`)
 	// TRUNCATE [TABLE] [ONLY] t1 [*] [, ...]: run_usage may be anywhere in the target list, which
 	// stops at ON (GRANT / CREATE TRIGGER ... TRUNCATE ON), CASCADE, RESTRICT, RESTART, CONTINUE,
@@ -110,21 +117,27 @@ type usageWrite struct {
 // A keyword inside a string, or a comment, never counts.
 func runUsageWrites(norm, mask string) []usageWrite {
 	var out []usageWrite
-	for _, m := range runUsageDMLRE.FindAllStringSubmatchIndex(norm, -1) {
-		if norm[m[2]:m[3]] != mask[m[2]:m[3]] {
-			continue
+	// Not FindAll: a discarded match must not consume its span. Slicing norm[pos:] is safe for the
+	// leading \b because the slice start never creates a false word boundary: a discarded match
+	// restarts at s+1, inside its keyword (NSERT/ERGE/PDATE/ELETE), where none of INSERT, MERGE,
+	// UPDATE or DELETE begins; an accepted match restarts after its trailing non-word delimiter
+	// group, or at the end of the input.
+	for pos := 0; pos < len(norm); {
+		m := runUsageDMLRE.FindStringSubmatchIndex(norm[pos:])
+		if m == nil {
+			break
 		}
-		// run_usage . archive names the table archive in schema run_usage: a dot after the name,
-		// even past whitespace, means the name was a qualifier.
-		if strings.HasPrefix(strings.TrimLeftFunc(norm[m[4]:], unicode.IsSpace), ".") {
-			continue
+		for k := range m {
+			if m[k] >= 0 {
+				m[k] += pos
+			}
 		}
-		// "run_usage""archive" is the single quoted identifier run_usage"archive; after the bare
-		// form (run_usage"u") the quote starts an alias, so that stays a writer.
-		if norm[m[4]-1] == '"' && norm[m[4]:m[5]] == `"` {
+		if !keepUsageDML(norm, mask, m) {
+			pos = m[0] + 1
 			continue
 		}
 		out = append(out, usageWrite{start: m[0], end: m[4], kind: strings.ToUpper(strings.Fields(norm[m[2]:m[3]])[0])})
+		pos = m[1]
 	}
 	for _, m := range runUsageTruncateRE.FindAllStringIndex(norm, -1) {
 		if norm[m[0]:m[1]] != mask[m[0]:m[1]] {
@@ -150,6 +163,21 @@ func runUsageWrites(norm, mask string) []usageWrite {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].start < out[j].start })
 	return out
+}
+
+// keepUsageDML reports whether a runUsageDMLRE match (absolute submatch indexes) is a writer.
+func keepUsageDML(norm, mask string, m []int) bool {
+	if norm[m[2]:m[3]] != mask[m[2]:m[3]] {
+		return false
+	}
+	// run_usage . archive names the table archive in schema run_usage: a dot after the name,
+	// even past whitespace, means the name was a qualifier.
+	if strings.HasPrefix(strings.TrimLeftFunc(norm[m[4]:], unicode.IsSpace), ".") {
+		return false
+	}
+	// "run_usage""archive" is the single quoted identifier run_usage"archive; after the bare
+	// form (run_usage"u") the quote starts an alias, so that stays a writer.
+	return norm[m[4]-1] != '"' || norm[m[4]:m[5]] != `"`
 }
 
 // isTruncateOnStop reports whether a truncateListEndRE match is its ON alternative.
@@ -451,7 +479,7 @@ func unguardedRunUsageWrite(stmt string) (bool, error) {
 }
 
 // writesRunUsage reports whether s (SQL, or an arbitrary Go string literal) writes run_usage:
-// either the raw text or the lexed scan matches, so a literal such as "'; DELETE FROM run_usage; --'"
+// either the raw text or the lexed scan matches (lexed with every dollar span as a body), so a literal such as "'; DELETE FROM run_usage; --'"
 // is caught even though the lexer reads its tail as a string, and a string the lexer rejects is
 // scanned as is. More text counts, never less.
 func writesRunUsage(s string) bool {
@@ -459,12 +487,14 @@ func writesRunUsage(s string) bool {
 	if len(runUsageWrites(raw, raw)) > 0 {
 		return true
 	}
-	norm, mask, err := lexSQL(s)
+	norm, mask, err := lexSQLAllBodies(s)
 	return err == nil && len(runUsageWrites(norm+" ", mask+" ")) > 0
 }
 
 func TestWritesRunUsageGoLiterals(t *testing.T) {
-	for _, s := range []string{"'; DELETE FROM run_usage; --'", "x' DELETE FROM run_usage '", "DELETE FROM /* c */ run_usage WHERE x", "DELETE FROM run_usage /*", "DELETE\vFROM\vrun_usage\vWHERE x", "TRUNCATE run_usage\v;", "WITH d AS (DELETE FROM run_usage) SELECT 1", "DELETE FROM ONLY (run_usage)", "x' DELETE\vFROM\vrun_usage '"} {
+	for _, s := range []string{"'; DELETE FROM run_usage; --'", "x' DELETE FROM run_usage '", "DELETE FROM /* c */ run_usage WHERE x", "DELETE FROM run_usage /*", "DELETE\vFROM\vrun_usage\vWHERE x", "TRUNCATE run_usage\v;", "WITH d AS (DELETE FROM run_usage) SELECT 1", "DELETE FROM ONLY (run_usage)", "x' DELETE\vFROM\vrun_usage '",
+		// The Go-literal scan lexes every dollar span as code.
+		"BEGIN EXECUTE $q$DELETE FROM run_usage$q$; END", "x := $q$DELETE FROM run_usage$q$", "SELECT $x$DELETE FROM run_usage$x$"} {
 		if !writesRunUsage(s) {
 			t.Errorf("writesRunUsage(%q) = false, want true", s)
 		}
@@ -509,6 +539,11 @@ func TestRunUsageWriterClassifier(t *testing.T) {
 		"SELECT foo$bar$ FROM t",
 		"SELECT 'DELETE FROM run_usage x'",
 		"TRUNCATE run_usage_legs RESTART IDENTITY CASCADE",
+		// A dollar-quoted literal is text, not code.
+		"SELECT $x$DELETE FROM run_usage$x$;",
+		"SELECT $x$ DELETE FROM run_usage WHERE true $x$;",
+		// A string holding 'DELETE FROM "' does not hide or add a writer before a guarded DELETE.
+		"WITH lk AS (SELECT fn_run_usage_fold_lock($1) AS ok), c AS (SELECT 'DELETE FROM \"' AS s) DELETE FROM run_usage WHERE run_id = $1 AND EXISTS (SELECT 1 FROM lk)",
 		// A quoted name is case-sensitive, a dot qualifies exactly once, and a comma inside a quoted
 		// identifier belongs to its name.
 		"DELETE FROM \"usage-data\".\"RUN_USAGE\" WHERE x",
@@ -567,6 +602,9 @@ func TestRunUsageWriterClassifier(t *testing.T) {
 		// A write at the very end of a dollar body.
 		"CREATE FUNCTION f() RETURNS void LANGUAGE sql AS $$DELETE FROM run_usage$$;",
 		"CREATE FUNCTION f() RETURNS void LANGUAGE sql AS $$TRUNCATE run_usage$$;",
+		// A match opening inside a string or dollar literal must not swallow the real writer.
+		"WITH c AS (SELECT 'DELETE FROM \"') DELETE FROM run_usage AS \".run_usage \";",
+		"WITH c AS (SELECT $$DELETE FROM \"$$) DELETE FROM run_usage AS \".run_usage \";",
 		// Vertical tab is whitespace in PostgreSQL 16+.
 		"DELETE\vFROM\vrun_usage\vWHERE\vrun_id = 99",
 		"TRUNCATE run_usage\v;",
@@ -709,6 +747,64 @@ func TestSqlcStatementsRejectTrailingStatement(t *testing.T) {
 	if _, err := sqlcStatements("-- name: Z :exec\nSELECT 'a; b';"); err != nil {
 		t.Errorf("\";\" inside a string rejected: %v", err)
 	}
+	// A dollar-quoted literal is text: its ";" ends nothing and its "/*" opens nothing.
+	if st, err := sqlcStatements("SELECT $$a;b$$;"); err != nil || len(st) != 1 {
+		t.Errorf("\";\" inside a dollar literal: got %d statements, %v; want 1, nil", len(st), err)
+	}
+	if st, err := sqlcStatements("-- name: L :exec\nSELECT $$a;b$$;"); err != nil || nonEmptyStatements(st) != 1 {
+		t.Errorf("annotated \";\" inside a dollar literal: got %d statements, %v; want 1, nil", nonEmptyStatements(st), err)
+	}
+	if _, err := sqlcStatements("-- name: M :exec\nSELECT $$/*$$;"); err != nil {
+		t.Errorf("\"/*\" inside a dollar literal rejected: %v", err)
+	}
+	// A dollar span in the annotation tail closes before the statement start: a literal.
+	if st, err := sqlcStatements("-- name: X :exec $$text$$\nSELECT 1;"); err != nil || nonEmptyStatements(st) != 1 {
+		t.Errorf("dollar span in the annotation tail: got %d statements, %v; want 1, nil", nonEmptyStatements(st), err)
+	}
+	// An inline comment on the annotation line is still a comment.
+	if _, err := sqlcStatements("-- name: X :exec -- note;\nSELECT 1;"); err != nil {
+		t.Errorf("annotation with an inline comment rejected: %v", err)
+	}
+	// The statement starts on the line after the annotation, so a DO there is a body and its inner
+	// ";" is still a top-level-statement error.
+	if _, err := sqlcStatements("-- name: X :exec\nDO $$ BEGIN DELETE FROM run_usage; END $$"); err == nil || !strings.Contains(err.Error(), `holds a statement after a top-level ";"`) {
+		t.Errorf("annotated DO body with an inner \";\": got %v, want the trailing-statement error", err)
+	}
+	if _, err := sqlcStatements("-- name: L :exec\nSELECT $$text$$; DELETE FROM run_usage"); err == nil {
+		t.Error("a statement after a dollar literal and a top-level \";\" was accepted")
+	}
+}
+
+// nonEmptyStatements counts the statements holding more than whitespace (the part before the
+// first "-- name:" marker is kept even when empty).
+func nonEmptyStatements(st []sqlStmt) int {
+	n := 0
+	for _, s := range st {
+		if strings.TrimSpace(s.norm) != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// TestRunUsageWritesResumeAfterDiscard pins that a match opening inside a string or a dollar
+// literal, and discarded, does not consume the real writer after it: exactly that DELETE is found,
+// at its own offset.
+func TestRunUsageWritesResumeAfterDiscard(t *testing.T) {
+	for _, s := range []string{
+		"WITH c AS (SELECT 'DELETE FROM \"') DELETE FROM run_usage AS \".run_usage \";",
+		"WITH c AS (SELECT $$DELETE FROM \"$$) DELETE FROM run_usage AS \".run_usage \";",
+	} {
+		norm, mask, err := lexSQL(s)
+		if err != nil {
+			t.Fatalf("%q: lexer error %v", s, err)
+		}
+		want := strings.Index(s, ") DELETE") + 2
+		got := runUsageWrites(norm+" ", mask+" ")
+		if len(got) != 1 || got[0].start != want || got[0].kind != "DELETE" {
+			t.Errorf("%q: writers %+v, want exactly one DELETE at offset %d", s, got, want)
+		}
+	}
 }
 
 // sqlStmt is one statement of a SQL file, lexed.
@@ -718,11 +814,19 @@ type sqlStmt struct {
 }
 
 // sqlcStatements splits a sqlc query file at each "-- name:" marker (on the raw text, before
-// lexing) and lexes each part.
+// lexing) and lexes each part. After the first part, the statement starts on the line after the
+// annotation tail, so a DO or CREATE there leads its statement.
 func sqlcStatements(text string) ([]sqlStmt, error) {
 	var out []sqlStmt
-	for _, part := range regexp.MustCompile(`(?m)^-- name:`).Split(text, -1) {
-		norm, mask, err := lexSQL(part)
+	for idx, part := range regexp.MustCompile(`(?m)^-- name:`).Split(text, -1) {
+		start := 0
+		if idx > 0 {
+			start = len(part)
+			if e := strings.IndexAny(part, "\r\n"); e >= 0 {
+				start = e + 1
+			}
+		}
+		norm, mask, err := lexSQLFrom(part, start)
 		if err != nil {
 			return nil, err
 		}
@@ -782,6 +886,28 @@ func TestMigrationViolations(t *testing.T) {
 		"CREATE FUNCTION f() RETURNS void LANGUAGE sql AS $$TRUNCATE run_usage$$;",
 		"DELETE\vFROM\vrun_usage\vWHERE\vrun_id = 99;",
 		"TRUNCATE run_usage\v;",
+		// A dollar-quoted literal ends no statement and opens no comment; the writer after it counts.
+		"SELECT $$text$$; DELETE FROM run_usage;",
+		// Routine and DO bodies are still scanned as code.
+		"DO $$ BEGIN DELETE FROM run_usage; END $$;",
+		"DO LANGUAGE plpgsql $$ BEGIN DELETE FROM run_usage; END $$;",
+		"DO $$ BEGIN DELETE FROM run_usage; END $$ LANGUAGE plpgsql;",
+		"DO LANGUAGE 'plpgsql' $d$ BEGIN DELETE FROM run_usage; END $d$;",
+		"DO LANGUAGE 'plpg'\n'sql' $$ BEGIN DELETE FROM run_usage; END $$;",
+		"DO LANGUAGE E'plpgsql' $$ BEGIN DELETE FROM run_usage; END $$;",
+		"CREATE OR REPLACE FUNCTION f() RETURNS void AS $$ BEGIN DELETE FROM run_usage; END $$ LANGUAGE plpgsql;",
+		"CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN DELETE FROM run_usage; END $$;",
+		"CREATE /* c */ OR REPLACE FUNCTION f() RETURNS void AS -- c\n $$ DELETE FROM run_usage $$ LANGUAGE sql;",
+		"DO /* c */ LANGUAGE plpgsql -- c\n $$ BEGIN DELETE FROM run_usage; END $$;",
+		"DO $$ CREATE FUNCTION g() RETURNS void LANGUAGE sql AS $f$ DELETE FROM run_usage $f$; $$;",
+		"DO $$ BEGIN CREATE FUNCTION g() RETURNS void LANGUAGE sql AS $f$ DELETE FROM run_usage $f$; END $$;",
+		"DO $$ BEGIN IF x THEN CREATE FUNCTION g() RETURNS void LANGUAGE sql AS $f$ DELETE FROM run_usage $f$; END IF; END $$;",
+		"DO $$ BEGIN IF x THEN NULL; ELSE DO $d$ BEGIN DELETE FROM run_usage; END $d$; END IF; END $$;",
+		"DO $$ BEGIN LOOP DO $d$ BEGIN DELETE FROM run_usage; END $d$; END LOOP; END $$;",
+		"SELECT 1; DO $$ BEGIN DO $inner$ DELETE FROM run_usage; $inner$; END $$;",
+		// A discarded match inside a string or literal does not swallow the real writer.
+		"WITH c AS (SELECT 'DELETE FROM \"') DELETE FROM run_usage AS \".run_usage \";",
+		"WITH c AS (SELECT $$DELETE FROM \"$$) DELETE FROM run_usage AS \".run_usage \";",
 	}
 	for _, text := range mustReport {
 		bad, err := migrationViolations(text)
@@ -791,6 +917,10 @@ func TestMigrationViolations(t *testing.T) {
 			t.Errorf("%q: run_usage writer not reported", text)
 		}
 	}
+	// A "/*" inside a dollar literal opens no comment, and the DELETE after it is still reported.
+	if bad, err := migrationViolations("SELECT $$/*$$; DELETE FROM run_usage;"); err != nil || len(bad) != 1 || !strings.Contains(bad[0], "DELETE") {
+		t.Errorf("dollar literal then DELETE: got %q, %v, want exactly the DELETE statement", bad, err)
+	}
 	// Statements are split at the ";" of the mask: only the writer is reported, not its neighbour.
 	if bad, err := migrationViolations("SELECT 1; TRUNCATE x, run_usage;"); err != nil || len(bad) != 1 || !strings.Contains(bad[0], "TRUNCATE") || strings.Contains(bad[0], "SELECT 1") {
 		t.Errorf("mixed migration: got %q, %v, want exactly the TRUNCATE statement", bad, err)
@@ -799,6 +929,11 @@ func TestMigrationViolations(t *testing.T) {
 		"SELECT 'a;b'; /* DELETE FROM run_usage; */ SELECT 2;",
 		"-- DELETE FROM run_usage;\nSELECT 1;",
 		"WITH lk AS (SELECT fn_run_usage_fold_lock($1) AS ok) DELETE FROM run_usage WHERE run_id = $1 AND EXISTS (SELECT 1 FROM lk);",
+		// Dollar-quoted literals are text.
+		"SELECT $$a;b$$;",
+		"SELECT $$/*$$;",
+		"SELECT $x$DELETE FROM run_usage$x$;",
+		"SELECT $x$ DELETE FROM run_usage WHERE true $x$;",
 	}
 	for _, text := range clean {
 		if bad, err := migrationViolations(text); err != nil || len(bad) != 0 {
@@ -807,6 +942,9 @@ func TestMigrationViolations(t *testing.T) {
 	}
 	if _, err := migrationViolations("SELECT 1; /* unterminated"); err == nil {
 		t.Error("unterminated block comment: want a lexer error")
+	}
+	if _, err := migrationViolations("DO $$ /* x $$;"); err == nil {
+		t.Error("unterminated block comment inside a DO body: want a lexer error")
 	}
 }
 
