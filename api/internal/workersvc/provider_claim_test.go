@@ -141,6 +141,32 @@ func TestOperatorClaimWireShapeIsTheUserKeyShape(t *testing.T) {
 	}
 	wantUserKeyWireShape(t, mk(true), custody)
 	wantUserKeyWireShape(t, mk(false), uuid.Nil)
+	// Zero vendor release: the operator-bound payload's secrets object carries no vendor credential. The
+	// Anthropic token is the empty string and there is no codex or run_env key, so the secrets key set is
+	// exactly the forge pair (run lane only), the empty token and the provider object.
+	wantSecretKeys := map[string][]string{
+		"run lane":  {"anthropic_oauth_token", "forge_pat", "forge_username", "provider"},
+		"chat lane": {"anthropic_oauth_token", "provider"},
+	}
+	for name, enc := range map[string]func(*ClaimProviderBinding) []byte{"run lane": run, "chat lane": chat} {
+		var payload struct {
+			Secrets map[string]json.RawMessage `json:"secrets"`
+		}
+		if err := json.Unmarshal(enc(mk(true)), &payload); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]string, 0, len(payload.Secrets))
+		for k := range payload.Secrets {
+			got = append(got, k)
+		}
+		sort.Strings(got)
+		if strings.Join(got, ",") != strings.Join(wantSecretKeys[name], ",") {
+			t.Errorf("%s: operator-bound secrets keys = %v, want %v", name, got, wantSecretKeys[name])
+		}
+		if tok := string(payload.Secrets["anthropic_oauth_token"]); tok != `""` {
+			t.Errorf("%s: anthropic_oauth_token = %s, want the empty string (no vendor release)", name, tok)
+		}
+	}
 }
 
 func providerBoundRow(kind string) store.Run {

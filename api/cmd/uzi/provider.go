@@ -643,8 +643,22 @@ func modelsCell(m apitypes.ModelMapDTO) string {
 	return strings.Join(parts, " ")
 }
 
-// providerKeyCell renders KEY: "no" without a key, "disabled" with a key switched off, else "yes".
+// providerKeyCell renders KEY: "no" without a key, "disabled" with a key switched off, else "yes". For an
+// organization-funded definition (credential mode operator_key, PRD #4540) the key is the organization's
+// and not yours, so the cell names the mode: "organization key" when it is usable, "organization key
+// (disabled)" when switched off and "organization key (none)" when no key is set. All values are fixed
+// literals, so no server text is drawn here.
 func providerKeyCell(d apitypes.ProviderDTO) string {
+	if d.CredentialMode != nil && *d.CredentialMode == "operator_key" {
+		switch {
+		case !d.HasKey:
+			return "organization key (none)"
+		case !d.KeyEnabled:
+			return "organization key (disabled)"
+		default:
+			return "organization key"
+		}
+	}
 	switch {
 	case !d.HasKey:
 		return "no"
