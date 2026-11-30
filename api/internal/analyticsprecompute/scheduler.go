@@ -22,7 +22,11 @@
 //     began building. It is recorded on that section's own failure row (so every replica backs off
 //     for it together) and delays this process's next attempt at it by 5 minutes doubling to 1 hour.
 //     Recording is best effort: if it cannot be written (the database is unreachable) only the local
-//     backoff applies;
+//     backoff applies. The write is fenced by the section's publish revision the attempt last
+//     read, once it holds the lock (the pre-open read until the locked recheck succeeds, then the
+//     recheck's; a status or open failure holds no lock and is unfenced). When the store reports the section was published
+//     since, the failure is stale: nothing is recorded, no backoff applies (local state resets as
+//     after a publish) and the section is looked at again on the next tick;
 //   - busy lock (another replica builds): the loop goes on; only that section waits a minute.
 //
 // Fairness: the walk starts at a rotating index. When the budget ends the pass, the next pass starts
@@ -80,9 +84,12 @@ type session interface {
 }
 
 type deps struct {
-	open          func(ctx context.Context) (s session, acquired bool, err error)
-	status        func(ctx context.Context, section string, keys []string) (store.AnalyticsPrecomputeState, error)
-	recordFailure func(ctx context.Context, section string, at time.Time) error
+	open   func(ctx context.Context) (s session, acquired bool, err error)
+	status func(ctx context.Context, section string, keys []string) (store.AnalyticsPrecomputeState, error)
+	// recordFailure writes the section's failure row. expectedRevision, when non-nil, is the publish
+	// revision the attempt read; recorded is false (with a nil error) when the section was published
+	// since, in which case nothing was written.
+	recordFailure func(ctx context.Context, section string, at time.Time, expectedRevision *int64) (recorded bool, err error)
 	clock         func() time.Time
 
 	// Test-only hooks, nil in production. waitSelected runs in Wait after it picked the build to
@@ -150,8 +157,8 @@ func NewWithClock(pool *pgxpool.Pool, interval time.Duration, sections []Section
 		status: func(ctx context.Context, section string, keys []string) (store.AnalyticsPrecomputeState, error) {
 			return store.ReadAnalyticsPrecomputeStatus(ctx, pool, section, keys)
 		},
-		recordFailure: func(ctx context.Context, section string, at time.Time) error {
-			return store.RecordAnalyticsPrecomputeFailure(ctx, pool, section, at)
+		recordFailure: func(ctx context.Context, section string, at time.Time, expectedRevision *int64) (bool, error) {
+			return store.RecordAnalyticsPrecomputeFailure(ctx, pool, section, at, expectedRevision)
 		},
 		clock: clock,
 	})
@@ -239,7 +246,8 @@ const (
 	outFresh                          // the stored set is current: nothing to build
 	outBackedOff                      // due, but the section's stored failure status forbids a build until deferUntil
 	outPublished                      // a generation was published
-	outFailed                         // a failure, recorded on the section (counts toward its backoff)
+	outFailed                         // a failure: recorded on the section (counts toward its backoff), or its record failed or was not attempted on shutdown; not a superseded skip
+	outSuperseded                     // a failure the store refused to record because the section was published since the attempt read its status: not a failure, no backoff
 	outInvalidated                    // a delete committed mid-build: short local retry, not recorded
 	outUnresolved                     // publish commit result unknown: short local retry, not recorded
 	outBusy                           // another replica holds the build lock: local retry after lockBusyRetry
@@ -325,7 +333,7 @@ func (s *Scheduler) run(base context.Context, done chan struct{}) {
 			*st = sectionState{}
 		case outBackedOff:
 			st.nextAttempt = r.deferUntil
-		case outPublished:
+		case outPublished, outSuperseded:
 			*st = sectionState{}
 		case outFailed:
 			st.failures++
@@ -392,7 +400,8 @@ type phaseFailure struct {
 	at         time.Time
 	unobserved bool // no phase observer saw it: a session refusal, or a rollback failure after the builder succeeded
 	panicked   bool
-	returned   error // the error the session call returned when it differs from err (e.g. a joined rollback failure); logged on the recorded-failure path only
+	returned   error  // the error the session call returned when it differs from err (e.g. a joined rollback failure); logged on the recorded-failure path only
+	revision   *int64 // the publish revision fencing the failure write at capture time; nil when no lock was held (status and open failures)
 }
 
 // runSection works one section. passCtx is base bounded by the shared pass budget; earlierBuilt
@@ -401,8 +410,12 @@ func (s *Scheduler) runSection(passCtx, base context.Context, sec Section, earli
 	phase := phaseStatus
 	began := false
 	var pf *phaseFailure
+	// fence is the publish revision a failure write must still find. It stays nil until the lock is
+	// held, then is the pre-open revision, then the locked recheck's revision; capture and the
+	// recover defer read it at the failing point.
+	var fence *int64
 	capture := func(ph string, err error, unobserved bool) {
-		pf = &phaseFailure{phase: ph, err: err, cause: context.Cause(passCtx), at: s.d.clock(), unobserved: unobserved}
+		pf = &phaseFailure{phase: ph, err: err, cause: context.Cause(passCtx), at: s.d.clock(), unobserved: unobserved, revision: fence}
 	}
 	observe := func(ph string, err error) {
 		if pf == nil {
@@ -419,7 +432,7 @@ func (s *Scheduler) runSection(passCtx, base context.Context, sec Section, earli
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			pf = &phaseFailure{phase: phase, err: fmt.Errorf("panic: %v", r), cause: context.Cause(passCtx), at: s.d.clock(), panicked: true}
+			pf = &phaseFailure{phase: phase, err: fmt.Errorf("panic: %v", r), cause: context.Cause(passCtx), at: s.d.clock(), panicked: true, revision: fence}
 		}
 		if pf != nil {
 			out = s.classify(base, sec, *pf, earlierBuilt)
@@ -435,6 +448,7 @@ func (s *Scheduler) runSection(passCtx, base context.Context, sec Section, earli
 	if skip, o := s.skip(st, sec); skip {
 		return o
 	}
+	preOpen := st.PublishRevision
 
 	phase = phaseOpen
 	sess, acquired, err := s.d.open(passCtx)
@@ -445,6 +459,7 @@ func (s *Scheduler) runSection(passCtx, base context.Context, sec Section, earli
 	if !acquired {
 		return sectionOutcome{kind: outBusy, at: s.d.clock()}
 	}
+	fence = &preOpen
 	defer func() {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(passCtx), closeTimeout)
 		defer cancel()
@@ -459,6 +474,8 @@ func (s *Scheduler) runSection(passCtx, base context.Context, sec Section, earli
 		capture(phaseRecheck, err, false)
 		return classifySessionFailure()
 	}
+	rev := st.PublishRevision
+	fence = &rev
 	if skip, o := s.skip(st, sec); skip {
 		return o
 	}
@@ -503,7 +520,10 @@ func (s *Scheduler) runSection(passCtx, base context.Context, sec Section, earli
 }
 
 // classify turns a captured phase failure into an outcome. The order matters: an unresolved or
-// invalidated publish is decided first, then the budget, and everything else is a recorded failure.
+// invalidated publish is decided first, then the budget, and everything else is a failure that is
+// recorded, fenced by pf.revision. When the store reports the section was published since the
+// attempt read its status the failure is stale: the outcome is outSuperseded (nothing recorded, no
+// backoff) after the build failure itself has been logged.
 func (s *Scheduler) classify(base context.Context, sec Section, pf phaseFailure, earlierBuilt bool) sectionOutcome {
 	switch {
 	case errors.Is(pf.err, store.ErrAnalyticsPrecomputePublishUnresolved):
@@ -517,7 +537,11 @@ func (s *Scheduler) classify(base context.Context, sec Section, pf phaseFailure,
 		return sectionOutcome{kind: outBudgetSpent, at: pf.at}
 	}
 	s.logFailure(base, sec.Name, pf)
-	s.recordFailure(base, sec.Name, pf.at, pf.err)
+	if s.recordFailure(base, sec.Name, pf.at, pf.err, pf.revision) {
+		slog.Info(analyticsPrecomputeLogName+": failure not recorded: section published since the attempt read its status",
+			"section", sec.Name, "phase", pf.phase, "revision", revisionAttr(pf.revision))
+		return sectionOutcome{kind: outSuperseded, at: pf.at}
+	}
 	return sectionOutcome{kind: outFailed, at: pf.at}
 }
 
@@ -569,15 +593,29 @@ func (s *Scheduler) logFailure(base context.Context, section string, pf phaseFai
 	slog.Error(analyticsPrecomputeLogName+": build failed", attrs...)
 }
 
-// recordFailure writes the failure on a fresh pooled connection under its own deadline. A process
-// shutdown (base cancelled) is not a build failure and records nothing.
-func (s *Scheduler) recordFailure(base context.Context, section string, at time.Time, cause error) {
+// recordFailure writes the failure on a fresh pooled connection under its own deadline, fenced by
+// revision (nil: unfenced). It reports skipped only when the store answered without error and wrote
+// nothing, which means the section was published since the attempt read the revision. A process
+// shutdown (base cancelled) is not a build failure and records nothing, and a write error is logged:
+// neither is a skip.
+func (s *Scheduler) recordFailure(base context.Context, section string, at time.Time, cause error, revision *int64) (skipped bool) {
 	if base.Err() != nil {
-		return
+		return false
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(base), recordFailureTimeout)
 	defer cancel()
-	if err := s.d.recordFailure(ctx, section, at); err != nil {
+	recorded, err := s.d.recordFailure(ctx, section, at, revision)
+	if err != nil {
 		slog.Error(analyticsPrecomputeLogName+": record failure", "error", err, "build_error", cause)
+		return false
 	}
+	return !recorded
+}
+
+// revisionAttr renders a fence revision for a log line: the number, or "none" when unfenced.
+func revisionAttr(r *int64) any {
+	if r == nil {
+		return "none"
+	}
+	return *r
 }

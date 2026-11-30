@@ -834,6 +834,17 @@ covers Spend, Reliability, Capacity, Quality and Flow, and is controlled by
     only that section, 5 minutes doubling to 1 hour. If recording the failure
     itself fails, only the local delay applies. A failed or timed-out build
     keeps the previous set.
+  - A successful publish upserts the section's failure row, resetting failures
+    to 0 and advancing its publish revision, rather than deleting it. A failed
+    build attempt records its failure only if the stored revision still matches
+    the one the attempt read, so a publish by an up-to-date replica since that
+    read skips it (during a rolling upgrade an older replica's publish may not
+    advance the revision; see below).
+    A stale failure from an older attempt (after another replica published) is
+    skipped, so it does not delay rebuilds or keep admin all-time reads
+    pending. A skipped write is logged at Info and adds no local backoff.
+    Failures of the pre-open status read or of opening the session are
+    recorded unfenced.
   - A deletion that races a build discards it, and the retry waits 1 minute
     doubling to 1 hour.
   - If another replica holds the lock, that section checks again after a
@@ -860,16 +871,32 @@ covers Spend, Reliability, Capacity, Quality and Flow, and is controlled by
 - **After an upgrade.** If an upgrade changes a stored document, the previous
   generation keeps being served until a build publishes successfully. It can
   stay visible longer than one interval when builds fail or back off.
-- **During a rolling upgrade.** Old replicas answer 400 for the four new
-  sections and do not back off on a new replica's failures (extra build
-  attempts, never wrong data). Spend only, since old replicas publish only
-  Spend: an old replica's successful Spend publish does restore a pending
-  response or replace a stale document (serving reads the document, and the
-  scheduler checks freshness before any backoff), but it does not clear a
-  failure row a new replica recorded for Spend. Clearing that leftover row
-  needs a successful publish by a new replica. Until then the row only delays
-  new replicas' own rebuilds of Spend, by its backoff, capped at 1 hour from
-  the last failure; it can outlast the last old replica.
+- **During a rolling upgrade.** Old replicas never read the publish revision,
+  and what they do depends on the version.
+  - A released version (rc.31 or earlier) answers 400 for the four new
+    sections, does not back off on a new replica's failures (extra build
+    attempts, never wrong data) and publishes only Spend. Its successful Spend
+    publish does restore a pending response or replace a stale document
+    (serving reads the document, and the scheduler checks freshness before
+    any backoff). It never reads or writes the section state table. Its Spend publish does not advance the
+    revision, so a new replica's attempt that spans an old Spend publish still
+    matches its fence and can write a stale Spend failure. Its publish also
+    never clears a new replica's Spend failure row, which then waits for a
+    successful publish by a new replica.
+  - A build that contains the four new sections but not the revision fence
+    deletes the section row on every publish, for all five sections. That can
+    erase a nonzero revision, so a revision can be reset and reused, and a new
+    replica's attempt can match a reused revision and write a stale failure.
+    Such a build reads its backoff from the same section row, so it also
+    backs off on that stale failure.
+
+  In both cases the impact is the same as before the fence: a stale row
+  delays rebuilds of that section (new replicas' own rebuilds, and for a
+  build with the four new sections, its rebuilds too) by its backoff, capped
+  at 1 hour from the last failure. The risk ends once every old publisher has stopped and every
+  attempt spanning the roll has finished. A rollback followed by a re-roll
+  (migration Down then Up) also resets revisions to 0, the same accepted
+  class.
 - **Deletion.** Deleting a user or a repo (a run goes with its repo, and deleting
   a forge connection cascades to its repos) removes every stored snapshot
   document of all five sections in the same transaction, through deferred
@@ -904,7 +931,9 @@ Code: `api/internal/handler/analytics_precomputed.go` (serving, builder),
 `api/internal/analyticsprecompute/scheduler.go` (scheduler),
 `api/internal/store/analytics_precomputed.go` and migrations
 `00559_analytics_precomputed_docs.sql` (storage, triggers, lock) and
-`00565_analytics_precomputed_section_failures.sql` (per-section failure state).
+`00565_analytics_precomputed_section_failures.sql` (per-section failure state) and
+`00568_analytics_precomputed_section_revision.sql` (publish revision fencing
+failure writes).
 
 ## Spend performance limit
 
