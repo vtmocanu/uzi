@@ -126,7 +126,7 @@ func TestVerifyPublicationCleanupSettlesDriftAtomicallyLiveDB(t *testing.T) {
 }
 
 func TestVerifyPublicationCleanupRetainsHoldAndInvalidatesDriftLiveDB(t *testing.T) {
-	for _, name := range []string{"open retargeted draft", "closed draft with ref present"} {
+	for _, name := range []string{"open retargeted draft", "closed draft with ref present", "listing reopens drifted draft"} {
 		t.Run(name, func(t *testing.T) {
 			f := newPublicationCIFixture(t, time.Minute)
 			ctx := t.Context()
@@ -138,12 +138,20 @@ func TestVerifyPublicationCleanupRetainsHoldAndInvalidatesDriftLiveDB(t *testing
 			prior := f.currentDraft(t)
 			git := newPublicationGitFixture(t, f.draft, false)
 			f.code.url = git.url
-			if name == "open retargeted draft" {
+			switch name {
+			case "open retargeted draft":
 				f.code.pr.TargetRef = "refs/heads/other"
-			} else {
+				f.code.pr.BaseSHA = strings.Repeat("c", 40)
+			case "closed draft with ref present":
 				f.code.pr.State = forge.MRStateClosed
+				f.code.pr.BaseSHA = strings.Repeat("c", 40)
+			case "listing reopens drifted draft":
+				f.code.pr.State = forge.MRStateClosed
+				listed := f.code.pr
+				listed.State = forge.MRStateOpened
+				listed.BaseSHA = strings.Repeat("c", 40)
+				f.code.boundPRs = []forge.DraftMergeRequest{listed}
 			}
-			f.code.pr.BaseSHA = strings.Repeat("c", 40)
 			if err := f.svc.VerifyPublicationCleanup(ctx, f.draft.OwnerUserID, f.draft.ID, f.runtime.credential); !errors.Is(err, ErrPublicationCleanupUnverified) {
 				t.Fatalf("verification should preserve custody: %v", err)
 			}

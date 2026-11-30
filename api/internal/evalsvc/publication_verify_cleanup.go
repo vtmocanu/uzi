@@ -154,11 +154,17 @@ func (e publicationEffect) verifyCleanupReadback(ctx context.Context) (proof pub
 			return proof
 		}
 		prs, err := e.listBoundDrafts(ctx)
-		if err != nil || len(prs) != 1 || !e.matchesPR(prs[0]) ||
+		if err != nil {
+			return proof
+		}
+		// An identity-matched observation can invalidate CI without proving closure.
+		for _, listed := range prs {
+			proof.baseDrift = proof.baseDrift || publicationCIBaseDrift(row, listed)
+		}
+		if len(prs) != 1 || !e.matchesPR(prs[0]) ||
 			!samePublicationPR(pr, prs[0]) || prs[0].State != forge.MRStateClosed {
 			return proof
 		}
-		proof.baseDrift = proof.baseDrift || publicationCIBaseDrift(row, prs[0])
 		confirmedPR = true
 	} else {
 		prs, err := e.listBoundDrafts(ctx)
