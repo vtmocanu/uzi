@@ -75,7 +75,7 @@ func (f *primaryKindFixture) seed(r pkRun) uuid.UUID {
 		repo, iid, jobType = nil, nil, "research"
 	case "task":
 		iid, branch = nil, fmt.Sprintf("uzi/task/%d", f.n)
-	case runkind.EvalTrial:
+	case runkind.EvalTrial, runkind.EvalGrade:
 		iid, reportOnly = nil, true
 	case "prompt", "ci_fix", "mr_rework":
 		iid = nil

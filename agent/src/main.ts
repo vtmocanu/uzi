@@ -1237,7 +1237,7 @@ async function mainBody(): Promise<void> {
     secretPaths: [...SECRET_PATH_PREFIXES, ...workerSecretDenyPaths(config.workerTokenFile)],
     ...(config.executor === "stub" ? { queryFn: stubClaudeCrossCheckQueryFn } : {}),
   });
-  const gradeCodex = new CodexCrossCheck(client, log);
+  const gradeCodex = new CodexCrossCheck(client, log, { codexExtraCa: config.codexExtraCa });
   const executeEvalGrade = config.executor === "stub" ? undefined : async (
     claim: Parameters<typeof runEvalGrade>[0],
     signal: AbortSignal,

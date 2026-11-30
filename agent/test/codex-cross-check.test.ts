@@ -6,6 +6,10 @@ import { it } from "node:test";
 import assert from "node:assert/strict";
 import { PassThrough, Writable } from "node:stream";
 import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { rootCertificates } from "node:tls";
 import { CodexCrossCheck, CrossCheckMalformedError, PLAN_VERDICT_SCHEMA, validateVerdict, validateCodeFindings, OWNER_GUIDANCE_LABEL, REPO_INSTRUCTIONS_DIFF_NOTE, codeCrossCheckBrief, crossCheckBrief, crossCheckPrompt, type CrossCheckModelDeps } from "../src/codex/cross-check.js";
 import type { CodexRootHandle, CodexLaunchSpec, CodexEffectLaunchSpec } from "../src/codex/launcher.js";
 import { wireFileopHelper, type FileopHelperHandle } from "../src/codex/fileop-client.js";
@@ -17,6 +21,7 @@ import { recordingLogger } from "./helpers.js";
 import { readBytesReply } from "./codex-search-fakes.js";
 import { CheckActivityRecorder } from "../src/cross-check-activity.js";
 import { CrossCheckCheckerUnavailableError } from "../src/codex/model-rejection.js";
+import { captureExtraCa } from "../src/codex/extra-ca.js";
 
 const verdict = JSON.stringify({ verdict: "approve", summary: "Anchors checked", items: [] });
 
@@ -1950,7 +1955,13 @@ it("native Codex grade sends the exact frozen prompt and refuses a subscription 
  assert.deepEqual(turn.outputSchema.required, ["rubric_version", "criteria", "verdict", "findings"]);
 });
 
-it("provider Codex grade uses the frozen gateway without a vendor release and refuses contradictory authority", async () => {
+it("provider Codex grade uses the frozen gateway and startup CA without a vendor release", async t => {
+ const root = mkdtempSync(path.join(os.tmpdir(), "eval-grade-ca-"));
+ t.after(() => rmSync(root, { recursive: true, force: true }));
+ const caFile = path.join(root, "extra-ca.pem");
+ writeFileSync(caFile, rootCertificates[0]!);
+ const codexExtraCa = captureExtraCa(caFile);
+ assert.ok(codexExtraCa);
  const text = JSON.stringify({ rubric_version: 1, verdict: "pass", findings: [],
   criteria: Object.fromEntries(["solves_issue", "acceptance_criteria", "correctness", "tests", "scope_discipline",
    "maintainability"].map(name => [name, { score: null, evidence: "No evidence in the diff" }])),
@@ -1963,6 +1974,7 @@ it("provider Codex grade uses the frozen gateway without a vendor release and re
  ];
  const replies = new Map<number | string | undefined, Frame>();
  const r = rig({
+  deps: { codexExtraCa },
   notes: emit => calls.forEach((call, index) => emit({
    id: 100 + index, method: "item/tool/call",
    params: { threadId: "thread", turnId: "turn", callId: String(index), ...call },
@@ -1988,6 +2000,12 @@ it("provider Codex grade uses the frozen gateway without a vendor release and re
  const launch = r.specs.find(spec => "providerBinding" in spec);
  assert.ok(launch && "providerBinding" in launch);
  assert.equal(launch.providerBinding?.base_url, grade.secrets.provider.base_url);
+ assert.equal(launch.codexExtraCa, codexExtraCa);
+ // The boot entry is side-effecting. Pin the constructor on the actual grade lane,
+ // so a bundle passed only by this fixture cannot make the wiring test pass.
+ const boot = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+ assert.ok(/^\s*const gradeCodex = new CodexCrossCheck\(client, log, \{\s*codexExtraCa:\s*config\.codexExtraCa\s*\}\);/m.test(boot),
+  "the worker boot must pass its startup CA to the single-grade checker");
  const turn = r.requests.find(frame => frame.method === "turn/start")!.params!;
  assert.equal(turn.model, "gateway/reviewer");
  const thread = r.requests.find(frame => frame.method === "thread/start")!.params!;
