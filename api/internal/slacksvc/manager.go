@@ -139,6 +139,13 @@ func (m *Manager) setState(s string) {
 // Run is the supervisor loop; it returns when ctx is cancelled. Wire it into the
 // server's background WaitGroup like the poller/sweeper.
 func (m *Manager) Run(ctx context.Context) {
+	// Join started interactive handlers before returning: the server closes the database pool
+	// only after Run returns, and a laned handler can still be mid-write (PRD #4847).
+	defer func() {
+		if !drainInflight(&interactiveInflight, interactiveDrainBudget) {
+			m.logger.Warn("slack: interactive handlers still running at the shutdown drain deadline")
+		}
+	}()
 	backoff := m.backoffMin
 	for {
 		if ctx.Err() != nil {

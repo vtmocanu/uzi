@@ -21,6 +21,9 @@ import (
 )
 
 type fakeNotifStore struct {
+	receipt       store.AnswerSubmissionReceipt
+	receiptErr    error
+	receiptAsked  []store.GetAnswerSubmissionReceiptParams
 	codexCurrent  bool
 	codexErr      error
 	codexAsked    []store.IsCodexEarlyResetCurrentParams
@@ -44,15 +47,25 @@ type fakeNotifStore struct {
 	msg         store.SlackRunMessage
 	msgErr      error
 	upserted    []store.InsertSlackRunAnchorParams
-	// gateSet records every gate CLEAR (ClearSlackRunGateIf) as the NULL gate write it makes, so
-	// the older assertions about "the gate was cleared" read unchanged; gateCleared keeps the
-	// bound the clear was made with (PRD #4845).
-	gateSet      []gateClearRec
-	gateCleared  []store.ClearSlackRunGateIfParams
-	insertErr    error
-	invalidated  []store.InvalidateSlackRunDeliveryParams
-	swapped      []store.SwapSlackRunAnchorParams
-	gateSetGen   []store.SetSlackRunGateGenParams
+	// gateSet records every gate CLEAR (ClearSlackRunGateIf, ClearSlackRunGateUnclaimed and
+	// ClearSlackRunGateObserved) as the NULL gate write it makes, so the older assertions about
+	// "the gate was cleared" read unchanged; gateCleared keeps the bound ClearSlackRunGateIf was
+	// made with (PRD #4845).
+	gateSet     []gateClearRec
+	gateCleared []store.ClearSlackRunGateIfParams
+	insertErr   error
+	invalidated []store.InvalidateSlackRunDeliveryParams
+	swapped     []store.SwapSlackRunAnchorParams
+	gateSetGen  []store.SetSlackRunGateGenUnclaimedParams
+	// gateGenErr / gateClearErr fail the unclaimed re-card CAS and clear (pgx.ErrNoRows models a
+	// refused fence: a newer card won, or a claim holds the anchor).
+	gateGenErr   error
+	gateClearErr error
+	// onGateClear runs at the start of ClearSlackRunGateObserved (before the fence is checked).
+	onGateClear func()
+	// onGateGen runs when the re-card write is attempted, before it answers: a hook for
+	// asserting what had already been edited at that point.
+	onGateGen    func()
 	planCount    int64
 	planCountErr error
 	// PRD #88 M3: the latest kind='question' payload and the anchor write recording
@@ -183,6 +196,13 @@ func (f *fakeNotifStore) GetSlackChatContext(context.Context, uuid.UUID) (store.
 func (f *fakeNotifStore) GetSlackDeliveryForUser(context.Context, uuid.UUID) (pgtype.Text, error) {
 	return f.delivery, f.deliveryErr
 }
+func (f *fakeNotifStore) GetAnswerSubmissionReceipt(_ context.Context, arg store.GetAnswerSubmissionReceiptParams) (store.AnswerSubmissionReceipt, error) {
+	f.receiptAsked = append(f.receiptAsked, arg)
+	if f.receiptErr == nil && f.receipt.QuestionID == "" {
+		return store.AnswerSubmissionReceipt{}, pgx.ErrNoRows // no receipt staged: not submitted
+	}
+	return f.receipt, f.receiptErr
+}
 func (f *fakeNotifStore) GetSlackRunMessage(context.Context, uuid.UUID) (store.SlackRunMessage, error) {
 	return f.msg, f.msgErr
 }
@@ -208,8 +228,37 @@ func (f *fakeNotifStore) SwapSlackRunAnchor(_ context.Context, arg store.SwapSla
 	f.msg = store.SlackRunMessage{RunID: arg.RunID, ChannelID: arg.NewChannelID, RootTs: arg.NewRootTs}
 	return f.msg, nil
 }
-func (f *fakeNotifStore) SetSlackRunGateGen(_ context.Context, arg store.SetSlackRunGateGenParams) (store.SlackRunMessage, error) {
+func (f *fakeNotifStore) ClearSlackRunGateUnclaimed(_ context.Context, runID uuid.UUID) (store.SlackRunMessage, error) {
+	f.gateSet = append(f.gateSet, gateClearRec{RunID: runID})
+	if f.gateClearErr != nil {
+		return store.SlackRunMessage{}, f.gateClearErr
+	}
+	return store.SlackRunMessage{RunID: runID}, nil
+}
+func (f *fakeNotifStore) ClearSlackRunGateObserved(_ context.Context, arg store.ClearSlackRunGateObservedParams) (store.SlackRunMessage, error) {
+	if f.onGateClear != nil {
+		f.onGateClear() // a concurrent writer lands between the anchor read and the clear
+	}
+	if f.gateClearErr != nil {
+		return store.SlackRunMessage{}, f.gateClearErr
+	}
+	// The SQL fence: the clear writes only while the anchor still holds the observed gate_ts and
+	// gate_state, else no row.
+	if f.msg.GateTs != arg.GateTs || f.msg.GateState != arg.GateState {
+		return store.SlackRunMessage{}, pgx.ErrNoRows
+	}
+	f.gateSet = append(f.gateSet, gateClearRec{RunID: arg.RunID, ChannelID: arg.ChannelID, RootTs: arg.RootTs})
+	f.msg.GateTs, f.msg.GateState = pgtype.Text{}, pgtype.Text{}
+	return store.SlackRunMessage{RunID: arg.RunID}, nil
+}
+func (f *fakeNotifStore) SetSlackRunGateGenUnclaimed(_ context.Context, arg store.SetSlackRunGateGenUnclaimedParams) (store.SlackRunMessage, error) {
+	if f.onGateGen != nil {
+		f.onGateGen()
+	}
 	f.gateSetGen = append(f.gateSetGen, arg)
+	if f.gateGenErr != nil {
+		return store.SlackRunMessage{}, f.gateGenErr
+	}
 	return store.SlackRunMessage{RunID: arg.RunID, GateTs: arg.GateTs, GateState: arg.GateState, GateGeneration: arg.GateGeneration}, nil
 }
 func (f *fakeNotifStore) CountRunPlanMessages(context.Context, uuid.UUID) (int64, error) {
@@ -282,7 +331,9 @@ type reactionCall struct{ channel, ts, emoji string }
 type deleteCall struct{ channel, ts string }
 
 type fakePoster struct {
-	dmChannel    string
+	dmChannel string
+	// updateRaw holds each UpdateBlocks call's blocks, for tests that read button values.
+	updateRaw    [][]slack.Block
 	posts        []postCall
 	updates      []updateCall
 	blocks       []blockCall
@@ -383,6 +434,7 @@ func (p *fakePoster) PostBlocks(_ context.Context, ch, thread, fallback string, 
 func (p *fakePoster) UpdateBlocks(_ context.Context, ch, ts, fallback string, blks []slack.Block) error {
 	ids, sectionText := blockSummary(blks)
 	p.updateBlocks = append(p.updateBlocks, updateBlockCall{channel: ch, ts: ts, fallback: fallback, sectionText: sectionText, contextText: contextText(blks), actionIDs: ids})
+	p.updateRaw = append(p.updateRaw, blks)
 	if p.updateErr != nil {
 		return p.updateErr
 	}
@@ -1156,6 +1208,45 @@ func TestNotifierClosesGateWhenResolvedElsewhere(t *testing.T) {
 	}
 	if len(fs.gateSet) != 1 || fs.gateSet[0].GateTs.Valid || fs.gateSet[0].GateState.Valid {
 		t.Fatalf("gate anchor must be cleared (both NULL): %+v", fs.gateSet)
+	}
+}
+
+// The close edit follows a successful fenced clear only: when a claim lands between the anchor
+// read and the clear, the clear is refused and the card is not overwritten.
+func TestNotifierCloseEditOnlyWhenObservedClearWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		interfer bool
+		wantEdit bool
+		wantClr  int
+	}{
+		{"clear writes then the card is closed", false, true, 1},
+		{"refused clear leaves the card alone", true, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := baseRun("running")
+			fs := &fakeNotifStore{
+				rc:       rc,
+				delivery: txt("U1"),
+				msg:      store.SlackRunMessage{RunID: rc.ID, ChannelID: "D1", RootTs: "ts1", GateTs: txt("gate-ts"), GateState: txt(gateStateOpen)},
+			}
+			if tc.interfer {
+				fs.onGateClear = func() { fs.msg.GateState = txt(gateStateSubmitting) }
+			}
+			fp := &fakePoster{dmChannel: "D1"}
+			n := NewNotifier(fs, fp, fixedBase, nil)
+			n.handle(context.Background(), stateEvent{runID: rc.ID, status: "running"})
+			closed, ok := findUpdateBlock(fp.updateBlocks, "gate-ts")
+			if ok != tc.wantEdit {
+				t.Fatalf("close edit present=%v want %v: %+v", ok, tc.wantEdit, fp.updateBlocks)
+			}
+			if ok && !strings.Contains(strings.ToLower(closed.sectionText), "already handled") {
+				t.Fatalf("close edit text: %q", closed.sectionText)
+			}
+			if len(fs.gateSet) != tc.wantClr {
+				t.Fatalf("clears = %d want %d", len(fs.gateSet), tc.wantClr)
+			}
+		})
 	}
 }
 
@@ -2716,12 +2807,13 @@ func TestNotifierRecardsWhenRevisionAdvancesAtSameGeneration(t *testing.T) {
 	}
 }
 
-// A legacy anchor (NULL stamped revision) keeps the generation-only guard: a run revision above
-// nothing is not a reason to re-card, so a same-generation re-broadcast stays silent.
-func TestNotifierLegacyAnchorKeepsGenerationGuard(t *testing.T) {
+// A legacy anchor (NULL stamped revision) reads as revision 0: the run's first real revision at
+// the same generation re-cards it once, the card is stamped with that revision, and a repeat
+// event for the same revision stays silent.
+func TestNotifierLegacyAnchorRecardsOnceAtFirstRevision(t *testing.T) {
 	rc := baseRun("awaiting_approval")
 	rc.PlanMd = txt("## Plan\ndo the thing")
-	rc.GateRevision = 3
+	rc.GateRevision = 1
 	fs := &fakeNotifStore{
 		rc:        rc,
 		delivery:  txt("U1"),
@@ -2729,9 +2821,22 @@ func TestNotifierLegacyAnchorKeepsGenerationGuard(t *testing.T) {
 		planCount: 1,
 	}
 	fp := &fakePoster{dmChannel: "D1"}
-	NewNotifier(fs, fp, fixedBase, nil).handle(context.Background(), stateEvent{runID: rc.ID, status: "awaiting_approval"})
-	if len(fp.blocks) != 0 || len(fs.gateSetGen) != 0 {
-		t.Fatalf("a legacy anchor at the same generation must not re-card: blocks=%+v gen=%+v", fp.blocks, fs.gateSetGen)
+	n := NewNotifier(fs, fp, fixedBase, nil)
+	n.handle(context.Background(), stateEvent{runID: rc.ID, status: "awaiting_approval"})
+	if len(fs.gateSetGen) != 1 {
+		t.Fatalf("a legacy anchor must be re-carded once at the first revision: gen writes=%+v", fs.gateSetGen)
+	}
+	w := fs.gateSetGen[0]
+	if w.GateGeneration.Int32 != 1 || !w.GateRevision.Valid || w.GateRevision.Int64 != 1 {
+		t.Fatalf("re-card must stay at generation 1 stamped revision 1, got %+v", w)
+	}
+	cards := len(fp.blocks)
+
+	// The store applied the write: the anchor is now stamped with revision 1.
+	fs.msg.GateTs, fs.msg.GateState, fs.msg.GateGeneration, fs.msg.GateRevision = w.GateTs, w.GateState, w.GateGeneration, w.GateRevision
+	n.handle(context.Background(), stateEvent{runID: rc.ID, status: "awaiting_approval"})
+	if len(fs.gateSetGen) != 1 || len(fp.blocks) != cards {
+		t.Fatalf("a repeat event for the same revision must not re-card: gen writes=%d blocks %d->%d", len(fs.gateSetGen), cards, len(fp.blocks))
 	}
 }
 
@@ -2768,4 +2873,11 @@ func TestNotifierCrossCheckGateReasonDiffRefusal(t *testing.T) {
 			}
 		})
 	}
+}
+
+// gateClearRec is the NULL gate write a gate clear makes, recorded by the fake.
+type gateClearRec struct {
+	RunID             uuid.UUID
+	ChannelID, RootTs string
+	GateTs, GateState pgtype.Text
 }

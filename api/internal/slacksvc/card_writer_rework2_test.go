@@ -21,7 +21,7 @@ import (
 // The owner re-enables slack_notify: no link confirmation fires, so only the writer's own retry can
 // give the quiet run its card, and it must within one backoff.
 func TestCardQuietRunGetsItsCardWhenOwnerBecomesDeliverableWithoutAConfirm(t *testing.T) {
-	e := newCardEnv(t, "awaiting_input")
+	e := newWriterCardEnv(t, "awaiting_input")
 	e.cl.slackID = ""
 	e.publish("awaiting_input")
 	e.settle()
@@ -44,7 +44,7 @@ func TestCardQuietRunGetsItsCardWhenOwnerBecomesDeliverableWithoutAConfirm(t *te
 
 // A link confirmation lands between the writer's delivery read (no row) and its memo.
 func TestCardLinkConfirmedBetweenVerifierReadAndMemoStillPostsTheCard(t *testing.T) {
-	e := newCardEnv(t, "awaiting_input")
+	e := newWriterCardEnv(t, "awaiting_input")
 	e.cl.slackID = ""
 	e.cl.deliveryFn = func(call int) (pgtype.Text, error) {
 		if call == 1 {
@@ -86,7 +86,7 @@ func (d *distinctOwnerStore) GetSlackDeliveryForUser(ctx context.Context, u uuid
 }
 
 func TestCardManyDistinctUnlinkedOwnersBurnNoReadPermits(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	st := &distinctOwnerStore{cardLive: e.cl, owners: map[uuid.UUID]uuid.UUID{}, bad: map[uuid.UUID]bool{}}
 	e.n.store = st
@@ -108,7 +108,7 @@ func TestCardManyDistinctUnlinkedOwnersBurnNoReadPermits(t *testing.T) {
 
 // The terminal card and a decision do not wait out a gate close's backoff.
 func TestCardTerminalCardIsNotDelayedByAGateCloseBackoff(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	e.steady("awaiting_approval")
 	gateTs := e.row().GateTs.String
@@ -142,7 +142,7 @@ func TestCardTerminalCardIsNotDelayedByAGateCloseBackoff(t *testing.T) {
 	}
 }
 
-func countCloses(e *cardEnv) int {
+func countCloses(e *writerCardEnv) int {
 	n := 0
 	for _, c := range e.fp.updateBlocks {
 		if c.fallback == "Plan gate closed" {
@@ -154,7 +154,7 @@ func countCloses(e *cardEnv) int {
 
 // After a close landed, the next gate's close failure starts again at the minimum backoff.
 func TestCardGateCloseBackoffRestartsAtTheMinimumAfterASuccess(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	e.steady("awaiting_approval")
 	e.n.poster = &admitNowPoster{cardPoster: e.fp, clk: e.clk}

@@ -145,8 +145,32 @@ failure or power loss.
     2000 eligible runs (the `2000` is a SQL literal, pinned by
     `TestUsageFolderMissingQueryPlanLiveDB`), with a 5-minute backoff after a full traversal
     finds nothing.
-- A batch that hit a lane deadline is retried run by run on the next pass; a run that fails
-  alone is skipped for 10 minutes. One semaphore serialises every materializer call, because
+- Each lane runs its fresh query first, then its pending retries, then the fold of the ids
+  the query returned. When both the query and retries are due, the query phase is capped at
+  a quarter of what remains of the lane at lane start (its deadline, its `statement_timeout`
+  and its rollback), leaving the rest as the time left to attempt a retry; database
+  availability still decides whether a retry completes. The missing lane's backoff gates
+  only its query, so its retries still run. With `LaneLimit` 1 a lane with a retry pending
+  alternates retry and fresh ticks. With a larger `LaneLimit`, a capped query that times out
+  (its query-phase deadline, a quarter of the lane, or the `statement_timeout`) makes the lane's next query turn uncapped and
+  fresh-only: a whole lane budget for the query, `LaneLimit` ids, no retries (they keep their
+  queue); the turn after is capped again so the retries get their slots first, and a query that
+  stays slow makes the lane alternate. A missing lane's uncapped full-budget failure backs off
+  as before, and the backoff suppresses only the query. Accepted cost: if the stale lane's query
+  is always slower than a whole lane, the uncapped turns are wasted and retry slots are planned
+  on about half the ticks. This is planning only: a pass can run out of parent budget before a
+  lane, and a lane whose context ended with its query returns before retrying. A retry that reached the materializer and ran short of
+  a full budget rotates to the tail of the pending queue (one kept because the materializer
+  was busy keeps its place), and the queue merges
+  (existing ids first, capped at `LaneLimit`). Accepted trade-off: when retries use up a
+  lane, that tick's fresh ids are queued unattempted and come back as single-run retries
+  (correct, at lower throughput under sustained load).
+- A batch that hit a lane deadline is retried run by run on subsequent ticks, subject to the
+  per-tick retry allowance; a run that fails
+  alone is skipped for 10 minutes. A single run cut short by the deadline is skipped only when
+  at least half a lane budget remained after it acquired the semaphore; one whose ctx ended before
+  its materializer call ran (while it waited behind a kick, or as it won the slot) or acquired it with less than half a lane budget
+  left is retried on subsequent ticks, subject to the per-tick retry allowance. One semaphore serialises every materializer call, because
   two concurrent calls on the same new run fail a whole batch with `55P03`. `UsageFolder.Wait` starts after
   the HTTP drain and runs alongside the generated-output and prerequisite drain
   (`drainShutdownWork` in `api/cmd/server/main.go`), bounded to 5 s.
@@ -181,7 +205,7 @@ FROM (SELECT DISTINCT unnest($1::uuid[]) AS r ORDER BY 1) s;
 A refold after the commit is not enough: a reader can use the stale-but-fresh-marked fold
 in between.
 
-Orphan state rows (see TRUNCATE below) are cleaned with:
+Orphan state rows (see the `TRUNCATE` of `runs` exclusion below) are cleaned with:
 
 ```sql
 DELETE FROM run_usage_fold_state s WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = s.run_id);
@@ -193,9 +217,7 @@ DELETE FROM run_usage_fold_state s WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE 
   through `runs`, so an orphan is never read or folded. Clean them with the statement above.
 - **`TRUNCATE` of `run_usage` alone is unsupported.** It leaves the runs and their fresh
   fold markers in place, so Spend keeps serving the stored totals of usage that no longer
-  exists. Do it only together with, in the same transaction, invalidating the fold state
-  (`UPDATE run_usage_fold_state SET stale = true`) or clearing it
-  (`TRUNCATE run_usage_model_folds, run_usage_fold_state`).
+  exists. Empty it only with the procedure in [Emptying run_usage](#emptying-run_usage).
 - **Disabled triggers and the replica role** skip the `runs` delete trigger. The same orphan
   handling applies.
 - **Rollback boundary.** For a rollback to a pre-#4700 build and a later re-upgrade, stop and
@@ -205,6 +227,105 @@ DELETE FROM run_usage_fold_state s WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE 
   fold marked fresh. The API Deployment's strategy is hard-coded to `Recreate`
   (`deploy/chart/templates/api-deployment.yaml`), so a forward deploy stops every old writer
   before a new one starts and never overlaps them; only a rollback needs this step.
+
+### Emptying run_usage
+
+Follow these steps in order.
+
+1. **Stop and drain.** Stop the API writers, the sweeper pass and its kicks, the boot refold
+   loop and the analytics precompute builder. **Wait for any running build to finish**: its
+   open REPEATABLE READ transaction holds AccessShareLock on `run_usage` until it ends.
+   Writers take RowExclusiveLock on `run_usage` when their statement starts, before its
+   lock CTE (`queries/runtime.sql:9971`, `:10604`) takes the state row
+   (`00549_run_usage_model_folds.sql:65-74`). The [materializer](#materializer) takes the
+   opposite order: it locks state rows at step b and reads `run_usage` at step d
+   (`queries/run_usage_folds.sql:81-105`). Without the drain, whatever table order the
+   `TRUNCATE` uses, it can deadlock with one of the two. One transaction then aborts and
+   rolls back, and no data is lost.
+2. **Run one READ COMMITTED transaction.** The `BEGIN` sets the level explicitly, so a
+   session default (`default_transaction_isolation`) cannot raise it. Every change is one
+   statement, a single `DO` block, so the whole procedure fails closed even under psql
+   `ON_ERROR_ROLLBACK`, which undoes only the failing statement and keeps the transaction
+   going. Do not reorder the statements inside it:
+
+   ```sql
+   BEGIN ISOLATION LEVEL READ COMMITTED;
+   SET LOCAL lock_timeout = '5s';
+   DO $$
+   BEGIN
+       TRUNCATE run_usage, run_usage_model_folds, run_usage_fold_state;
+       UPDATE analytics_precomputed_state
+       SET invalidation = invalidation + 1, invalidated_xact = pg_current_xact_id()
+       WHERE id;
+       IF NOT FOUND THEN
+           RAISE EXCEPTION 'analytics_precomputed_state row is missing';
+       END IF;
+       DELETE FROM analytics_precomputed_docs;
+   END
+   $$;
+   COMMIT;
+   ```
+
+   - `run_usage_model_folds` references `run_usage_fold_state` (`00549:53`), so the two are
+     truncated together.
+   - Alternative: keep the fold tables and invalidate them instead. Use this block in place
+     of the one above; its single `DO` runs `TRUNCATE run_usage;` and then
+     `UPDATE run_usage_fold_state SET stale = true WHERE NOT stale;`, in that order, before
+     the two analytics statements. It rewrites every fresh state row and leaves the old
+     fold rows until each run is re-folded; the stale lane then works through them at its
+     usual rate (see [Terminal coverage](#terminal-coverage)).
+
+     ```sql
+     BEGIN ISOLATION LEVEL READ COMMITTED;
+     SET LOCAL lock_timeout = '5s';
+     DO $$
+     BEGIN
+         TRUNCATE run_usage;
+         UPDATE run_usage_fold_state SET stale = true WHERE NOT stale;
+         UPDATE analytics_precomputed_state
+         SET invalidation = invalidation + 1, invalidated_xact = pg_current_xact_id()
+         WHERE id;
+         IF NOT FOUND THEN
+             RAISE EXCEPTION 'analytics_precomputed_state row is missing';
+         END IF;
+         DELETE FROM analytics_precomputed_docs;
+     END
+     $$;
+     COMMIT;
+     ```
+   - The `UPDATE` of `analytics_precomputed_state` uses the same `SET` as the users and repos
+     delete trigger (`00559_analytics_precomputed_docs.sql:67-76`), and raises like the
+     trigger when the state row is missing. The `DO` block then fails and undoes its own
+     effects, including the `TRUNCATE`; under `ON_ERROR_ROLLBACK` the `COMMIT` that follows
+     commits nothing. Without the update and the `DELETE`, the admin all-users all-time
+     Spend view (`readAllTimeSpendDoc`, `handler/analytics_precomputed.go:71`) keeps serving
+     the stored document.
+   - The counter is bumped before the documents are deleted. An in-flight builder's publish
+     guard (`GuardAnalyticsPrecomputePublish`, `queries/analytics_precomputed.sql:34-36`)
+     then either matches nothing, or the set it just published is deleted.
+   - If the `DO` block fails with `55P03` (lock_timeout), nothing changed: `ROLLBACK`
+     (the transaction is aborted unless `ON_ERROR_ROLLBACK` is on) and rerun the whole block
+     from `BEGIN`.
+3. **Restart** the components stopped in step 1.
+4. **Outcome.** A failed `DO` block undoes its own effects, so nothing is committed. After
+   the commit, a fresh Spend statement computes live (`queries/analytics.sql:629-653`). The admin all-users all-time Spend view
+   answers 503 "snapshot pending" with `Retry-After: 60`
+   (`handler/analytics_precomputed.go:87-90`) until the restarted builder publishes again.
+   The restarted folder re-folds every eligible terminal run (see
+   [Terminal coverage](#terminal-coverage)) over time; other runs are read live.
+   `run_usage` does not stay empty: live runs keep writing usage, and the boot refold loop
+   rebuilds it from `run_messages` for any terminal run still marked
+   `usage_refolded = false`.
+
+Costs and caveats:
+
+- While `TRUNCATE` waits up to `lock_timeout` for ACCESS EXCLUSIVE, new readers of those
+  tables queue behind it.
+- `TRUNCATE` is not MVCC-safe for snapshots taken before it.
+- This `TRUNCATE` is exempt from the [manual DML rule](#manual-dml-rule)'s
+  `fn_run_usage_fold_lock` requirement: the writers are drained, and ACCESS EXCLUSIVE
+  excludes every writer.
+- Nothing here is durable beyond an ordinary PostgreSQL commit.
 
 ### Rejected alternative
 

@@ -4,6 +4,8 @@
 package runquestion
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -113,4 +115,18 @@ func Excerpt(raw []byte) (string, bool) {
 		text += " (+" + strconv.Itoa(n) + " more)"
 	}
 	return text, true
+}
+
+// Digest is a short fingerprint of a parsed payload (PRD #4847). A Slack question card or
+// Answer modal carries the digest of the payload it was rendered from, and the answer path
+// compares it with the newest stored payload, before and inside the answer transaction: a
+// resumed run can re-park the SAME question id with different questions or options, and an
+// option index is only meaningful against the payload it was drawn from. It is not a secret.
+func Digest(p Payload) string {
+	b, err := json.Marshal(p)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:8])
 }

@@ -125,8 +125,8 @@ func TestSlackAnchorFencesLiveDB(t *testing.T) {
 		call func(id uuid.UUID, ch, root string) error
 	}
 	cases := []fenced{
-		{"SetSlackRunGateGen", ``, func(id uuid.UUID, ch, root string) error {
-			_, err := fx.q.SetSlackRunGateGen(fx.ctx, store.SetSlackRunGateGenParams{RunID: id, ChannelID: ch, RootTs: root,
+		{"SetSlackRunGateGenUnclaimed", ``, func(id uuid.UUID, ch, root string) error {
+			_, err := fx.q.SetSlackRunGateGenUnclaimed(fx.ctx, store.SetSlackRunGateGenUnclaimedParams{RunID: id, ChannelID: ch, RootTs: root,
 				GateTs: saTxt("g1"), GateState: saTxt("open"), GateGeneration: pgtype.Int4{Int32: 1, Valid: true}})
 			return err
 		}},
@@ -205,12 +205,12 @@ func TestSlackAnchorFencesLiveDB(t *testing.T) {
 	t.Run("guards/gate generation and revision", func(t *testing.T) {
 		id, ch, root, _ := saAnchor(fx)
 		w := func(gen int32, rev int64) error {
-			p := store.SetSlackRunGateGenParams{RunID: id, ChannelID: ch, RootTs: root, GateTs: saTxt("g"), GateState: saTxt("open"),
+			p := store.SetSlackRunGateGenUnclaimedParams{RunID: id, ChannelID: ch, RootTs: root, GateTs: saTxt("g"), GateState: saTxt("open"),
 				GateGeneration: pgtype.Int4{Int32: gen, Valid: true}}
 			if rev > 0 {
 				p.GateRevision = pgtype.Int8{Int64: rev, Valid: true}
 			}
-			_, err := fx.q.SetSlackRunGateGen(fx.ctx, p)
+			_, err := fx.q.SetSlackRunGateGenUnclaimed(fx.ctx, p)
 			return err
 		}
 		saOK(t, "gen 2 rev 5", w(2, 5))
@@ -219,7 +219,7 @@ func TestSlackAnchorFencesLiveDB(t *testing.T) {
 		saNoRows(t, "equal gen, NULL revision", w(2, 0))
 		saOK(t, "equal gen, higher revision", w(2, 6))
 		mustExec(fx.ctx, t, fx.pool, `UPDATE slack_run_messages SET gate_close_pending = true WHERE run_id = $1`, id)
-		row, err := fx.q.SetSlackRunGateGen(fx.ctx, store.SetSlackRunGateGenParams{RunID: id, ChannelID: ch, RootTs: root, GateTs: saTxt("g3"),
+		row, err := fx.q.SetSlackRunGateGenUnclaimed(fx.ctx, store.SetSlackRunGateGenUnclaimedParams{RunID: id, ChannelID: ch, RootTs: root, GateTs: saTxt("g3"),
 			GateState: saTxt("open"), GateGeneration: pgtype.Int4{Int32: 3, Valid: true}})
 		saOK(t, "newer generation", err)
 		if row.GateClosePending {

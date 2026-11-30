@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -33,7 +34,9 @@ const (
 	// MUST equal the LIMIT literal in ListMissingRunUsageFoldRuns (queries/run_usage_folds.sql):
 	// a window shorter than this means the traversal reached the end.
 	usageFolderMissingWindow int32 = 2000
-	// usageFolderRollbackTimeout bounds the cleanup rollback of a lane query's transaction.
+	// usageFolderRollbackTimeout bounds the cleanup rollback of a lane query's transaction. A
+	// capped query phase (see UsageFolder.Pass) bounds it further, to the end of that phase, so a
+	// slow cleanup cannot spend the time kept to attempt the lane's pending retries.
 	usageFolderRollbackTimeout = 2 * time.Second
 )
 
@@ -96,13 +99,32 @@ type UsageFolder struct {
 	missingCID     uuid.UUID
 	missingFound   bool
 	missingBackoff time.Time
-	// retryStale / retryMissing hold the ids of a batch that failed because the lane deadline
-	// expired. The next Pass retries them run by run, before taking new work (guarded by passMu).
+	// retryStale / retryMissing hold the ids that a lane deadline cut short: a batch that failed
+	// on the deadline, the tail of an interrupted run-by-run loop, a single run that was never
+	// attempted (the materializer was busy) or failed with under half a lane budget left after
+	// acquiring it, and the ids a lane selected but had no time left to attempt. Subsequent Passes
+	// retry them run by run (subject to the per-tick retry allowance, see planLane), after the
+	// lane's query and before it folds the ids that query returned (see Pass). Each queue holds at most LaneLimit ids, in retry order (guarded by passMu).
 	retryStale   []uuid.UUID
 	retryMissing []uuid.UUID
+	// staleFreshTurn / missingFreshTurn make a lane's next query turn a fresh-only one while a
+	// retry is pending: with LaneLimit 1 they alternate the lane's ticks, and with a larger
+	// LaneLimit they are set when a capped query timed out (see planLane). planLane clears them
+	// whenever nothing is pending (guarded by passMu).
+	staleFreshTurn   bool
+	missingFreshTurn bool
 
 	skipMu sync.Mutex
 	skip   map[uuid.UUID]time.Time
+
+	// Test seams, nil in production; set before any Notify or Pass (see the export_test setters).
+	// budgetHook replaces the remaining-time read in fullBudget; waitHook is called when
+	// materialize finds the semaphore busy, before it blocks.
+	budgetHook func(ctx context.Context, site budgetSite) time.Duration
+	waitHook   func(ids []uuid.UUID)
+	// selectedHook is called with the lane name and the ids a lane's fresh query returned, after
+	// every successful query.
+	selectedHook func(lane string, ids []uuid.UUID)
 }
 
 // NewUsageFolder builds a folder over db. db may be nil only when opts.Materialize is set
@@ -152,51 +174,102 @@ func terminalRunStatus(s string) bool {
 	return s == "completed" || s == "failed" || s == "cancelled"
 }
 
+// budgetSite names a place that measures the remaining budget; it only exists so a test can
+// tell the reads apart through budgetHook.
+type budgetSite string
+
+const (
+	siteRetry        budgetSite = "retry"
+	siteFold         budgetSite = "fold"
+	siteFoldEach     budgetSite = "foldEach"
+	siteKick         budgetSite = "kick"
+	siteMissingQuery budgetSite = "missingQuery"
+)
+
 // materialize runs one materializer call under the folder-wide semaphore; waiting for it
-// honours ctx.
-func (f *UsageFolder) materialize(ctx context.Context, ids []uuid.UUID) (int64, error) {
+// honours ctx. full reports whether, once the semaphore was acquired, ctx still had at least
+// half a lane budget (fullBudget): the budget is measured AFTER the wait, so a call that spent
+// its lane queued behind a kick is not mistaken for a run that ran out of time on its own.
+// A call that never acquired the semaphore (ctx ended first, or was already done) returns a
+// *materializerBusyError and full=false: the run itself was never attempted.
+func (f *UsageFolder) materialize(ctx context.Context, ids []uuid.UUID, site budgetSite) (n int64, full bool, err error) {
+	if cerr := ctx.Err(); cerr != nil {
+		return 0, false, &materializerBusyError{err: cerr}
+	}
 	select {
 	case f.mat <- struct{}{}:
-	case <-ctx.Done():
-		return 0, &materializerBusyError{err: ctx.Err()}
+	default:
+		if f.waitHook != nil {
+			f.waitHook(ids)
+		}
+		select {
+		case f.mat <- struct{}{}:
+		case <-ctx.Done():
+			return 0, false, &materializerBusyError{err: ctx.Err()}
+		}
 	}
 	defer func() { <-f.mat }()
-	return f.opt.Materialize(ctx, ids)
+	// The blocking select picks at random when the slot frees as ctx ends, so a call can win
+	// the slot with ctx already cancelled (a cancel leaves a far deadline, so fullBudget would
+	// report true). Such a call never attempts the run: class it busy, not as its own failure.
+	if cerr := ctx.Err(); cerr != nil {
+		return 0, false, &materializerBusyError{err: cerr}
+	}
+	full = f.fullBudget(ctx, site)
+	n, err = f.opt.Materialize(ctx, ids)
+	return n, full, err
 }
 
-// materializerBusyError means ctx ended while the call was still waiting for the folder-wide
-// semaphore (a kick held it): the run itself was never attempted, so it must not be skipped.
+// materializerBusyError means ctx ended before the call could run: while it was still waiting
+// for the folder-wide semaphore (a kick held it), on entry, or just as it won the slot. The run
+// itself was never attempted, so it must not be skipped.
 type materializerBusyError struct{ err error }
 
 func (e *materializerBusyError) Error() string {
-	return "waiting for the materializer: " + e.err.Error()
+	return "materializer not reached: " + e.err.Error()
 }
 func (e *materializerBusyError) Unwrap() error { return e.err }
 
 // fullBudget reports whether ctx still has at least half a lane budget, i.e. an attempt that
 // runs out of time did so on its own and not because the parent deadline cut the lane short.
-func (f *UsageFolder) fullBudget(ctx context.Context) bool {
+// For a materializer call it is measured after the semaphore was acquired (see materialize).
+// A ctx without a deadline always has the full budget. site only matters to budgetHook.
+func (f *UsageFolder) fullBudget(ctx context.Context, site budgetSite) bool {
 	dl, ok := ctx.Deadline()
-	return !ok || time.Until(dl) >= f.opt.LaneTimeout/2
+	if !ok {
+		return true
+	}
+	remaining := time.Until(dl)
+	if f.budgetHook != nil {
+		remaining = f.budgetHook(ctx, site)
+	}
+	return remaining >= f.opt.LaneTimeout/2
 }
 
-// readTx runs fn in a short read-only transaction with a server-side statement_timeout of one
-// lane budget. pgx v5 sends a best-effort CancelRequest when ctx ends (pgconn asyncClose), but
-// it is not guaranteed to arrive, so the server-side bound is the backstop that stops a slow
-// lane query from running on after the lane gave up.
-func (f *UsageFolder) readTx(ctx context.Context, fn func(q *Queries) error) error {
+// readTx runs fn in a short read-only transaction with a server-side statement_timeout of
+// stmtTimeout (a whole lane budget, or the quarter of it a capped query phase gets). pgx v5 sends
+// a best-effort CancelRequest when ctx ends (pgconn asyncClose), but it is not guaranteed to
+// arrive, so the server-side bound is the backstop that stops a slow lane query from running on
+// after the lane gave up. The cleanup rollback runs on a context detached from ctx, bounded by
+// usageFolderRollbackTimeout and, when rollbackBy is set, by that instant: a rollback cut short
+// closes the connection, which the pool then discards.
+func (f *UsageFolder) readTx(ctx context.Context, stmtTimeout time.Duration, rollbackBy time.Time, fn func(q *Queries) error) error {
 	tx, err := f.db.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return err
 	}
 	defer func() {
-		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), usageFolderRollbackTimeout)
+		until := time.Now().Add(usageFolderRollbackTimeout)
+		if !rollbackBy.IsZero() && rollbackBy.Before(until) {
+			until = rollbackBy
+		}
+		rctx, rcancel := context.WithDeadline(context.WithoutCancel(ctx), until)
 		defer rcancel()
 		if rerr := tx.Rollback(rctx); rerr != nil && !errors.Is(rerr, pgx.ErrTxClosed) {
 			slog.Debug("usage fold lane query rollback failed", "error", rerr)
 		}
 	}()
-	ms := f.opt.LaneTimeout.Milliseconds()
+	ms := stmtTimeout.Milliseconds()
 	if ms < 1 {
 		ms = 1
 	}
@@ -208,7 +281,7 @@ func (f *UsageFolder) readTx(ctx context.Context, fn func(q *Queries) error) err
 
 // routineLaneDeadline reports whether err is a lane running out of its budget (the lane
 // context's deadline or the server-side statement_timeout), which is routine under load and
-// retried on the next tick, as opposed to a real failure.
+// retried on subsequent ticks, as opposed to a real failure.
 func routineLaneDeadline(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true
@@ -248,7 +321,7 @@ func (f *UsageFolder) Notify(runID uuid.UUID, status string) {
 		}()
 		ctx, cancel := context.WithTimeout(f.baseCtx, f.opt.KickTimeout)
 		defer cancel()
-		n, err := f.materialize(ctx, []uuid.UUID{runID})
+		n, _, err := f.materialize(ctx, []uuid.UUID{runID}, siteKick)
 		if err != nil {
 			slog.Warn("usage fold kick failed", "run_id", runID, "error", err)
 		}
@@ -281,6 +354,23 @@ func (f *UsageFolder) Wait(ctx context.Context) error {
 
 // Pass is the sweeper pass: it returns how many runs it folded. See the type comment. One
 // lane failing never stops the other; the errors are joined.
+//
+// Each lane runs, in this order: (1) its fresh query, (2) its pending retries, (3) the fold of
+// the ids the query returned. The query comes first so that a retry a busy or slow materializer
+// keeps cutting short cannot stop the lane from selecting new work; the retries come before the
+// fold so that, when the lane runs both phases, a run kept pending still gets the lane's first
+// materializer call (a fresh-only tick, see planLane, runs no retries). When a lane has
+// both retries and a fresh query due, the query phase is capped to a quarter of the lane budget
+// (and so is its rollback), which plans the retries the rest of it (three quarters when
+// the query runs to the cap): that is the time planned for a retry. Whether an
+// attempt completes is still up to the database. A capped query that times out makes the lane's
+// next query turn uncapped and fresh-only, with the pending retries keeping their queue; the
+// turn after is capped again.
+//
+// The accepted trade-off: when the retries use up a lane, that tick's fresh ids are queued
+// unattempted and come back as single-run retries (when the queue already holds LaneLimit ids they
+// are dropped and found again after the cursor wraps); that is correct, at lower throughput under
+// sustained contention.
 func (f *UsageFolder) Pass(ctx context.Context) (int64, error) {
 	f.passMu.Lock()
 	defer f.passMu.Unlock()
@@ -300,8 +390,17 @@ func (f *UsageFolder) Pass(ctx context.Context) (int64, error) {
 	var total int64
 	var errs []error
 	// laneErr records a lane's failure. Running out of budget is routine under load: it is
-	// logged at Warn and not reported, so the sweeper does not log an error every tick.
-	laneErr := func(name string, err error) {
+	// logged at Warn and not reported, so the sweeper does not log an error every tick. A lane
+	// can return a joined error (its query failed AND a retry ran out of time), so each part is
+	// classed on its own: a routine deadline must not hide a real failure joined with it.
+	var laneErr func(name string, err error)
+	laneErr = func(name string, err error) {
+		if j, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, part := range j.Unwrap() {
+				laneErr(name, part)
+			}
+			return
+		}
 		if routineLaneDeadline(err) {
 			slog.Warn("usage fold lane ran out of budget", "lane", name, "error", err)
 			return
@@ -328,78 +427,209 @@ func (f *UsageFolder) Pass(ctx context.Context) (int64, error) {
 	return total, errors.Join(errs...)
 }
 
+// lanePlan is how one lane tick splits its LaneLimit allowance and its time.
+type lanePlan struct {
+	retries int   // pending retries to attempt first
+	limit   int32 // ids the fresh query may return; 0: no query this tick
+	capped  bool  // retries and a query are both due: the query phase gets a quarter of the lane
+}
+
+// planLane splits the per-tick allowance (LaneLimit attempts) between pending retries and a fresh
+// query. queryDue is false while the missing lane backs off. With LaneLimit above 1, retries take
+// at most LaneLimit-1 attempts and the query keeps at least one; that capped query phase gets a
+// quarter of the lane. When a capped query times out (its query-phase deadline, a quarter of the lane, or the
+// statement_timeout; see staleLane and missingLane) *freshTurn is set, and the lane's next query turn is uncapped and fresh-only: LaneLimit ids, no retries (they
+// keep their queue), a whole lane budget for the query. The turn after that is capped again, so
+// the retries get their slots first; a query that stays slow makes the lane alternate. With
+// LaneLimit 1 the two cannot share a tick, so a lane with a retry pending alternates, per lane
+// (*freshTurn): a retry tick (one retry, no query), then a fresh tick (a query for one run, no
+// retry), and so on until nothing is pending. This plans the slots only: a pass can run out of
+// parent budget before a lane, and finishLane returns before retrying when the lane context ended
+// with its query.
+func (f *UsageFolder) planLane(pending int, queryDue bool, freshTurn *bool) lanePlan {
+	limit := int(f.opt.LaneLimit)
+	if pending == 0 {
+		*freshTurn = false
+		if !queryDue {
+			return lanePlan{}
+		}
+		return lanePlan{limit: f.opt.LaneLimit}
+	}
+	if !queryDue {
+		return lanePlan{retries: min(pending, limit)}
+	}
+	if limit > 1 {
+		if *freshTurn {
+			*freshTurn = false
+			return lanePlan{limit: f.opt.LaneLimit}
+		}
+		r := min(pending, limit-1)
+		return lanePlan{retries: r, limit: f.opt.LaneLimit - int32(r), capped: true} //nolint:gosec // G115: r < LaneLimit (an int32).
+	}
+	if *freshTurn {
+		*freshTurn = false
+		return lanePlan{limit: 1}
+	}
+	*freshTurn = true
+	return lanePlan{retries: 1}
+}
+
+// queryPhase returns what a lane's query runs under: its context, the statement_timeout, and the
+// instant its rollback must be done by (zero: no bound beyond usageFolderRollbackTimeout). An
+// uncapped query gets the lane context and a whole lane budget. A capped one gets a quarter of
+// what is left of the lane now, at the lane's start: ctx is cut there and so is the rollback,
+// which leaves the pending retries the rest of the lane.
+func (f *UsageFolder) queryPhase(ctx context.Context, capped bool) (qctx context.Context, cancel context.CancelFunc, stmtTimeout time.Duration, rollbackBy time.Time) {
+	dl, ok := ctx.Deadline()
+	if !capped || !ok {
+		return ctx, func() {}, f.opt.LaneTimeout, time.Time{}
+	}
+	now := time.Now()
+	by := now.Add(dl.Sub(now) / 4)
+	qctx, cancel = context.WithDeadline(ctx, by)
+	return qctx, cancel, by.Sub(now), by
+}
+
+// querySkip is what a fresh query must not return: the skipped runs and the pending retries (a
+// pending run is still stale or missing in the database).
+func (f *UsageFolder) querySkip(pending []uuid.UUID) []uuid.UUID {
+	return append(f.skipList(), pending...)
+}
+
+func (f *UsageFolder) noteSelected(lane string, ids []uuid.UUID) {
+	if h := f.selectedHook; h != nil {
+		h(lane, slices.Clone(ids))
+	}
+}
+
+// queueRetry appends ids to *queue, after the ids already there, skipping duplicates, until the
+// queue holds LaneLimit ids. An id left out stays stale or missing in the database and is found
+// again once its lane's cursor wraps.
+func (f *UsageFolder) queueRetry(queue *[]uuid.UUID, ids ...uuid.UUID) {
+	for _, id := range ids {
+		if len(*queue) >= int(f.opt.LaneLimit) {
+			return
+		}
+		if !slices.Contains(*queue, id) {
+			*queue = append(*queue, id)
+		}
+	}
+}
+
+// rotateToTail moves id, if queued, behind every other queued id.
+func rotateToTail(queue *[]uuid.UUID, id uuid.UUID) {
+	i := slices.Index(*queue, id)
+	if id == uuid.Nil || i < 0 || i == len(*queue)-1 {
+		return
+	}
+	*queue = append(append((*queue)[:i:i], (*queue)[i+1:]...), id)
+}
+
+// finishLane runs a lane's phases after its query: the pending retries, then the fold of ids (the
+// query's result; qerr is its failure, in which case there are none). A failed query stops the
+// lane only when the lane context ended with it. When a retry ends the lane, ids are queued
+// unattempted, behind the retries still pending, and the run that reached the materializer and
+// ran out of time without a full budget goes to the tail: it was cut short, not at fault, and
+// must not hold up the runs behind it every tick.
+func (f *UsageFolder) finishLane(ctx context.Context, queue *[]uuid.UUID, retries int, ids []uuid.UUID, qerr error) (int64, error) {
+	if qerr != nil && ctx.Err() != nil {
+		return 0, qerr
+	}
+	n0, rotate, rerr := f.retryPending(ctx, queue, retries)
+	if rerr != nil {
+		f.queueRetry(queue, ids...)
+		rotateToTail(queue, rotate)
+		return n0, errors.Join(qerr, rerr)
+	}
+	n1, ferr := f.fold(ctx, ids, queue)
+	return n0 + n1, errors.Join(qerr, ferr)
+}
+
 func (f *UsageFolder) staleLane(ctx context.Context) (int64, error) {
-	n0, used, err := f.retryPending(ctx, &f.retryStale, int(f.opt.LaneLimit))
-	if err != nil {
-		return n0, err
-	}
-	// Retries are charged against the per-tick allowance: select only what is left of it.
-	limit := f.opt.LaneLimit - int32(used) //nolint:gosec // G115: used <= LaneLimit (an int32).
-	if limit <= 0 {
-		return n0, nil
-	}
+	plan := f.planLane(len(f.retryStale), true, &f.staleFreshTurn)
 	var ids []uuid.UUID
-	err = f.readTx(ctx, func(q *Queries) error {
-		var qerr error
-		ids, qerr = q.ListStaleRunUsageFoldRuns(ctx, ListStaleRunUsageFoldRunsParams{
-			After: f.staleCursor, Skip: f.skipList(), Lim: limit,
+	var qerr error
+	if plan.limit > 0 {
+		skip := f.querySkip(f.retryStale)
+		qctx, qcancel, stmt, by := f.queryPhase(ctx, plan.capped)
+		qerr = f.readTx(qctx, stmt, by, func(q *Queries) error {
+			var err error
+			ids, err = q.ListStaleRunUsageFoldRuns(qctx, ListStaleRunUsageFoldRunsParams{
+				After: f.staleCursor, Skip: skip, Lim: plan.limit,
+			})
+			return err
 		})
-		return qerr
-	})
-	if err != nil {
-		// The cursor stays where it was; the next tick (one sweeper interval away) retries.
-		return n0, err
+		qcancel()
+		if qerr != nil {
+			if plan.capped && routineLaneDeadline(qerr) {
+				f.staleFreshTurn = true
+			}
+			// The cursor stays where it was; the next tick (one sweeper interval away) retries.
+			ids = nil
+		} else {
+			// Advance even when the fold below fails or times out: the unfolded runs stay stale and
+			// come back on the wrap, so one stuck batch cannot starve the lane.
+			if len(ids) < int(plan.limit) {
+				f.staleCursor = uuid.Nil
+			} else {
+				f.staleCursor = ids[len(ids)-1]
+			}
+			f.noteSelected("stale", ids)
+		}
 	}
-	// Advance even when the fold below fails or times out: the unfolded runs stay stale and
-	// come back on the wrap, so one stuck batch cannot starve the lane.
-	if len(ids) < int(limit) {
-		f.staleCursor = uuid.Nil
-	} else {
-		f.staleCursor = ids[len(ids)-1]
-	}
-	n1, err := f.fold(ctx, ids, &f.retryStale)
-	return n0 + n1, err
+	return f.finishLane(ctx, &f.retryStale, plan.retries, ids, qerr)
 }
 
 // missingLane walks the eligible runs that have no state row, newest first, one window of
 // usageFolderMissingWindow runs per call (see ListMissingRunUsageFoldRuns). A traversal ends
 // when a window is shorter than the full window; it backs off MissingBackoff only when the
-// whole traversal found no candidate. A failed query (including the lane deadline or the
-// server-side statement_timeout) also backs off, so a scan slower than the lane budget is
-// retried every MissingBackoff, not every tick, but only when the query had at least half a lane budget (fullBudget):
-// a deadline caused by retryPending having consumed the budget says nothing about the query.
+// whole traversal found no candidate, even a capped one. A failed query (including the lane
+// deadline or the server-side statement_timeout) also backs off, so a scan slower than the lane
+// budget is retried every MissingBackoff, not every tick, but only for an uncapped query that
+// began with at least half a lane budget (fullBudget): a capped query is cut short by design, and
+// a short budget at the lane's start says nothing about the query. A capped query that times out
+// does not back off; it makes the lane's next query turn uncapped (see planLane), and if that
+// full-budget query fails too, the backoff applies. The backoff gates only the query: the
+// pending retries and the fold of what the query returned always run.
 func (f *UsageFolder) missingLane(ctx context.Context) (int64, error) {
 	now := f.opt.Now()
-	if now.Before(f.missingBackoff) {
-		return 0, nil
-	}
-	n0, used, err := f.retryPending(ctx, &f.retryMissing, int(f.opt.LaneLimit))
-	if err != nil {
-		return n0, err
-	}
-	// Retries are charged against the per-tick allowance: select only what is left of it.
-	limit := f.opt.LaneLimit - int32(used) //nolint:gosec // G115: used <= LaneLimit (an int32).
-	if limit <= 0 {
-		return n0, nil
-	}
-	var rows []ListMissingRunUsageFoldRunsRow
-	fullQuery := f.fullBudget(ctx)
-	err = f.readTx(ctx, func(q *Queries) error {
-		var qerr error
-		rows, qerr = q.ListMissingRunUsageFoldRuns(ctx, ListMissingRunUsageFoldRunsParams{
-			C:    pgtype.Timestamptz{Time: f.missingC, Valid: true},
-			Cid:  f.missingCID,
-			Skip: f.skipList(),
-			Lim:  limit,
+	plan := f.planLane(len(f.retryMissing), !now.Before(f.missingBackoff), &f.missingFreshTurn)
+	var ids []uuid.UUID
+	var qerr error
+	if plan.limit > 0 {
+		fullQuery := !plan.capped && f.fullBudget(ctx, siteMissingQuery)
+		var rows []ListMissingRunUsageFoldRunsRow
+		skip := f.querySkip(f.retryMissing)
+		qctx, qcancel, stmt, by := f.queryPhase(ctx, plan.capped)
+		qerr = f.readTx(qctx, stmt, by, func(q *Queries) error {
+			var err error
+			rows, err = q.ListMissingRunUsageFoldRuns(qctx, ListMissingRunUsageFoldRunsParams{
+				C:    pgtype.Timestamptz{Time: f.missingC, Valid: true},
+				Cid:  f.missingCID,
+				Skip: skip,
+				Lim:  plan.limit,
+			})
+			return err
 		})
-		return qerr
-	})
-	if err != nil {
-		if fullQuery {
-			f.missingBackoff = now.Add(f.opt.MissingBackoff)
+		qcancel()
+		if qerr != nil {
+			if plan.capped && routineLaneDeadline(qerr) {
+				f.missingFreshTurn = true
+			}
+			if fullQuery {
+				f.missingBackoff = now.Add(f.opt.MissingBackoff)
+			}
+		} else {
+			ids = f.advanceMissing(rows, plan.limit, now)
+			f.noteSelected("missing", ids)
 		}
-		return n0, err
 	}
+	return f.finishLane(ctx, &f.retryMissing, plan.retries, ids, qerr)
+}
+
+// advanceMissing moves the missing lane's cursor over a successful window and returns the
+// candidate ids it holds.
+func (f *UsageFolder) advanceMissing(rows []ListMissingRunUsageFoldRunsRow, limit int32, now time.Time) []uuid.UUID {
 	var ids []uuid.UUID
 	var oldest, end *ListMissingRunUsageFoldRunsRow
 	for i := range rows {
@@ -433,71 +663,73 @@ func (f *UsageFolder) missingLane(ctx context.Context) (int64, error) {
 		f.missingFound = false
 		f.resetMissingCursor()
 	}
-	n1, err := f.fold(ctx, ids, &f.retryMissing)
-	return n0 + n1, err
+	return ids
 }
 
-// retryPending retries, run by run, the ids of a batch that failed on the lane deadline in an
-// earlier tick. Progress persists in *pending: an id leaves it once it folded, or once it was
-// skipped for the TTL because it ran out of time ALONE with a full lane budget. An id that ran
-// out of time with a short budget (or while waiting for the materializer) stays for the next
-// tick, where it goes first.
+// retryPending retries, run by run, the ids queued by an earlier tick, at most allowance of them.
+// Progress persists in *pending: an id leaves it once it folded, or once it was skipped for the
+// TTL, either because it failed on its own (not a deadline), or because it ran out of time ALONE
+// with at least half a lane budget left, measured after it acquired the materializer. An id that
+// never acquired the materializer (a kick held it until the lane ended) stays, uncharged by the
+// TTL, and so does one that ran out of time with a shorter budget.
 //
-// It also returns how many runs it attempted: the caller charges them against the lane's
-// per-tick allowance (LaneLimit), so a lane never attempts more than LaneLimit pending retries
-// plus new ids in one tick. (The run-by-run retry inside fold of a batch that just failed
-// re-attempts the SAME runs of that batch, which the approved contract calls out explicitly, so
-// it is not charged again.)
-func (f *UsageFolder) retryPending(ctx context.Context, pending *[]uuid.UUID, allowance int) (int64, int, error) {
-	var total int64
-	attempts := 0
-	for len(*pending) > 0 && attempts < allowance {
+// When the lane context ends the loop stops and returns an error whose %w target is the lane
+// context's own error (the materializer's error is only quoted: it need not wrap it). It also
+// returns rotate, the kept id that reached the materializer and ran out of time without a full
+// budget, so the lane can move it behind the rest of the queue; a busy id never rotates.
+//
+// The caller picks the allowance (see planLane): a lane never attempts more than LaneLimit
+// pending retries plus new ids in one tick. (The run-by-run retry inside fold of a batch that
+// just failed re-attempts the SAME runs of that batch, which the approved contract calls out
+// explicitly, so it is not charged again.)
+func (f *UsageFolder) retryPending(ctx context.Context, pending *[]uuid.UUID, allowance int) (total int64, rotate uuid.UUID, err error) {
+	for attempts := 0; len(*pending) > 0 && attempts < allowance; attempts++ {
 		id := (*pending)[0]
-		full := f.fullBudget(ctx)
-		attempts++
-		n, err := f.materialize(ctx, []uuid.UUID{id})
-		if err == nil {
+		n, full, merr := f.materialize(ctx, []uuid.UUID{id}, siteRetry)
+		if merr == nil {
 			total += n
 			*pending = (*pending)[1:]
 			continue
 		}
-		if ctx.Err() != nil {
+		if cerr := ctx.Err(); cerr != nil {
 			var busy *materializerBusyError
-			if full && !errors.As(err, &busy) {
-				f.skipRun(id, err)
+			switch {
+			case full:
+				f.skipRun(id, merr)
 				*pending = (*pending)[1:]
+			case !errors.As(merr, &busy):
+				rotate = id
 			}
-			return total, attempts, fmt.Errorf("retry of a deadline-failed batch: %w", err)
+			return total, rotate, fmt.Errorf("retry of a deadline-failed batch: %w (materializer: %v)", cerr, merr)
 		}
-		f.skipRun(id, err)
+		f.skipRun(id, merr)
 		*pending = (*pending)[1:]
 	}
-	return total, attempts, nil
+	return total, uuid.Nil, nil
 }
 
 // fold materializes ids as one batch. When the batch fails on its own it retries run by run, and
 // a run that fails on its own is skipped for the TTL so one poison run cannot stall the lane.
-// When the batch fails because the lane deadline expired, the ids are remembered in *retry and
-// retried run by run first on the next tick, so a run whose fold outlasts the lane budget cannot
-// block its neighbours forever; a run that times out alone is skipped. The error is returned only
-// for a failure the lane itself suffers (deadline), never for a run that was individually skipped.
+// When the batch fails because the lane deadline expired, the ids are queued in *retry (behind
+// what is already there, see queueRetry) and retried run by run on subsequent ticks, so a run whose
+// fold outlasts the lane budget cannot block its neighbours forever. A single run that hits the
+// deadline is skipped only when at least half a lane budget was left after it acquired the
+// materializer (it ran out of time alone); otherwise, or when it never acquired the materializer,
+// it is queued. An interrupted run-by-run loop queues ids[i:]. The error is returned only for a
+// failure the lane itself suffers (deadline), never for a run that was individually skipped.
 func (f *UsageFolder) fold(ctx context.Context, ids []uuid.UUID, retry *[]uuid.UUID) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	full := f.fullBudget(ctx)
-	n, err := f.materialize(ctx, ids)
+	n, full, err := f.materialize(ctx, ids, siteFold)
 	if err == nil {
 		return n, nil
 	}
 	if cerr := ctx.Err(); cerr != nil {
-		var busy *materializerBusyError
-		if len(ids) == 1 {
-			if full && !errors.As(err, &busy) {
-				f.skipRun(ids[0], err)
-			}
+		if len(ids) > 1 || !full {
+			f.queueRetry(retry, ids...)
 		} else {
-			*retry = append([]uuid.UUID(nil), ids...)
+			f.skipRun(ids[0], err)
 		}
 		return 0, fmt.Errorf("batch of %d: %w", len(ids), err)
 	}
@@ -508,14 +740,14 @@ func (f *UsageFolder) fold(ctx context.Context, ids []uuid.UUID, retry *[]uuid.U
 	slog.Warn("usage fold batch failed, retrying run by run", "runs", len(ids), "error", err)
 	var total int64
 	for i, id := range ids {
-		n1, err1 := f.materialize(ctx, []uuid.UUID{id})
+		n1, _, err1 := f.materialize(ctx, []uuid.UUID{id}, siteFoldEach)
 		if err1 == nil {
 			total += n1
 			continue
 		}
 		if cerr := ctx.Err(); cerr != nil {
-			// Out of time part way: the rest, this run included, go first on the next tick.
-			*retry = append([]uuid.UUID(nil), ids[i:]...)
+			// Out of time part way: the rest, this run included, go on subsequent ticks.
+			f.queueRetry(retry, ids[i:]...)
 			return total, fmt.Errorf("run-by-run retry: %w", err1)
 		}
 		f.skipRun(id, err1)

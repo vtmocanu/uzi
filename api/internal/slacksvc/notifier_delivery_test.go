@@ -42,7 +42,7 @@ type liveStore struct {
 
 	writes    []fencedWrite // every fenced write attempted, with the coordinates it carried
 	forceMiss string        // a fenced write of this name matches no row
-	gens      int           // SetSlackRunGateGen calls that landed
+	gens      int           // SetSlackRunGateGenUnclaimed calls that landed
 
 	gateSetIf []store.SetSlackRunGateIfParams
 }
@@ -139,9 +139,9 @@ func (l *liveStore) SwapSlackRunAnchor(_ context.Context, a store.SwapSlackRunAn
 	return n, nil
 }
 
-func (l *liveStore) SetSlackRunGateGen(_ context.Context, a store.SetSlackRunGateGenParams) (store.SlackRunMessage, error) {
+func (l *liveStore) SetSlackRunGateGenUnclaimed(_ context.Context, a store.SetSlackRunGateGenUnclaimedParams) (store.SlackRunMessage, error) {
 	l.gateSetGen = append(l.gateSetGen, a)
-	if !l.fenced("SetSlackRunGateGen", a.ChannelID, a.RootTs) {
+	if !l.fenced("SetSlackRunGateGenUnclaimed", a.ChannelID, a.RootTs) {
 		return store.SlackRunMessage{}, pgx.ErrNoRows
 	}
 	r := l.row
@@ -165,6 +165,19 @@ func (l *liveStore) ClearSlackRunGateIf(_ context.Context, a store.ClearSlackRun
 		return store.SlackRunMessage{}, pgx.ErrNoRows
 	}
 	r.GateTs, r.GateState, r.GateClosePending = pgtype.Text{}, pgtype.Text{}, false
+	return *r, nil
+}
+
+func (l *liveStore) ClearSlackRunGateObserved(_ context.Context, a store.ClearSlackRunGateObservedParams) (store.SlackRunMessage, error) {
+	if !l.fenced("ClearSlackRunGateObserved", a.ChannelID, a.RootTs) {
+		return store.SlackRunMessage{}, pgx.ErrNoRows
+	}
+	r := l.row
+	if r.GateTs != a.GateTs || r.GateState != a.GateState || r.GateState.String == gateStateSubmitting {
+		return store.SlackRunMessage{}, pgx.ErrNoRows
+	}
+	r.GateTs, r.GateState, r.GateClosePending = pgtype.Text{}, pgtype.Text{}, false
+	l.gateSet = append(l.gateSet, gateClearRec{RunID: a.RunID, ChannelID: a.ChannelID, RootTs: a.RootTs})
 	return *r, nil
 }
 
@@ -407,11 +420,12 @@ func TestRelinkWhileAwaitingApprovalRepostsGateInNewThreadAndRefusesOldCard(t *t
 	if len(sub.approvals) != 0 {
 		t.Fatalf("a press from the old DM must not approve: %+v", sub.approvals)
 	}
-	// The new card works.
-	press.ChannelID = "D2"
+	// The new card works: the approve goes through the shared claim flow (PRD #4847).
+	sub.cl = newFakeClaimer(*e.ls.row)
+	press.ChannelID, press.SlackUserID = "D2", "U2"
 	g.HandleBlockAction(context.Background(), press)
-	if len(sub.approvals) != 1 {
-		t.Fatalf("the new card must approve once: %+v", sub.approvals)
+	if len(sub.cl.submits) != 1 || sub.cl.submits[0].Kind != GateClaimApprove {
+		t.Fatalf("the new card must approve once: %+v", sub.cl.submits)
 	}
 }
 

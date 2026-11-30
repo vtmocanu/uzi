@@ -146,7 +146,7 @@ type cardSrc struct {
 	calls  []uuid.UUID
 	err    error
 	onRead func()
-	clk    *fakeClock
+	clk    *budgetClock
 	start  time.Time
 	seen   chan struct{}
 }
@@ -175,18 +175,18 @@ func (s *cardSrc) RunCard(_ context.Context, _, runID uuid.UUID) (apitypes.RunDT
 
 func (s *cardSrc) reads() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.calls) }
 
-type cardEnv struct {
+type writerCardEnv struct {
 	t    *testing.T
 	n    *Notifier
 	cl   *cardLive
 	fp   *cardPoster
 	src  *cardSrc
-	clk  *fakeClock
+	clk  *budgetClock
 	id   uuid.UUID
 	logs *bytes.Buffer
 }
 
-func newCardEnv(t *testing.T, status string) *cardEnv {
+func newWriterCardEnv(t *testing.T, status string) *writerCardEnv {
 	t.Helper()
 	rc := baseRun(status)
 	rc.Kind = "issue"
@@ -195,30 +195,30 @@ func newCardEnv(t *testing.T, status string) *cardEnv {
 	ls := &liveStore{fakeNotifStore: fs, slackID: "U1", user: store.User{ID: rc.UserID}}
 	cl := &cardLive{liveStore: ls}
 	fp := &cardPoster{fakePoster: &fakePoster{dmFor: map[string]string{"U1": "D1", "U2": "D2", "U3": "D3"}}}
-	clk := &fakeClock{t: cardRead}
+	clk := &budgetClock{t: cardRead}
 	src := &cardSrc{dto: cardDTO(), clk: clk, start: cardRead}
 	logs := &bytes.Buffer{}
 	n := NewNotifier(cl, fp, fixedBase, slog.New(slog.NewTextHandler(logs, nil)))
 	n.cards.now = clk.now
 	n.SetRunCardSource(src)
-	return &cardEnv{t: t, n: n, cl: cl, fp: fp, src: src, clk: clk, id: rc.ID, logs: logs}
+	return &writerCardEnv{t: t, n: n, cl: cl, fp: fp, src: src, clk: clk, id: rc.ID, logs: logs}
 }
 
-func (e *cardEnv) rc() *store.GetSlackRunContextRow { return &e.cl.rc }
-func (e *cardEnv) row() *store.SlackRunMessage      { return e.cl.row }
+func (e *writerCardEnv) rc() *store.GetSlackRunContextRow { return &e.cl.rc }
+func (e *writerCardEnv) row() *store.SlackRunMessage      { return e.cl.row }
 
-func (e *cardEnv) withPlan() {
+func (e *writerCardEnv) withPlan() {
 	e.rc().PlanMd = txt("1. do the thing")
 	e.rc().GateRevision = 3
 }
 
-func (e *cardEnv) publish(status string) {
+func (e *writerCardEnv) publish(status string) {
 	e.rc().Status = status
 	e.n.PublishState(e.id, status)
 }
 
 // writer runs writer passes until none has anything due; it returns how many runs it served.
-func (e *cardEnv) writer() int {
+func (e *writerCardEnv) writer() int {
 	e.t.Helper()
 	served := 0
 	for i := 0; i < 3000; i++ {
@@ -233,7 +233,7 @@ func (e *cardEnv) writer() int {
 }
 
 // drain handles the queued drain events (state, health, reconcile) until none is left.
-func (e *cardEnv) drain() int {
+func (e *writerCardEnv) drain() int {
 	e.t.Helper()
 	handled := 0
 	for i := 0; i < 200; i++ {
@@ -251,7 +251,7 @@ func (e *cardEnv) drain() int {
 	return handled
 }
 
-func (e *cardEnv) settle() {
+func (e *writerCardEnv) settle() {
 	e.t.Helper()
 	for i := 0; i < 100; i++ {
 		if e.writer() == 0 && e.drain() == 0 {
@@ -262,7 +262,7 @@ func (e *cardEnv) settle() {
 }
 
 // steady brings the run to a created, current card and a quiet notifier.
-func (e *cardEnv) steady(status string) {
+func (e *writerCardEnv) steady(status string) {
 	e.t.Helper()
 	e.publish(status)
 	e.settle()
@@ -271,7 +271,7 @@ func (e *cardEnv) steady(status string) {
 	}
 }
 
-func (e *cardEnv) bumpNote(text string) {
+func (e *writerCardEnv) bumpNote(text string) {
 	e.src.mu.Lock()
 	defer e.src.mu.Unlock()
 	d := e.src.dto
@@ -281,11 +281,11 @@ func (e *cardEnv) bumpNote(text string) {
 	e.src.dto = d
 }
 
-func (e *cardEnv) telemetry() {
+func (e *writerCardEnv) telemetry() {
 	e.n.PublishMessage(e.id, 0, "progress_note", "", "", "", nil, time.Time{})
 }
 
-func (e *cardEnv) marks() map[uuid.UUID]Priority {
+func (e *writerCardEnv) marks() map[uuid.UUID]Priority {
 	w := e.n.cards
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -296,10 +296,10 @@ func (e *cardEnv) marks() map[uuid.UUID]Priority {
 	return out
 }
 
-func (e *cardEnv) edits() int { return len(e.fp.edited) }
+func (e *writerCardEnv) edits() int { return len(e.fp.edited) }
 
 // rootEdits counts the edits made to the card's root message.
-func (e *cardEnv) rootEdits() int {
+func (e *writerCardEnv) rootEdits() int {
 	n := 0
 	for _, c := range e.fp.updateBlocks {
 		if e.row() != nil && c.ts == e.row().RootTs {
@@ -310,7 +310,7 @@ func (e *cardEnv) rootEdits() int {
 }
 
 // rootPosts counts the top-level posts (a card is the only one).
-func (e *cardEnv) rootPosts() int {
+func (e *writerCardEnv) rootPosts() int {
 	n := 0
 	for _, c := range e.fp.blocks {
 		if c.thread == "" {
@@ -321,7 +321,7 @@ func (e *cardEnv) rootPosts() int {
 }
 
 func TestCardFirstSlackEventIsAGateGetsCardAndGate(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	e.publish("awaiting_approval")
 	e.settle()
@@ -350,7 +350,7 @@ func TestCardFirstSlackEventIsAGateGetsCardAndGate(t *testing.T) {
 }
 
 func TestCardSlackLinkedWhileAwaitingApprovalViaLinkerHook(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	e.cl.slackID = "" // not linked yet
 	e.publish("awaiting_approval")
@@ -409,7 +409,7 @@ func TestLinkerHookFiresOnlyForAConfirmThatChangedSomething(t *testing.T) {
 }
 
 func TestCardTelemetryMarksCollapseUnderTheFloor(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	base := e.edits()
 
@@ -446,7 +446,7 @@ func TestCardTelemetryMarksCollapseUnderTheFloor(t *testing.T) {
 }
 
 func TestCardImmediateMarkGoesBeforeTelemetry(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	other := uuid.New()
 	e.n.markCard(other, PriorityTelemetry) // never written: due at once
@@ -463,7 +463,7 @@ func TestCardImmediateMarkGoesBeforeTelemetry(t *testing.T) {
 }
 
 func TestCard429DefersEditsAndNeverBlocksTheDrain(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.withPlan()
 	e.steady("running")
 	e.fp.updErr = func(call int, _ string, _ []slack.Block) error {
@@ -528,7 +528,7 @@ func (p *cardBudgetPoster) NextAdmission(method string, prio Priority) time.Time
 }
 
 func TestCardDeniedAdmissionKeepsTheMarkUntilNextTokenAndNeverBlocks(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	b := newSlackBudget(e.clk.now)
 	for i := 0; i < int(budgetCapacity); i++ {
@@ -563,7 +563,7 @@ func TestCardDeniedAdmissionKeepsTheMarkUntilNextTokenAndNeverBlocks(t *testing.
 }
 
 func TestCardUnchangedRenderMakesNoAPICall(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	base := e.edits()
 	checks := len(e.cl.checks)
@@ -581,7 +581,7 @@ func TestCardUnchangedRenderMakesNoAPICall(t *testing.T) {
 }
 
 func TestCardIdleRunSameBucketRendersIdentically(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	base := e.edits()
 	e.clk.advance(3 * time.Minute) // 14:35, same 10-minute bucket
@@ -599,7 +599,7 @@ func TestCardIdleRunSameBucketRendersIdentically(t *testing.T) {
 }
 
 func TestCardInvalidBlocksFallsBackToPlanListAndRemembers(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.fp.updErr = func(_ int, _ string, blks []slack.Block) error {
 		if hasPlanBlock(blks) {
 			return slack.SlackErrorResponse{Err: "invalid_blocks"}
@@ -631,7 +631,7 @@ func TestCardInvalidBlocksFallsBackToPlanListAndRemembers(t *testing.T) {
 }
 
 func TestCardPlanWindowKeepsTheActiveMilestone(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	var ms []apitypes.Milestone
 	var done []string
 	for i := 1; i <= 60; i++ {
@@ -669,7 +669,7 @@ func TestCardPlanWindowKeepsTheActiveMilestone(t *testing.T) {
 }
 
 func TestCardWakeAtFiresOncePerKey(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	at := e.clk.now().Add(10 * time.Second)
 	e.n.WakeAt(e.id, at, "deadline-1")
@@ -698,7 +698,7 @@ func TestCardWakeAtFiresOncePerKey(t *testing.T) {
 func TestCardKindExclusionsMakeNoSlackCall(t *testing.T) {
 	for _, kind := range []string{"cross_check", "judge", "self_improve", "chat"} {
 		t.Run(kind, func(t *testing.T) {
-			e := newCardEnv(t, "running")
+			e := newWriterCardEnv(t, "running")
 			if kind == "chat" {
 				e.cl.rcErr = pgx.ErrNoRows // a chat run is repo-less: the run context has no row
 			} else {
@@ -720,7 +720,7 @@ func TestCardKindExclusionsMakeNoSlackCall(t *testing.T) {
 }
 
 func TestCardReadsRunContextBeforeTheCard(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.src.onRead = func() { e.rc().LastSeq++ } // an event lands between the two reads
 	e.publish("running")
 	e.settle()
@@ -733,7 +733,7 @@ func TestCardReadsRunContextBeforeTheCard(t *testing.T) {
 }
 
 func TestCardReadPermitBoundsReadsPerMinute(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	start := e.src.reads()
 	for i := 0; i < 1000; i++ {
@@ -754,7 +754,7 @@ func TestCardReadPermitBoundsReadsPerMinute(t *testing.T) {
 }
 
 func TestCardRelinkWithChatUpdateBlockedStillPostsCardAndGate(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.withPlan()
 	e.steady("running")
 	e.fp.updateErr = fmt.Errorf("blocked: %w", ErrSlackBudgetDenied) // chat.update fully blocked
@@ -780,7 +780,7 @@ func TestCardRelinkWithChatUpdateBlockedStillPostsCardAndGate(t *testing.T) {
 }
 
 func TestCardDrainDropsAPostOnMismatchAndMarks(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.withPlan()
 	e.steady("running")
 	e.cl.slackID = "U2"
@@ -800,7 +800,7 @@ func TestCardDrainDropsAPostOnMismatchAndMarks(t *testing.T) {
 }
 
 func TestCardDrainFindingNoAnchorMarksAndDrops(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	e.n.handle(context.Background(), stateEvent{runID: e.id, status: "awaiting_approval"})
 	if len(e.fp.blocks)+len(e.fp.updateBlocks) != 0 || len(e.cl.upserted) != 0 {
@@ -812,7 +812,7 @@ func TestCardDrainFindingNoAnchorMarksAndDrops(t *testing.T) {
 }
 
 func TestCardOneWriterHandleAndUpdateRootNeverTouchTheRoot(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	posts, edits := e.rootPosts(), e.rootEdits()
 	anchor := *e.row()
@@ -839,7 +839,7 @@ func TestCardOneWriterHandleAndUpdateRootNeverTouchTheRoot(t *testing.T) {
 }
 
 func TestCardWriterDrainsAfterCreateAndEnqueuesReconcile(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.n.markCard(e.id, PriorityStatus)
 	e.writer()
 	select {
@@ -853,7 +853,7 @@ func TestCardWriterDrainsAfterCreateAndEnqueuesReconcile(t *testing.T) {
 }
 
 func TestCardRunStartsAndJoinsTheWriter(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	e.n.cards.now = time.Now // the real clock: Run owns the loop
 	seen := make(chan struct{}, 1)
@@ -879,52 +879,53 @@ func TestCardRunStartsAndJoinsTheWriter(t *testing.T) {
 }
 
 func TestCardMarksPerImmediateSource(t *testing.T) {
-	type marker func(e *cardEnv)
-	question := func(e *cardEnv) {
+	type marker func(e *writerCardEnv)
+	question := func(e *writerCardEnv) {
 		e.rc().Status = "awaiting_input"
 		e.rc().LatestQuestionID = "q-1"
 		e.cl.question = questionJSON(t, "q-1", questionItem())
 	}
 	cases := []struct {
 		name string
-		prep func(e *cardEnv)
+		prep func(e *writerCardEnv)
 		do   marker
 		want Priority
 	}{
-		{"state", func(e *cardEnv) {}, func(e *cardEnv) { e.publish("paused") }, PriorityStatus},
-		{"terminal state", func(e *cardEnv) {}, func(e *cardEnv) { e.publish("completed") }, PriorityTerminal},
-		{"health", func(e *cardEnv) {}, func(e *cardEnv) { e.rc().Health = "stalled"; e.n.PublishHealth(e.id, "stalled", "quiet", false) }, PriorityStatus},
-		{"gate open", func(e *cardEnv) { e.withPlan() }, func(e *cardEnv) {
+		{"state", func(e *writerCardEnv) {}, func(e *writerCardEnv) { e.publish("paused") }, PriorityStatus},
+		{"terminal state", func(e *writerCardEnv) {}, func(e *writerCardEnv) { e.publish("completed") }, PriorityTerminal},
+		{"health", func(e *writerCardEnv) {}, func(e *writerCardEnv) { e.rc().Health = "stalled"; e.n.PublishHealth(e.id, "stalled", "quiet", false) }, PriorityStatus},
+		{"gate open", func(e *writerCardEnv) { e.withPlan() }, func(e *writerCardEnv) {
 			e.rc().Status = "awaiting_approval"
 			e.n.handle(context.Background(), stateEvent{runID: e.id, status: "awaiting_approval"})
 		}, PriorityDecision},
-		{"gate close", func(e *cardEnv) {
+		{"gate close", func(e *writerCardEnv) {
 			e.withPlan()
 			e.rc().Status = "awaiting_approval"
 			e.n.handle(context.Background(), stateEvent{runID: e.id, status: "awaiting_approval"})
 			e.writer()
-		}, func(e *cardEnv) {
+		}, func(e *writerCardEnv) {
 			e.rc().Status = "running"
 			e.n.handle(context.Background(), stateEvent{runID: e.id, status: "running"})
 		}, PriorityDecision},
-		{"question open", func(e *cardEnv) {}, func(e *cardEnv) {
+		{"question open", func(e *writerCardEnv) {}, func(e *writerCardEnv) {
 			question(e)
 			e.n.handle(context.Background(), stateEvent{runID: e.id, status: "awaiting_input"})
 		}, PriorityDecision},
-		{"gatekeeper resolve", func(e *cardEnv) {
+		{"gatekeeper resolve", func(e *writerCardEnv) {
 			e.withPlan()
 			e.rc().Status = "awaiting_approval"
 			e.n.handle(context.Background(), stateEvent{runID: e.id, status: "awaiting_approval"})
 			e.writer()
-		}, func(e *cardEnv) {
+		}, func(e *writerCardEnv) {
 			sub := &fakeSubmitter{run: awaitingRun(e.id, e.rc().UserID)}
+			sub.cl = newFakeClaimer(*e.row())
 			g := NewGatekeeper(e.cl, sub, e.fp, nil)
 			g.SetOnDecision(e.n.MarkDecision)
 			a := gateAction(ActionGateApprove, e.id)
 			a.MessageTS = e.row().GateTs.String
 			g.HandleBlockAction(context.Background(), a)
 		}, PriorityDecision},
-		{"replier answer", func(e *cardEnv) {}, func(e *cardEnv) {
+		{"replier answer", func(e *writerCardEnv) {}, func(e *writerCardEnv) {
 			fs := &fakeReplierStore{user: store.User{ID: e.rc().UserID}, anchor: questionAnchor(e.id, "q-9", questionCardTS)}
 			sub := &fakeSubmitter{run: parkedRun(e.id, e.rc().UserID)}
 			r := NewReplier(fs, sub, e.fp, nil)
@@ -934,7 +935,7 @@ func TestCardMarksPerImmediateSource(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			e := newCardEnv(t, "running")
+			e := newWriterCardEnv(t, "running")
 			e.steady("running")
 			tc.prep(e)
 			e.settle()
@@ -963,7 +964,7 @@ func TestCardMarksPerImmediateSource(t *testing.T) {
 }
 
 func TestCardTelemetryKindsMarkAndOthersDoNot(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	for _, kind := range []string{"text", "status", "thinking", "user_message"} {
 		e.n.PublishMessage(e.id, 0, kind, "", "", "", nil, time.Time{})
 	}
@@ -974,7 +975,7 @@ func TestCardTelemetryKindsMarkAndOthersDoNot(t *testing.T) {
 		t.Fatalf("only tool_use, progress_note and result are telemetry marks: %v", e.marks())
 	}
 	for _, kind := range []string{"tool_use", "progress_note", "result"} {
-		e = newCardEnv(t, "running")
+		e = newWriterCardEnv(t, "running")
 		e.n.chatDecided.Store(e.id, false) // already classified non-chat: the chat path skips it
 		e.n.PublishMessage(e.id, 0, kind, "", "", "", nil, time.Time{})
 		if p := e.marks()[e.id]; p != PriorityTelemetry {
@@ -984,7 +985,7 @@ func TestCardTelemetryKindsMarkAndOthersDoNot(t *testing.T) {
 }
 
 func TestCardWriterOffWithoutSourceOrStore(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.n.SetRunCardSource(nil)
 	e.n.PublishState(e.id, "running")
 	e.telemetry()

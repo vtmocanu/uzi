@@ -130,6 +130,17 @@ func (p *slackPoster) PostEphemeral(ctx context.Context, channelID, userID, text
 	return err
 }
 
+// OpenView opens a modal against a trigger_id (views.open). It is deliberately not
+// part of the Poster interface; the interactive path reaches it through ViewOpener.
+func (p *slackPoster) OpenView(ctx context.Context, triggerID string, view slack.ModalViewRequest) error {
+	c, err := p.api(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = c.OpenViewContext(ctx, triggerID, view)
+	return err
+}
+
 func (p *slackPoster) AddReaction(ctx context.Context, channelID, ts, emoji string) error {
 	c, err := p.api(ctx)
 	if err != nil {

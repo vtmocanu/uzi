@@ -1,0 +1,91 @@
+{
+  "type": "modal",
+  "title": {
+    "type": "plain_text",
+    "text": "Answer uzi",
+    "emoji": false
+  },
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Which environments?",
+        "emoji": false
+      }
+    },
+    {
+      "type": "input",
+      "block_id": "q0_choice",
+      "label": {
+        "type": "plain_text",
+        "text": "Pick any that apply",
+        "emoji": false
+      },
+      "element": {
+        "type": "checkboxes",
+        "action_id": "answer_choice",
+        "options": [
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "dev",
+              "emoji": false
+            },
+            "value": "0"
+          },
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "stage",
+              "emoji": false
+            },
+            "value": "1"
+          },
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "prod",
+              "emoji": false
+            },
+            "value": "2"
+          }
+        ]
+      },
+      "optional": true
+    },
+    {
+      "type": "input",
+      "block_id": "q0_text",
+      "label": {
+        "type": "plain_text",
+        "text": "Details (optional)",
+        "emoji": false
+      },
+      "element": {
+        "type": "plain_text_input",
+        "action_id": "answer_text",
+        "multiline": true,
+        "max_length": 2000
+      },
+      "hint": {
+        "type": "plain_text",
+        "text": "Sent to the run as your answer. Max 2000 characters.",
+        "emoji": false
+      },
+      "optional": true
+    }
+  ],
+  "close": {
+    "type": "plain_text",
+    "text": "Cancel",
+    "emoji": false
+  },
+  "submit": {
+    "type": "plain_text",
+    "text": "Send answer",
+    "emoji": false
+  },
+  "private_metadata": "{\"v\":1}",
+  "callback_id": "uzi_answer"
+}

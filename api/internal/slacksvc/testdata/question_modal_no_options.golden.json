@@ -1,0 +1,50 @@
+{
+  "type": "modal",
+  "title": {
+    "type": "plain_text",
+    "text": "Answer uzi",
+    "emoji": false
+  },
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "What should the table be called?",
+        "emoji": false
+      }
+    },
+    {
+      "type": "input",
+      "block_id": "q0_text",
+      "label": {
+        "type": "plain_text",
+        "text": "Your answer",
+        "emoji": false
+      },
+      "element": {
+        "type": "plain_text_input",
+        "action_id": "answer_text",
+        "multiline": true,
+        "max_length": 2000
+      },
+      "hint": {
+        "type": "plain_text",
+        "text": "Sent to the run as your answer. Max 2000 characters.",
+        "emoji": false
+      }
+    }
+  ],
+  "close": {
+    "type": "plain_text",
+    "text": "Cancel",
+    "emoji": false
+  },
+  "submit": {
+    "type": "plain_text",
+    "text": "Send answer",
+    "emoji": false
+  },
+  "private_metadata": "{\"v\":1}",
+  "callback_id": "uzi_answer"
+}

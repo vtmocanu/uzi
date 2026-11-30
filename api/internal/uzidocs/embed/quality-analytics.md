@@ -59,15 +59,19 @@ into the `zero` group, and deleting a review moves a target from `complete` to
   `invalid tz`, `invalid repo`, `invalid user`, ...) and never echoes the value.
   A `repo` that does not exist and one the scope cannot see give the identical
   `invalid repo`, so a repo id cannot be probed.
-- **Admin all-users `window=all` is refused.** With `user` omitted or
-  `user=all`, `window=all` is a 400 `window all not available for all users`.
-  The answer is identical for both spellings, is given before any analytics
-  database work (authentication runs first) and is not a 503. Quality keeps
-  this 400 whatever `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is set to. Options lists
-  `all` for that scope only while that setting is not `0`, and that is for the
-  Spend snapshot (see [All-time Spend for all users](usage-analytics.md#all-time-spend-for-all-users-snapshot));
-  Quality never serves it. The owner route and admin `user=<uuid>` accept
-  `window=all`.
+- **Admin all-users `window=all` is served from a snapshot.** With `user`
+  omitted or `user=all`, `window=all` is answered from the stored all-time
+  snapshot (see [All-time view for all users](usage-analytics.md#all-time-view-for-all-users-snapshot)),
+  only unfiltered and in UTC: a valid `repo`, `harness` or `kind` filter, or a
+  `tz` other than UTC, is a 400 `all-time view across all users is only
+  available unfiltered in UTC`, and values rejected before any database work
+  keep their own 400. The answer is identical for both spellings of the scope
+  and the request never computes the view live. With
+  `UZI_ANALYTICS_SNAPSHOT_INTERVAL` at `0` it is a 400 `window all not
+  available for all users`, given before any analytics database work
+  (authentication runs first), and is not a 503. Options lists `all` for that
+  scope only while that setting is not `0`. The owner route and admin
+  `user=<uuid>` accept `window=all` live.
 
 ## Admission and timeouts
 
@@ -81,6 +85,8 @@ Same as [Spend](usage-analytics.md#admission-and-timeouts), with section key
 - An admitted request has an 8 second budget. Hitting the statement timeout
   also answers 503 with `Retry-After: 1`. Other database failures are a plain
   500 with no detail.
+- A stored admin all-users `window=all` request takes no admission slot (see
+  [All-time view for all users](usage-analytics.md#all-time-view-for-all-users-snapshot)).
 
 ## Clock and snapshot
 
@@ -128,7 +134,7 @@ Every measure carries `applicable`, `reason` and `time_basis`.
 | `rework` | `pr_first_cohort_created_at` | The creation time of the PR's earliest run that matches the filters. |
 | `ci_fix` | `created_at` | Run creation time. |
 | `cross_check.plan`, `cross_check.code` | `decided_at` | When the attempt was decided, independent of when its lead run was created. |
-| `cross_check.pending` | `live` | Not bucketed: a current count. |
+| `cross_check.pending` | `live` | Not bucketed: a current count. On the all-time snapshot it reflects `generated_at`. |
 | `judge` | `target_created_at` | Creation time of the reviewed run. |
 
 ### Applicability
@@ -247,7 +253,7 @@ inert and never exposed. Raw findings and prompts are never returned.
   upper bound, so a non-pending attempt with a finite future `decided_at` (or a
   far-future `created_at` with `decided_at >= created_at`) is dated but outside
   `[from, now)`, and it is counted nowhere: not in a bucket, not in `undated`.
-- **`pending`** is a live count of attempts that are undecided and not
+- **`pending`** is a live count (on the all-time snapshot, as of `generated_at`) of attempts that are undecided and not
   interrupted, of any age, split into `plan` and `code`. The window is not
   applied and there is no `now` bound. It discloses the filters it applied in
   `effective_filters` (`repo`, `harness`, `kinds`). A code checker still
@@ -319,7 +325,7 @@ scope may see it. Which repos a scope may filter by is the same as for Spend.
   `not_tracked`).
 - Shared external PR detection covers the scoped user's own connections on the
   owner route and an admin-selected user, and every user's on admin all-users.
-- Pending is a live count of any age and is not tied to the window.
+- Pending is a live count of any age (as of `generated_at` on the all-time snapshot) and is not tied to the window.
 
 ## Performance limit
 
@@ -338,7 +344,11 @@ caches (sequential requests, so they do not exercise admission):
 
 The all-users all-time scope was measured only at the statement level, with
 the statement timeout disabled and JIT on: about 2.2 s median on one synthetic
-seed (the `EXPLAIN ANALYZE` runs reached about 2.3 s). It is not offered, and that timing is an observation on this seed, not a
+seed (the `EXPLAIN ANALYZE` runs reached about 2.3 s). The request does not
+compute it live: while `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is not `0` it is served
+from the stored snapshot (see
+[All-time view for all users](usage-analytics.md#all-time-view-for-all-users-snapshot)),
+and with `0` it is a 400. That timing is an observation on this seed, not a
 bound on smaller windows or on HTTP latency. No index was added. With JIT on,
 a candidate index appeared to cut all-users 30d custom p95 by 23.5%; the cause
 is undetermined (an index-driven plan change or a different statistics

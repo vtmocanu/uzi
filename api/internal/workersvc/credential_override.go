@@ -236,7 +236,7 @@ func validateCredentialOverrideOn(ctx context.Context, q credentialSecretMetaRea
 // judge, self_improve and job runs follow their own ladders and are not switchable (D10).
 func credentialOverrideLaneRefusal(kind string) error {
 	switch kind {
-	case runkind.Chat, runkind.Judge, runkind.SelfImprove, runkind.Job:
+	case runkind.Chat, runkind.Judge, runkind.SelfImprove, runkind.Job, runkind.EvalTrial:
 		return fmt.Errorf("%w: %s", ErrCredentialOverrideLaneNotSwitchable, kind)
 	}
 	return nil

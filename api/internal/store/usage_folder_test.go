@@ -2,7 +2,10 @@ package store_test
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -170,7 +173,11 @@ func TestUsageFolderWaitStopsNewKicksAndIsBoundedByCtx(t *testing.T) {
 		},
 	})
 	f.Notify(uuid.New(), "completed")
-	<-entered
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("materialize never started after Notify")
+	}
 	wctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	start := time.Now()
@@ -188,5 +195,96 @@ func TestUsageFolderWaitStopsNewKicksAndIsBoundedByCtx(t *testing.T) {
 	defer mu.Unlock()
 	if calls != 1 {
 		t.Fatalf("materialize calls = %d, want 1 (no kick after Wait)", calls)
+	}
+}
+
+// cancelAfterFirstErrCtx is a context that is live for its first Err() call and cancelled after
+// it, with a far deadline. It drives materialize down the path where the semaphore is acquired
+// while ctx is already cancelled (the blocking select can pick the slot when it frees as ctx
+// ends): materialize's entry check sees a live ctx, the post-acquire check a cancelled one.
+type cancelAfterFirstErrCtx struct {
+	context.Context
+	calls atomic.Int32
+	dl    time.Time
+}
+
+func (c *cancelAfterFirstErrCtx) Deadline() (time.Time, bool) { return c.dl, true }
+func (c *cancelAfterFirstErrCtx) Done() <-chan struct{}       { return nil }
+func (c *cancelAfterFirstErrCtx) Err() error {
+	if c.calls.Add(1) == 1 {
+		return nil
+	}
+	return context.Canceled
+}
+
+// A materializer call that wins the semaphore with ctx already cancelled never attempts the run:
+// it is classed busy, so the run stays queued instead of being skipped for the TTL (a cancel
+// leaves the far deadline in place, so a budget read would wrongly report a full budget).
+func TestUsageFolderCancelledAfterAcquireStaysQueued(t *testing.T) {
+	var calls atomic.Int32
+	f := store.NewUsageFolder(nil, store.UsageFolderOptions{
+		LaneTimeout: 30 * time.Second,
+		Materialize: func(ctx context.Context, _ []uuid.UUID) (int64, error) {
+			calls.Add(1)
+			return 0, ctx.Err()
+		},
+	})
+	id := uuid.New()
+	ctx := &cancelAfterFirstErrCtx{Context: context.Background(), dl: time.Now().Add(time.Hour)}
+	pending, err := f.RetryPendingForTest(ctx, []uuid.UUID{id})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("retryPending err = %v, want context.Canceled", err)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("Materialize called %d times on a cancelled ctx, want 0", n)
+	}
+	if len(pending) != 1 || pending[0] != id {
+		t.Fatalf("pending after the cancelled acquire = %v, want [%s] still queued", pending, id)
+	}
+	if s := f.SkippedForTest(); len(s) != 0 {
+		t.Fatalf("skipped = %v, want none: the run was never attempted", s)
+	}
+	if n := f.MaterializerSlotsHeldForTest(); n != 0 {
+		t.Fatalf("%d materializer slots still held, want 0", n)
+	}
+}
+
+// A retry that reached the materializer but ran out of time with less than half a lane left is
+// kept (it is not its own fault), and the error names the lane deadline, not the materializer's
+// own error: a materializer error that does not wrap the ctx error must not hide it.
+func TestUsageFolderRetryDeadlineKeepsRunAndNamesLaneDeadline(t *testing.T) {
+	errSentinel := errors.New("materializer sentinel")
+	const lane = time.Second
+	f := store.NewUsageFolder(nil, store.UsageFolderOptions{
+		LaneTimeout: lane,
+		Materialize: func(ctx context.Context, _ []uuid.UUID) (int64, error) {
+			<-ctx.Done()
+			return 0, errSentinel
+		},
+	})
+	store.SetBudgetHookForTest(f, func(_ context.Context, site string) time.Duration {
+		if site == "retry" {
+			return lane/2 - time.Millisecond // just under half a lane once the slot was acquired
+		}
+		return lane
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	id := uuid.New()
+	pending, err := f.RetryPendingForTest(ctx, []uuid.UUID{id})
+	if len(pending) != 1 || pending[0] != id {
+		t.Fatalf("pending = %v, want [%s] kept", pending, id)
+	}
+	if s := f.SkippedForTest(); len(s) != 0 {
+		t.Fatalf("skipped = %v, want none: it had under half a lane budget", s)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want it to wrap the lane's context.DeadlineExceeded", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "materializer sentinel") {
+		t.Fatalf("err = %v, want it to mention the materializer's own error", err)
+	}
+	if errors.Is(err, errSentinel) {
+		t.Fatalf("err = %v wraps the materializer's error: only the ctx cause may be the %%w target", err)
 	}
 }

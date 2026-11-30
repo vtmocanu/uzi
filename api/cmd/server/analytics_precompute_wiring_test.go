@@ -51,6 +51,19 @@ func TestWireAnalyticsPrecomputeOffRegistersNothing(t *testing.T) {
 	}
 }
 
+// The scheduler's sections are unexported, so pin from source that the wiring registers the whole
+// handler registry (spend, reliability, capacity, quality, flow) and not Spend alone. The registry
+// itself (names, order, key counts) is pinned in package handler.
+func TestWireAnalyticsPrecomputeRegistersAllTimeSections(t *testing.T) {
+	src, err := os.ReadFile("analytics_precompute_wiring.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), "handler.AllTimeSections()") || strings.Contains(string(src), "BuildAllTimeSpendDocs") {
+		t.Fatal("wireAnalyticsPrecompute must register handler.AllTimeSections() and no single section")
+	}
+}
+
 // main.go is not unit-testable end to end, so pin from source that run() wires the scheduler
 // through wireAnalyticsPrecompute with the process context and the sweep slice, and joins it at
 // shutdown.

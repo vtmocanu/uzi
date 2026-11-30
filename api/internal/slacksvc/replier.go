@@ -43,16 +43,9 @@ type MessageHandler interface {
 type ReplierStore interface {
 	GetConfirmedUserBySlackID(ctx context.Context, slackResolvedID pgtype.Text) (store.User, error)
 	GetSlackRunMessageByRoot(ctx context.Context, arg store.GetSlackRunMessageByRootParams) (store.SlackRunMessage, error)
-	// ClearSlackRunGateIf clears the gate anchor after a resolve, bound to the gate the reply
-	// resolved and fenced to its anchor (PRD #4845): a newer gate card survives the clear.
-	ClearSlackRunGateIf(ctx context.Context, arg store.ClearSlackRunGateIfParams) (store.SlackRunMessage, error)
-	// GetSlackDeliveryForUser backs the delivery verifier: the owner's current DM target.
-	GetSlackDeliveryForUser(ctx context.Context, id uuid.UUID) (pgtype.Text, error)
-	// SetSlackRunGateIf is the compare-and-swap accept for a revise-feedback reply
-	// (PRD #41 Decision 10c): a revision keeps the run awaiting_approval, so two
-	// replies both pass the status guard — the CAS clears revise_pending only if the
-	// anchor still shows it at the same gate_ts, so exactly one reply wins.
-	SetSlackRunGateIf(ctx context.Context, arg store.SetSlackRunGateIfParams) (store.SlackRunMessage, error)
+	// GetSlackRunMessage re-reads a run's anchor by run id: the gate decision flow classifies a
+	// lost claim from it.
+	GetSlackRunMessage(ctx context.Context, runID uuid.UUID) (store.SlackRunMessage, error)
 	// InsertSlackChatAnchor records the DM anchor for a Slack-originated chat (PRD
 	// #191 M2): root_ts is the user's opening message, status_ts the bot's status
 	// message (Decision 2).
@@ -60,9 +53,10 @@ type ReplierStore interface {
 }
 
 // gateNudgeText is the bare-reply nudge shown while the gate is open but takes no
-// threaded verdict directly — it names all THREE actions (PRD #41 Decision 10).
+// threaded verdict directly — it names all THREE actions and points the two that need text at
+// their forms (PRD #4847 module 3).
 const gateNudgeText = "The plan gate takes Approve, Request changes, or Reject — a bare reply isn't a verdict. " +
-	"Press Request changes then reply with what to change, or Reject then reply with the reason, or open the run in uzi."
+	"Press Request changes or Reject to open a form, or open the run in uzi."
 
 const (
 	// maxReplyRunes bounds an accepted reply before it becomes a reject_plan reason
@@ -71,10 +65,6 @@ const (
 	maxReplyRunes = 2000
 	// ackReaction is the emoji added to an accepted reply as its ack.
 	ackReaction = "white_check_mark"
-	// inboundWindow/inboundMax bound how many message.im events one Slack user can
-	// drive per window (flood protection); excess is dropped silently.
-	inboundWindow = time.Minute
-	inboundMax    = 20
 	// coalesceTTL bounds how often the same "not linked" / "run finished" ephemeral
 	// is re-sent to one Slack user, so a burst of replies is answered once, not N×.
 	coalesceTTL = 10 * time.Minute
@@ -94,12 +84,15 @@ type Replier struct {
 	poster Poster
 	logger *slog.Logger
 
-	// onDecision: see SetOnDecision.
-	onDecision func(runID uuid.UUID)
+	// decider runs the shared gate-decision flow for a legacy pending-state reply.
+	decider *gateDecider
 
-	mu      sync.Mutex
-	inbound map[string]*floodWindow // per-Slack-user flood window
-	told    map[string]time.Time    // per (user, notice-kind) coalesce memory
+	// limiter is the per-Slack-user flood window, shared with the interactive path
+	// (NewReplier builds a private one; main swaps in the shared one via SetLimiter).
+	limiter *Limiter
+
+	mu   sync.Mutex
+	told map[string]time.Time // per (user, notice-kind) coalesce memory
 
 	// chatAllow draws the opener from the SHARED per-user chat spend budget (PRD #191
 	// Decision 9): main wires it to chatLimiter.Allow keyed identically to the web
@@ -115,14 +108,31 @@ type Replier struct {
 	// that never wires it) means no steer interception; replies fall through unchanged.
 	steer *SteerPendings
 
-	// verifier re-resolves the owner's DM before every gate-card edit (PRD #4845).
-	verifier *DeliveryVerifier
+	// cards is told after an accepted answer so the question card can be refreshed (PRD
+	// #4847). Nil (tests, or a deployment that never wires it) skips the call.
+	cards QuestionCardPublisher
+
+	// onDecision: see SetOnDecision.
+	onDecision func(runID uuid.UUID)
 }
 
-// SetDeliveryVerifier shares the process-wide verifier (and its DM cache) with the notifier and
-// gatekeeper. Call once at startup; without it the replier uses one built from its own store
-// and poster.
-func (r *Replier) SetDeliveryVerifier(v *DeliveryVerifier) { r.verifier = v }
+// QuestionCardPublisher is the slice of *Notifier the replier uses after an accepted answer.
+type QuestionCardPublisher interface {
+	PublishQuestionCard(runID uuid.UUID)
+}
+
+// SetQuestionCardPublisher wires the post-answer card refresh; nil disables it.
+func (r *Replier) SetQuestionCardPublisher(p QuestionCardPublisher) { r.cards = p }
+
+// SetOnDecision registers the listener told, without blocking, after a reply landed a gate
+// verdict (PRD #4845: the card writer refreshes the root). Call once at startup.
+func (r *Replier) SetOnDecision(fn func(runID uuid.UUID)) { r.onDecision = fn }
+
+func (r *Replier) decided(runID uuid.UUID) {
+	if r.onDecision != nil {
+		r.onDecision(runID)
+	}
+}
 
 // SetChatSpendGuard wires the per-user chat spend guard for the top-level-DM opener
 // (PRD #191 M2, Decision 9). Call once at startup, before the socket manager serves;
@@ -135,31 +145,24 @@ func (r *Replier) SetChatSpendGuard(allow func(userID uuid.UUID) bool) { r.chatA
 // arms, so a reply here consumes a pending that press created.
 func (r *Replier) SetSteerPending(s *SteerPendings) { r.steer = s }
 
-type floodWindow struct {
-	count int
-	reset time.Time
+// SetLimiter swaps in the flood limiter shared with the interactive path, so thread
+// replies, question actions, modal opens and view submissions draw on one per-user
+// budget. Call once at startup, before the socket manager serves.
+func (r *Replier) SetLimiter(l *Limiter) {
+	if l != nil {
+		r.limiter = l
+	}
 }
 
 // NewReplier builds a Replier. svc is the ownership-checked run service (the same
 // adapter the gatekeeper uses); poster is the shared bot-token Slack surface.
-// SetOnDecision registers the listener told, without blocking, after a reply resolved a run's gate
-// or answered its question (PRD #4845: the card writer refreshes the root). Call once at startup.
-func (r *Replier) SetOnDecision(fn func(runID uuid.UUID)) { r.onDecision = fn }
-
-func (r *Replier) decided(runID uuid.UUID) {
-	if r.onDecision != nil {
-		r.onDecision(runID)
-	}
-}
-
 func NewReplier(s ReplierStore, svc PlanGateSubmitter, poster Poster, logger *slog.Logger) *Replier {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &Replier{
-		store: s, svc: svc, poster: poster, logger: logger,
-		inbound: make(map[string]*floodWindow), told: make(map[string]time.Time),
-		verifier: NewDeliveryVerifier(s, poster, logger),
+		store: s, svc: svc, poster: poster, logger: logger, decider: newGateDecider(svc, s, poster, logger),
+		limiter: NewLimiter(), told: make(map[string]time.Time),
 	}
 }
 
@@ -172,7 +175,7 @@ func (r *Replier) HandleMessage(ctx context.Context, m MessageReply) {
 		return
 	}
 	// Flood protection: drop events beyond the per-user budget.
-	if !r.allowInbound(slackID) {
+	if !r.limiter.Allow(slackID) {
 		return
 	}
 
@@ -263,80 +266,26 @@ func (r *Replier) HandleMessage(ctx context.Context, m MessageReply) {
 
 	switch {
 	case run.Status == "awaiting_approval" && anchor.GateState.Valid && anchor.GateState.String == gateStateRevisePending:
-		// Revise-pending AND the run is still parked: the reply IS the revision feedback
-		// (PRD #41 Decision 10c). Because a revision KEEPS the run awaiting_approval,
-		// two replies would both reach here — so accept via compare-and-swap: atomically
-		// clear revise_pending only if the anchor still shows it at the same gate_ts.
-		// Exactly one reply wins; the loser (no row) falls through to the nudge. On a win
-		// we do NOT resolveGate — the run stays parked and the gate re-opens with the
-		// next plan version (a higher generation); the gate_ts is cleared so the
-		// notifier's cross-surface close can't fire during the revise turn.
-		if _, err := r.store.SetSlackRunGateIf(ctx, store.SetSlackRunGateIfParams{
-			RunID: anchor.RunID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
-			GateTs: pgtype.Text{}, GateState: pgtype.Text{},
-			ExpectedGateTs: anchor.GateTs, ExpectedGateState: anchor.GateState,
-		}); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				// Lost the CAS — another reply already took the revision; nudge, don't submit.
-				r.coalescedEphemeral(ctx, m, "gate-open", gateNudgeText)
-				return
-			}
-			r.logf("cas revise accept", err)
-			return
-		}
-		// The feedback binds to the revision of the card it answers (PRD #1795 M5): a newer plan
-		// presented since that card was posted refuses it rather than revising a plan the user
-		// never saw.
-		if err := r.svc.SubmitInput(ctx, user.ID, anchor.RunID, "revise_plan", text, anchorGateRevision(anchor)); err != nil {
-			if errors.Is(err, ErrGateRevisionMismatch) {
-				// Nothing was written and the CAS already cleared this card's anchor, so the
-				// notifier will not touch it again: retire it button-free here. The refusal
-				// cannot tell a newer plan from a run that left the gate, so the copy names neither.
-				r.editGateMessage(ctx, user.ID, m, anchor, gateNoLongerOpenText)
-				r.ephemeral(ctx, m, gateSupersededText)
-				return
-			}
-			if errors.Is(err, ErrReviseCapReached) {
-				r.editGateMessage(ctx, user.ID, m, anchor, "🔁 Revision limit reached — approve or reject this plan in uzi.")
-				r.ephemeral(ctx, m, "You've hit the plan-revision limit for this run — approve or reject the current plan instead.")
-				return
-			}
-			// A transient submit failure AFTER the CAS already cleared revise_pending: the
-			// feedback did not persist and the anchor is no longer revise-pending, so a
-			// re-reply would only hit the open-gate nudge. Surface the failure instead of
-			// dropping it silently — the user can press Request changes again or use uzi.
-			r.logf("submit revise", err)
-			r.ephemeral(ctx, m, "Couldn't record your feedback — press Request changes again, or open the run in uzi.")
-			return
-		}
-		r.editGateMessage(ctx, user.ID, m, anchor, "🔁 Revising the plan with your feedback…")
-		r.decided(anchor.RunID)
-		r.ack(ctx, m)
+		// A LEGACY revise-pending anchor (the Request-changes button no longer enters this
+		// state; an anchor in it at deploy keeps accepting the reply): the reply IS the
+		// revision feedback. It takes the shared claim BEFORE submitting, so it competes with
+		// every other decision on the gate and exactly one wins. The loser gets the claim
+		// loser's text, never the open-gate nudge. A revise keeps the run awaiting_approval
+		// and the claim's settle clears gate_ts, so the next plan version re-gates.
+		r.legacyGateReply(ctx, m, user.ID, anchor, GateClaimRevise, gateStateRevisePending, text)
 
 	case run.Status == "awaiting_approval" && anchor.GateState.Valid && anchor.GateState.String == gateStateRejectPending:
-		// Reject-pending AND the run is still parked: the reply IS the reasoned
-		// rejection. Submit it, resolve the gate, ack; the reason goes only to the
-		// worker, never echoed back to Slack. The run.Status guard mirrors the
-		// gatekeeper's stale-check: if the gate was resolved from another surface
-		// while reject-pending and the notifier hasn't yet cleared the anchor, this
-		// stale reply must NOT submit reject_plan (which could wrongly fail a run that
-		// already left the gate) — it falls through to the branches below instead.
-		// Bound to the card's revision like the revise above (PRD #1795 M5): a stale reason
-		// never rejects a newer plan. On a mismatch nothing is written and the anchor is left
-		// reject-pending at this card's ts. The notifier retires the card when a state event
-		// posts a newer gate card or finds the run past the gate, but that is best-effort (a
-		// missed or skipped event leaves it); until then a further reply here meets the same
-		// mismatch and gets the same superseded notice, never a verdict.
-		if err := r.svc.SubmitInput(ctx, user.ID, anchor.RunID, "reject_plan", text, anchorGateRevision(anchor)); err != nil {
-			if errors.Is(err, ErrGateRevisionMismatch) {
-				r.ephemeral(ctx, m, gateSupersededText)
-				return
-			}
-			r.logf("submit reasoned reject", err)
-			return
-		}
-		r.resolveGate(ctx, user.ID, m, anchor, "❌ Plan rejected.")
-		r.ack(ctx, m)
+		// A LEGACY reject-pending anchor and the run is still parked: the reply IS the reasoned
+		// rejection, submitted under the shared claim like the revise above. The reason goes
+		// only to the worker, never echoed back to Slack. The run.Status guard mirrors the
+		// gatekeeper's stale-check: a gate resolved from another surface must not be rejected
+		// by a stale reply, which falls through to the branches below instead.
+		r.legacyGateReply(ctx, m, user.ID, anchor, GateClaimReject, gateStateRejectPending, text)
+
+	case run.Status == "awaiting_approval" && anchor.GateState.Valid && anchor.GateState.String == gateStateSubmitting:
+		// A decision holds the gate (a press, a modal or another reply): a bare reply is not
+		// another verdict, and the open-gate nudge would misdescribe the gate.
+		r.coalescedEphemeral(ctx, m, "gate-sending", gateSendingText)
 
 	case run.Status == "awaiting_approval":
 		// Open gate (not reject-pending): a bare reply is NOT a plan verdict — the
@@ -469,15 +418,39 @@ func (r *Replier) answer(ctx context.Context, m MessageReply, userID uuid.UUID, 
 			"That reply had no text — answer in words and I'll pass it to the run.")
 		return
 	}
-	err := r.svc.SubmitAnswer(ctx, userID, anchor.RunID, qid, text)
+	// RecordOnly: a threaded reply stays acceptable after a modal answer, and twice; the
+	// receipt only records that an answer exists. The coordinates are the anchor's own, so
+	// the submit refuses when a re-card replaced the question between this read and the lock.
+	wctx, wcancel := writeContext(ctx)
+	defer wcancel()
+	err := r.svc.SubmitAnswers(wctx, userID, anchor.RunID, qid, []string{text}, AnswerOptions{
+		ChannelID: anchor.ChannelID, RootTS: anchor.RootTs,
+		QuestionTS: anchor.QuestionTs.String, QuestionID: anchor.QuestionID.String,
+		Mode: AnswerRecordOnly,
+	})
 	switch {
 	case err == nil:
 		r.decided(anchor.RunID)
 		r.ack(ctx, m)
+		if r.cards != nil {
+			r.cards.PublishQuestionCard(anchor.RunID)
+		}
+	case errors.Is(err, ErrAnswerCardReplaced):
+		r.ephemeral(ctx, m, "This card was replaced, answer in the newer thread.")
+	case errors.Is(err, ErrAnswerUncertain):
+		// The reply's own context may be dead, and the notice is a message to a person: it goes
+		// out only after the actor, the run's owner and the DM are verified again.
+		nctx, cancel := writeContext(ctx)
+		defer cancel()
+		if err := postVerifiedNotice(nctx, r.store, r.svc, r.poster, strings.TrimSpace(m.SlackUserID), userID, anchor.RunID, anchor.ChannelID, answerUncertainText); err != nil {
+			r.logf("post uncertain notice", err)
+		}
 	case errors.Is(err, ErrAnswerStale), errors.Is(err, ErrNotAwaitingInput):
 		// Lost a race to another surface between the status read and this submit. Surfaced
 		// rather than dropped: no ✅, and a notice that says which way it went.
-		r.ephemeral(ctx, m, "The run already moved on from that question — open it in uzi to see where it is.")
+		r.ephemeral(ctx, m, answerMovedOnText)
+	case errors.Is(err, ErrAnswerInvalid):
+		r.ephemeral(ctx, m, "That answer is too long or invalid — shorten it and reply again.")
 	default:
 		r.logf("submit answer", err)
 		r.ephemeral(ctx, m, "Couldn't record your answer — try again, or answer from uzi.")
@@ -516,41 +489,26 @@ func parseSlackTS(ts string) (float64, bool) {
 	return v, true
 }
 
-// resolveGate edits the gate message button-free and clears the anchor, so a later stale click /
-// the notifier's transition consumer is a no-op. The clear is bound to the gate this reply
-// resolved (ts and generation), so a newer card survives it, and always runs after the edit
-// attempt. Best-effort.
-func (r *Replier) resolveGate(ctx context.Context, ownerID uuid.UUID, m MessageReply, anchor store.SlackRunMessage, text string) {
-	r.editGateMessage(ctx, ownerID, m, anchor, text)
-	if _, err := r.store.ClearSlackRunGateIf(ctx, store.ClearSlackRunGateIfParams{
-		RunID: anchor.RunID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
-		ExpectedGateTs: anchor.GateTs, ExpectedGateGeneration: anchor.GateGeneration,
-	}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		r.logf("clear gate", err)
-	}
-	r.decided(anchor.RunID)
-}
-
-// editGateMessage edits the gate message to a neutral, button-free state WITHOUT clearing the
-// anchor — used by the revise-accept path, where the CAS already transitioned the anchor and the
-// run stays parked for the next plan version (PRD #41). The owner's DM is re-resolved right
-// before the edit and must be the anchor's (PRD #4845); a card edit that is not made or fails
-// falls back to an ephemeral with the same text, since the transition already happened.
-// Best-effort; a NULL gate_ts is a no-op.
-func (r *Replier) editGateMessage(ctx context.Context, ownerID uuid.UUID, m MessageReply, anchor store.SlackRunMessage, text string) {
-	if !anchor.GateTs.Valid || anchor.GateTs.String == "" {
-		return
-	}
-	res := r.verifier.sendRun(ctx, ownerID, ToAnchor(anchor), func(ch string) error {
-		return r.poster.UpdateBlocks(ctx, ch, anchor.GateTs.String, text, gateResolvedBlocks(text))
+// legacyGateReply submits a thread reply as the verdict of a legacy pending-state gate through
+// the shared claim flow. The card edit is the flow's; the reply is acked only when the verdict
+// landed.
+func (r *Replier) legacyGateReply(ctx context.Context, m MessageReply, userID uuid.UUID, anchor store.SlackRunMessage, kind, from, text string) {
+	res := r.decider.decide(ctx, gateDecision{
+		UserID: userID, Anchor: anchor, Kind: kind, Text: text, Allowed: []string{from},
 	})
-	if res.Verdict == VerdictMatch && res.Err == nil {
-		return
+	switch res.Outcome {
+	case gateLanded:
+		r.decided(anchor.RunID)
+		r.ack(ctx, m)
+	case gateUncertain:
+		nctx, cancel := writeContext(ctx)
+		defer cancel()
+		if err := postVerifiedNotice(nctx, r.store, r.svc, r.poster, strings.TrimSpace(m.SlackUserID), userID, anchor.RunID, anchor.ChannelID, res.Notice); err != nil {
+			r.logf("post uncertain notice", err)
+		}
+	default:
+		r.ephemeral(ctx, m, res.Notice)
 	}
-	if res.Err != nil {
-		r.logf("edit gate message", res.Err)
-	}
-	r.ephemeral(ctx, m, text)
 }
 
 // ack adds the ✅ reaction to an accepted reply. Best-effort.
@@ -582,22 +540,6 @@ func (r *Replier) coalescedEphemeral(ctx context.Context, m MessageReply, kind, 
 	}
 }
 
-// allowInbound reports whether slackID is within its per-window event budget,
-// recording the hit. Pruning on each call bounds both state maps to the live rate.
-func (r *Replier) allowInbound(slackID string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	now := time.Now()
-	r.pruneLocked(now)
-	w := r.inbound[slackID]
-	if w == nil || now.After(w.reset) {
-		r.inbound[slackID] = &floodWindow{count: 1, reset: now.Add(inboundWindow)}
-		return true
-	}
-	w.count++
-	return w.count <= inboundMax
-}
-
 // shouldTell reports whether a coalesced notice of kind for slackID is outside its
 // TTL, recording the send when it is.
 func (r *Replier) shouldTell(slackID, kind string) bool {
@@ -608,6 +550,7 @@ func (r *Replier) shouldTell(slackID, kind string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
+	r.pruneLocked(now)
 	if at, ok := r.told[key]; ok && now.Sub(at) < coalesceTTL {
 		return false
 	}
@@ -615,13 +558,8 @@ func (r *Replier) shouldTell(slackID, kind string) bool {
 	return true
 }
 
-// pruneLocked evicts expired flood windows and coalesce entries. Caller holds mu.
+// pruneLocked evicts expired coalesce entries. Caller holds mu.
 func (r *Replier) pruneLocked(now time.Time) {
-	for k, w := range r.inbound {
-		if now.After(w.reset) {
-			delete(r.inbound, k)
-		}
-	}
 	for k, at := range r.told {
 		if now.Sub(at) >= coalesceTTL {
 			delete(r.told, k)

@@ -1,3 +1,4 @@
+import { EVAL_ARTIFACT_LIMIT, type EvalArtifact } from "./eval-trial.js";
 import type { PodEpochReclaimScope } from "../templates/pod-epoch-init.cjs";
 import { countPartialCause, mergePartialCauses, type PartialCause, type PartialCauses } from "./pod-epoch-partial-causes.js";
 import { TrustedExecutionRefusal } from "./trusted-execution-refusal.js";
@@ -4769,6 +4770,10 @@ interface GatheredBare {
   ledger: Map<string, AttemptLedgerEntry & { branch: string }>;
 }
 
+// Eval capture bounds, shared by the pre-model base preflight and the artifact capture.
+const EVAL_PATH_LIMIT = 8192;
+const EVAL_METADATA_LIMIT = 2 * 1024 * 1024;
+
 export class GitCache {
   // Credentialed preparation proof, scoped to an exact authorized task destination.
   private readonly taskCheckpointFreshness = new Map<string, string | null>();
@@ -7185,6 +7190,44 @@ export class GitCache {
     return (await this.tryGit(barePath, ["check-ref-format", `refs/heads/${name}`])) === 0;
   }
 
+  /** Prepare the worker bare for a trial under the caller's recovery deadline. */
+  async ensureEvalBase(repoUrl: string, commit: string, pat: string, username?: string): Promise<string> {
+    if (!SHA40_RE.test(commit)) throw new Error("invalid eval base");
+    const barePath = this.barePathFor(repoUrl);
+    return this.withLock(barePath, async () => {
+      await fs.mkdir(this.reposRoot, { recursive: true });
+      if (await lstatPresent(barePath)) {
+        await this.assertOwedBare(barePath);
+        await this.assertBareOriginIdentity(barePath, repoUrl);
+        await this.assertBareNotShallow(barePath);
+      } else {
+        await this.assertWorkerBareDirectory(this.reposRoot);
+        await fs.mkdir(barePath);
+        try {
+          await this.runGit(barePath, ["init", "--bare", "--template=", "--object-format=sha1"]);
+          await this.runGit(barePath, ["config", BARE_CACHE_ORIGIN_KEY_CONFIG, repoUrl]);
+          await this.runGit(barePath, ["config", "remote.origin.url", repoUrl]);
+          // A later ordinary run can refresh this same cache.
+          await this.runGit(barePath, ["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+          await this.disableAutoMaintenance(barePath);
+        } catch (error) {
+          await fs.rm(barePath, { recursive: true, force: true });
+          throw error;
+        }
+      }
+      const present = async () => (await this.tryGitStdout(barePath,
+        ["--no-replace-objects", "rev-parse", "--verify", `${commit}^{commit}`],
+        { GIT_ALLOW_PROTOCOL: RUNNER_GIT_NO_PROTOCOL })) === commit;
+      if (!(await present())) {
+        // Use the claim URL and an empty refmap so the shared cache's origin mapping is never applied.
+        await this.runGit(barePath, ["fetch", "--no-tags", "--no-prune", "--no-recurse-submodules",
+          "--no-write-fetch-head", "--refmap=", "--", repoUrl, commit], pat, httpScopeForUrl(repoUrl), username);
+        if (!(await present())) throw new Error("eval base unavailable");
+      }
+      return barePath;
+    });
+  }
+
   /** Clone the repo bare if absent, else fetch to refresh. Returns the bare path. */
   async ensureClone(repoUrl: string, pat?: string, username?: string, checkpointKey?: string, onDirectSuccess?: () => void,
     defaultBranch?: { name: string; tip?: string }): Promise<string> {
@@ -7872,7 +7915,7 @@ export class GitCache {
     resume = false,
     expectedCheckpointTip?: string,
     attempt?: AttemptSeedOptions,
-    opts?: { selfContained?: boolean; checkpointKey?: string | null; checkpointWriteUnresolved?: boolean },
+    opts?: { selfContained?: boolean; checkpointKey?: string | null; checkpointWriteUnresolved?: boolean; evalBase?: string },
   ): Promise<RunnerClone> {
     if (attempt) return this.attemptCloneForBranch(barePath, branch, key, runId, resume, expectedCheckpointTip, attempt, opts);
     return this.withLock(barePath, async () => {
@@ -8139,7 +8182,7 @@ export class GitCache {
     resume: boolean,
     expectedCheckpointTip: string | undefined,
     attempt: AttemptSeedOptions,
-    opts?: { selfContained?: boolean; checkpointKey?: string | null; checkpointWriteUnresolved?: boolean },
+    opts?: { selfContained?: boolean; checkpointKey?: string | null; checkpointWriteUnresolved?: boolean; evalBase?: string },
   ): Promise<RunnerClone> {
     // A key must never be mistaken for a retained artifact (or be one): a git branch component
     // cannot start with `.`, so a key derived from a valid branch never does either.
@@ -8636,7 +8679,7 @@ export class GitCache {
     expectedCheckpointTip: string | undefined,
     opts?: { selfContained?: boolean; recoveryTip?: string; restoreTip?: string; checkpointKey?: string | null; checkpointWriteUnresolved?: boolean;
       /** issue #4628: a fresh resume seeds from the server-named artifact. `artifactSha` stays separate from the execution base. */
-      freshResume?: FreshSeedArtifact },
+      freshResume?: FreshSeedArtifact; evalBase?: string },
   ): Promise<RunnerClone> {
     // (A bare block: the body below kept its original indentation when issue #1783 M2 lifted it
     // out of runnerCloneForBranch's lock callback, so its diff stays reviewable.)
@@ -8653,7 +8696,7 @@ export class GitCache {
       // documented above. All three candidate refs live in the bare (the clone does not
       // necessarily carry the default branch), so the resolution happens here.
       const originRef = `refs/remotes/origin/${branch}`;
-      const publicationFloor = await this.capturePublicationFloor(barePath, originRef);
+      const publicationFloor = opts?.evalBase === undefined ? await this.capturePublicationFloor(barePath, originRef) : undefined;
       const trackingRef = runnerTrackingRef(branch);
       // issue #781 — disjoint-history guard. Resolve the default ref ONCE up front, then
       // qualify EACH candidate base ref: it counts as existing only if it also shares
@@ -8740,7 +8783,11 @@ export class GitCache {
       let baseRef: string;
       let seededFrom: RunnerClone["seededFrom"];
       let checkpointSetAside = false;
-      if (ownedHere && originExists) {
+      if (opts?.evalBase !== undefined) {
+        if (!SHA40_RE.test(opts.evalBase)) throw new Error("invalid eval base");
+        baseRef = opts.evalBase;
+        seededFrom = "default";
+      } else if (ownedHere && originExists) {
         // Both present: prefer the recovered local work ONLY when it strictly descends
         // from origin; on divergence origin wins so a published commit is never dropped.
         const descends = await this.isAncestor(barePath, originRef, trackingRef);
@@ -8886,6 +8933,7 @@ export class GitCache {
         checkpointSetAside = false;
       }
       let baseSha = (await this.runGit(barePath, ["rev-parse", "--verify", `${baseRef}^{commit}`])).trim();
+      if (opts?.evalBase !== undefined && baseSha !== opts.evalBase) throw new Error("eval base unavailable");
       // PRD #1062 M2 (#1036) — peel a `.github/workflows` overlay transport wrapper. When the
       // adopted base is a `ckpt(overlay):` commit (built by checkpointPack for a branch behind
       // `main` on workflows, pushed UNCHANGED by the broker), its swapped `.github/workflows`
@@ -9978,6 +10026,363 @@ export class GitCache {
   async revParse(barePath: string, rev: string): Promise<string | null> {
     const sha = (await this.tryGitStdout(barePath, ["rev-parse", "--verify", rev])).trim();
     return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+  }
+
+  /** Snapshot the run's worktree and verify the binary patch in a separate index. */
+  /**
+   * Preflight for an eval trial, before any model call: reports whether the base tree is one
+   * captureEvalArtifact can ever stage. A base holding a gitlink (submodule) or another
+   * unsupported entry, or over the path or listing budget, makes every capture fail, so the
+   * trial is refused before it spends model budget. The capture keeps its own checks.
+   */
+  async evalBaseSupported(clonePath: string, base: string): Promise<boolean> {
+    if (!SHA40_RE.test(base)) throw new Error("invalid eval base");
+    const result = await this.runGitAsRunnerBytes(clonePath, [
+      "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "ls-tree", "-r", "-t", "-z", base,
+    ], { maxBuffer: EVAL_METADATA_LIMIT });
+    if (result.exceeded) return false;
+    if (result.code !== 0) throw new Error("eval base listing failed");
+    let leaves = 0;
+    for (const row of result.stdout.toString().split("\0")) {
+      if (!row || /^040000 tree [0-9a-f]{40}\t/.test(row)) continue;
+      if (!/^(100644|100755|120000) blob [0-9a-f]{40}\t/.test(row)) return false;
+      if (++leaves > EVAL_PATH_LIMIT) return false;
+    }
+    return true;
+  }
+
+  async captureEvalArtifact(clonePath: string, base: string, credentials: readonly string[]): Promise<EvalArtifact> {
+    if (!SHA40_RE.test(base)) throw new Error("invalid eval base");
+    const index = path.join(clonePath, ".git", `uzi-eval-index-${randomUUID()}`);
+    const conversionRepo = index + ".conversion";
+    const identity = {
+      GIT_AUTHOR_DATE: "@0 +0000",
+      GIT_COMMITTER_DATE: "@0 +0000",
+      GIT_AUTHOR_NAME: "Uzi Eval",
+      GIT_COMMITTER_NAME: "Uzi Eval",
+      GIT_AUTHOR_EMAIL: "eval@uzi.invalid",
+      GIT_COMMITTER_EMAIL: "eval@uzi.invalid",
+    };
+    // These bounds apply before staging any candidate bytes and before diff/pack decode.
+    const sourceLimit = 64 * 1024 * 1024;
+    const pathLimit = EVAL_PATH_LIMIT;
+    const metadataLimit = EVAL_METADATA_LIMIT;
+    const env = { GIT_INDEX_FILE: index, GIT_NO_REPLACE_OBJECTS: "1", GIT_ALLOW_PROTOCOL: "" };
+    const git = (args: string[], input?: Buffer, extraEnv?: NodeJS.ProcessEnv) => this.runGitAsRunner(
+      clonePath, ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false", ...args],
+      { env: { ...env, ...extraEnv }, input },
+    );
+    const bytes = (args: string[], input?: Buffer) => this.runGitAsRunnerBytes(clonePath, args, {
+      env, input, maxBuffer: EVAL_ARTIFACT_LIMIT + 1,
+    });
+    try {
+      const parent = (await git(["rev-parse", "--verify", "HEAD^{commit}"])).trim();
+      const tree = await this.stageEvalTree(clonePath, parent, base, conversionRepo, env, sourceLimit, pathLimit, metadataLimit);
+      if (await git(["ls-tree", tree, "--", ".uzi/scratch"])) throw new Error("tracked eval scratch");
+      // The binary diff and patch round trip can inflate both sides before emitting
+      // any output. Size the exact changed blobs first, including deletions.
+      const diffBlobs = async (from: string, to: string) => {
+        const raw = await this.runGitAsRunnerBytes(clonePath, [
+          "diff-tree", "-r", "--raw", "-z", "--no-abbrev", "--no-renames", from, to, "--",
+        ], { env, maxBuffer: metadataLimit });
+        if (raw.exceeded || raw.code !== 0) throw new Error("eval diff metadata unavailable");
+        return this.parseRawDiffZ(raw.stdout.toString("latin1")).map(entry => entry.oid);
+      };
+      const sizes = await this.wipBlobSizes(clonePath, [
+        ...await diffBlobs(base, tree), ...await diffBlobs(tree, base),
+      ]);
+      let changedBytes = 0;
+      for (const size of sizes.values()) {
+        changedBytes += size;
+        if (changedBytes > sourceLimit) throw new Error("eval changed blob budget exceeded");
+      }
+      const message = Buffer.from("Eval artifact\n");
+      const head = (await git(["commit-tree", tree, "-p", parent], message, identity)).trim();
+      const neutral = parent === base ? head : (await git(["commit-tree", tree, "-p", base], message, identity)).trim();
+
+      const patch = await bytes(["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames",
+        "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base, head, "--"]);
+      if (!patch.exceeded && patch.code !== 0) throw new Error("eval diff failed");
+      // The bounded producer stops at overflow. Its size header is the observed lower bound.
+      const patchSize = patch.exceeded ? EVAL_ARTIFACT_LIMIT + 1 : patch.stdout.length;
+      if (patchSize <= EVAL_ARTIFACT_LIMIT) {
+        await git(["read-tree", "--reset", base]);
+        if (patchSize > 0) await git(["apply", "--cached", "--binary", "--whitespace=nowarn", "-"], patch.stdout);
+        if ((await git(["write-tree"])).trim() !== tree) throw new Error("eval patch tree mismatch");
+      }
+
+      if (patchSize > EVAL_ARTIFACT_LIMIT) return { patchSize, packSize: 0 };
+      const containsCredential = (bytes: Buffer) =>
+        credentials.some(value => value.length > 0 && bytes.includes(value));
+      if (sizes.size > 0) {
+        // A changed path can reuse a blob already present at base (and therefore
+        // absent from the pack). Binary patches can still carry that blob.
+        const input = Buffer.from([...sizes.keys()].join("\n") + "\n");
+        const objects = await this.runGitAsRunnerBytes(clonePath, ["cat-file", "--batch"], {
+          env, input, maxBuffer: changedBytes + sizes.size * 128,
+        });
+        if (objects.exceeded || objects.code !== 0) throw new Error("eval changed blob scan refused");
+        let offset = 0;
+        for (const [oid, size] of sizes) {
+          this.checkCheckpointCooperation();
+          const header = Buffer.from(`${oid} blob ${size}\n`);
+          const start = offset + header.length;
+          const end = start + size;
+          const body = objects.stdout.subarray(start, end);
+          if (!objects.stdout.subarray(offset, start).equals(header) || objects.stdout[end] !== 10 ||
+              createHash("sha1").update(`blob ${size}\0`).update(body).digest("hex") !== oid ||
+              containsCredential(body)) throw new Error("eval changed blob scan refused");
+          offset = end + 1;
+        }
+        if (offset !== objects.stdout.length) throw new Error("eval changed blob scan refused");
+      }
+      const scan = await this.scanObjectsForRunEnv(clonePath, { tip: neutral, excludes: [base] },
+        [{ name: "eval_credentials", forms: credentials }],
+        { caps: { maxObjects: pathLimit * 2, maxTotalBytes: sourceLimit + metadataLimit } });
+      if (!scan.trusted || scan.findings.length > 0 ||
+          containsCredential(patch.stdout)) {
+        throw new Error("eval artifact credential scan refused");
+      }
+      const pack = await bytes(["pack-objects", "--stdout", "--thin", "--revs", "--quiet",
+        "--window=0", "--no-reuse-object", "--no-reuse-delta"],
+        Buffer.from(`${neutral}\n^${base}\n`));
+      if (!pack.exceeded && pack.code !== 0) throw new Error("eval pack failed");
+      const packSize = pack.exceeded ? EVAL_ARTIFACT_LIMIT + 1 : pack.stdout.length;
+      if (packSize > EVAL_ARTIFACT_LIMIT) return { patchSize, packSize };
+      if (containsCredential(pack.stdout)) {
+        throw new Error("eval artifact credential scan refused");
+      }
+      return { patch: patch.stdout, pack: pack.stdout, base, head, tree, neutral };
+    } finally {
+      await Promise.all([fs.rm(index, { force: true }), fs.rm(index + ".lock", { force: true }),
+        fs.rm(conversionRepo, { recursive: true, force: true })]);
+    }
+  }
+
+  private async stageEvalTree(
+    clonePath: string, parent: string, base: string, conversionRepo: string,
+    env: NodeJS.ProcessEnv, sourceLimit: number, pathLimit: number, metadataLimit: number,
+  ): Promise<string> {
+    const read = async (args: string[], selectedEnv = env, input?: Buffer, maxBuffer = metadataLimit,
+      noConfigMatch = false): Promise<Buffer> => {
+      const result = await this.runGitAsRunnerBytes(clonePath, [
+        "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args,
+      ], { env: selectedEnv, input, maxBuffer });
+      if (noConfigMatch && result.code === 1 && result.stderr.length === 0) return result.stdout;
+      if (result.exceeded || result.code !== 0) throw new Error("eval staging Git command failed");
+      return result.stdout;
+    };
+    const rows = (bytes: Buffer) => {
+      const decoded = bytes.toString();
+      if (!Buffer.from(decoded).equals(bytes) || (decoded && !decoded.endsWith("\0"))) {
+        throw new Error("invalid eval path listing");
+      }
+      return decoded ? decoded.slice(0, -1).split("\0") : [];
+    };
+    const tracked = new Map<string, { mode: string; oid: string }>();
+    const paths = new Set<string>();
+    const addPath = (names: Set<string>, name: string) => {
+      if (name.split("/").some(piece => !piece || piece === "." || piece === ".." || piece.toLowerCase() === ".git") ||
+          name === ".uzi/scratch" || name.startsWith(".uzi/scratch/")) throw new Error("unsupported eval path");
+      names.add(name);
+      if (names.size > pathLimit) throw new Error("eval staging path budget exceeded");
+    };
+    // Bound both trees before read-tree can materialize either index. Include
+    // directory records in the byte bound, even when the tree has no leaves.
+    for (const commit of new Set([parent, base])) {
+      const names = commit === parent ? paths : new Set<string>();
+      for (const row of rows(await read(["ls-tree", "-r", "-t", "-z", commit]))) {
+        if (/^040000 tree [0-9a-f]{40}\t/.test(row)) continue;
+        const match = /^(100644|100755|120000) blob ([0-9a-f]{40})\t(.+)$/s.exec(row);
+        if (!match) throw new Error("unsupported eval index entry");
+        const [, mode, oid, name] = match;
+        addPath(names, name!);
+        if (commit === parent) tracked.set(name!, { mode: mode!, oid: oid! });
+      }
+    }
+    const worktreeEnv = { ...env, GIT_INDEX_FILE: undefined };
+    for (const row of rows(await read(["ls-files", "--stage", "-z"], worktreeEnv))) {
+      const match = /^(100644|100755|120000) [0-9a-f]{40} 0\t(.+)$/s.exec(row);
+      if (!match) throw new Error("unsupported eval index entry");
+      addPath(paths, match[2]!);
+    }
+    for (const name of rows(await read(["ls-files", "-z", "--others", "--exclude-standard",
+      "--", ":(exclude,top).uzi/scratch"], worktreeEnv))) addPath(paths, name);
+
+    await read(["read-tree", parent]);
+    const sizes = await this.wipBlobSizes(clonePath, [...tracked.values()].map(entry => entry.oid));
+    const config = [`--git-dir=${conversionRepo}`, `--work-tree=${clonePath}`, "-c", "core.attributesFile=/dev/null"];
+    const conversionEnv = { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_ATTR_NOSYSTEM: "1" };
+    const cleanEnv = { ...conversionEnv, GIT_OBJECT_DIRECTORY: path.join(clonePath, ".git/objects") };
+    const attrs = ["text", "crlf", "eol", "ident", "working-tree-encoding", "filter"];
+    const converted = new Set<string>();
+    const filtered = new Set<string>();
+    let autoCrlf = false;
+    if (paths.size > 0) {
+      // Use only built-in clean conversions. The capture runs after quiescence
+      // and this fresh repository has no candidate-supplied filter drivers.
+      await read(["init", "--bare", "--template=", "--object-format=sha1", conversionRepo], conversionEnv);
+      for (const [key, fallback] of [["core.autocrlf", "false"], ["core.eol", "native"], ["core.safecrlf", "false"],
+        ["core.checkRoundtripEncoding", "SHIFT-JIS"]] as const) {
+        const value = (await read(["config", "--default", fallback, "--get", key])).toString().trim();
+        if (key === "core.autocrlf") autoCrlf = !["", "false", "no", "off", "0"].includes(value.toLowerCase());
+        config.push("-c", `${key}=${value}`);
+      }
+      const infoDir = path.join(clonePath, ".git/info");
+      const attrFile = await fs.lstat(infoDir).then(async stat => {
+        if (!stat.isDirectory()) throw new Error("unsupported eval Git info directory");
+        return readSmallRegularFile(path.join(infoDir, "attributes"), metadataLimit);
+      }).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      });
+      if (attrFile) {
+        const conversionInfo = path.join(conversionRepo, "info");
+        await fs.mkdir(conversionInfo, { recursive: true });
+        await fs.writeFile(path.join(conversionInfo, "attributes"), attrFile.bytes, { mode: 0o644 });
+      }
+      // Read driver config as data. Never copy it into the conversion repository.
+      const filterConfig = new Map<string, string | undefined>();
+      for (const row of rows(await read(["config", "--null", "--get-regexp",
+        "^filter\\..*\\.(clean|process|required)$"], env, undefined, metadataLimit, true))) {
+        const separator = row.indexOf("\n");
+        if (separator < 0) filterConfig.set(row, undefined);
+        else filterConfig.set(row.slice(0, separator), row.slice(separator + 1));
+      }
+      const hasCleanFilter = (driver: string) => {
+        const prefix = "filter." + driver + ".";
+        const required = prefix + "required";
+        return [prefix + "clean", prefix + "process"].some(key => filterConfig.has(key) && filterConfig.get(key) !== "") ||
+          (filterConfig.has(required) && !/^(?:false|no|off|[+-]?0+[kmg]?)?$/i.test(filterConfig.get(required) ?? "true"));
+      };
+      const values = rows(await read([...config, "check-attr", "-z", "--stdin", ...attrs], cleanEnv,
+        Buffer.from([...paths].join("\0") + "\0"), metadataLimit * attrs.length));
+      let offset = 0;
+      for (const name of paths) {
+        for (const attr of attrs) {
+          const [file, key, value] = values.slice(offset, offset + 3);
+          offset += 3;
+          if (file !== name || key !== attr || value === undefined) throw new Error("invalid eval attribute listing");
+          // check-attr renders literal driver names such as "set" the same as
+          // attribute states. Refuse an ambiguous match to a configured driver.
+          if (attr === "filter") {
+            if (hasCleanFilter(value)) filtered.add(name);
+          } else if (value !== "unspecified" && value !== "unset") {
+            converted.add(name);
+          }
+        }
+      }
+      if (offset !== values.length) throw new Error("invalid eval attribute listing");
+    }
+    let remaining = sourceLimit;
+    // Allow expanded checkouts and large unchanged blobs, with one allowance
+    // for all worktree payload reads, regardless of the equality verdict.
+    let verificationRemaining = sourceLimit * 2;
+    const chargeVerification = (size: number) => {
+      if (size > verificationRemaining) throw new Error("eval staging verification budget exceeded");
+      verificationRemaining -= size;
+    };
+    const removals: string[] = [];
+    const updates: string[] = [];
+    const statPath = (rel: string) => fs.lstat(path.join(clonePath, rel)).catch(error => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    const directories = new Map<string, boolean>();
+    const directoryExists = async (dir: string): Promise<boolean> => {
+      if (dir === ".") return true;
+      const known = directories.get(dir);
+      if (known !== undefined) return known;
+      const exists = await directoryExists(path.posix.dirname(dir)) &&
+        (await statPath(dir))?.isDirectory() === true;
+      directories.set(dir, exists);
+      return exists;
+    };
+    for (const name of paths) {
+      this.checkCheckpointCooperation();
+      const prior = tracked.get(name);
+      const file = path.join(clonePath, name);
+      const stat = await directoryExists(path.posix.dirname(name))
+        ? await statPath(name) : undefined;
+      if (!stat || stat.isDirectory()) {
+        if (prior) removals.push(`0 ${"0".repeat(40)}\t${name}\0`);
+        continue;
+      }
+      let data: Buffer;
+      let mode: string;
+      const convert = stat.isFile() && (converted.has(name) || autoCrlf);
+      if (stat.isSymbolicLink()) {
+        data = await fs.readlink(file, { encoding: "buffer" });
+        chargeVerification(data.length);
+        mode = "120000";
+      } else {
+        const handle = await fs.open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+        try {
+          const opened = await handle.stat();
+          if (!opened.isFile()) throw new Error("unsupported eval staging file");
+          if (filtered.has(name)) throw new Error("unsupported eval clean filter");
+          mode = opened.mode & 0o100 ? "100755" : "100644";
+          if (opened.size > remaining && (!prior || prior.mode !== mode ||
+              (!convert && sizes.get(prior.oid) !== opened.size))) {
+            throw new Error("eval staging input budget exceeded");
+          }
+          chargeVerification(opened.size);
+          if (!convert && opened.size > remaining) {
+            // Verify large unchanged blobs in fixed memory. Size alone or the
+            // candidate-controlled index stat cache cannot establish equality.
+            const hash = createHash("sha1").update(`blob ${opened.size}\0`);
+            const chunk = Buffer.alloc(64 * 1024);
+            let offset = 0;
+            while (offset < opened.size) {
+              this.checkCheckpointCooperation();
+              const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, opened.size - offset), offset);
+              if (!bytesRead) throw new Error("eval staging input changed");
+              hash.update(chunk.subarray(0, bytesRead));
+              offset += bytesRead;
+            }
+            if ((await handle.stat()).size !== opened.size) throw new Error("eval staging input changed");
+            if (hash.digest("hex") === prior?.oid) continue;
+            throw new Error("eval staging input budget exceeded");
+          }
+          data = Buffer.alloc(opened.size);
+          let offset = 0;
+          while (offset < data.length) {
+            this.checkCheckpointCooperation();
+            const { bytesRead } = await handle.read(data, offset, data.length - offset, offset);
+            if (!bytesRead) break;
+            offset += bytesRead;
+          }
+          if (offset !== opened.size || (await handle.stat()).size !== opened.size) {
+            throw new Error("eval staging input changed");
+          }
+        } finally { await handle.close(); }
+      }
+      const hashArgs = convert ? [...config, "hash-object", `--path=${name}`] : ["hash-object"];
+      const hashEnv = convert ? cleanEnv : env;
+      let oid: string;
+      if (convert) {
+        oid = (await read([...hashArgs, "--stdin"], hashEnv, data)).toString().trim();
+        if (!SHA40_RE.test(oid)) throw new Error("eval staged blob identity mismatch");
+      } else {
+        oid = createHash("sha1").update(`blob ${data.length}\0`).update(data).digest("hex");
+      }
+      if (prior?.oid === oid && prior.mode === mode) continue;
+      remaining -= data.length;
+      if (remaining < 0) throw new Error("eval staging input budget exceeded");
+      if (prior?.oid !== oid) {
+        const writeArgs = [...hashArgs, "-w", "--stdin"];
+        if ((await read(writeArgs, hashEnv, data)).toString().trim() !== oid) {
+          throw new Error("eval staged blob identity mismatch");
+        }
+      }
+      updates.push(`${mode} ${oid}\t${name}\0`);
+    }
+    if (removals.length || updates.length) {
+      await read(["update-index", "-z", "--index-info"], env, Buffer.from(removals.concat(updates).join("")));
+    }
+    const tree = (await read(["write-tree"])).toString().trim();
+    if (!SHA40_RE.test(tree)) throw new Error("eval staged tree unavailable");
+    return tree;
   }
 
   /** Read-only: the bare's origin ref tip for the default branch, or undefined when the name or ref is absent. */
@@ -30146,7 +30551,10 @@ try {
     opts: { input?: Buffer; timeoutMs?: number; env?: NodeJS.ProcessEnv; maxBuffer?: number } = {},
   ): Promise<{ code: number; stdout: Buffer; stderr: Buffer; exceeded?: true }> {
     const { env, wrapped } = this.runnerGitInvocation(cwd, args, opts.env);
-    this.log.debug("git (runner uid, bytes)", { cwd, args });
+    const escapeBidi = (value: string) => value.replace(/\p{Bidi_Control}/gu,
+      char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
+    const loggedArgs = args.map(escapeBidi);
+    this.log.debug("git (runner uid, bytes)", { cwd: escapeBidi(cwd), args: loggedArgs });
     try {
       const result = await this.execScoped(wrapped.command, wrapped.args, {
         env,
@@ -30164,7 +30572,9 @@ try {
         return { code: -1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exceeded: true };
       if (typeof e.code === "number" && e.code !== 0)
         return { code: e.code, stdout: Buffer.alloc(0), stderr: Buffer.isBuffer(e.stderr) ? e.stderr : Buffer.from(typeof e.stderr === "string" ? e.stderr : "") };
-      throw this.runnerGitFailure(err, args);
+      const failure = this.runnerGitFailure(err, loggedArgs);
+      failure.message = escapeBidi(failure.message);
+      throw failure;
     }
   }
 
@@ -30500,19 +30910,21 @@ try {
     }
   }
 
+  private async assertWorkerBareDirectory(dir: string, automatic?: AutomaticPreservation): Promise<void> {
+    const st = await this.automaticPreservationRead(automatic, () => this.retainedIO(() => fs.lstat(dir)));
+    if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid?.() ||
+        (st.mode & 0o002) !== 0 ||
+        ((st.mode & 0o020) !== 0 && (st.gid !== process.getgid?.() ||
+          (uidSplitActive() && st.gid === RUNNER_UID)))) throw new Error("unsafe worker bare directory");
+  }
+
   /** Worker-only directories are the ownership root; runner-provided Git config is not. */
   private async assertOwedBare(barePath: string, readOptions?: BoundedReadOptions, automatic?: AutomaticPreservation): Promise<void> {
     const root = path.resolve(this.reposRoot);
     if (typeof barePath !== "string" || path.dirname(barePath) !== root || path.resolve(barePath) !== barePath) {
       throw new Error("owed candidates require a known worker bare path");
     }
-    for (const dir of [root, barePath]) {
-      const st = await this.automaticPreservationRead(automatic, () => this.retainedIO(() => fs.lstat(dir)));
-      if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid?.() ||
-          (st.mode & 0o002) !== 0 ||
-          ((st.mode & 0o020) !== 0 && (st.gid !== process.getgid?.() ||
-            (uidSplitActive() && st.gid === RUNNER_UID)))) throw new Error("unsafe worker bare directory");
-    }
+    for (const dir of [root, barePath]) await this.assertWorkerBareDirectory(dir, automatic);
     await this.assertCanonicalAlternatesAbsent(barePath, automatic);
     const args = ["rev-parse", "--is-bare-repository"];
     const read = readOptions ? await this.readBare(barePath, args, readOptions) : undefined;

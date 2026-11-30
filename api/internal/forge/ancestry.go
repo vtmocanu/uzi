@@ -1,6 +1,7 @@
 package forge
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"time"
 )
+
+type boundedForgeGet func(context.Context, string, string, int64) (int, []byte, error)
 
 // ancestryBodyLimit bounds every response body BranchHead / CompareAncestry reads
 // (issue #1582 M1). The positive answers are tiny (an ancestor candidate adds no

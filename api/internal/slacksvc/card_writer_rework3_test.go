@@ -41,7 +41,7 @@ func (p *perRunAnchors) InsertSlackRunAnchor(ctx context.Context, a store.Insert
 // Two live runs of one unlinked owner: the first pass memoes the owner, the second hits the memo.
 // The owner becomes deliverable with no link confirmation; one backoff later both cards are posted.
 func TestCardMemoHitRetriesEveryLiveRunOfTheOwner(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	second, owner := uuid.New(), uuid.New()
 	st := &perRunAnchors{
 		distinctOwnerStore: &distinctOwnerStore{
@@ -68,7 +68,7 @@ func TestCardMemoHitRetriesEveryLiveRunOfTheOwner(t *testing.T) {
 
 // Accepted deviation: a terminal run of an undeliverable owner is dropped, with no dirty entry left.
 func TestCardTerminalRunOfMemoedOwnerIsDropped(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.cl.slackID = ""
 	e.publish("running")
 	e.settle() // memoes the owner
@@ -91,7 +91,7 @@ func TestCardTerminalRunOfMemoedOwnerIsDropped(t *testing.T) {
 // statusStarvedPoster denies root edits below decision priority, as an exhausted status budget does.
 type statusStarvedPoster struct {
 	*cardPoster
-	clk  *fakeClock
+	clk  *budgetClock
 	root string
 	deny bool
 }
@@ -112,7 +112,7 @@ func (p *statusStarvedPoster) NextAdmission(_ string, prio Priority) time.Time {
 
 // The budget admits a decision but denies status: the woken gate close must still land.
 func TestCardWokenGateCloseIsServedAtDecisionPriority(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	e.steady("awaiting_approval")
 	gateTs := e.row().GateTs.String

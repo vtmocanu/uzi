@@ -315,6 +315,14 @@ uzi job cancel <job-id>
 uzi job list [--limit <n>] [--cursor <cursor>]
 uzi job files <job-id>
 uzi job file get <file-id> [-o <path>]
+uzi eval create --repo <repo-id> --issue <n> --candidate a=<harness>:<model> --candidate b=<harness>:<model> [--trials <n>] [--effort <label=value>] [--provider-id <label=uuid>] [--base <sha>] [--spend-threshold <usd>] [--idempotency-key <key>]
+uzi eval confirm <eval-id> --revision <n>
+uzi eval get <eval-id>
+uzi eval list [--cursor <cursor>]
+uzi eval report <eval-id>
+uzi eval patch <eval-id> <trial-id>
+uzi eval cancel <eval-id>
+uzi eval delete <eval-id>
 uzi admin users
 uzi admin runs [--all [--user <uuid|email>] [--since <rfc3339>] [--status <s[,s]>]] [--json]
 uzi admin run-writers --repo <uuid> --branch <ref> [--mr <iid>]   # active ci_fix/mr_rework writers, all owners; needs UZI_ADMIN_RUN_DEBUG + admin_ro token; exits 1 when the answer is incomplete (absence unknown)
@@ -2040,6 +2048,9 @@ into `file`/`dismiss`/`resolve`. `undo` keys on the `disposition_id` field (read
   `vault_locked` (the vault is locked or its state could not be checked), the table
   path prints a note to stderr suggesting `uzi vault unlock`, carrying the same
   `--context`/`--url` flags; `--json` prints no note. Variables are written in the web UI only; the CLI has no write verb.
+  `uzi env list` — your user-level run variables (PRD #4416), the set every repo of
+  yours inherits (a repo variable of the same name wins for that repo's runs).
+  **Read-only**, same columns, `--json` and vault-locked note as `uzi repo env list`.
 - `uzi issue-tracker list` — your issue tracker connections (kind, base URL, account,
   created, last verified). `uzi repo issue-tracker-states <repo>` — a linked repo's
   State mapping (open, closed, each column's State) and its project's States with
@@ -2214,6 +2225,22 @@ choices.
 - `--json` prints the raw job document. All job text (title, label, failure, report,
   findings) is untrusted: the plain view strips control characters, and `requested_by_label`
   is shown as reported by the product.
+
+### Evals — compare two configurations on one issue
+
+- `uzi eval create --repo <repo-id> --issue <n> --candidate a=claude:<model> --candidate
+  b=codex:<model> --trials <n>` drafts an eval (two candidates, 1 to 3 trials each) and starts
+  nothing. It prints the draft with its revision and admission summary. `--effort`,
+  `--provider-id` take `label=value` per candidate; `--base <sha>` pins the base commit;
+  `--spend-threshold <usd>` stops admitting trials once finalized metered cost reaches it;
+  `--idempotency-key` makes a retried create return the same draft.
+- `uzi eval confirm <eval-id> --revision <n>` starts the trials, one at a time, bound to that
+  draft revision. Trials never write to the forge.
+- `uzi eval get <eval-id>`, `uzi eval list [--cursor <cursor>]`, `uzi eval report <eval-id>`
+  (per-trial outcome, failure reason, timing and cost, plus per-candidate pass counts) and
+  `uzi eval patch <eval-id> <trial-id>` (the frozen patch on stdout; `--json` gives
+  `patch_base64`). `uzi eval cancel <eval-id>` stops admission and cancels the active trial;
+  `uzi eval delete <eval-id>` removes a draft or finished eval. Details: `uzi docs show evals`.
 
 ### Onboarding & concepts — `uzi docs`
 

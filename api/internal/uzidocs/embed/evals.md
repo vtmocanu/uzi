@@ -1,0 +1,29 @@
+---
+title: Run an eval
+order: 49
+audience: user
+---
+
+# Evals
+
+Compare two configurations on one open issue without writing to the forge. An eval pins the issue and base commit, records the settings shown in its draft, and runs one trial at a time in ordinary worker slots. Each candidate can run one to three times. Workers must advertise `eval_trial_v1`.
+
+```sh
+uzi eval create --repo <repo-id> --issue 42 \
+  --candidate a=claude:<model> --candidate b=codex:<model> --trials 2
+uzi eval confirm <eval-id> --revision 1
+uzi eval report <eval-id>
+uzi eval patch <eval-id> <trial-id> > trial.patch
+```
+
+Use `--effort a=high` or `--provider-id b=<provider-id>` for a candidate-specific override. `--base <sha>` pins an explicit reachable commit. Save `--idempotency-key <key>` to retry draft creation if the response is lost. Trials wait until you confirm the draft. If the draft shows `has_repo_env: true`, the repository has environment variables that eval trials will omit. Review the settings, estimated spend and capacity notice before confirming the draft revision.
+
+`--spend-threshold <usd>` prevents starting another trial once finalized metered costs reach the threshold. Subscription and unreported usage have unknown amounts. Only metered costs count, and a trial already admitted can take the total above the threshold. An estimate is available only when recent comparable runs have metered costs.
+
+Use `uzi eval list` to find evals and `uzi eval get <eval-id>` to see the draft and current trials. `list --cursor <cursor>` continues a page. `get`, `list` and `report` support `--json`. `uzi eval cancel <eval-id>` stops admission and cancels the current trial. `uzi eval delete <eval-id>` removes a draft or a finished eval and its artifacts.
+
+The report distinguishes trials that never started, worker loss, and other failures. A completed trial with a nonempty patch counts as a pass. Infrastructure failures are reported separately. Queue time ends at first start. Active time excludes budget pauses and includes usage-limit waits. A custom provider's response time contributes to trial duration. A base commit that contains a Git submodule cannot be captured, so its trials fail with `unsupported_base` before any model call.
+
+Use `uzi eval patch --json` to receive the patch in the `patch_base64` field. For finished evals, patch bytes are retained for up to 30 days and subject to a 200 MiB patch-and-pack cap per owner. Size and outcome summaries remain after artifact removal. The pinned base and upload limits do not impose a hard sandbox disk quota on a cold fetch or checkout.
+
+The authenticated API uses `POST /api/evals` to draft and `POST /api/evals/{id}/confirm` with `{"revision":1}` to start. Use `GET /api/evals` with optional `cursor`, `GET /api/evals/{id}`, `GET /api/evals/{id}/report` and `GET /api/evals/{id}/trials/{trial}/patch` to read. Use `POST /api/evals/{id}/cancel` to cancel and `DELETE /api/evals/{id}` to delete. Cookie-authenticated writes require CSRF protection. The CLI uses its Bearer token.

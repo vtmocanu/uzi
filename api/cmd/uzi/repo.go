@@ -111,29 +111,35 @@ func newRepoEnvCmd(env Env, gf *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			p := env.printer(gf)
-			if p.Format == uzicli.FormatJSON {
-				return p.JSON(out)
-			}
-			rows := make([][]string, 0, len(out.Variables))
-			for _, v := range out.Variables {
-				kind := "plain"
-				if v.Secret {
-					kind = "secret"
-				}
-				rows = append(rows, []string{
-					uzicli.CellText(v.Name), kind, uzicli.CellText(v.State), runEnvValueCell(v),
-					uzicli.CellText(v.Description), v.UpdatedAt.UTC().Format("2006-01-02 15:04:05Z"),
-				})
-			}
-			if out.VaultLocked {
-				_, _ = fmt.Fprintln(env.Stderr, vaultLockedNote(gf))
-			}
-			return p.Table([]string{"NAME", "KIND", "STATE", "VALUE", "DESCRIPTION", "UPDATED"}, rows)
+			return printRunEnvList(env, gf, out)
 		},
 	}
 	cmd.AddCommand(list)
 	return cmd
+}
+
+// printRunEnvList renders a run variable list (repo or user level) as JSON or the table, with the
+// vault-locked note on stderr. Shared by `uzi repo env list` and `uzi env list`.
+func printRunEnvList(env Env, gf *globalFlags, out apitypes.RunEnvListDTO) error {
+	p := env.printer(gf)
+	if p.Format == uzicli.FormatJSON {
+		return p.JSON(out)
+	}
+	rows := make([][]string, 0, len(out.Variables))
+	for _, v := range out.Variables {
+		kind := "plain"
+		if v.Secret {
+			kind = "secret"
+		}
+		rows = append(rows, []string{
+			uzicli.CellText(v.Name), kind, uzicli.CellText(v.State), runEnvValueCell(v),
+			uzicli.CellText(v.Description), v.UpdatedAt.UTC().Format("2006-01-02 15:04:05Z"),
+		})
+	}
+	if out.VaultLocked {
+		_, _ = fmt.Fprintln(env.Stderr, vaultLockedNote(gf))
+	}
+	return p.Table([]string{"NAME", "KIND", "STATE", "VALUE", "DESCRIPTION", "UPDATED"}, rows)
 }
 
 // vaultLockedNote is the stderr hint printed when the list reports vault_locked (the

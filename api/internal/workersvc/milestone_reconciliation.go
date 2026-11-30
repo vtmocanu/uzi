@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/pushbroker"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -276,6 +277,10 @@ func changedMilestoneContract(r store.Run) bool {
 // the durable reconciliation predicate. Callers keep all mutations on the returned
 // service and commit once; park helpers own this seam rather than nesting SetState.
 func (s *Service) beginClaimMutation(ctx context.Context, w store.Worker, id uuid.UUID, g *int64) (*Service, store.Run, pgx.Tx, error) {
+	return s.beginClaimMutationWithUsage(ctx, w, id, g, false)
+}
+
+func (s *Service) beginClaimMutationWithUsage(ctx context.Context, w store.Worker, id uuid.UUID, g *int64, appendUsage bool) (*Service, store.Run, pgx.Tx, error) {
 	if s.txBeginner == nil {
 		r, err := s.runOwnedByWorker(ctx, id, w)
 		if err == nil && semanticCompletionRequiresLock(r) {
@@ -292,8 +297,26 @@ func (s *Service) beginClaimMutation(ctx context.Context, w store.Worker, id uui
 		return nil, store.Run{}, nil, err
 	}
 	q := store.New(tx)
-	if _, err := q.GetWorkerForUpdate(ctx, w.ID); err != nil {
+	current, err := q.GetWorkerForUpdate(ctx, w.ID)
+	if err != nil {
 		return fail(err)
+	}
+	if appendUsage {
+		observed, err := q.GetRunOwnedByWorker(ctx, store.GetRunOwnedByWorkerParams{ID: id, WorkerID: pgconv.UUID(w.ID)})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fail(ErrRunNotOwned)
+		}
+		if err != nil {
+			return fail(err)
+		}
+		if observed.Kind == runkind.EvalTrial {
+			if current.SnapshotRegisterNonce != w.SnapshotRegisterNonce || !bytes.Equal(current.TokenHash, w.TokenHash) {
+				return fail(ErrStaleClaim)
+			}
+			if err := q.LockRunUsage(ctx, id); err != nil {
+				return fail(err)
+			}
+		}
 	}
 	r, err := q.GetRunOwnedByWorkerForUpdate(ctx, store.GetRunOwnedByWorkerForUpdateParams{ID: id, WorkerID: pgconv.UUID(w.ID)})
 	if errors.Is(err, pgx.ErrNoRows) {

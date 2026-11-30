@@ -33,6 +33,8 @@ type envFixture struct {
 	owner  uuid.UUID
 	repo   uuid.UUID
 	jwt    string
+	// userScope points the fixture at /api/me/env and the repo_id IS NULL rows (PRD #4416 M4).
+	userScope bool
 }
 
 // newEnvFixture builds an unprotected owner (master-sealed, never locked) with one repo.
@@ -45,6 +47,9 @@ func newEnvFixture(t *testing.T) *envFixture {
 }
 
 func (f *envFixture) path(suffix string) string {
+	if f.userScope {
+		return "/api/me/env" + suffix
+	}
 	return "/api/repos/" + f.repo.String() + "/env" + suffix
 }
 
@@ -131,7 +136,12 @@ func (f *envFixture) rowCount(where string, args ...any) int {
 	f.t.Helper()
 	var n int
 	q := `SELECT count(*) FROM run_env_vars WHERE user_id=$1 AND repo_id=$2 AND ` + where
-	if err := f.pool.QueryRow(context.Background(), q, append([]any{f.owner, f.repo}, args...)...).Scan(&n); err != nil {
+	params := append([]any{f.owner, f.repo}, args...)
+	if f.userScope {
+		q = `SELECT count(*) FROM run_env_vars WHERE user_id=$1 AND repo_id IS NULL AND ` + where
+		params = append([]any{f.owner}, args...)
+	}
+	if err := f.pool.QueryRow(context.Background(), q, params...).Scan(&n); err != nil {
 		f.t.Fatal(err)
 	}
 	return n

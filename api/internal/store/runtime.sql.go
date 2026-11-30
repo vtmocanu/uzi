@@ -738,7 +738,7 @@ WITH cancelled AS (
 )
 INSERT INTO run_user_inputs (run_id, kind, body)
 SELECT cancelled.id, 'pause_cancel', NULL::text FROM cancelled
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 // Withdraw a pending pause AND write the kind='pause_cancel' audit row in ONE statement
@@ -766,6 +766,7 @@ func (q *Queries) CancelPauseInput(ctx context.Context, id uuid.UUID) (RunUserIn
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -1488,10 +1489,11 @@ WITH checker_template_pins AS MATERIALIZED (
       -- worker reporting 'issue_key_v1' (it renders the run's references by issue_key and never
       -- writes Closes #<iid>). Standalone, outside fn_worker_can_claim and @capability_aware.
       AND ('issue_key_v1' = ANY($29::text[]) OR NOT EXISTS (SELECT 1 FROM repos lr WHERE lr.id = r.repo_id AND lr.issue_tracker_connection_id IS NOT NULL))
-      -- PRD #4416 M2: a lead-lane run (fn_run_env_lane) whose repo has an enabled live variable, or that holds a
-      -- secret delivery receipt, is claimable only by a worker reporting 'run_env_v1'. Standalone, outside
-      -- fn_worker_can_claim and @capability_aware.
-      AND ('run_env_v1' = ANY($29::text[]) OR NOT (fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) AND (EXISTS (SELECT 1 FROM run_env_vars re WHERE re.user_id = r.user_id AND re.repo_id = r.repo_id AND re.retired_at IS NULL AND re.pending_delete_at IS NULL AND re.disabled_at IS NULL) OR EXISTS (SELECT 1 FROM run_env_receipts rr WHERE rr.run_id = r.id AND rr.secret))))
+      -- PRD #4416 M2/M4: a lead-lane run (fn_run_env_lane) that has an effective variable of its repo or its owner
+      -- (fn_run_env_effective_versions), or that holds a secret delivery receipt, is claimable by a worker reporting
+      -- 'run_env_v1' only when none of the effective variables is user-scoped; 'run_env_v2' admits all of them.
+      -- Standalone, outside fn_worker_can_claim and @capability_aware.
+      AND ('run_env_v2' = ANY($29::text[]) OR NOT fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) OR fn_run_env_capability_ok($29::text[], r.kind, r.review_target_run_id, r.egress_profile_id, r.user_id, r.repo_id, r.id))
       AND ((NOT r.repo_agent_source_required AND r.repo_agent_source_commit IS NULL) OR 'repo_agent_source_v1' = ANY($29::text[]))
       AND (r.agent_source_requested IS NULL OR 'agent_source_request_v1' = ANY($29::text[]))
       AND (NOT (r.policy_preserve_required OR r.policy_pending_fresh OR (r.policy_outcome_id IS NOT NULL AND r.policy_resolved_at IS NULL) OR r.policy_required_head IS NOT NULL) OR 'provider_policy_hold_v1' = ANY($29::text[]))
@@ -1602,6 +1604,9 @@ WITH checker_template_pins AS MATERIALIZED (
           )
           OR CASE r.harness WHEN 'claude' THEN 'claude_phase_models_v1' WHEN 'codex' THEN 'codex_phase_models_v1' END = ANY($29::text[])
       )
+      -- Eval trials require a worker that implements forge-silent delivery.
+      -- This protocol fence is independent of the ordinary capability override.
+      AND (r.kind <> 'eval_trial' OR (r.claim_generation = 0 AND 'eval_trial_v1' = ANY($29::text[])))
       -- PRD #1908 (D-A): the NON-BYPASSABLE job-runner claim clause, a standalone sibling of the
       -- Codex clauses above. A repo-less 'job' run may be claimed ONLY by a NON-docker worker whose
       -- SELF-REPORTED protocol_capabilities contain 'job_runner_v1'. Every other kind is unaffected.
@@ -1818,10 +1823,11 @@ WITH checker_template_pins AS MATERIALIZED (
                 -- worker reporting 'issue_key_v1' (it renders the run's references by issue_key and never
                 -- writes Closes #<iid>). Standalone, outside fn_worker_can_claim and @capability_aware.
                 AND ('issue_key_v1' = ANY(p.protocol_capabilities) OR NOT EXISTS (SELECT 1 FROM repos lr WHERE lr.id = r.repo_id AND lr.issue_tracker_connection_id IS NOT NULL))
-                -- PRD #4416 M2: a lead-lane run (fn_run_env_lane) whose repo has an enabled live variable, or that holds a
-                -- secret delivery receipt, is claimable only by a worker reporting 'run_env_v1'. Standalone, outside
-                -- fn_worker_can_claim and @capability_aware.
-                AND ('run_env_v1' = ANY(p.protocol_capabilities) OR NOT (fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) AND (EXISTS (SELECT 1 FROM run_env_vars re WHERE re.user_id = r.user_id AND re.repo_id = r.repo_id AND re.retired_at IS NULL AND re.pending_delete_at IS NULL AND re.disabled_at IS NULL) OR EXISTS (SELECT 1 FROM run_env_receipts rr WHERE rr.run_id = r.id AND rr.secret))))
+                -- PRD #4416 M2/M4: a lead-lane run (fn_run_env_lane) that has an effective variable of its repo or its owner
+                -- (fn_run_env_effective_versions), or that holds a secret delivery receipt, is claimable by a worker reporting
+                -- 'run_env_v1' only when none of the effective variables is user-scoped; 'run_env_v2' admits all of them.
+                -- Standalone, outside fn_worker_can_claim and @capability_aware.
+                AND ('run_env_v2' = ANY(p.protocol_capabilities) OR NOT fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) OR fn_run_env_capability_ok(p.protocol_capabilities, r.kind, r.review_target_run_id, r.egress_profile_id, r.user_id, r.repo_id, r.id))
                 AND ((NOT r.repo_agent_source_required AND r.repo_agent_source_commit IS NULL) OR 'repo_agent_source_v1' = ANY(p.protocol_capabilities))
                 AND (r.agent_source_requested IS NULL OR 'agent_source_request_v1' = ANY(p.protocol_capabilities))
       AND (NOT (r.policy_preserve_required OR r.policy_pending_fresh OR (r.policy_outcome_id IS NOT NULL AND r.policy_resolved_at IS NULL) OR r.policy_required_head IS NOT NULL) OR 'provider_policy_hold_v1' = ANY(p.protocol_capabilities))
@@ -1849,6 +1855,7 @@ WITH checker_template_pins AS MATERIALIZED (
            OR 'cross_check_v1' = ANY(p.protocol_capabilities))
       AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
            OR 'cross_check_codex_lead_v1' = ANY(p.protocol_capabilities))
+      AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(p.protocol_capabilities))
       AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
            OR 'cross_check_semantic_plan_v1' = ANY(p.protocol_capabilities))
       AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -3037,7 +3044,7 @@ func (q *Queries) CountCredentialSwitchMessages(ctx context.Context, arg CountCr
 const countInProgressRunsForUser = `-- name: CountInProgressRunsForUser :one
 SELECT count(*) FROM runs
 WHERE user_id = $1
-  AND kind NOT IN ('chat', 'judge', 'cross_check')
+  AND kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial')
   AND status NOT IN ('completed', 'failed', 'cancelled')
 `
 
@@ -3241,10 +3248,11 @@ WHERE run.id = $1
   -- worker reporting 'issue_key_v1' (it renders the run's references by issue_key and never
   -- writes Closes #<iid>). Standalone, outside fn_worker_can_claim and @capability_aware.
   AND ('issue_key_v1' = ANY(w.protocol_capabilities) OR NOT EXISTS (SELECT 1 FROM repos lr WHERE lr.id = run.repo_id AND lr.issue_tracker_connection_id IS NOT NULL))
-  -- PRD #4416 M2: a lead-lane run (fn_run_env_lane) whose repo has an enabled live variable, or that holds a
-  -- secret delivery receipt, is claimable only by a worker reporting 'run_env_v1'. Standalone, outside
-  -- fn_worker_can_claim and @capability_aware.
-  AND ('run_env_v1' = ANY(w.protocol_capabilities) OR NOT (fn_run_env_lane(run.kind, run.review_target_run_id, run.egress_profile_id) AND (EXISTS (SELECT 1 FROM run_env_vars re WHERE re.user_id = run.user_id AND re.repo_id = run.repo_id AND re.retired_at IS NULL AND re.pending_delete_at IS NULL AND re.disabled_at IS NULL) OR EXISTS (SELECT 1 FROM run_env_receipts rr WHERE rr.run_id = run.id AND rr.secret))))
+  -- PRD #4416 M2/M4: a lead-lane run (fn_run_env_lane) that has an effective variable of its repo or its owner
+  -- (fn_run_env_effective_versions), or that holds a secret delivery receipt, is claimable by a worker reporting
+  -- 'run_env_v1' only when none of the effective variables is user-scoped; 'run_env_v2' admits all of them.
+  -- Standalone, outside fn_worker_can_claim and @capability_aware.
+  AND ('run_env_v2' = ANY(w.protocol_capabilities) OR NOT fn_run_env_lane(run.kind, run.review_target_run_id, run.egress_profile_id) OR fn_run_env_capability_ok(w.protocol_capabilities, run.kind, run.review_target_run_id, run.egress_profile_id, run.user_id, run.repo_id, run.id))
   AND ((NOT run.repo_agent_source_required AND run.repo_agent_source_commit IS NULL) OR 'repo_agent_source_v1' = ANY(w.protocol_capabilities))
   AND (run.agent_source_requested IS NULL OR 'agent_source_request_v1' = ANY(w.protocol_capabilities))
       AND (NOT (run.policy_preserve_required OR run.policy_pending_fresh OR (run.policy_outcome_id IS NOT NULL AND run.policy_resolved_at IS NULL) OR run.policy_required_head IS NOT NULL) OR 'provider_policy_hold_v1' = ANY(w.protocol_capabilities))
@@ -3262,6 +3270,7 @@ WHERE run.id = $1
            OR (run.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities) AND (run.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (run.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
       AND (NOT (run.plan_cross_check_required OR (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(w.protocol_capabilities))
+      AND (run.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
       AND (NOT (run.kind = 'cross_check' AND run.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
            OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
       AND (NOT (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = run.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
@@ -4110,8 +4119,8 @@ func (q *Queries) CountWorkerNonTerminalRuns(ctx context.Context, arg CountWorke
 const createApprovePlanInput = `-- name: CreateApprovePlanInput :one
 WITH selected AS (
     UPDATE runs SET
-        agent_source     = $2,
-        agent_exclusions = $3,
+        agent_source     = $3,
+        agent_exclusions = $4,
         -- PRD #122 M1: the SERVER-AUTHORITATIVE freeze for the human path. Copy the
         -- approved candidate into the immutable frozen list at approve time, IDEMPOTENTLY
         -- — COALESCE keeps an already-frozen value, so a double-approve (or a re-gate
@@ -4132,7 +4141,7 @@ WITH selected AS (
         completion_contract = CASE
             WHEN runs.completion_contract_version IS NOT NULL AND runs.completion_contract IS NULL
                  AND COALESCE(runs.milestones_frozen, runs.milestones_candidate) IS NOT NULL
-            THEN $4::jsonb
+            THEN $5::jsonb
             ELSE runs.completion_contract END,
         contract_revision = CASE
             WHEN runs.completion_contract_version IS NOT NULL AND runs.completion_contract IS NULL
@@ -4156,32 +4165,32 @@ WITH selected AS (
         budget_max_iterations = COALESCE(runs.budget_max_iterations,
             CASE WHEN COALESCE(jsonb_array_length(COALESCE(runs.milestones_frozen, runs.milestones_candidate)), 0) <= 1
                      THEN CASE runs.size_class
-                              WHEN 'l' THEN $5::int * $6::int
+                              WHEN 'l' THEN $6::int * $7::int
                               ELSE NULL END
-                 ELSE $5::int * LEAST(jsonb_array_length(COALESCE(runs.milestones_frozen, runs.milestones_candidate)), $7::int) END),
+                 ELSE $6::int * LEAST(jsonb_array_length(COALESCE(runs.milestones_frozen, runs.milestones_candidate)), $8::int) END),
         budget_wall_seconds = COALESCE(runs.budget_wall_seconds,
             CASE WHEN COALESCE(jsonb_array_length(COALESCE(runs.milestones_frozen, runs.milestones_candidate)), 0) <= 1
                      THEN CASE runs.size_class
-                              WHEN 'l' THEN LEAST($8::int * $6::int, $9::int)
+                              WHEN 'l' THEN LEAST($9::int * $7::int, $10::int)
                               ELSE NULL END
-                 ELSE LEAST($8::int * LEAST(jsonb_array_length(COALESCE(runs.milestones_frozen, runs.milestones_candidate)), $7::int), $9::int) END),
+                 ELSE LEAST($9::int * LEAST(jsonb_array_length(COALESCE(runs.milestones_frozen, runs.milestones_candidate)), $8::int), $10::int) END),
         updated_at       = now()
-    WHERE runs.id = $10
+    WHERE runs.id = $11
       AND (runs.milestones_frozen IS NULL OR runs.milestones_candidate IS NOT DISTINCT FROM runs.milestones_frozen)
       AND (NOT EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = runs.id)
            OR (runs.status = 'awaiting_approval'
-               AND $11::bigint = runs.gate_revision
-               AND $4::jsonb->>'profile' = 'semantic'
-               AND $4::jsonb->'semantic_presentation' =
+               AND $12::bigint = runs.gate_revision
+               AND $5::jsonb->>'profile' = 'semantic'
+               AND $5::jsonb->'semantic_presentation' =
                    runs.gate_presented_payload->'semantic'
-               AND $4::jsonb->'semantic_presentation'->'candidate' =
+               AND $5::jsonb->'semantic_presentation'->'candidate' =
                    (SELECT sp.candidate FROM semantic_planning sp WHERE sp.run_id = runs.id)
-               AND $4::jsonb->'semantic_approval'->>'presentation_digest' =
+               AND $5::jsonb->'semantic_approval'->>'presentation_digest' =
                    encode(runs.gate_payload_digest, 'hex')))
       -- PRD #1795 M2 (D5): a verdict sent against a revision the run no longer shows writes
       -- NOTHING — no selection, no milestone/contract/budget freeze, no input row.
-      AND ($11::bigint IS NULL
-           OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $11::bigint))
+      AND ($12::bigint IS NULL
+           OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $12::bigint))
       -- Issue #2680: the completion_contract above is built IN GO from a snapshot read of the
       -- milestone source, and this statement freezes the source as it is at WRITE time, so a
       -- candidate republished between the two would freeze list B beside a contract built from
@@ -4199,23 +4208,25 @@ WITH selected AS (
       AND NOT (runs.completion_contract_version IS NOT NULL AND runs.completion_contract IS NULL
                AND COALESCE(runs.milestones_frozen, runs.milestones_candidate) IS NOT NULL
                AND COALESCE(runs.milestones_frozen, runs.milestones_candidate)
-                   IS DISTINCT FROM $12::jsonb)
+                   IS DISTINCT FROM $13::jsonb)
     RETURNING runs.id AS run_id, runs.status AS run_status, runs.gate_revision AS run_gate_revision, runs.kind AS run_kind
 )
-INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision)
+INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision, client_ref)
 SELECT selected.run_id, 'approve_plan', $1,
        CASE WHEN selected.run_kind IN ('chat', 'judge') THEN NULL
             WHEN selected.run_status = 'awaiting_approval' AND selected.run_gate_revision > 0 THEN 'bound'
             WHEN selected.run_status = 'awaiting_approval' THEN NULL
             ELSE 'unbound' END,
        CASE WHEN selected.run_kind NOT IN ('chat', 'judge') AND selected.run_status = 'awaiting_approval' AND selected.run_gate_revision > 0
-            THEN selected.run_gate_revision END
+            THEN selected.run_gate_revision END,
+       $2::uuid
 FROM selected
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateApprovePlanInputParams struct {
 	Body                     pgtype.Text `json:"body"`
+	ClientRef                pgtype.UUID `json:"client_ref"`
 	AgentSource              pgtype.Text `json:"agent_source"`
 	AgentExclusions          []byte      `json:"agent_exclusions"`
 	CompletionContract       []byte      `json:"completion_contract"`
@@ -4246,6 +4257,7 @@ type CreateApprovePlanInputParams struct {
 func (q *Queries) CreateApprovePlanInput(ctx context.Context, arg CreateApprovePlanInputParams) (RunUserInput, error) {
 	row := q.db.QueryRow(ctx, createApprovePlanInput,
 		arg.Body,
+		arg.ClientRef,
 		arg.AgentSource,
 		arg.AgentExclusions,
 		arg.CompletionContract,
@@ -4275,6 +4287,7 @@ func (q *Queries) CreateApprovePlanInput(ctx context.Context, arg CreateApproveP
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -4282,7 +4295,7 @@ func (q *Queries) CreateApprovePlanInput(ctx context.Context, arg CreateApproveP
 const createCompletionDecisionInput = `-- name: CreateCompletionDecisionInput :one
 INSERT INTO run_user_inputs (run_id, kind, body, question_id)
 VALUES ($1, 'completion_decision', $2, $3)
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateCompletionDecisionInputParams struct {
@@ -4314,6 +4327,7 @@ func (q *Queries) CreateCompletionDecisionInput(ctx context.Context, arg CreateC
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -4332,7 +4346,7 @@ WITH extended AS (
                     updated_at = now()
     WHERE id = $1
       AND status NOT IN ('completed', 'failed', 'cancelled')
-      AND kind NOT IN ('chat', 'judge', 'job', 'cross_check')
+      AND kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial')
       AND interactive = false
       AND $3::int <= $4::int
       AND GREATEST(COALESCE(budget_wall_seconds, 0), $5::int)::bigint
@@ -4407,26 +4421,30 @@ const createGateVerdictInput = `-- name: CreateGateVerdictInput :one
 WITH locked AS (
     SELECT runs.id, runs.status, runs.gate_revision, runs.kind
     FROM runs
-    WHERE runs.id = $2
+    WHERE runs.id = $3
       AND (runs.milestones_frozen IS NULL OR runs.milestones_candidate IS NOT DISTINCT FROM runs.milestones_frozen)
-      AND ($3::bigint IS NULL
-           OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $3::bigint))
+      AND ($4::bigint IS NULL
+           OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $4::bigint))
     FOR UPDATE
 )
-INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision)
+INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision, client_ref)
 SELECT locked.id, 'approve_plan', $1,
        CASE WHEN locked.kind IN ('chat', 'judge') THEN NULL
             WHEN locked.status = 'awaiting_approval' AND locked.gate_revision > 0 THEN 'bound'
             WHEN locked.status = 'awaiting_approval' THEN NULL
             ELSE 'unbound' END,
        CASE WHEN locked.kind NOT IN ('chat', 'judge') AND locked.status = 'awaiting_approval' AND locked.gate_revision > 0
-            THEN locked.gate_revision END
+            THEN locked.gate_revision END,
+       -- PRD #4847 m4: the Slack gate claim id correlating this verdict with its anchor claim
+       -- (NULL for web/CLI; never set on a replay path).
+       $2::uuid
 FROM locked
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateGateVerdictInputParams struct {
 	Body                 pgtype.Text `json:"body"`
+	ClientRef            pgtype.UUID `json:"client_ref"`
 	RunID                uuid.UUID   `json:"run_id"`
 	ExpectedGateRevision pgtype.Int8 `json:"expected_gate_revision"`
 }
@@ -4450,7 +4468,12 @@ type CreateGateVerdictInputParams struct {
 // that exact revision of an awaiting_approval gate, so a mismatch writes nothing and returns
 // no row; the caller re-reads the run and answers gate_revision_mismatch.
 func (q *Queries) CreateGateVerdictInput(ctx context.Context, arg CreateGateVerdictInputParams) (RunUserInput, error) {
-	row := q.db.QueryRow(ctx, createGateVerdictInput, arg.Body, arg.RunID, arg.ExpectedGateRevision)
+	row := q.db.QueryRow(ctx, createGateVerdictInput,
+		arg.Body,
+		arg.ClientRef,
+		arg.RunID,
+		arg.ExpectedGateRevision,
+	)
 	var i RunUserInput
 	err := row.Scan(
 		&i.ID,
@@ -4468,6 +4491,7 @@ func (q *Queries) CreateGateVerdictInput(ctx context.Context, arg CreateGateVerd
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -4490,7 +4514,7 @@ WITH paused_req AS (
 )
 INSERT INTO run_user_inputs (run_id, kind, body)
 SELECT paused_req.id, 'pause', $1 FROM paused_req
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreatePauseInputParams struct {
@@ -4536,6 +4560,7 @@ func (q *Queries) CreatePauseInput(ctx context.Context, arg CreatePauseInputPara
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -5345,7 +5370,7 @@ func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (Run, erro
 const createRunAnswerInput = `-- name: CreateRunAnswerInput :one
 INSERT INTO run_user_inputs (run_id, kind, body, question_id)
 VALUES ($1, 'answer', $2, $3)
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateRunAnswerInputParams struct {
@@ -5388,6 +5413,7 @@ func (q *Queries) CreateRunAnswerInput(ctx context.Context, arg CreateRunAnswerI
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -5396,7 +5422,7 @@ const createRunInput = `-- name: CreateRunInput :one
 
 INSERT INTO run_user_inputs (run_id, kind, body)
 VALUES ($1, $2, $3)
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateRunInputParams struct {
@@ -5433,6 +5459,7 @@ func (q *Queries) CreateRunInput(ctx context.Context, arg CreateRunInputParams) 
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -5440,25 +5467,27 @@ func (q *Queries) CreateRunInput(ctx context.Context, arg CreateRunInputParams) 
 const createRunReviseInputIfUnderCap = `-- name: CreateRunReviseInputIfUnderCap :one
 WITH bumped AS (
     UPDATE runs SET revise_count = runs.revise_count + 1
-    WHERE runs.id = $2 AND runs.revise_count < $3::int
-      AND ($4::bigint IS NULL
-           OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $4::bigint))
+    WHERE runs.id = $3 AND runs.revise_count < $4::int
+      AND ($5::bigint IS NULL
+           OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $5::bigint))
     RETURNING runs.id AS run_id, runs.status AS run_status, runs.gate_revision AS run_gate_revision, runs.kind AS run_kind
 )
-INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision)
+INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision, client_ref)
 SELECT bumped.run_id, 'revise_plan', $1,
        CASE WHEN bumped.run_kind IN ('chat', 'judge') THEN NULL
             WHEN bumped.run_status = 'awaiting_approval' AND bumped.run_gate_revision > 0 THEN 'bound'
             WHEN bumped.run_status = 'awaiting_approval' THEN NULL
             ELSE 'unbound' END,
        CASE WHEN bumped.run_kind NOT IN ('chat', 'judge') AND bumped.run_status = 'awaiting_approval' AND bumped.run_gate_revision > 0
-            THEN bumped.run_gate_revision END
+            THEN bumped.run_gate_revision END,
+       $2::uuid
 FROM bumped
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateRunReviseInputIfUnderCapParams struct {
 	Body                 pgtype.Text `json:"body"`
+	ClientRef            pgtype.UUID `json:"client_ref"`
 	RunID                uuid.UUID   `json:"run_id"`
 	MaxRevisions         int32       `json:"max_revisions"`
 	ExpectedGateRevision pgtype.Int8 `json:"expected_gate_revision"`
@@ -5540,6 +5569,7 @@ type CreateRunReviseInputIfUnderCapParams struct {
 func (q *Queries) CreateRunReviseInputIfUnderCap(ctx context.Context, arg CreateRunReviseInputIfUnderCapParams) (RunUserInput, error) {
 	row := q.db.QueryRow(ctx, createRunReviseInputIfUnderCap,
 		arg.Body,
+		arg.ClientRef,
 		arg.RunID,
 		arg.MaxRevisions,
 		arg.ExpectedGateRevision,
@@ -5561,6 +5591,7 @@ func (q *Queries) CreateRunReviseInputIfUnderCap(ctx context.Context, arg Create
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -5580,7 +5611,7 @@ superseded AS (
 )
 INSERT INTO run_user_inputs (run_id, kind, body)
 SELECT capped.id, 'scope', $1 FROM capped
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateScopeCeilingInputParams struct {
@@ -5632,19 +5663,20 @@ func (q *Queries) CreateScopeCeilingInput(ctx context.Context, arg CreateScopeCe
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
 
 const createStopVerdictInput = `-- name: CreateStopVerdictInput :one
 WITH stamped AS (
-    UPDATE runs SET stop_kind = $3, stop_reason = $4, updated_at = now()
-    WHERE runs.id = $5
-      AND ($6::bigint IS NULL
-           OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $6::bigint))
+    UPDATE runs SET stop_kind = $4, stop_reason = $5, updated_at = now()
+    WHERE runs.id = $6
+      AND ($7::bigint IS NULL
+           OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $7::bigint))
     RETURNING runs.id AS run_id, runs.status AS run_status, runs.gate_revision AS run_gate_revision, runs.kind AS run_kind
 )
-INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision)
+INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision, client_ref)
 SELECT stamped.run_id, $1, $2,
        CASE WHEN $1::text <> 'reject_plan' OR stamped.run_kind IN ('chat', 'judge') THEN NULL
             WHEN stamped.run_status = 'awaiting_approval' AND stamped.run_gate_revision > 0 THEN 'bound'
@@ -5652,14 +5684,16 @@ SELECT stamped.run_id, $1, $2,
             ELSE 'unbound' END,
        CASE WHEN $1::text = 'reject_plan' AND stamped.run_kind NOT IN ('chat', 'judge')
                  AND stamped.run_status = 'awaiting_approval' AND stamped.run_gate_revision > 0
-            THEN stamped.run_gate_revision END
+            THEN stamped.run_gate_revision END,
+       $3::uuid
 FROM stamped
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type CreateStopVerdictInputParams struct {
 	Kind                 string      `json:"kind"`
 	Body                 pgtype.Text `json:"body"`
+	ClientRef            pgtype.UUID `json:"client_ref"`
 	StopKind             pgtype.Text `json:"stop_kind"`
 	StopReason           pgtype.Text `json:"stop_reason"`
 	RunID                uuid.UUID   `json:"run_id"`
@@ -5708,6 +5742,7 @@ func (q *Queries) CreateStopVerdictInput(ctx context.Context, arg CreateStopVerd
 	row := q.db.QueryRow(ctx, createStopVerdictInput,
 		arg.Kind,
 		arg.Body,
+		arg.ClientRef,
 		arg.StopKind,
 		arg.StopReason,
 		arg.RunID,
@@ -5730,6 +5765,7 @@ func (q *Queries) CreateStopVerdictInput(ctx context.Context, arg CreateStopVerd
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -8634,7 +8670,7 @@ SELECT r.id, r.kind, r.status, r.issue_iid, r.issue_title, r.branch, r.mr_iid, r
        rp.path_with_namespace AS repo_path, rp.web_url AS repo_web_url
 FROM runs r
 LEFT JOIN repos rp ON rp.id = r.repo_id
-WHERE r.id = $1 AND r.user_id = $2 AND r.kind NOT IN ('judge', 'job', 'cross_check')
+WHERE r.id = $1 AND r.user_id = $2 AND r.kind NOT IN ('judge', 'job', 'cross_check', 'eval_trial')
 `
 
 type GetRunForWorkerUserParams struct {
@@ -12649,7 +12685,7 @@ LEFT JOIN workers w ON w.id = r.worker_id
 JOIN users u ON u.id = r.user_id
 WHERE r.status NOT IN ('completed', 'failed', 'cancelled')
   -- Omit chat and judge meta-runs and cross-check children, as in ListRunsForUser.
-  AND r.kind NOT IN ('chat', 'judge', 'cross_check')
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial')
 ORDER BY r.created_at DESC
 LIMIT 500
 `
@@ -13781,7 +13817,7 @@ func (q *Queries) ListDockerBlockedReposForUser(ctx context.Context, arg ListDoc
 }
 
 const listFollowUpInputsForRun = `-- name: ListFollowUpInputsForRun :many
-SELECT id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported FROM run_user_inputs
+SELECT id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref FROM run_user_inputs
 WHERE run_id = $1 AND kind IN ('follow_up', 'scope')
 ORDER BY id DESC
 `
@@ -13827,6 +13863,7 @@ func (q *Queries) ListFollowUpInputsForRun(ctx context.Context, runID uuid.UUID)
 			&i.GateRevision,
 			&i.IncludedAt,
 			&i.InclusionReported,
+			&i.ClientRef,
 		); err != nil {
 			return nil, err
 		}
@@ -15085,7 +15122,7 @@ LEFT JOIN forge_connections c ON c.id = rp.connection_id   -- forge_type for the
 LEFT JOIN issues i ON i.repo_id = r.repo_id AND i.forge_issue_iid = r.issue_iid   -- PRD #411: 1:1 (issues UNIQUE (repo_id, forge_issue_iid)); yields the issue web URL for the run's #<iid> link
 LEFT JOIN workers w ON w.id = r.worker_id
 JOIN users u ON u.id = r.user_id
-WHERE r.kind NOT IN ('chat', 'judge', 'cross_check')
+WHERE r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial')
   AND ($2::uuid IS NULL OR r.user_id = $2::uuid)
   AND ($3::timestamptz IS NULL OR r.created_at >= $3::timestamptz)
   AND ($4::text[] IS NULL OR r.status = ANY($4::text[]))
@@ -15505,7 +15542,7 @@ LEFT JOIN run_reviews rv
 WHERE r.user_id = $2
   -- Chat and judge are repo-less meta-runs; cross-check children surface through their lead.
   -- Self-improve and job remain listed (runkind.Listed mirrors this filter).
-  AND r.kind NOT IN ('chat', 'judge', 'cross_check')
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial')
   AND ($3::uuid IS NULL OR r.repo_id = $3)
   AND ($4::bigint IS NULL OR r.issue_iid = $4)
 ORDER BY r.created_at DESC
@@ -15890,7 +15927,7 @@ SELECT r.id, r.kind, r.status, r.issue_iid, r.issue_title, r.branch, r.mr_iid,
        rp.path_with_namespace AS repo_path, rp.web_url AS repo_web_url
 FROM runs r
 LEFT JOIN repos rp ON rp.id = r.repo_id
-WHERE r.user_id = $1 AND r.kind NOT IN ('judge', 'job', 'cross_check')
+WHERE r.user_id = $1 AND r.kind NOT IN ('judge', 'job', 'cross_check', 'eval_trial')
 ORDER BY r.created_at DESC
 LIMIT $2
 `
@@ -16391,10 +16428,11 @@ WHERE r.status = 'queued'
         -- worker reporting 'issue_key_v1' (it renders the run's references by issue_key and never
         -- writes Closes #<iid>). Standalone, outside fn_worker_can_claim and @capability_aware.
         AND ('issue_key_v1' = ANY(w.protocol_capabilities) OR NOT EXISTS (SELECT 1 FROM repos lr WHERE lr.id = r.repo_id AND lr.issue_tracker_connection_id IS NOT NULL))
-        -- PRD #4416 M2: a lead-lane run (fn_run_env_lane) whose repo has an enabled live variable, or that holds a
-        -- secret delivery receipt, is claimable only by a worker reporting 'run_env_v1'. Standalone, outside
-        -- fn_worker_can_claim and @capability_aware.
-        AND ('run_env_v1' = ANY(w.protocol_capabilities) OR NOT (fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) AND (EXISTS (SELECT 1 FROM run_env_vars re WHERE re.user_id = r.user_id AND re.repo_id = r.repo_id AND re.retired_at IS NULL AND re.pending_delete_at IS NULL AND re.disabled_at IS NULL) OR EXISTS (SELECT 1 FROM run_env_receipts rr WHERE rr.run_id = r.id AND rr.secret))))
+        -- PRD #4416 M2/M4: a lead-lane run (fn_run_env_lane) that has an effective variable of its repo or its owner
+        -- (fn_run_env_effective_versions), or that holds a secret delivery receipt, is claimable by a worker reporting
+        -- 'run_env_v1' only when none of the effective variables is user-scoped; 'run_env_v2' admits all of them.
+        -- Standalone, outside fn_worker_can_claim and @capability_aware.
+        AND ('run_env_v2' = ANY(w.protocol_capabilities) OR NOT fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) OR fn_run_env_capability_ok(w.protocol_capabilities, r.kind, r.review_target_run_id, r.egress_profile_id, r.user_id, r.repo_id, r.id))
         AND ((NOT r.repo_agent_source_required AND r.repo_agent_source_commit IS NULL) OR 'repo_agent_source_v1' = ANY(w.protocol_capabilities))
         AND (r.agent_source_requested IS NULL OR 'agent_source_request_v1' = ANY(w.protocol_capabilities))
       AND (NOT (r.policy_preserve_required OR r.policy_pending_fresh OR (r.policy_outcome_id IS NOT NULL AND r.policy_resolved_at IS NULL) OR r.policy_required_head IS NOT NULL) OR 'provider_policy_hold_v1' = ANY(w.protocol_capabilities))
@@ -16446,6 +16484,7 @@ WHERE r.status = 'queued'
              OR 'cross_check_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -16512,10 +16551,11 @@ WHERE r.status = 'queued'
         -- worker reporting 'issue_key_v1' (it renders the run's references by issue_key and never
         -- writes Closes #<iid>). Standalone, outside fn_worker_can_claim and @capability_aware.
         AND ('issue_key_v1' = ANY(w.protocol_capabilities) OR NOT EXISTS (SELECT 1 FROM repos lr WHERE lr.id = r.repo_id AND lr.issue_tracker_connection_id IS NOT NULL))
-        -- PRD #4416 M2: a lead-lane run (fn_run_env_lane) whose repo has an enabled live variable, or that holds a
-        -- secret delivery receipt, is claimable only by a worker reporting 'run_env_v1'. Standalone, outside
-        -- fn_worker_can_claim and @capability_aware.
-        AND ('run_env_v1' = ANY(w.protocol_capabilities) OR NOT (fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) AND (EXISTS (SELECT 1 FROM run_env_vars re WHERE re.user_id = r.user_id AND re.repo_id = r.repo_id AND re.retired_at IS NULL AND re.pending_delete_at IS NULL AND re.disabled_at IS NULL) OR EXISTS (SELECT 1 FROM run_env_receipts rr WHERE rr.run_id = r.id AND rr.secret))))
+        -- PRD #4416 M2/M4: a lead-lane run (fn_run_env_lane) that has an effective variable of its repo or its owner
+        -- (fn_run_env_effective_versions), or that holds a secret delivery receipt, is claimable by a worker reporting
+        -- 'run_env_v1' only when none of the effective variables is user-scoped; 'run_env_v2' admits all of them.
+        -- Standalone, outside fn_worker_can_claim and @capability_aware.
+        AND ('run_env_v2' = ANY(w.protocol_capabilities) OR NOT fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) OR fn_run_env_capability_ok(w.protocol_capabilities, r.kind, r.review_target_run_id, r.egress_profile_id, r.user_id, r.repo_id, r.id))
         AND ((NOT r.repo_agent_source_required AND r.repo_agent_source_commit IS NULL) OR 'repo_agent_source_v1' = ANY(w.protocol_capabilities))
         AND (r.agent_source_requested IS NULL OR 'agent_source_request_v1' = ANY(w.protocol_capabilities))
       AND (NOT (r.policy_preserve_required OR r.policy_pending_fresh OR (r.policy_outcome_id IS NOT NULL AND r.policy_resolved_at IS NULL) OR r.policy_required_head IS NOT NULL) OR 'provider_policy_hold_v1' = ANY(w.protocol_capabilities))
@@ -16567,6 +16607,7 @@ WHERE r.status = 'queued'
              OR 'cross_check_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -16843,12 +16884,13 @@ WHERE r.status = 'queued'
   -- ci_config_guard_v1 online, only a freshly provisioned worker can claim it.
   -- PRD #4173: a run on a LINKED repo is demand too: with no worker reporting issue_key_v1 online,
   -- only a freshly provisioned worker can claim it.
-  -- PRD #4416 M2: a lead-lane run with enabled live variables or a secret receipt is demand too: with no
-  -- worker reporting run_env_v1 online, only a freshly provisioned worker can claim it.
+  -- PRD #4416 M2/M4: a lead-lane run with an effective repo or user variable or a secret receipt is demand too: with
+  -- no run_env-capable worker online (user variables need run_env_v2), only a freshly provisioned worker can
+  -- claim it. The empty capability array makes fn_run_env_capability_ok true only when nothing is delivered.
   -- PRD #4320 / #4505: a provider-bound run (model_provider_key_mode set) is demand too. Provider
   -- execution is activated, so a fresh ephemeral worker can claim it; fn_placement_admitting_workers'
   -- provider clause (migration 00486) lets an online capable idle worker suppress it below.
-  AND (r.checkpoint_coordinates IS NOT NULL OR cardinality(r.required_capabilities) > 0 OR r.model_provider_key_mode IS NOT NULL OR r.plan_cross_check_required OR r.kind = 'cross_check' OR r.ci_config_guard OR r.repo_agent_source_required OR EXISTS (SELECT 1 FROM repos lr WHERE lr.id = r.repo_id AND lr.issue_tracker_connection_id IS NOT NULL) OR (fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) AND (EXISTS (SELECT 1 FROM run_env_vars re WHERE re.user_id = r.user_id AND re.repo_id = r.repo_id AND re.retired_at IS NULL AND re.pending_delete_at IS NULL AND re.disabled_at IS NULL) OR EXISTS (SELECT 1 FROM run_env_receipts rr WHERE rr.run_id = r.id AND rr.secret))) OR fn_ephemeral_docker_preference_applies(u.ephemeral_docker_enabled, $3::boolean, r.repo_id, r.kind, r.egress_profile_id, $4::uuid[])
+  AND (r.checkpoint_coordinates IS NOT NULL OR cardinality(r.required_capabilities) > 0 OR r.model_provider_key_mode IS NOT NULL OR r.plan_cross_check_required OR r.kind IN ('cross_check', 'eval_trial') OR r.ci_config_guard OR r.repo_agent_source_required OR EXISTS (SELECT 1 FROM repos lr WHERE lr.id = r.repo_id AND lr.issue_tracker_connection_id IS NOT NULL) OR (fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) AND NOT fn_run_env_capability_ok(ARRAY[]::text[], r.kind, r.review_target_run_id, r.egress_profile_id, r.user_id, r.repo_id, r.id)) OR fn_ephemeral_docker_preference_applies(u.ephemeral_docker_enabled, $3::boolean, r.repo_id, r.kind, r.egress_profile_id, $4::uuid[])
       -- PRD #3252: a lead-lane run whose owner has a planning value set is demand too: with no
       -- worker reporting its harness phase capability online, only a freshly provisioned worker can claim it
       -- (required_capabilities stays '{}' for it). The same predicate text as every claim site.
@@ -16877,6 +16919,7 @@ WHERE r.status = 'queued'
       WHERE w.status = 'online'
         AND NOT w.maintenance_fenced
         AND w.hibernation_state = 'none'
+        AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
         AND ((fn_worker_accepts_new_intake(w))
              OR (r.kind = 'cross_check' AND r.worker_id = w.id))
   )
@@ -16967,7 +17010,8 @@ type ListUnplaceableQueuedRunsForEphemeralRow struct {
 //     nothing has claimed yet, excluding the chat lane (which never carries capability
 //     requirements and is served by ClaimChatRun).
 //
-//   - Non-job runs need a capability requirement or an effective Docker preference.
+//   - Non-job runs need a placement requirement or an effective Docker preference.
+//     An eval trial always needs the eval_trial_v1 protocol, even with no explicit capabilities.
 //     A kind='job' run always has required_capabilities = '{}' yet CAN be
 //     unplaceable: it needs an online, non-docker worker advertising 'job_runner_v1'. That
 //     kind is decided by the job arm of the OR below (PRD #1908 D-A), not by this conjunct.
@@ -17967,7 +18011,8 @@ func (q *Queries) LockCodexAccountWaitRunForUpdate(ctx context.Context, id uuid.
 const lockFailAttestedFinalizeRunsOverCap = `-- name: LockFailAttestedFinalizeRunsOverCap :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
   AND runs.worker_id = $1
   AND runs.claim_released_at IS NULL
   AND runs.status = 'running'
@@ -18056,7 +18101,8 @@ func (q *Queries) LockFailAttestedFinalizeRunsOverCap(ctx context.Context, arg L
 
 const lockFailRunsMissingFromSnapshot = `-- name: LockFailRunsMissingFromSnapshot :many
 WITH candidates AS MATERIALIZED (
-    SELECT runs.id, runs.kind FROM runs    WHERE runs.worker_id = $1
+    SELECT runs.id, runs.kind FROM runs    WHERE runs.kind <> 'eval_trial'
+      AND runs.worker_id = $1
   AND runs.kind <> 'chat'
   AND runs.status IN ('running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND runs.claim_released_at IS NULL
@@ -18177,7 +18223,8 @@ WITH locked AS (
     FOR UPDATE
 ), candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
   AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND (runs.requeue_count - runs.requeue_episode_baseline) >= $1
   AND runs.worker_id IN (SELECT id FROM locked)
@@ -18255,7 +18302,8 @@ const lockFailWorkerRunsOverCap = `-- name: LockFailWorkerRunsOverCap :many
 
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
   AND runs.worker_id = $1
   AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND (runs.requeue_count - runs.requeue_episode_baseline) >= $2
@@ -21031,7 +21079,7 @@ WITH locked AS (
         WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
           AND r.worker_id = w.id
           AND r.status = 'running'
-          AND r.kind NOT IN ('chat', 'judge', 'job', 'cross_check')
+          AND r.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial')
           AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = r.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > now())
           AND r.interactive = false
           AND r.started_at < ($1::timestamptz
@@ -21067,7 +21115,7 @@ parked AS (
     WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = l.id
       AND runs.status = 'running'
-      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check')
+      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial')
       AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = runs.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > now())
       AND runs.interactive = false
       AND runs.started_at < ($1::timestamptz
@@ -21304,7 +21352,8 @@ func (q *Queries) PromoteCodexAccountWaitRun(ctx context.Context, id uuid.UUID) 
 const promoteLimitWaitRunNow = `-- name: PromoteLimitWaitRunNow :execrows
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.id = $1 AND runs.user_id = $2 AND runs.status = 'limit_wait'
+    WHERE runs.kind <> 'eval_trial'
+      AND runs.id = $1 AND runs.user_id = $2 AND runs.status = 'limit_wait'
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
 ), parent_mapping AS MATERIALIZED (
@@ -21407,7 +21456,8 @@ func (q *Queries) PromoteLimitWaitRunNow(ctx context.Context, arg PromoteLimitWa
 const promoteLimitWaitRuns = `-- name: PromoteLimitWaitRuns :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.status = 'limit_wait' AND runs.retry_not_before <= $1
 ), parent_mapping AS MATERIALIZED (
     SELECT candidates.id AS run_id, parent.id AS parent_id
@@ -21990,7 +22040,8 @@ func (q *Queries) PublishRunGatePresentation(ctx context.Context, arg PublishRun
 const readoptRunsFromSnapshot = `-- name: ReadoptRunsFromSnapshot :many
 WITH candidates AS MATERIALIZED (
     SELECT r.id, r.kind FROM runs r, worker_active_runs a
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
+    WHERE r.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
       AND a.worker_id = $1 AND a.run_id = r.id AND a.terminal_pending = false
   AND r.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   -- PRD #3252 m4: the phase-switch hold keeps its claim through ResumePausedRun's queued interval; a heartbeat
@@ -23426,7 +23477,7 @@ WITH requested AS (
                                       (LEAST($1::timestamptz, cc.deadline_at) - cc.created_at)))::int))::int
                                       FROM cross_checks cc WHERE cc.lead_run_id = runs.id
                                         AND ((cc.stage = 'plan' AND cc.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = cc.lead_run_id AND latest.stage = cc.stage) AND (cc.round = 1 OR (cc.automatic_rounds_enabled AND cc.round <= cc.automatic_revision_limit + 1)) AND cc.verdict = 'pending') OR (cc.stage = 'code' AND cc.outcome = 'pending' AND cc.interrupted_at IS NULL)) AND NOT cc.wait_credited), 0)))
-      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check')
+      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial')
       AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = runs.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > $1::timestamptz)
       AND runs.interactive = false
       -- idempotent across ticks: a row already carrying a 'wall' request is not re-requested.
@@ -23541,7 +23592,8 @@ const requeueAttestedFinalizeRuns = `-- name: RequeueAttestedFinalizeRuns :many
 
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $2
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
@@ -23843,7 +23895,8 @@ func (q *Queries) RequeueClaimAssemblyExact(ctx context.Context, arg RequeueClai
 const requeueClaimedRunToQueued = `-- name: RequeueClaimedRunToQueued :execrows
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.id = $1 AND runs.status = 'claimed'
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
@@ -23930,7 +23983,8 @@ func (q *Queries) RequeueClaimedRunToQueued(ctx context.Context, id uuid.UUID) (
 const requeueRunsMissingFromSnapshot = `-- name: RequeueRunsMissingFromSnapshot :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
   AND runs.worker_id = $1
@@ -24143,7 +24197,8 @@ WITH locked AS (
     FOR UPDATE
 ), candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
       AND (runs.requeue_count - runs.requeue_episode_baseline) < $1
       AND runs.worker_id IN (SELECT id FROM locked)
@@ -24299,7 +24354,8 @@ func (q *Queries) RequeueRunsOfStaleWorkers(ctx context.Context, arg RequeueRuns
 const requeueWorkerRuns = `-- name: RequeueWorkerRuns :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $1
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
@@ -26149,21 +26205,22 @@ func (q *Queries) ResumeWorkerRecoveryEpisode(ctx context.Context, arg ResumeWor
 }
 
 const runEnvWorkerMissingForRun = `-- name: RunEnvWorkerMissingForRun :one
-SELECT COALESCE((EXISTS (
+SELECT COALESCE(EXISTS (
   SELECT 1 FROM runs r
   WHERE r.id = $1
     AND fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id)
-    AND (EXISTS (SELECT 1 FROM run_env_vars re WHERE re.user_id = r.user_id AND re.repo_id = r.repo_id AND re.retired_at IS NULL AND re.pending_delete_at IS NULL AND re.disabled_at IS NULL)
-         OR EXISTS (SELECT 1 FROM run_env_receipts rr WHERE rr.run_id = r.id AND rr.secret))
-) AND NOT EXISTS (
-  SELECT 1 FROM workers w
-  WHERE w.user_id = $2
-    AND w.status = 'online'
-    AND fn_worker_accepts_new_intake(w)
-    AND NOT w.ephemeral
-    AND NOT w.isolated_lane
-    AND 'run_env_v1' = ANY(w.protocol_capabilities)
-)), false)::boolean AS missing
+    AND NOT fn_run_env_capability_ok(ARRAY[]::text[], r.kind, r.review_target_run_id, r.egress_profile_id, r.user_id, r.repo_id, r.id)
+    AND NOT EXISTS (
+      SELECT 1 FROM workers w
+      WHERE w.user_id = $2
+        AND w.status = 'online'
+        AND fn_worker_accepts_new_intake(w)
+        AND NOT w.ephemeral
+        AND NOT w.isolated_lane
+        AND ('run_env_v2' = ANY(w.protocol_capabilities)
+             OR fn_run_env_capability_ok(w.protocol_capabilities, r.kind, r.review_target_run_id, r.egress_profile_id, r.user_id, r.repo_id, r.id))
+    )
+), false)::boolean AS missing
 `
 
 type RunEnvWorkerMissingForRunParams struct {
@@ -26171,10 +26228,11 @@ type RunEnvWorkerMissingForRunParams struct {
 	UserID uuid.UUID `json:"user_id"`
 }
 
-// PRD #4416 M2: true when the run receives repo variables (a lead-lane run whose repo has an
-// enabled live variable, or that holds a secret delivery receipt: the same predicate as ClaimRun's
-// standalone run_env_v1 clause) and none of the user's ONLINE, intake-accepting, non-ephemeral,
-// non-lane workers self-reports 'run_env_v1'. Drives the queued-reason resolver's run_env rung.
+// PRD #4416 M2/M4: true when the run receives repo or user variables (a lead-lane run with an effective
+// variable of its repo or its owner, or that holds a secret delivery receipt) and none of the user's ONLINE,
+// intake-accepting, non-ephemeral, non-lane workers satisfies ClaimRun's standalone run_env clause:
+// 'run_env_v2', or fn_run_env_capability_ok for its capabilities (run_env_v1 suffices unless a user-scope
+// variable is effective). Drives the queued-reason resolver's run_env rung.
 // Mirrors IssueKeyWorkerMissingForRepo's worker filters.
 func (q *Queries) RunEnvWorkerMissingForRun(ctx context.Context, arg RunEnvWorkerMissingForRunParams) (bool, error) {
 	row := q.db.QueryRow(ctx, runEnvWorkerMissingForRun, arg.RunID, arg.UserID)
@@ -31546,7 +31604,7 @@ WHERE status = 'running'
                                   (LEAST($1::timestamptz, cc.deadline_at) - cc.created_at)))::int))::int
                                   FROM cross_checks cc WHERE cc.lead_run_id = runs.id
                                     AND ((cc.stage = 'plan' AND cc.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = cc.lead_run_id AND latest.stage = cc.stage) AND (cc.round = 1 OR (cc.automatic_rounds_enabled AND cc.round <= cc.automatic_revision_limit + 1)) AND cc.verdict = 'pending') OR (cc.stage = 'code' AND cc.outcome = 'pending' AND cc.interrupted_at IS NULL)) AND NOT cc.wait_credited), 0)))
-  AND kind NOT IN ('chat', 'judge', 'job', 'cross_check')
+  AND kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial')
   AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = runs.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > now())
   AND interactive = false
   AND completion_attempts > 0
@@ -31710,7 +31768,7 @@ WITH stamped AS (
 )
 INSERT INTO run_user_inputs (run_id, kind, body)
 SELECT stamped.id, 'cancel', $1::text FROM stamped
-RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported
+RETURNING id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref
 `
 
 type StampTerminalTargetCancelInputParams struct {
@@ -31751,6 +31809,7 @@ func (q *Queries) StampTerminalTargetCancelInput(ctx context.Context, arg StampT
 		&i.GateRevision,
 		&i.IncludedAt,
 		&i.InclusionReported,
+		&i.ClientRef,
 	)
 	return i, err
 }
@@ -32053,7 +32112,8 @@ const sweepClaimedNeverStarted = `-- name: SweepClaimedNeverStarted :many
 
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.status = 'claimed' AND runs.claimed_at < $1
   AND (runs.kind = 'chat'
        OR (NOT EXISTS (SELECT 1 FROM worker_active_runs a
@@ -32635,7 +32695,8 @@ func (q *Queries) UpsertWorkerActiveRun(ctx context.Context, arg UpsertWorkerAct
 const failAttestedFinalizeRunsOverCapLocked = `-- name: failAttestedFinalizeRunsOverCapLocked :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $3
   AND runs.claim_released_at IS NULL
   AND runs.status = 'running'
@@ -32820,7 +32881,8 @@ func (q *Queries) failAttestedFinalizeRunsOverCapLocked(ctx context.Context, arg
 const failRunsMissingFromSnapshotLocked = `-- name: failRunsMissingFromSnapshotLocked :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $3
   AND runs.kind <> 'chat'
   AND runs.status IN ('running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
@@ -33072,7 +33134,8 @@ WITH locked AS (
     FOR UPDATE
 ), candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
       AND (runs.requeue_count - runs.requeue_episode_baseline) >= $3
       AND runs.worker_id IN (SELECT id FROM locked)
@@ -33263,7 +33326,8 @@ func (q *Queries) failRunsOfStaleWorkersOverCapLocked(ctx context.Context, arg f
 const failWorkerRunsOverCapLocked = `-- name: failWorkerRunsOverCapLocked :many
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+    WHERE runs.kind <> 'eval_trial'
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = $3
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
       AND (runs.requeue_count - runs.requeue_episode_baseline) >= $4

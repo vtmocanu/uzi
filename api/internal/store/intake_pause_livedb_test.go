@@ -83,7 +83,8 @@ var intakeKindCases = []intakeKindCase{
 // ClaimChatRun for chat. cross_check children are admitted by kind and have their own
 // rows below. PRD #3454 D2/D4.
 func TestIntakePauseAdmissionTableLiveDB(t *testing.T) {
-	covered := map[string]bool{"cross_check": true}
+	// eval_trial needs its eval and trial rows to be claimable; TestIntakePauseEvalTrialLiveDB covers it.
+	covered := map[string]bool{"cross_check": true, "eval_trial": true}
 	for _, c := range intakeKindCases {
 		covered[c.kind] = true
 	}
@@ -150,6 +151,37 @@ func targetArg(shape string, target uuid.UUID) []any {
 		return []any{target}
 	}
 	return nil
+}
+
+// An eval trial is a new root on its only claim (trials are never re-claimed, so there is no
+// admitted row): an intake pause holds it queued, and it claims once the pause lifts.
+func TestIntakePauseEvalTrialLiveDB(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("paused=%v", paused), func(t *testing.T) {
+			fx := newRollAffinityFixture(t)
+			restoreIntakePause(t, fx.pool)
+			w := fx.worker("eval-capable", 0, false)
+			mustExec(fx.ctx, t, fx.pool, `UPDATE workers SET protocol_capabilities = ARRAY['eval_trial_v1'] WHERE id = $1`, w)
+			trial := createAdmittedEvalTrial(t, fx)
+			run := uuid.UUID(trial.RunID.Bytes)
+			setIntakePauseSQL(t, fx.pool, paused)
+			now := time.Now()
+			got, err := fx.q.ClaimRun(fx.ctx, store.ClaimRunParams{UserID: fx.userID, WorkerID: pgU(w),
+				HeartbeatCutoff:    pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+				AffinityCutoff:     pgtype.Timestamptz{Time: now.Add(-time.Hour), Valid: true},
+				SpreadCutoff:       pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+				WorkerProtocolCaps: []string{"eval_trial_v1"}})
+			if !paused {
+				if err != nil || got.ID != run {
+					t.Fatalf("expected claim of %s, got %s err=%v", run, got.ID, err)
+				}
+				return
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				t.Fatalf("new eval trial claimed during pause: %s err=%v", got.ID, err)
+			}
+		})
+	}
 }
 
 // A cross_check child is admitted by kind (its lead is already claimed): it claims

@@ -129,6 +129,148 @@ func (q *Queries) GetLiveRunEnvVarByNameForUpdate(ctx context.Context, arg GetLi
 	return i, err
 }
 
+const getLiveRunEnvVarByNameForUserScope = `-- name: GetLiveRunEnvVarByNameForUserScope :one
+SELECT id, var_id, user_id, repo_id, name, secret, description, ciphertext, sealed_with, value_bytes,
+       rev, retired_at, disabled_at, pending_delete_at, created_at, updated_at, aad_version
+FROM run_env_vars
+WHERE user_id = $1 AND repo_id IS NULL AND name = $2
+  AND retired_at IS NULL AND pending_delete_at IS NULL
+`
+
+type GetLiveRunEnvVarByNameForUserScopeParams struct {
+	UserID uuid.UUID `json:"user_id"`
+	Name   string    `json:"name"`
+}
+
+// GetLiveRunEnvVarByName for the user scope.
+func (q *Queries) GetLiveRunEnvVarByNameForUserScope(ctx context.Context, arg GetLiveRunEnvVarByNameForUserScopeParams) (RunEnvVar, error) {
+	row := q.db.QueryRow(ctx, getLiveRunEnvVarByNameForUserScope, arg.UserID, arg.Name)
+	var i RunEnvVar
+	err := row.Scan(
+		&i.ID,
+		&i.VarID,
+		&i.UserID,
+		&i.RepoID,
+		&i.Name,
+		&i.Secret,
+		&i.Description,
+		&i.Ciphertext,
+		&i.SealedWith,
+		&i.ValueBytes,
+		&i.Rev,
+		&i.RetiredAt,
+		&i.DisabledAt,
+		&i.PendingDeleteAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.AadVersion,
+	)
+	return i, err
+}
+
+const getLiveRunEnvVarByNameForUserScopeForUpdate = `-- name: GetLiveRunEnvVarByNameForUserScopeForUpdate :one
+SELECT id, var_id, user_id, repo_id, name, secret, description, ciphertext, sealed_with, value_bytes,
+       rev, retired_at, disabled_at, pending_delete_at, created_at, updated_at, aad_version
+FROM run_env_vars
+WHERE user_id = $1 AND repo_id IS NULL AND name = $2
+  AND retired_at IS NULL AND pending_delete_at IS NULL
+FOR UPDATE
+`
+
+type GetLiveRunEnvVarByNameForUserScopeForUpdateParams struct {
+	UserID uuid.UUID `json:"user_id"`
+	Name   string    `json:"name"`
+}
+
+// GetLiveRunEnvVarByNameForUpdate for the user scope.
+func (q *Queries) GetLiveRunEnvVarByNameForUserScopeForUpdate(ctx context.Context, arg GetLiveRunEnvVarByNameForUserScopeForUpdateParams) (RunEnvVar, error) {
+	row := q.db.QueryRow(ctx, getLiveRunEnvVarByNameForUserScopeForUpdate, arg.UserID, arg.Name)
+	var i RunEnvVar
+	err := row.Scan(
+		&i.ID,
+		&i.VarID,
+		&i.UserID,
+		&i.RepoID,
+		&i.Name,
+		&i.Secret,
+		&i.Description,
+		&i.Ciphertext,
+		&i.SealedWith,
+		&i.ValueBytes,
+		&i.Rev,
+		&i.RetiredAt,
+		&i.DisabledAt,
+		&i.PendingDeleteAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.AadVersion,
+	)
+	return i, err
+}
+
+const getLiveRunEnvVarByNameForUserScopeWithEpoch = `-- name: GetLiveRunEnvVarByNameForUserScopeWithEpoch :one
+SELECT r.id, r.var_id, r.user_id, r.repo_id, r.name, r.secret, r.description, r.ciphertext, r.sealed_with,
+       r.value_bytes, r.rev, r.retired_at, r.disabled_at, r.pending_delete_at, r.created_at, r.updated_at,
+       r.aad_version, u.vault_epoch
+FROM run_env_vars r
+JOIN users u ON u.id = r.user_id
+WHERE r.user_id = $1 AND r.repo_id IS NULL AND r.name = $2
+  AND r.retired_at IS NULL AND r.pending_delete_at IS NULL
+`
+
+type GetLiveRunEnvVarByNameForUserScopeWithEpochParams struct {
+	UserID uuid.UUID `json:"user_id"`
+	Name   string    `json:"name"`
+}
+
+type GetLiveRunEnvVarByNameForUserScopeWithEpochRow struct {
+	ID              uuid.UUID          `json:"id"`
+	VarID           uuid.UUID          `json:"var_id"`
+	UserID          uuid.UUID          `json:"user_id"`
+	RepoID          pgtype.UUID        `json:"repo_id"`
+	Name            string             `json:"name"`
+	Secret          bool               `json:"secret"`
+	Description     string             `json:"description"`
+	Ciphertext      []byte             `json:"ciphertext"`
+	SealedWith      string             `json:"sealed_with"`
+	ValueBytes      int32              `json:"value_bytes"`
+	Rev             int32              `json:"rev"`
+	RetiredAt       pgtype.Timestamptz `json:"retired_at"`
+	DisabledAt      pgtype.Timestamptz `json:"disabled_at"`
+	PendingDeleteAt pgtype.Timestamptz `json:"pending_delete_at"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	AadVersion      int16              `json:"aad_version"`
+	VaultEpoch      int64              `json:"vault_epoch"`
+}
+
+// GetLiveRunEnvVarByNameWithEpoch for the user scope.
+func (q *Queries) GetLiveRunEnvVarByNameForUserScopeWithEpoch(ctx context.Context, arg GetLiveRunEnvVarByNameForUserScopeWithEpochParams) (GetLiveRunEnvVarByNameForUserScopeWithEpochRow, error) {
+	row := q.db.QueryRow(ctx, getLiveRunEnvVarByNameForUserScopeWithEpoch, arg.UserID, arg.Name)
+	var i GetLiveRunEnvVarByNameForUserScopeWithEpochRow
+	err := row.Scan(
+		&i.ID,
+		&i.VarID,
+		&i.UserID,
+		&i.RepoID,
+		&i.Name,
+		&i.Secret,
+		&i.Description,
+		&i.Ciphertext,
+		&i.SealedWith,
+		&i.ValueBytes,
+		&i.Rev,
+		&i.RetiredAt,
+		&i.DisabledAt,
+		&i.PendingDeleteAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.AadVersion,
+		&i.VaultEpoch,
+	)
+	return i, err
+}
+
 const getLiveRunEnvVarByNameWithEpoch = `-- name: GetLiveRunEnvVarByNameWithEpoch :one
 SELECT r.id, r.var_id, r.user_id, r.repo_id, r.name, r.secret, r.description, r.ciphertext, r.sealed_with,
        r.value_bytes, r.rev, r.retired_at, r.disabled_at, r.pending_delete_at, r.created_at, r.updated_at,
@@ -262,6 +404,55 @@ type GetRunEnvScopeUsageRow struct {
 func (q *Queries) GetRunEnvScopeUsage(ctx context.Context, arg GetRunEnvScopeUsageParams) (GetRunEnvScopeUsageRow, error) {
 	row := q.db.QueryRow(ctx, getRunEnvScopeUsage, arg.UserID, arg.RepoID)
 	var i GetRunEnvScopeUsageRow
+	err := row.Scan(
+		&i.LiveCount,
+		&i.DisabledCount,
+		&i.PendingCount,
+		&i.ValueBytes,
+	)
+	return i, err
+}
+
+const getRunEnvUserFormBudgetUsage = `-- name: GetRunEnvUserFormBudgetUsage :one
+SELECT (coalesce(sum(v.value_bytes) FILTER (WHERE v.repo_id IS NULL), 0)
+        + coalesce((SELECT max(x.s) FROM (SELECT sum(w.value_bytes) AS s FROM run_env_vars w
+                                          WHERE w.user_id = $1 AND w.secret AND w.repo_id IS NOT NULL
+                                          GROUP BY w.repo_id) x), 0))::bigint AS secret_bytes
+FROM run_env_vars v
+WHERE v.user_id = $1 AND v.secret
+`
+
+// The secret value bytes the worst repo's run of this user can register for masking when a
+// user-scope variable is written: every user-scope secret row (any state, retired included)
+// plus the largest per-repo total of secret rows (any state). A user-scope variable reaches
+// every repo's runs, so the budget is checked against the worst repo, not one repo.
+func (q *Queries) GetRunEnvUserFormBudgetUsage(ctx context.Context, userID uuid.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, getRunEnvUserFormBudgetUsage, userID)
+	var secret_bytes int64
+	err := row.Scan(&secret_bytes)
+	return secret_bytes, err
+}
+
+const getRunEnvUserScopeUsage = `-- name: GetRunEnvUserScopeUsage :one
+SELECT (count(*) FILTER (WHERE pending_delete_at IS NULL))::bigint AS live_count,
+       (count(*) FILTER (WHERE pending_delete_at IS NULL AND disabled_at IS NOT NULL))::bigint AS disabled_count,
+       (count(*) FILTER (WHERE pending_delete_at IS NOT NULL))::bigint AS pending_count,
+       coalesce(sum(value_bytes), 0)::bigint AS value_bytes
+FROM run_env_vars
+WHERE user_id = $1 AND repo_id IS NULL AND retired_at IS NULL
+`
+
+type GetRunEnvUserScopeUsageRow struct {
+	LiveCount     int64 `json:"live_count"`
+	DisabledCount int64 `json:"disabled_count"`
+	PendingCount  int64 `json:"pending_count"`
+	ValueBytes    int64 `json:"value_bytes"`
+}
+
+// GetRunEnvScopeUsage for the user scope.
+func (q *Queries) GetRunEnvUserScopeUsage(ctx context.Context, userID uuid.UUID) (GetRunEnvUserScopeUsageRow, error) {
+	row := q.db.QueryRow(ctx, getRunEnvUserScopeUsage, userID)
+	var i GetRunEnvUserScopeUsageRow
 	err := row.Scan(
 		&i.LiveCount,
 		&i.DisabledCount,
@@ -431,6 +622,73 @@ func (q *Queries) ListRunEnvVarsForRepo(ctx context.Context, arg ListRunEnvVarsF
 	items := []ListRunEnvVarsForRepoRow{}
 	for rows.Next() {
 		var i ListRunEnvVarsForRepoRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.VarID,
+			&i.Name,
+			&i.Secret,
+			&i.Description,
+			&i.Ciphertext,
+			&i.SealedWith,
+			&i.ValueBytes,
+			&i.Rev,
+			&i.DisabledAt,
+			&i.PendingDeleteAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.AadVersion,
+			&i.VaultEpoch,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRunEnvVarsForUserScope = `-- name: ListRunEnvVarsForUserScope :many
+
+SELECT r.id, r.var_id, r.name, r.secret, r.description, r.ciphertext, r.sealed_with, r.value_bytes, r.rev,
+       r.disabled_at, r.pending_delete_at, r.created_at, r.updated_at, r.aad_version, u.vault_epoch
+FROM run_env_vars r
+JOIN users u ON u.id = r.user_id
+WHERE r.user_id = $1 AND r.repo_id IS NULL AND r.retired_at IS NULL
+ORDER BY r.name, (r.pending_delete_at IS NOT NULL), r.rev DESC
+`
+
+type ListRunEnvVarsForUserScopeRow struct {
+	ID              uuid.UUID          `json:"id"`
+	VarID           uuid.UUID          `json:"var_id"`
+	Name            string             `json:"name"`
+	Secret          bool               `json:"secret"`
+	Description     string             `json:"description"`
+	Ciphertext      []byte             `json:"ciphertext"`
+	SealedWith      string             `json:"sealed_with"`
+	ValueBytes      int32              `json:"value_bytes"`
+	Rev             int32              `json:"rev"`
+	DisabledAt      pgtype.Timestamptz `json:"disabled_at"`
+	PendingDeleteAt pgtype.Timestamptz `json:"pending_delete_at"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	AadVersion      int16              `json:"aad_version"`
+	VaultEpoch      int64              `json:"vault_epoch"`
+}
+
+// PRD #4416 M4: user-scope twins of the repo queries above (repo_id IS NULL, no repo
+// parameter). The column lists match the repo queries so a handler can share its code.
+// ListRunEnvVarsForRepo for the user scope (the variables every repo of the user receives).
+func (q *Queries) ListRunEnvVarsForUserScope(ctx context.Context, userID uuid.UUID) ([]ListRunEnvVarsForUserScopeRow, error) {
+	rows, err := q.db.Query(ctx, listRunEnvVarsForUserScope, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRunEnvVarsForUserScopeRow{}
+	for rows.Next() {
+		var i ListRunEnvVarsForUserScopeRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.VarID,

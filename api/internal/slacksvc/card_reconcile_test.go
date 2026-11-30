@@ -27,7 +27,7 @@ func isGateCard(c blockCall) bool {
 }
 
 func TestCardFailedGatePostIsCompletedByThreadReconcile(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	gateFails := true
 	e.fp.blocksErr = func(c blockCall) error {
@@ -64,7 +64,7 @@ func TestCardFailedGatePostIsCompletedByThreadReconcile(t *testing.T) {
 }
 
 func TestCardDeniedGateCloseIsRetriedByThreadReconcile(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	e.steady("awaiting_approval")
 	gateTs := e.row().GateTs.String
@@ -105,7 +105,7 @@ func TestCardDeniedGateCloseIsRetriedByThreadReconcile(t *testing.T) {
 }
 
 func TestCardGateCloseDoesNotClearUntilTheEditLanded(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	e.steady("awaiting_approval")
 	gateTs := e.row().GateTs.String
@@ -123,7 +123,7 @@ func TestCardGateCloseDoesNotClearUntilTheEditLanded(t *testing.T) {
 }
 
 func TestCardPermanentCloseFailureStillClears(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	e.steady("awaiting_approval")
 	gateTs := e.row().GateTs.String
@@ -141,7 +141,7 @@ func TestCardPermanentCloseFailureStillClears(t *testing.T) {
 }
 
 func TestCardGateCloseInboundClearMidClose(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	e.steady("awaiting_approval")
 	gateTs, gen := e.row().GateTs, e.row().GateGeneration
@@ -168,7 +168,7 @@ func TestCardGateCloseInboundClearMidClose(t *testing.T) {
 }
 
 func TestCardGateCloseLegacyNullGeneration(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	e.row().GateTs, e.row().GateState = txt("g-legacy"), txt(gateStateOpen) // GateGeneration stays NULL
 	e.rc().Status = "running"
@@ -182,7 +182,7 @@ func TestCardGateCloseLegacyNullGeneration(t *testing.T) {
 }
 
 func TestCardGateCloseRestartWithPendingSet(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	// The process restarted after a close was decided but not delivered: the gate and the flag are
 	// in the database, nothing is in memory.
@@ -199,7 +199,7 @@ func TestCardGateCloseRestartWithPendingSet(t *testing.T) {
 }
 
 func TestCardGateCloseStopsWhenThePendingMarkMatchesNoRow(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	e.steady("awaiting_approval")
 	gateTs := e.row().GateTs.String
@@ -215,7 +215,7 @@ func TestCardGateCloseStopsWhenThePendingMarkMatchesNoRow(t *testing.T) {
 }
 
 func TestCardReconcileEventRunsOnlyGateQuestionAndClose(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	e.steady("awaiting_approval")
 	e.row().GateTs, e.row().GateGeneration = pgtype.Text{}, pgtype.Int4{} // the gate card was lost
@@ -266,7 +266,7 @@ func TestCardMissingDecisionSelection(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			e := newCardEnv(t, c.status)
+			e := newWriterCardEnv(t, c.status)
 			e.cl.planCount = c.count
 			rc := *e.rc()
 			rc.Status, rc.GateRevision, rc.LatestQuestionID = c.status, c.rev, c.qid
@@ -285,7 +285,7 @@ func TestCardMissingDecisionSelection(t *testing.T) {
 }
 
 func TestCardReconcileEnqueueIsOnePerRunAndNeverBlocks(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	for i := 0; i < 5; i++ {
 		e.n.enqueueReconcile(e.id)
 	}
@@ -297,7 +297,7 @@ func TestCardReconcileEnqueueIsOnePerRunAndNeverBlocks(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() {
-		e.n.enqueueReconcile(newCardEnv(t, "running").id)
+		e.n.enqueueReconcile(newWriterCardEnv(t, "running").id)
 		e.n.afterRootMoved(*e.rc())
 		close(done)
 	}()
@@ -309,7 +309,7 @@ func TestCardReconcileEnqueueIsOnePerRunAndNeverBlocks(t *testing.T) {
 }
 
 func TestCardGateCardIsNotPostedTwiceAcrossWriterAndDrain(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	e.publish("awaiting_approval")
 	e.settle()

@@ -29,6 +29,42 @@ import (
 //   - A committed delete of a users or repos row (migration 00559's triggers) empties every
 //     stored set and moves the invalidation counter in its own transaction; Publish refuses to
 //     publish a build whose counter is stale.
+//   - Failure state is per section (migrations 00565 and 00568): RecordAnalyticsPrecomputeFailure
+//     counts on the section's own row and never writes the state row. The row lives on after a
+//     publish: Publish upserts its section's row as the LAST statement of its own transaction,
+//     advancing publish_revision by one and returning failure_count to 0, so a reader of the
+//     single-statement status sees the old generation with the old count and revision, or the new
+//     generation with no failure and the next revision, never a mix. A failure write is fenced: it
+//     names the revision its attempt read and writes only while the row still carries it, in one
+//     statement pinned to READ COMMITTED (a publish by this code after the read advances the revision
+//     and makes it a skip, never a stale count, even if an invalidation follows the publish; an
+//     invalidation alone leaves the revision unchanged; an older replica's publish during a roll
+//     may leave or reset the revision, the accepted rollout risk below). Lock order is state row, then docs, then the section row (which a
+//     publish now always takes); the 00559 trigger never touches the section table. A failure record
+//     only reads the state row (no row lock), so it never waits on a deleter; it may wait on a
+//     publisher's uncommitted write of its own section row, and a publisher's upsert may wait for one
+//     in-flight failure-record statement on that row; neither can deadlock, because the failure
+//     record takes no other lock. Since new replicas' failure records no longer write the state row,
+//     the remaining causes of SQLSTATE 40001 for a REPEATABLE READ or SERIALIZABLE users/repos deleter
+//     are a publish, another users/repos delete or TRUNCATE, and (only during a mixed-version roll) an
+//     old replica's failure record, each committed on the state row after the deleter's snapshot; it
+//     fails closed. During a roll from a released version (rc.31 or earlier), old replicas back off
+//     only on the shared state-row failure_count, which new replicas no longer increment, so they
+//     do not back off on a new replica's failures: extra build attempts during the roll, never
+//     wrong data. A build with #4860 but without the fence reads its backoff from the section row,
+//     so it does back off on a new replica's failures, stale ones included. An old replica's publish
+//     does not advance the revision correctly: a released version (rc.31 or earlier) publishes only
+//     Spend and never touches the section row, and a build with #4860 but without the fence deletes
+//     the section row on publish, which can reset a revision; see migration 00568 for that accepted
+//     risk.
+
+// Phase names reported to an observer (RunBuildObserved, PublishObserved) at the point of failure.
+const (
+	AnalyticsBuildPhaseBegin   = "begin"
+	AnalyticsBuildPhaseCounter = "counter"
+	AnalyticsBuildPhaseBuild   = "build"
+	AnalyticsPublishPhase      = "publish"
+)
 
 // Session settings applied once per session with set_config(..., false). Server-side timers end
 // a session whose client vanished, so its advisory lock cannot outlive a lost process for long.
@@ -74,9 +110,15 @@ type analyticsPrecomputeHooks struct {
 	afterPublishInsert func(i int)
 	// afterPublishCommit runs after a successful COMMIT; an error simulates a lost acknowledgement.
 	afterPublishCommit func() error
+	// afterPublishRevision runs after publishTx's last statement (the section revision upsert) and
+	// before COMMIT; a non-nil error aborts the publish (the transaction rolls back).
+	afterPublishRevision func() error
 	// rollbackFault replaces the build's rollback: a non-nil error is its result and the real
 	// rollback is skipped.
 	rollbackFault func() error
+	// extraBuildSettings are appended to RunBuild's SET LOCAL statements, so a test can make one
+	// fail with the transaction already open.
+	extraBuildSettings []string
 }
 
 // AnalyticsPrecomputeSession is a hijacked connection holding the build's advisory lock. The
@@ -247,19 +289,36 @@ func (s *AnalyticsPrecomputeSession) rollback(ctx context.Context, tx pgx.Tx) er
 // inside fn, or between RunBuild returning and Publish, makes the server end the session, so the
 // build then fails.
 func (s *AnalyticsPrecomputeSession) RunBuild(ctx context.Context, fn func(ctx context.Context, s *AnalyticsSnapshot, counter int64) error) error {
+	return s.RunBuildObserved(ctx, nil, fn)
+}
+
+// RunBuildObserved is RunBuild with a failure observer. When observe is non-nil it is called at the
+// failing point, before the rollback, with AnalyticsBuildPhaseBegin (the begin or its SET LOCAL
+// failed), AnalyticsBuildPhaseCounter (the counter read failed, including a missing state row) or
+// AnalyticsBuildPhaseBuild (the error fn returned). A rollback error is never observed, and neither
+// is the "closed, broken or busy" refusal or a successful fn followed by a failed rollback.
+func (s *AnalyticsPrecomputeSession) RunBuildObserved(ctx context.Context, observe func(phase string, err error), fn func(ctx context.Context, s *AnalyticsSnapshot, counter int64) error) error {
 	if !s.Idle() {
 		return errors.New("analytics precompute: session is closed, broken or busy")
 	}
 	// JIT off for the reason RunAnalyticsSnapshot records; force_custom_plan keeps a long-lived
 	// session from planning the build statements with a generic plan.
-	tx, snap, err := beginAnalyticsTx(ctx, s.conn, []string{"SET LOCAL jit = off", "SET LOCAL plan_cache_mode = force_custom_plan"})
+	settings := append([]string{"SET LOCAL jit = off", "SET LOCAL plan_cache_mode = force_custom_plan"}, s.hooks.extraBuildSettings...)
+	tx, snap, err := beginAnalyticsTx(ctx, s.conn, settings)
 	if tx == nil {
+		if observe != nil {
+			observe(AnalyticsBuildPhaseBegin, err)
+		}
 		s.markBroken()
 		return fmt.Errorf("analytics precompute: begin build: %w", err)
 	}
 	runErr := err
-	if runErr == nil {
-		runErr = s.build(ctx, snap, fn)
+	if runErr != nil {
+		if observe != nil {
+			observe(AnalyticsBuildPhaseBegin, runErr)
+		}
+	} else {
+		runErr = s.build(ctx, snap, observe, fn)
 	}
 	if rerr := s.rollback(ctx, tx); rerr != nil {
 		return errors.Join(runErr, rerr)
@@ -267,15 +326,26 @@ func (s *AnalyticsPrecomputeSession) RunBuild(ctx context.Context, fn func(ctx c
 	return runErr
 }
 
-func (s *AnalyticsPrecomputeSession) build(ctx context.Context, snap *AnalyticsSnapshot, fn func(ctx context.Context, s *AnalyticsSnapshot, counter int64) error) error {
+func (s *AnalyticsPrecomputeSession) build(ctx context.Context, snap *AnalyticsSnapshot, observe func(phase string, err error), fn func(ctx context.Context, s *AnalyticsSnapshot, counter int64) error) error {
 	counter, err := snap.Q.ReadAnalyticsPrecomputeCounter(ctx)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return errors.New("analytics precompute: analytics_precomputed_state row is missing")
+		err = errors.New("analytics precompute: analytics_precomputed_state row is missing")
+	} else if err != nil {
+		err = fmt.Errorf("analytics precompute: read counter: %w", err)
 	}
 	if err != nil {
-		return fmt.Errorf("analytics precompute: read counter: %w", err)
+		if observe != nil {
+			observe(AnalyticsBuildPhaseCounter, err)
+		}
+		return err
 	}
-	return fn(ctx, snap, counter)
+	if err := fn(ctx, snap, counter); err != nil {
+		if observe != nil {
+			observe(AnalyticsBuildPhaseBuild, err)
+		}
+		return err
+	}
+	return nil
 }
 
 // Publish replaces the stored set of section with docs in ONE READ COMMITTED transaction: the
@@ -293,28 +363,50 @@ func (s *AnalyticsPrecomputeSession) build(ctx context.Context, snap *AnalyticsS
 // reported unresolved) and the session is closed. Any other error means the transaction failed
 // before COMMIT and nothing was published.
 func (s *AnalyticsPrecomputeSession) Publish(ctx context.Context, section string, counter int64, generatedAt time.Time, docs []AnalyticsPrecomputedDoc) error {
+	return s.PublishObserved(ctx, nil, section, counter, generatedAt, docs)
+}
+
+// PublishObserved is Publish with a failure observer. When observe is non-nil it is called with
+// AnalyticsPublishPhase and the primary error at its source: the begin error, the publishTx error
+// (before its rollback, so ErrAnalyticsPrecomputedInvalidated stays identifiable) and the commit
+// error (wrapped as ErrAnalyticsPrecomputePublishUnresolved, including an afterPublishCommit hook
+// fault). The "closed, broken or busy" refusal and a rollback error are not observed. The returned
+// errors are the same as Publish's.
+func (s *AnalyticsPrecomputeSession) PublishObserved(ctx context.Context, observe func(phase string, err error), section string, counter int64, generatedAt time.Time, docs []AnalyticsPrecomputedDoc) error {
 	if !s.Idle() {
 		return errors.New("analytics precompute: session is closed, broken or busy")
 	}
+	report := func(err error) {
+		if observe != nil {
+			observe(AnalyticsPublishPhase, err)
+		}
+	}
 	tx, err := s.conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite})
 	if err != nil {
+		err = fmt.Errorf("analytics precompute: begin publish: %w", err)
+		report(err)
 		s.markBroken()
-		return fmt.Errorf("analytics precompute: begin publish: %w", err)
+		return err
 	}
 	if perr := s.publishTx(ctx, tx, section, counter, generatedAt, docs); perr != nil {
+		report(perr)
 		if rerr := s.rollback(ctx, tx); rerr != nil {
 			return errors.Join(perr, rerr)
 		}
 		return perr
 	}
 	if err := tx.Commit(ctx); err != nil {
+		err = fmt.Errorf("%w: %w", ErrAnalyticsPrecomputePublishUnresolved, err)
+		report(err)
 		s.markBroken()
-		return fmt.Errorf("%w: %w", ErrAnalyticsPrecomputePublishUnresolved, err)
+		return err
 	}
 	if hook := s.hooks.afterPublishCommit; hook != nil {
 		if herr := hook(); herr != nil {
+			err := fmt.Errorf("%w: %w", ErrAnalyticsPrecomputePublishUnresolved, herr)
+			report(err)
 			s.markBroken()
-			return fmt.Errorf("%w: %w", ErrAnalyticsPrecomputePublishUnresolved, herr)
+			return err
 		}
 	}
 	return nil
@@ -332,7 +424,7 @@ func (s *AnalyticsPrecomputeSession) publishTx(ctx context.Context, tx pgx.Tx, s
 	} else if err != nil {
 		return fmt.Errorf("analytics precompute: read counter: %w", err)
 	}
-	n, err := q.GuardAnalyticsPrecomputePublish(ctx, counter)
+	n, err := q.GuardAnalyticsPrecomputePublish(ctx, GuardAnalyticsPrecomputePublishParams{Section: section, Invalidation: counter})
 	if err != nil {
 		return fmt.Errorf("analytics precompute: guard: %w", err)
 	}
@@ -356,33 +448,86 @@ func (s *AnalyticsPrecomputeSession) publishTx(ctx context.Context, tx pgx.Tx, s
 			hook(i)
 		}
 	}
+	// LAST statement: the section's revision is advanced (and its failure state cleared) in the same
+	// transaction as its new set. It is the last lock taken (state row, docs, section row), and the
+	// state row lock is still held.
+	if err := q.AdvanceAnalyticsPrecomputeSectionRevision(ctx, section); err != nil {
+		return fmt.Errorf("analytics precompute: advance section revision: %w", err)
+	}
+	if hook := s.hooks.afterPublishRevision; hook != nil {
+		if err := hook(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-// RecordAnalyticsPrecomputeFailure counts one failed build on the state row. A missing state row
-// (0 rows updated) is an error.
-func RecordAnalyticsPrecomputeFailure(ctx context.Context, db DBTX, at time.Time) error {
-	n, err := New(db).RecordAnalyticsPrecomputeFailure(ctx, pgtype.Timestamptz{Time: at, Valid: true})
+// AnalyticsTxBeginner starts a transaction. *pgxpool.Pool and *pgxpool.Conn satisfy it.
+type AnalyticsTxBeginner interface {
+	BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error)
+}
+
+// RecordAnalyticsPrecomputeFailure counts one failed build on section's own row, fenced by the publish
+// revision the attempt read. expectedRevision nil is unfenced; otherwise the write happens only while
+// the section's current revision (0 when it has no row) still equals it. recorded is false when the
+// fence skipped the write (err is nil then). A missing state row is an error.
+//
+// It runs one statement in a READ COMMITTED read-write transaction, pinned here so the fence never
+// depends on the session or server default_transaction_isolation: under REPEATABLE READ the race
+// with a publish would raise SQLSTATE 40001 instead of skipping.
+func RecordAnalyticsPrecomputeFailure(ctx context.Context, db AnalyticsTxBeginner, section string, at time.Time, expectedRevision *int64) (recorded bool, err error) {
+	tx, err := db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite})
 	if err != nil {
-		return fmt.Errorf("analytics precompute: record failure: %w", err)
+		return false, fmt.Errorf("analytics precompute: record failure: begin: %w", err)
 	}
-	if n == 0 {
-		return errors.New("analytics precompute: analytics_precomputed_state row is missing")
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), analyticsPrecomputeRollbackTimeout)
+		defer cancel()
+		_ = tx.Rollback(rctx) // a no-op (pgx.ErrTxClosed) after a successful commit
+	}()
+	recorded, err = recordAnalyticsPrecomputeFailureTx(ctx, tx, section, at, expectedRevision)
+	if err != nil {
+		return false, err
 	}
-	return nil
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("analytics precompute: record failure: commit: %w", err)
+	}
+	return recorded, nil
+}
+
+// recordAnalyticsPrecomputeFailureTx runs the fenced statement on tx, which must be READ COMMITTED.
+func recordAnalyticsPrecomputeFailureTx(ctx context.Context, tx pgx.Tx, section string, at time.Time, expectedRevision *int64) (bool, error) {
+	var rev pgtype.Int8
+	if expectedRevision != nil {
+		rev = pgtype.Int8{Int64: *expectedRevision, Valid: true}
+	}
+	row, err := New(tx).RecordAnalyticsPrecomputeFailure(ctx, RecordAnalyticsPrecomputeFailureParams{
+		Section: section, At: pgtype.Timestamptz{Time: at, Valid: true}, ExpectedRevision: rev})
+	if err != nil {
+		return false, fmt.Errorf("analytics precompute: record failure: %w", err)
+	}
+	if !row.StatePresent {
+		return false, errors.New("analytics precompute: analytics_precomputed_state row is missing")
+	}
+	return row.Recorded, nil
 }
 
 // AnalyticsPrecomputeState is what a scheduler decides a build from: how many of a section's keys
-// are stored, the oldest generated_at among them, and the shared failure status. A zero time means
+// are stored, the oldest generated_at among them, and that section's own failure status. A zero time means
 // NULL (no stored key, or no recorded failure).
 type AnalyticsPrecomputeState struct {
 	Present           int64
 	OldestGeneratedAt time.Time
 	FailureCount      int32
 	LastFailureAt     time.Time
+	// PublishRevision is the section row's publish_revision (0 when the section has no row).
+	PublishRevision int64
 }
 
-// ReadAnalyticsPrecomputeStatus reads the state of section's keys in one statement on db.
+// ReadAnalyticsPrecomputeStatus reads the state of section's keys in one statement on db. The
+// failure fields are the section's own (0 and NULL when it has no row or a count-0 row);
+// PublishRevision is the row's publish_revision: 0 when it has no row or no publish has advanced
+// it yet (a failure-only or pre-00568 row); a publish leaves it at 1 or higher.
 func ReadAnalyticsPrecomputeStatus(ctx context.Context, db DBTX, section string, keys []string) (AnalyticsPrecomputeState, error) {
 	row, err := New(db).AnalyticsPrecomputeStatus(ctx, AnalyticsPrecomputeStatusParams{Section: section, Keys: keys})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -391,7 +536,7 @@ func ReadAnalyticsPrecomputeStatus(ctx context.Context, db DBTX, section string,
 	if err != nil {
 		return AnalyticsPrecomputeState{}, fmt.Errorf("analytics precompute: read status: %w", err)
 	}
-	st := AnalyticsPrecomputeState{Present: row.Present, FailureCount: row.FailureCount}
+	st := AnalyticsPrecomputeState{Present: row.Present, FailureCount: row.FailureCount, PublishRevision: row.PublishRevision}
 	if row.OldestGeneratedAt.Valid {
 		st.OldestGeneratedAt = row.OldestGeneratedAt.Time
 	}

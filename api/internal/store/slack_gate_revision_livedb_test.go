@@ -12,7 +12,7 @@ import (
 )
 
 // This file is the live-DB half of PRD #1795 M5's Slack store surface: GetSlackRunContext's
-// r.gate_revision column and SetSlackRunGateGen's revision stamp and its generation/revision
+// r.gate_revision column and SetSlackRunGateGenUnclaimed's revision stamp and its generation/revision
 // guard, EXECUTED against a real Postgres. The slacksvc fakes model the guard; only this file
 // proves the statement admits and refuses the rows the fakes assume. Skipped unless
 // UZI_TEST_DATABASE_URL points at a throwaway Postgres (./e2e/run-store-it.sh provides one).
@@ -31,14 +31,14 @@ func sgrAnchor(t *testing.T, fx *wpFixture, gateRevision int64) uuid.UUID {
 
 // sgrWrite runs the guarded fresh-gate write; rev 0 passes a NULL revision.
 func sgrWrite(fx *wpFixture, id uuid.UUID, ts string, gen int32, rev int64) (store.SlackRunMessage, error) {
-	p := store.SetSlackRunGateGenParams{
+	p := store.SetSlackRunGateGenUnclaimedParams{
 		RunID: id, ChannelID: "D1", RootTs: "root-" + id.String(), GateTs: pgtype.Text{String: ts, Valid: true}, GateState: pgtype.Text{String: "open", Valid: true},
 		GateGeneration: pgtype.Int4{Int32: gen, Valid: true},
 	}
 	if rev > 0 {
 		p.GateRevision = pgtype.Int8{Int64: rev, Valid: true}
 	}
-	return fx.q.SetSlackRunGateGen(fx.ctx, p)
+	return fx.q.SetSlackRunGateGenUnclaimed(fx.ctx, p)
 }
 
 // sgrStored reads the anchor back, so a refused write is proven to have left the row untouched.
@@ -163,14 +163,19 @@ func TestSetSlackRunGateGenRevisionLiveDB(t *testing.T) {
 		sgrWantAnchor(t, sgrStored(t, fx, id), "g", 2, 3)
 	})
 
-	t.Run("a legacy anchor keeps the generation-only guard", func(t *testing.T) {
+	t.Run("a legacy anchor reads as revision zero", func(t *testing.T) {
 		fx := newWPFixture(t)
 		id := sgrAnchor(t, fx, 4)
 		if _, err := sgrWrite(fx, id, "legacy", 2, 0); err != nil {
 			t.Fatalf("seed write: %v", err)
 		}
-		_, err := sgrWrite(fx, id, "rev", 2, 4)
-		sgrWantRefused(t, err, "an equal-generation write over a NULL-revision anchor")
-		sgrWantAnchor(t, sgrStored(t, fx, id), "legacy", 2, 0)
+		_, err := sgrWrite(fx, id, "null", 2, 0)
+		sgrWantRefused(t, err, "a NULL-revision write over a NULL-revision anchor at the same generation")
+		if _, err := sgrWrite(fx, id, "rev", 2, 4); err != nil {
+			t.Fatalf("a real revision at the same generation must replace a legacy anchor: %v", err)
+		}
+		sgrWantAnchor(t, sgrStored(t, fx, id), "rev", 2, 4)
+		_, err = sgrWrite(fx, id, "dup", 2, 4)
+		sgrWantRefused(t, err, "a repeat of the same revision")
 	})
 }

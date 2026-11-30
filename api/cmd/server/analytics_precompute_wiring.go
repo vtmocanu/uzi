@@ -21,9 +21,7 @@ func wireAnalyticsPrecompute(ctx context.Context, pool *pgxpool.Pool, interval t
 	if interval <= 0 {
 		return passes, nil
 	}
-	sched := analyticsprecompute.New(pool, interval, []analyticsprecompute.Section{{
-		Name: handler.AllTimeSpendSection, Keys: handler.AllTimeSpendKeys(), Build: handler.BuildAllTimeSpendDocs,
-	}})
+	sched := analyticsprecompute.New(pool, interval, handler.AllTimeSections())
 	sched.Start(ctx)
 	pass := sweeper.Pass{Name: "analytics_precompute", Run: sched.Pass}
 	if len(passes) == 0 {

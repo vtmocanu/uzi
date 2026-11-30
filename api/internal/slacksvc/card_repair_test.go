@@ -16,7 +16,7 @@ import (
 // Repair pass on PRD #4845: the verified-DM seam on first roots and replacements, the notice fence
 // order, the writer's handoff to the drain, telemetry on a final card and the link-confirm paging.
 
-func invalidBlocksThenRelink(e *cardEnv, to string) func(thread string, blks []slack.Block) error {
+func invalidBlocksThenRelink(e *writerCardEnv, to string) func(thread string, blks []slack.Block) error {
 	return func(thread string, blks []slack.Block) error {
 		if thread == "" && hasPlanBlock(blks) {
 			e.cl.slackID = to // the owner relinks while the first request is in flight
@@ -29,7 +29,7 @@ func invalidBlocksThenRelink(e *cardEnv, to string) func(thread string, blks []s
 // The plan-list retry of a first root is its own verified send: an owner who relinked during the
 // rejected request gets nothing from it, and nothing reaches the old DM.
 func TestCardFirstRootInvalidBlocksRetryIsVerifiedAgain(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.fp.postErr = invalidBlocksThenRelink(e, "U2")
 	e.publish("running")
 	e.writer()
@@ -42,7 +42,7 @@ func TestCardFirstRootInvalidBlocksRetryIsVerifiedAgain(t *testing.T) {
 }
 
 func TestCardReplacementInvalidBlocksRetryIsVerifiedAgain(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	e.cl.slackID = "U2" // the owner relinked: the anchor is replaced in D2
 	e.fp.postErr = invalidBlocksThenRelink(e, "U3")
@@ -57,7 +57,7 @@ func TestCardReplacementInvalidBlocksRetryIsVerifiedAgain(t *testing.T) {
 // A first root goes only to the DM the writer verified: an owner who relinked between that
 // verification and the post is a mismatch, not a recipient.
 func TestCardFirstRootToAChangedRecipientIsNotPosted(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.src.onRead = func() { e.cl.slackID = "U2" } // after the writer's VerifiedDM, before the post
 	e.publish("running")
 	e.writer()
@@ -74,7 +74,7 @@ func TestCardFirstRootToAChangedRecipientIsNotPosted(t *testing.T) {
 }
 
 func TestCardReplacementToAChangedRecipientIsNotPosted(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	e.cl.slackID = "U2"
 	e.src.onRead = func() { e.cl.slackID = "U3" }
@@ -89,7 +89,7 @@ func TestCardReplacementToAChangedRecipientIsNotPosted(t *testing.T) {
 // The drain reaches a run before the writer has made its root and drops the state event; the
 // reconcile the writer hands over after creating the root is what posts the open question.
 func TestCardQuestionIsPostedOnceThroughTheReconcileHandoff(t *testing.T) {
-	e := newCardEnv(t, "awaiting_input")
+	e := newWriterCardEnv(t, "awaiting_input")
 	e.rc().LatestQuestionID = "q-1"
 	e.cl.question = questionJSON(t, "q-1", questionItem())
 	e.publish("awaiting_input")
@@ -116,7 +116,7 @@ func TestCardQuestionIsPostedOnceThroughTheReconcileHandoff(t *testing.T) {
 // to the same DM channel is still a different recipient.
 func TestCardFirstRootAndReplacementRefuseARelinkToTheSameChannel(t *testing.T) {
 	t.Run("first root", func(t *testing.T) {
-		e := newCardEnv(t, "running")
+		e := newWriterCardEnv(t, "running")
 		e.fp.dmFor["U2"] = "D1" // same channel, different Slack id
 		e.src.onRead = func() { e.cl.slackID = "U2" }
 		e.publish("running")
@@ -126,7 +126,7 @@ func TestCardFirstRootAndReplacementRefuseARelinkToTheSameChannel(t *testing.T) 
 		}
 	})
 	t.Run("replacement", func(t *testing.T) {
-		e := newCardEnv(t, "running")
+		e := newWriterCardEnv(t, "running")
 		e.fp.dmFor["U3"] = "D2" // same channel as U2, different Slack id
 		e.steady("running")
 		e.cl.slackID = "U2" // relinked: the anchor is replaced, in D2
@@ -184,7 +184,7 @@ func TestHandleNotifyFenceRunsAfterTheFinalDMResolve(t *testing.T) {
 // The writer's handoff event and the run's own state event can both reach the drain with the root
 // in place: the terminal reply is posted once, whichever order the root and the event arrive in.
 func TestCardTerminalReplyPostsOnceWhenWriterAndDrainBothSeeTheEvent(t *testing.T) {
-	threadPosts := func(e *cardEnv) int {
+	threadPosts := func(e *writerCardEnv) int {
 		n := 0
 		for _, c := range e.fp.blocks {
 			if c.thread != "" {
@@ -194,7 +194,7 @@ func TestCardTerminalReplyPostsOnceWhenWriterAndDrainBothSeeTheEvent(t *testing.
 		return n
 	}
 	t.Run("root before the event is drained", func(t *testing.T) {
-		e := newCardEnv(t, "running")
+		e := newWriterCardEnv(t, "running")
 		e.rc().Status = "completed"
 		e.n.PublishState(e.id, "completed") // the event is queued and the run marked
 		e.writer()                          // the writer creates the card first
@@ -205,7 +205,7 @@ func TestCardTerminalReplyPostsOnceWhenWriterAndDrainBothSeeTheEvent(t *testing.
 		}
 	})
 	t.Run("event drained before the root", func(t *testing.T) {
-		e := newCardEnv(t, "running")
+		e := newWriterCardEnv(t, "running")
 		e.rc().Status = "completed"
 		e.n.PublishState(e.id, "completed")
 		e.drain() // no anchor yet: the drain hands the run to the writer
@@ -220,7 +220,7 @@ func TestCardTerminalReplyPostsOnceWhenWriterAndDrainBothSeeTheEvent(t *testing.
 
 // A telemetry mark on a finalized card costs no Slack call, even with a cold DM cache.
 func TestCardTelemetryOnAFinalCardOpensNoDM(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	e.publish("completed")
 	e.settle()
@@ -239,7 +239,7 @@ func TestCardTelemetryOnAFinalCardOpensNoDM(t *testing.T) {
 
 // A user with more runs than one page has every run marked on link confirm.
 func TestCardLinkConfirmMarksEveryRunAcrossPages(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.cl.user = store.User{ID: e.rc().UserID}
 	e.cl.slackID = "U1"
 	e.cl.userRuns = nil

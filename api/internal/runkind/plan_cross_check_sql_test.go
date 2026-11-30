@@ -33,6 +33,7 @@ func TestPlanCrossCheckInsertParity(t *testing.T) {
 		"CreateChatRun": true, "CreateChatContinueRun": true, "CreateJobRun": true,
 		"CreateJudgeRun": true, "CreateTaskRun": true, "CreateThenFixRun": true,
 		"CreateTaskReviewRun": true, "CreatePlanCrossCheckChild": true, "CreateCodeCrossCheckChild": true,
+		"AdmitEvalTrial": true,
 	}
 	paths, err := filepath.Glob(filepath.Join("..", "store", "queries", "*.sql"))
 	if err != nil {

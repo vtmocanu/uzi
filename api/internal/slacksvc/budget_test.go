@@ -18,20 +18,20 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-type fakeClock struct {
+type budgetClock struct {
 	mu sync.Mutex
 	t  time.Time
 }
 
-func (c *fakeClock) now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
-func (c *fakeClock) advance(d time.Duration) {
+func (c *budgetClock) now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+func (c *budgetClock) advance(d time.Duration) {
 	c.mu.Lock()
 	c.t = c.t.Add(d)
 	c.mu.Unlock()
 }
 
-func newTestBudget() (*SlackBudget, *fakeClock) {
-	c := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+func newTestBudget() (*SlackBudget, *budgetClock) {
+	c := &budgetClock{t: time.Unix(1_700_000_000, 0)}
 	return newSlackBudget(c.now), c
 }
 
@@ -613,7 +613,7 @@ func TestPosterSharedBudgetUnderWriterDrainAndInboundContention(t *testing.T) {
 // Slack refuses spends a token, and the retry needs another one.
 func TestCardInvalidBlocksRetryIsAdmittedIndependently(t *testing.T) {
 	run := func(t *testing.T, left int) (calls int64, retried bool) {
-		e := newCardEnv(t, "running")
+		e := newWriterCardEnv(t, "running")
 		e.steady("running")
 		b, _ := newTestBudget()
 		drainTo(t, b, left)

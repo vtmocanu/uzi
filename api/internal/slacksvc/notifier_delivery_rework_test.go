@@ -41,9 +41,10 @@ func TestApproveOnInvalidatedAnchorSameDMIsRefused(t *testing.T) {
 	}
 	// Control: the same press on the live anchor approves.
 	e.ls.row.DeliveryInvalidatedAt = pgtype.Timestamptz{}
+	sub.cl = newFakeClaimer(*e.ls.row) // the approve goes through the shared claim flow (PRD #4847)
 	g.HandleBlockAction(context.Background(), a)
-	if len(sub.approvals) != 1 {
-		t.Fatalf("control: a live anchor must approve: %+v", sub.approvals)
+	if len(sub.cl.submits) != 1 || sub.cl.submits[0].Kind != GateClaimApprove {
+		t.Fatalf("control: a live anchor must approve: %+v", sub.cl.submits)
 	}
 }
 
@@ -351,7 +352,7 @@ func TestFencedSilentClearMissEndsTheEvent(t *testing.T) {
 func TestHealthRedriveFencedMissSkipsTheNudge(t *testing.T) {
 	for _, tc := range []struct{ name, status, miss string }{
 		{"question record", "awaiting_input", "SetSlackRunQuestion"},
-		{"gate record", "awaiting_approval", "SetSlackRunGateGen"},
+		{"gate record", "awaiting_approval", "SetSlackRunGateGenUnclaimed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, miss := range []bool{true, false} {
@@ -415,7 +416,7 @@ func TestHealthNudgeMovedAnchorFencedMissSkipsTheNudge(t *testing.T) {
 	e.state("awaiting_approval")
 	hp := &hookPoster{fakePoster: e.fp, atTs: e.ls.row.RootTs, onUpdate: func() { e.relink("U2") }}
 	e.n = NewNotifier(e.ls, hp, fixedBase, nil)
-	e.ls.forceMiss = "SetSlackRunGateGen"
+	e.ls.forceMiss = "SetSlackRunGateGenUnclaimed"
 	m := e.mark()
 	e.health("stalled", true)
 

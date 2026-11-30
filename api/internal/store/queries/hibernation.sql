@@ -126,7 +126,9 @@ DELETE FROM hibernation_wakes WHERE run_id = @run_id AND worker_id = @worker_id;
 SELECT EXISTS (
     SELECT 1 FROM hibernation_wakes hw
     JOIN runs r ON r.id = hw.run_id
+    JOIN workers w ON w.id = hw.worker_id
     WHERE hw.worker_id = @worker_id AND r.status = 'queued'
+      AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
       -- #4628: a wake naming a worker that ClaimRun now refuses (post-seed predecessor exclusion) is no demand.
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes t WHERE t.run_id = r.id AND t.state IN ('seeded', 'superseded')
             AND (t.predecessor_worker_id = @worker_id
@@ -142,15 +144,18 @@ SELECT status FROM runs WHERE id = @id FOR SHARE;
 -- name: HibernationWakeProvenanceAdmits :one
 -- Read after LockRunForShare on the same READ COMMITTED transaction. The separate
 -- statement observes any claim/requeue committed while the run lock was awaited.
-SELECT COALESCE(fn_codex_claim_provenance_admits(r, @worker_id::uuid), false)::boolean AS admitted
+SELECT (COALESCE(fn_codex_claim_provenance_admits(r, @worker_id::uuid), false)
+        AND (r.kind <> 'eval_trial' OR EXISTS (
+            SELECT 1 FROM workers w WHERE w.id = @worker_id AND 'eval_trial_v1' = ANY(w.protocol_capabilities)
+        )))::boolean AS admitted
 FROM runs r WHERE r.id = @run_id;
 
 -- name: ListStaleHibernationWakes :many
 -- Release candidates (PRD #4205 "One wake per pending run"): a wake row lives until its run is no
 -- longer queued or no longer admits its recorded worker under claim provenance. A run that left
 -- 'queued' (claimed, cancelled, finished) qualifies, and so does a row whose worker is hibernated
--- or preparing again, or has lost the frozen provider's engine protocol (the wake can no longer
--- serve the run). An awake worker's row is kept while
+-- or preparing again, or no longer advertises the required provider or eval trial protocol.
+-- An awake worker's row is kept while
 -- the queued run still admits it, so one pending run never wakes a valid worker twice.
 -- A deleted run's row goes with it (ON DELETE CASCADE). The caller re-checks under the locks.
 SELECT hw.run_id, hw.worker_id
@@ -159,6 +164,7 @@ JOIN runs r ON r.id = hw.run_id
 JOIN workers w ON w.id = hw.worker_id
 WHERE r.status <> 'queued' OR w.hibernation_state IN ('hibernated', 'preparing')
    OR NOT fn_codex_claim_provenance_admits(r, hw.worker_id)
+   OR (r.kind = 'eval_trial' AND ('eval_trial_v1' = ANY(w.protocol_capabilities)) IS NOT TRUE)
    OR (r.model_provider_key_mode IS NOT NULL AND NOT CASE r.harness
        WHEN 'claude' THEN 'claude_provider_v1' = ANY(w.protocol_capabilities)
                         AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities))
@@ -209,6 +215,7 @@ SELECT EXISTS (
             @cross_check_evaluated_at::timestamptz, @cross_check_affinity_cutoff::timestamptz,
             @ephemeral_lease::interval, false, @codex_curated_models::text[]) adm ON adm.worker_id = w.id
     WHERE hw.run_id = @run_id
+      AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
       AND hw.first_woken_at > now() - @wake_timeout::interval
       -- The waking worker must accept intake as if awake (fn_worker_accepts_new_intake minus its
       -- hibernation clause) and be forge-origin eligible, exactly as the demand query requires of a
@@ -247,7 +254,8 @@ SELECT EXISTS (
 --
 -- The hibernation_wakes anti-join sits before LIMIT so recorded wakes cannot crowd out demand. A
 -- row stays until its run leaves 'queued', so a run that already woke once never wakes again, unless
--- the row's worker is hibernated or preparing again: such a row is stale and does not exclude the run.
+-- the row's worker is hibernated or preparing again, or no longer supports eval trials for a
+-- queued trial. Such a row is stale and does not exclude the run.
 -- @ephemeral_lease is the configured ephemeral lease: a run an online leased ephemeral worker can
 -- take via its lease is not demand.
 WITH checker_template_pins AS MATERIALIZED (
@@ -307,6 +315,7 @@ CROSS JOIN LATERAL (
            -- ClaimRun's docker allowlist and effective-capability conjunct.
            AND fn_worker_can_claim(COALESCE(w.docker_enabled, false), @docker_repo_allowlist::uuid[], r.repo_id, r.kind, w.capabilities, r.required_capabilities, true)
            AND fn_forge_origin_eligible(w, r, now())
+           AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
            -- ClaimRun's job-runner clause.
            AND (r.kind <> 'job'
                 OR (NOT COALESCE(w.docker_enabled, false) AND 'job_runner_v1' = ANY(w.protocol_capabilities)
@@ -347,7 +356,8 @@ WHERE r.status = 'queued'
   AND cw.wake_worker_id IS NOT NULL
   AND NOT EXISTS (SELECT 1 FROM workers w2 WHERE w2.ephemeral AND w2.ephemeral_run_id = r.id)
   AND NOT EXISTS (SELECT 1 FROM hibernation_wakes hw JOIN workers hww ON hww.id = hw.worker_id
-                  WHERE hw.run_id = r.id AND hww.hibernation_state NOT IN ('hibernated', 'preparing'))
+                  WHERE hw.run_id = r.id AND hww.hibernation_state NOT IN ('hibernated', 'preparing')
+                    AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(hww.protocol_capabilities)))
 ORDER BY fn_run_priority(r.kind, r.priority, r.created_at < @background_grace_cutoff) DESC, r.created_at ASC
 LIMIT @max_rows;
 
@@ -359,7 +369,9 @@ LIMIT @max_rows;
 SELECT EXISTS (
     SELECT 1 FROM hibernation_wakes hw
     JOIN workers w ON w.id = hw.worker_id
+    JOIN runs r ON r.id = hw.run_id
     WHERE hw.run_id = @run_id
+      AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
       AND w.hibernation_state = 'waking'
       AND w.wake_error IS NULL
 )::boolean AS waking;

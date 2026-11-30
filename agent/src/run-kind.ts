@@ -56,6 +56,7 @@ interface CompletionLineCtx {
  *   ref interpolations go through codeSpan (closing keywords broken, backticks fenced).
  */
 interface RunKindProfile {
+  delivery?: "eval_artifact";
   cloneBranch?: (claim: ClaimResponse, runId: string) => { branch: string; slug: string } | undefined;
   mrTitle?: (claim: ClaimResponse) => string | undefined;
   completionLine?: (claim: ClaimResponse, ctx: CompletionLineCtx) => string | undefined;
@@ -105,6 +106,10 @@ export function deriveCloneKey(id: CloneIdentity): { branch: string; slug: strin
     }
     case "prompt": {
       const branch = `uzi/prompt-${id.runId}`;
+      return { branch, slug: slugify(branch) };
+    }
+    case "eval_trial": {
+      const branch = `uzi/eval-trial-${id.runId}`;
       return { branch, slug: slugify(branch) };
     }
     case "cross_check": {
@@ -186,8 +191,12 @@ export const RUN_KIND_PROFILES: Record<RunKind, RunKindProfile> = {
       "Ad-hoc scheduled prompt run (PRD #241) from a schedule's stored prompt. There is no tracking issue, so this PR closes nothing.",
   },
 
-  // A cross-check is a repo-backed, report-only child. Its profile supplies
-  // only the child's private clone identity.
+  eval_trial: {
+    delivery: "eval_artifact",
+    cloneBranch: (_claim, runId) => deriveCloneKey({ kind: "eval_trial", runId }),
+  },
+
+  // A cross-check is a repo-backed, report-only child with a private clone.
   cross_check: {
     cloneBranch: (_claim, runId) => deriveCloneKey({ kind: "cross_check", runId }),
   },

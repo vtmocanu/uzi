@@ -113,7 +113,7 @@ func mrkdwnText(s string) *slack.TextBlockObject {
 	return slack.NewTextBlockObject(slack.MarkdownType, s, false, false)
 }
 
-func plainText(s string) *slack.TextBlockObject {
+func cardPlainText(s string) *slack.TextBlockObject {
 	return slack.NewTextBlockObject(slack.PlainTextType, s, true, false)
 }
 
@@ -160,7 +160,7 @@ func cardBlocks(v cardView, base string, nonce func() string) (blocks []slack.Bl
 	if v.Emoji != "" {
 		head = v.Emoji + " " + head
 	}
-	blocks = append(blocks, slack.NewSectionBlock(plainText(head), nil, nil, slack.SectionBlockOptionBlockID("card_status")))
+	blocks = append(blocks, slack.NewSectionBlock(cardPlainText(head), nil, nil, slack.SectionBlockOptionBlockID("card_status")))
 
 	if v.Terminal {
 		blocks = append(blocks, terminalBlocks(v)...)
@@ -200,7 +200,7 @@ func liveBlocks(v cardView, nonce func() string) []slack.Block {
 	}
 	if v.QueueWhy != "" {
 		if why := cardText(v.QueueWhy, cardShortMax); why != "" {
-			blocks = append(blocks, slack.NewContextBlock("card_queue", plainText("Reason: "+why)))
+			blocks = append(blocks, slack.NewContextBlock("card_queue", cardPlainText("Reason: "+why)))
 		}
 	}
 
@@ -248,7 +248,7 @@ func liveBlocks(v cardView, nonce func() string) []slack.Block {
 			}
 		}
 		if len(parts) > 0 {
-			elems = append(elems, plainText(strings.Join(parts, " · ")))
+			elems = append(elems, cardPlainText(strings.Join(parts, " · ")))
 		}
 		blocks = append(blocks, slack.NewContextBlock("card_activity", elems...))
 	}
@@ -308,7 +308,7 @@ func detailElements(v cardView) []slack.MixedElement {
 		elems = append(elems, mrkdwnText("⚠️ "+ScrubSecrets(v.HealthLabel)))
 	}
 	if e := engineText(v); e != "" {
-		elems = append(elems, plainText(e))
+		elems = append(elems, cardPlainText(e))
 	}
 	elems = append(elems, usageElements(v)...)
 	if v.MRURL != "" {

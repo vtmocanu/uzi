@@ -21,7 +21,7 @@ import (
 // A decision pass during which telemetry marks land must leave only telemetry behind: the 20 s
 // floor applies to what is left, however many passes follow.
 func TestCardTelemetryMarksDuringADecisionPassKeepTheFloor(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	base := e.edits()
 	e.src.onRead = func() { // a telemetry mark lands during every read
@@ -59,7 +59,7 @@ func rejectPlanOnTopLevelPosts(thread string, blks []slack.Block) error {
 }
 
 func TestCardCreateRetriesOnceWithPlanListAndRemembers(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.fp.postErr = rejectPlanOnTopLevelPosts
 	e.steady("running")
 	if len(e.fp.posted) != 2 || !hasPlanBlock(e.fp.posted[0]) || hasPlanBlock(e.fp.posted[1]) {
@@ -80,7 +80,7 @@ func TestCardCreateRetriesOnceWithPlanListAndRemembers(t *testing.T) {
 }
 
 func TestCardReplaceRetriesOnceWithPlanListAndRemembers(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	e.fp.postErr = rejectPlanOnTopLevelPosts
 	posts := len(e.fp.posted)
@@ -121,9 +121,9 @@ func (p *perRunStore) GetSlackDeliveryForUser(ctx context.Context, u uuid.UUID) 
 	return p.cardLive.GetSlackDeliveryForUser(ctx, u)
 }
 
-func unlinkedEnv(t *testing.T) (*cardEnv, []uuid.UUID) {
+func unlinkedEnv(t *testing.T) (*writerCardEnv, []uuid.UUID) {
 	t.Helper()
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	st := &perRunStore{cardLive: e.cl, unlinkedUser: uuid.New(), unlinked: map[uuid.UUID]bool{}}
 	e.n.store = st
@@ -169,7 +169,7 @@ func TestCardUnlinkedTelemetryDoesNotStarveALinkedRun(t *testing.T) {
 }
 
 func TestCardUndeliverableOwnerIsBackedOffUntilRelinked(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.cl.slackID = ""
 	e.publish("running")
 	e.settle()
@@ -196,13 +196,13 @@ func TestCardUndeliverableOwnerIsBackedOffUntilRelinked(t *testing.T) {
 // admitNowPoster says the budget has a token right now, so only the writer's own floor paces a retry.
 type admitNowPoster struct {
 	*cardPoster
-	clk *fakeClock
+	clk *budgetClock
 }
 
 func (p *admitNowPoster) NextAdmission(string, Priority) time.Time { return p.clk.now() }
 
 func TestCardGateCloseRetriesBackOffAndDouble(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	e.steady("awaiting_approval")
 	gateTs := e.row().GateTs.String
@@ -272,7 +272,7 @@ func discardQueue(n *Notifier) {
 	}
 }
 
-func gateInThread(e *cardEnv, root string) bool {
+func gateInThread(e *writerCardEnv, root string) bool {
 	for _, b := range e.fp.blocks {
 		if b.thread == root && len(b.actionIDs) > 0 {
 			return true
@@ -282,7 +282,7 @@ func gateInThread(e *cardEnv, root string) bool {
 }
 
 func TestCardFullQueueAfterRootMovedRemarksTheRun(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.withPlan()
 	e.steady("running")
 	e.cl.slackID = "U2"
@@ -305,7 +305,7 @@ func TestCardFullQueueAfterRootMovedRemarksTheRun(t *testing.T) {
 }
 
 func TestCardFullQueueOnReconcileRemarksTheRun(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.withPlan()
 	e.steady("running")
 	e.rc().Status = "awaiting_approval"
@@ -327,7 +327,7 @@ func TestCardFullQueueOnReconcileRemarksTheRun(t *testing.T) {
 }
 
 func TestCardEmptyFingerprintNeverMatchesAndIsStoredNull(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.n.cards.fingerprint = func(string, []slack.Block) string { return "" }
 	e.steady("running")
 	if len(e.cl.upserted) != 1 || e.cl.upserted[0].CardFingerprint.Valid {
@@ -347,7 +347,7 @@ func TestCardEmptyFingerprintNeverMatchesAndIsStoredNull(t *testing.T) {
 
 // A run with no recorded write must not win every tie against runs whose last write is known.
 func TestCardNeverWrittenRunDoesNotWinTiesAgainstTheOldestWrite(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	e.clk.advance(25 * time.Second)
 	other := uuid.New() // never written

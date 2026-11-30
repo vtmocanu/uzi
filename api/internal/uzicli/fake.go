@@ -709,6 +709,10 @@ type FakeClient struct {
 	// records the repo id it was asked about.
 	RepoEnvResult         apitypes.RunEnvListDTO
 	LastListRepoEnvRepoID string
+	// User-level run variables (PRD #4416 M4): ListMyEnv returns MyEnvResult (or Err) and
+	// counts its calls.
+	MyEnvResult    apitypes.RunEnvListDTO
+	ListMyEnvCalls int
 	// Issue tracker CLI reads (PRD #4173 M6): the canned connections and states replies;
 	// LastIssueTrackerStatesRepoID records the repo id the states read was asked about.
 	IssueTrackerConnections      []IssueTrackerConnection

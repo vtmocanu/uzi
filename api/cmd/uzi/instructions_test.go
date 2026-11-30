@@ -365,7 +365,7 @@ var knownInstructions = []knownInstruction{
 		command:  "uzi vault unlock",
 		evidence: evidenceGoTest,
 		where:    "TestVaultUnlockPrompt",
-		note: "RUNTIME: `uzi repo env list` prints it to stderr when the list reports vault_locked " +
+		note: "RUNTIME: `uzi repo env list` and `uzi env list` print it to stderr when the list reports vault_locked " +
 			"(repo.go vaultLockedNote), on its own indented line, with the caller's --context/--url appended. " +
 			"TestVaultUnlockPrompt executes the real cobra command against a fake client, " +
 			"asserting the password prompt, one unlock call and \"Vault unlocked.\".",

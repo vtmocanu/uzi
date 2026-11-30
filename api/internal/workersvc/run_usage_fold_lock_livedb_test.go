@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -150,23 +152,73 @@ func TestRunUsageFoldInvalidatedByRefoldLiveDB(t *testing.T) {
 	})
 }
 
-// waitLockWait polls until some backend waits on a Lock inside fn_run_usage_fold_lock or in
-// the refold's runs-row lock (LockRunForUsageRefold).
-func (f *foldLockFixture) waitLockWait(t *testing.T) {
+// waitSel selects the waiting backend: one backend by pid (a connection the test acquired), or
+// by the unique application_name of a dedicated pool (RefoldRunUsage opens its own transaction).
+type waitSel struct {
+	pid uint32
+	app string
+}
+
+// waitLockWait polls (autocommit, from the shared pool) until exactly one backend matching sel
+// waits on a Lock that the holder backend is among the blockers of. A selector matching several
+// waiting backends is ambiguous and fails; finished (nil = never) ending first fails too.
+func (f *foldLockFixture) waitLockWait(t *testing.T, sel waitSel, holder uint32, finished <-chan struct{}) {
 	t.Helper()
+	if sel.pid == 0 && sel.app == "" {
+		t.Fatal("waitLockWait needs a pid or an application_name selector")
+	}
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		var n int
 		if err := f.env.pool.QueryRow(f.env.ctx, `SELECT count(*) FROM pg_stat_activity
-			WHERE datname = current_database() AND wait_event_type = 'Lock' AND (query LIKE '%fn_run_usage_fold_lock%' OR query LIKE '%FROM runs WHERE id = $1 FOR UPDATE%')`).Scan(&n); err != nil {
+			WHERE datname = current_database() AND wait_event_type = 'Lock'
+			  AND ($1::bigint = 0 OR pid::bigint = $1) AND ($2::text = '' OR application_name = $2)
+			  AND $3::int = ANY(pg_blocking_pids(pid))`, int64(sel.pid), sel.app, int32(holder)).Scan(&n); err != nil { //nolint:gosec // G115: pids fit int32.
 			t.Fatal(err)
 		}
-		if n > 0 {
+		if n > 1 {
+			t.Fatalf("%d backends matching %+v wait on holder %d, want exactly one waiter", n, sel, holder)
+		}
+		if n == 1 {
 			return
 		}
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-finished:
+			t.Fatalf("operation %+v finished instead of blocking on holder %d", sel, holder)
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
-	t.Fatal("no backend blocked on the fold lock")
+	t.Fatalf("no backend matching %+v ever blocked on holder %d", sel, holder)
+}
+
+// txPID is the backend pid of the connection a transaction runs on.
+func (f *foldLockFixture) txPID(t *testing.T, tx pgx.Tx) uint32 {
+	t.Helper()
+	var pid int32
+	if err := tx.QueryRow(f.env.ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatalf("pg_backend_pid: %v", err)
+	}
+	return uint32(pid) //nolint:gosec // G115: a backend pid is positive.
+}
+
+// appPool opens a dedicated pool whose connections carry a unique application_name (well under
+// the 63 byte limit), closed at test cleanup, so a RefoldRunUsage call is identifiable.
+func (f *foldLockFixture) appPool(t *testing.T) (*pgxpool.Pool, string) {
+	t.Helper()
+	app := "foldlock-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	cfg := f.env.pool.Config()
+	params := map[string]string{}
+	for k, v := range cfg.ConnConfig.RuntimeParams {
+		params[k] = v
+	}
+	params["application_name"] = app
+	cfg.ConnConfig.RuntimeParams = params
+	pool, err := pgxpool.NewWithConfig(f.env.ctx, cfg)
+	if err != nil {
+		t.Fatalf("app pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return pool, app
 }
 
 func (f *foldLockFixture) usage(t *testing.T) string {
@@ -210,9 +262,13 @@ func TestRunUsageFoldRefoldVsWriterLiveDB(t *testing.T) {
 			if err := f.env.q.WithTx(tx).UpsertRunUsage(f.env.ctx, a); err != nil {
 				t.Fatal(err)
 			}
+			run := f.run(t) // loaded here: t must not be used inside the goroutine
+			wpool, app := f.appPool(t)
+			holder := f.txPID(t, tx)
 			done := make(chan error, 1)
-			go func() { done <- RefoldRunUsage(f.env.ctx, f.env.pool, f.env.q, f.run(t)) }()
-			f.waitLockWait(t)
+			fin := make(chan struct{})
+			go func() { defer close(fin); done <- RefoldRunUsage(f.env.ctx, wpool, store.New(wpool), run) }()
+			f.waitLockWait(t, waitSel{app: app}, holder, fin)
 			if err := tx.Commit(f.env.ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -247,9 +303,20 @@ func TestRunUsageFoldRefoldVsWriterLiveDB(t *testing.T) {
 			if err := qtx.DeleteRunUsage(f.env.ctx, f.runID); err != nil {
 				t.Fatal(err)
 			}
+			holder := f.txPID(t, tx)
+			conn, err := f.env.pool.Acquire(f.env.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wpid := conn.Conn().PgConn().PID()
 			done := make(chan error, 1)
-			go func() { done <- f.env.q.UpsertRunUsage(f.env.ctx, a) }()
-			f.waitLockWait(t)
+			fin := make(chan struct{})
+			go func() {
+				defer close(fin)
+				defer conn.Release()
+				done <- store.New(conn).UpsertRunUsage(f.env.ctx, a)
+			}()
+			f.waitLockWait(t, waitSel{pid: wpid}, holder, fin)
 			if err := tx.Commit(f.env.ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -352,39 +419,32 @@ func TestRunUsageFoldWritersVsRunDeleteLiveDB(t *testing.T) {
 						err error
 					}
 					done := make(chan result, 1)
-					bg := func(ownConn bool, fn func(ctx context.Context, q *store.Queries) (int64, error)) {
+					fin := make(chan struct{})
+					// bg starts the operation on its own backend and waits until that backend is
+					// blocked by holder. An operation on an acquired connection is identified by
+					// that connection's pid; RefoldRunUsage opens its own transaction from a pool,
+					// so it runs on a dedicated pool and is identified by its application_name.
+					bg := func(holder uint32, fn func(ctx context.Context, q *store.Queries) (int64, error)) {
 						conn, err := f.env.pool.Acquire(f.env.ctx)
 						if err != nil {
 							t.Fatal(err)
 						}
-						pid := int64(conn.Conn().PgConn().PID())
+						pid := conn.Conn().PgConn().PID()
 						go func() {
+							defer close(fin)
 							defer conn.Release()
 							n, err := fn(f.env.ctx, store.New(conn))
 							done <- result{n, err}
 						}()
-						if !ownConn {
-							// RefoldRunUsage opens its own transaction from the pool, so this
-							// connection's backend is not the one that blocks.
-							f.waitLockWait(t)
-							return
-						}
-						deadline := time.Now().Add(15 * time.Second)
-						for time.Now().Before(deadline) {
-							var wt *string
-							if err := f.env.pool.QueryRow(f.env.ctx, `SELECT wait_event_type FROM pg_stat_activity WHERE pid::bigint = $1`, pid).Scan(&wt); err != nil {
-								t.Fatal(err)
-							}
-							if wt != nil && *wt == "Lock" {
-								return
-							}
-							select {
-							case r := <-done:
-								t.Fatalf("operation finished (%v) instead of blocking", r.err)
-							case <-time.After(20 * time.Millisecond):
-							}
-						}
-						t.Fatal("operation never blocked on a lock")
+						f.waitLockWait(t, waitSel{pid: pid}, holder, fin)
+					}
+					bgRefold := func(holder uint32) {
+						wpool, app := f.appPool(t)
+						go func() {
+							defer close(fin)
+							done <- result{0, RefoldRunUsage(f.env.ctx, wpool, store.New(wpool), run)}
+						}()
+						f.waitLockWait(t, waitSel{app: app}, holder, fin)
 					}
 					wait := func() result {
 						select {
@@ -400,7 +460,7 @@ func TestRunUsageFoldWritersVsRunDeleteLiveDB(t *testing.T) {
 						if err := w.run(f.env.ctx, f, f.env.q.WithTx(holder), run, true); err != nil {
 							t.Fatalf("writer: %v", err)
 						}
-						bg(true, func(ctx context.Context, q *store.Queries) (int64, error) {
+						bg(f.txPID(t, holder), func(ctx context.Context, q *store.Queries) (int64, error) {
 							return d.del(ctx, q, userID, repoID, connID)
 						})
 						if err := holder.Commit(f.env.ctx); err != nil {
@@ -413,9 +473,13 @@ func TestRunUsageFoldWritersVsRunDeleteLiveDB(t *testing.T) {
 						if n, err := d.del(f.env.ctx, f.env.q.WithTx(holder), userID, repoID, connID); err != nil || n != 1 {
 							t.Fatalf("delete = %d, %v", n, err)
 						}
-						bg(w.name != "refold", func(ctx context.Context, q *store.Queries) (int64, error) {
-							return 0, w.run(ctx, f, q, run, false)
-						})
+						if w.name == "refold" {
+							bgRefold(f.txPID(t, holder))
+						} else {
+							bg(f.txPID(t, holder), func(ctx context.Context, q *store.Queries) (int64, error) {
+								return 0, w.run(ctx, f, q, run, false)
+							})
+						}
 						if err := holder.Commit(f.env.ctx); err != nil {
 							t.Fatal(err)
 						}

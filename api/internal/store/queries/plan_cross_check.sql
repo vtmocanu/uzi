@@ -75,6 +75,7 @@ WITH queued_continuations AS MATERIALIZED (
     LEFT JOIN runs parent ON parent.id = CASE WHEN c.kind = 'cross_check'
         THEN cc.lead_run_id ELSE c.id END
         AND parent.kind <> 'cross_check' AND parent.user_id = c.user_id
+    WHERE c.kind <> 'eval_trial'
 ), locked_parents AS MATERIALIZED (
     SELECT parent.id FROM runs parent
     WHERE parent.id IN (SELECT parent_lead_id FROM frozen_targets)

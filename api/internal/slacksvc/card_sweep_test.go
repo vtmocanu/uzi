@@ -51,7 +51,7 @@ func (s *sweepLive) ClaimSlackCardSweep(_ context.Context, kinds []string) ([]st
 }
 
 // withSweep installs the scripted claim as the notifier's store.
-func (e *cardEnv) withSweep() *sweepLive {
+func (e *writerCardEnv) withSweep() *sweepLive {
 	sw := &sweepLive{cardLive: e.cl}
 	e.n.store = sw
 	e.n.cardStore = sw
@@ -61,14 +61,14 @@ func (e *cardEnv) withSweep() *sweepLive {
 func (s *sweepLive) queue(rows ...store.ClaimSlackCardSweepRow) { s.batches = append(s.batches, rows) }
 
 // sweep runs one sweep now, whatever the tick.
-func (e *cardEnv) sweep() {
+func (e *writerCardEnv) sweep() {
 	e.t.Helper()
 	e.n.cards.sweepAt = time.Time{}
 	e.n.cards.sweepIfDue(context.Background())
 }
 
 // restart models a process restart: the dirty set, memos and timers are gone, the store stays.
-func (e *cardEnv) restart() {
+func (e *writerCardEnv) restart() {
 	e.t.Helper()
 	w := newCardWriter(e.n)
 	w.now = e.clk.now
@@ -76,13 +76,13 @@ func (e *cardEnv) restart() {
 	e.n.reconcileQueued.Clear()
 }
 
-func (e *cardEnv) claimRow(status string, card, thread, invalidated bool) store.ClaimSlackCardSweepRow {
+func (e *writerCardEnv) claimRow(status string, card, thread, invalidated bool) store.ClaimSlackCardSweepRow {
 	return store.ClaimSlackCardSweepRow{RunID: e.id, Status: status, NeedsCard: card, NeedsThread: thread, Invalidated: invalidated}
 }
 
-func (e *cardEnv) final() bool { return e.row() != nil && e.row().CardFinalAt.Valid }
+func (e *writerCardEnv) final() bool { return e.row() != nil && e.row().CardFinalAt.Valid }
 
-func (e *cardEnv) lastRootEditFallback() string {
+func (e *writerCardEnv) lastRootEditFallback() string {
 	for i := len(e.fp.updateBlocks) - 1; i >= 0; i-- {
 		if c := e.fp.updateBlocks[i]; e.row() != nil && c.ts == e.row().RootTs {
 			return c.fallback
@@ -141,7 +141,7 @@ func TestCardTerminalGoldensM4(t *testing.T) {
 // A terminal status renders the final card and records card_final_at on every write path.
 func TestCardFinalIsRecordedOnEveryPath(t *testing.T) {
 	t.Run("edit", func(t *testing.T) {
-		e := newCardEnv(t, "running")
+		e := newWriterCardEnv(t, "running")
 		e.steady("running")
 		if e.final() {
 			t.Fatal("a running card is not final")
@@ -153,7 +153,7 @@ func TestCardFinalIsRecordedOnEveryPath(t *testing.T) {
 		}
 	})
 	t.Run("post", func(t *testing.T) {
-		e := newCardEnv(t, "completed")
+		e := newWriterCardEnv(t, "completed")
 		e.publish("completed")
 		e.settle()
 		if !e.final() {
@@ -161,7 +161,7 @@ func TestCardFinalIsRecordedOnEveryPath(t *testing.T) {
 		}
 	})
 	t.Run("equal check", func(t *testing.T) {
-		e := newCardEnv(t, "running")
+		e := newWriterCardEnv(t, "running")
 		e.steady("running")
 		e.publish("completed")
 		e.settle()
@@ -177,7 +177,7 @@ func TestCardFinalIsRecordedOnEveryPath(t *testing.T) {
 		}
 	})
 	t.Run("swap", func(t *testing.T) {
-		e := newCardEnv(t, "running")
+		e := newWriterCardEnv(t, "running")
 		e.steady("running")
 		e.cl.slackID = "U2" // the owner relinked
 		e.publish("completed")
@@ -190,7 +190,7 @@ func TestCardFinalIsRecordedOnEveryPath(t *testing.T) {
 
 // A never-carded legacy anchor is rendered by an immediate terminal mark, on its own coordinates.
 func TestCardImmediateTerminalMarkRendersLegacyNeverCardedAnchor(t *testing.T) {
-	e := newCardEnv(t, "completed")
+	e := newWriterCardEnv(t, "completed")
 	e.cl.row = &store.SlackRunMessage{RunID: e.id, ChannelID: "D1", RootTs: "1700.1"}
 	e.publish("completed")
 	e.settle()
@@ -208,24 +208,24 @@ func TestCardPostTerminalChangesReRenderTheFinalCard(t *testing.T) {
 	cases := []struct {
 		name   string
 		status string
-		first  func(e *cardEnv)
-		change func(e *cardEnv)
+		first  func(e *writerCardEnv)
+		change func(e *writerCardEnv)
 		want   string
 	}{
 		{"needs landing", "failed",
-			func(e *cardEnv) { e.rc().FailOrigin = txt("workflow_scope_missing") },
-			func(e *cardEnv) { e.rc().HasPreservedPatch = true },
+			func(e *writerCardEnv) { e.rc().FailOrigin = txt("workflow_scope_missing") },
+			func(e *writerCardEnv) { e.rc().HasPreservedPatch = true },
 			"needs landing"},
 		{"cancelled with an existing PR", "cancelled",
-			func(e *cardEnv) {},
-			func(e *cardEnv) {
+			func(e *writerCardEnv) {},
+			func(e *writerCardEnv) {
 				e.rc().MrWebUrl, e.rc().MrIid = txt("https://github.com/acme/api/pull/9"), text8(9)
 			},
 			""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			e := newCardEnv(t, "running")
+			e := newWriterCardEnv(t, "running")
 			e.steady("running")
 			c.first(e)
 			e.publish(c.status)
@@ -256,7 +256,7 @@ func TestCardPostTerminalChangesReRenderTheFinalCard(t *testing.T) {
 // A publication hold is never terminal: a running, carded run moves to recovery_wait, the card is
 // edited once to say publishing is held, and it does not become the final card.
 func TestCardPublicationHoldEditsTheLiveCardAndIsNotFinal(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	if e.final() {
 		t.Fatal("a running card is not final")
@@ -280,7 +280,7 @@ func TestCardPublicationHoldEditsTheLiveCardAndIsNotFinal(t *testing.T) {
 }
 
 func TestCardNoTelemetryCallAfterFinal(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	e.publish("completed")
 	e.settle()
@@ -303,7 +303,7 @@ func TestCardNoTelemetryCallAfterFinal(t *testing.T) {
 }
 
 func TestCardSweepRepairsADroppedTerminalEvent(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	sw := e.withSweep()
 	e.rc().Status = "completed" // PublishState never reached the notifier
@@ -316,7 +316,7 @@ func TestCardSweepRepairsADroppedTerminalEvent(t *testing.T) {
 }
 
 func TestCardSweepRepairsAFailedFinalEditAfterARestart(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	sw := e.withSweep()
 	e.fp.updErr = func(int, string, []slack.Block) error { return errors.New("boom") }
@@ -340,7 +340,7 @@ func TestCardSweepRepairsAFailedFinalEditAfterARestart(t *testing.T) {
 }
 
 func TestCardSweepRepairsADroppedTelemetryEvent(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	sw := e.withSweep()
 	e.bumpNote("progress the worker reported while the process was down")
@@ -356,7 +356,7 @@ func TestCardSweepRepairsADroppedTelemetryEvent(t *testing.T) {
 }
 
 func TestCardSweepTerminalReplacementAcrossARestart(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	sw := e.withSweep()
 	// The process died after the invalidation: the run finished meanwhile and the owner relinked.
@@ -377,7 +377,7 @@ func TestCardSweepTerminalReplacementAcrossARestart(t *testing.T) {
 }
 
 func TestCardSweepRecoversAFinalizedInvalidatedRowAfterARestart(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	e.publish("completed")
 	e.settle()
@@ -397,7 +397,7 @@ func TestCardSweepRecoversAFinalizedInvalidatedRowAfterARestart(t *testing.T) {
 }
 
 func TestCardSweepCompletesAFailedReplacementPost(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.steady("running")
 	sw := e.withSweep()
 	e.cl.slackID = "U2"
@@ -418,7 +418,7 @@ func TestCardSweepCompletesAFailedReplacementPost(t *testing.T) {
 }
 
 func TestCardSweepRePostsAFailedDecisionPost(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	sw := e.withSweep()
 	gateFails := true
@@ -453,7 +453,7 @@ func TestCardSweepRePostsAFailedDecisionPost(t *testing.T) {
 // A row with both card and thread work must still get its reconcile when the card edit is refused:
 // writeCard returns before cardThreadWork then, so the gate would starve every sweep.
 func TestCardSweepRePostsAMissingGateWhenTheRootEditIsRefused(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	sw := e.withSweep()
 	gateFails := true
@@ -485,7 +485,7 @@ func TestCardSweepRePostsAMissingGateWhenTheRootEditIsRefused(t *testing.T) {
 // plan and the gate land once under the new root and nothing is posted or edited at the old
 // coordinates. settle runs the writer before the drain, so the drain-first order is not pinned here.
 func TestCardSweepInvalidatedRowWithThreadWorkReplacesTheAnchorAndRePostsTheGate(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	sw := e.withSweep()
 	gateFails := true
@@ -552,7 +552,7 @@ func TestCardSweepInvalidatedRowWithThreadWorkReplacesTheAnchorAndRePostsTheGate
 }
 
 func TestCardSweepFinalRowWithThreadWorkOnlyGetsAReconcile(t *testing.T) {
-	e := newCardEnv(t, "awaiting_approval")
+	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
 	e.steady("awaiting_approval")
 	gateTs := e.row().GateTs.String
@@ -586,7 +586,7 @@ func TestCardSweepFinalRowWithThreadWorkOnlyGetsAReconcile(t *testing.T) {
 }
 
 func TestCardSweepUnchangedRunAfterTenMinutesMakesNoAPICall(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.src.dto.BudgetUsedSeconds = nil
 	e.src.dto.BudgetTotalSeconds = nil
 	e.steady("running")
@@ -607,7 +607,7 @@ func TestCardSweepUnchangedRunAfterTenMinutesMakesNoAPICall(t *testing.T) {
 // An in-flight legacy anchor (no card fields) becomes a card on the first sweep: one chat.update
 // to the legacy coordinates and no post.
 func TestCardSweepUpgradesALegacyInFlightAnchor(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	e.cl.row = &store.SlackRunMessage{RunID: e.id, ChannelID: "D1", RootTs: "1700.1"}
 	sw := e.withSweep()
 	row := e.claimRow("running", true, false, false)
@@ -627,7 +627,7 @@ func TestCardSweepUpgradesALegacyInFlightAnchor(t *testing.T) {
 }
 
 func TestCardSweepTicksEveryMinuteAndPassesTheExcludedKinds(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	sw := e.withSweep()
 	w := e.n.cards
 	if cardSweepEvery != time.Minute {
@@ -666,7 +666,7 @@ func TestCardSweepTicksEveryMinuteAndPassesTheExcludedKinds(t *testing.T) {
 }
 
 func TestCardSweepRunLoopSweepsOnItsOwn(t *testing.T) {
-	e := newCardEnv(t, "running")
+	e := newWriterCardEnv(t, "running")
 	sw := e.withSweep()
 	sw.called = make(chan struct{}, 1)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -691,7 +691,7 @@ func TestCardSweepNeverCardedTerminalAnchorIsUntouched(t *testing.T) {
 			name = "relinked"
 		}
 		t.Run(name, func(t *testing.T) {
-			e := newCardEnv(t, "completed")
+			e := newWriterCardEnv(t, "completed")
 			e.cl.row = &store.SlackRunMessage{
 				RunID: e.id, ChannelID: "D1", RootTs: "1700.1",
 				GateTs: txt("1700.2"), GateGeneration: pgtype.Int4{Int32: 1, Valid: true},
@@ -735,7 +735,7 @@ func TestCardSweepMarksAtThePriorityTheDriftWarrants(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			e := newCardEnv(t, "running")
+			e := newWriterCardEnv(t, "running")
 			sw := e.withSweep()
 			row := e.claimRow(c.status, true, false, c.invalid)
 			row.StatusChanged = c.changed

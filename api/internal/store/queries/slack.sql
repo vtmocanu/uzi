@@ -201,7 +201,7 @@ SELECT r.id, r.user_id, r.status, r.issue_iid, r.issue_title,
        r.hold_reason, r.budget_finalize_seconds,
        r.fail_origin,
        -- PRD #1795 M5: the run's current plan-gate revision, stamped onto a freshly posted
-       -- gate card (SetSlackRunGateGen) so the card's verdicts carry the revision it showed.
+       -- gate card (SetSlackRunGateGenUnclaimed) so the card's verdicts carry the revision it showed.
        -- Read in this one row with plan_md, so the revision is the one of the plan the card renders.
        r.gate_revision,
        -- PRD #4845 M3 (live run card): last_seq is the run-message high-water mark the card sweep
@@ -268,42 +268,10 @@ SELECT * FROM slack_run_messages WHERE run_id = $1;
 -- Scoped by channel too so a ts collision across DM channels can't cross runs.
 SELECT * FROM slack_run_messages WHERE channel_id = $1 AND root_ts = $2;
 
--- name: SetSlackRunGateGen :one
--- Generation-guarded fresh-gate anchor write (PRD #41 Decision 10d): stamp gate_ts +
--- gate_state AND the plan generation, but ONLY when this generation is newer than
--- what is stored — a slow notifier drain writing generation N can never clobber an
--- anchor another drain already advanced to N+1. No row returned = the write was
--- refused (a newer gate already exists), and the caller backs off.
---
--- gate_revision (PRD #1795 M5) is the run's plan-gate revision the card was posted for,
--- written in the SAME guarded statement so the card's ts and the revision its buttons and
--- replies bind to can never belong to two different gates. NULL = the run had no allocated
--- revision (a pre-#1795 publication); a verdict from such a card sends no expected revision.
--- DISTINCT from gate_generation, which counts plan messages, not gate presentations.
---
--- FENCED (PRD #4845): also bound to the caller's anchor (@channel_id + @root_ts) and refused on an
--- invalidated delivery. A fresh gate card supersedes any pending close, so gate_close_pending is
--- cleared in the same statement.
---
--- An EQUAL generation is also admitted when it carries a higher revision than the stamped one
--- (PRD #1795 M5 review): a state event read between the worker saving plan N+1's message and
--- reporting the N+1 gate stamps a plan-N card at generation N+1, and the real N+1 gate re-cards
--- at that same generation. A NULL stamped revision (legacy card) keeps the generation-only guard,
--- and an older or equal revision at an equal generation is still refused.
-UPDATE slack_run_messages
-SET gate_ts = @gate_ts, gate_state = @gate_state, gate_generation = @gate_generation,
-    gate_revision = sqlc.narg(gate_revision)::bigint, gate_close_pending = false, updated_at = now()
-WHERE run_id = @run_id
-  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
-  AND (gate_generation IS NULL OR gate_generation < @gate_generation
-       OR (gate_generation = @gate_generation AND gate_revision IS NOT NULL
-           AND sqlc.narg(gate_revision)::bigint > gate_revision))
-RETURNING *;
-
 -- name: SetSlackRunMilestoneNotified :one
 -- Milestone thread-line dedup counter for the Slack notifier (PRD #122 M4). Records the
 -- last completed-milestone COUNT the notifier posted a `✓ N/M` thread line for. Guarded
--- like SetSlackRunGateGen but on its OWN column: the update fires ONLY when @count is
+-- like SetSlackRunGateGenUnclaimed but on its OWN column: the update fires ONLY when @count is
 -- strictly greater than what is stored (NULL = nothing posted yet, read as 0), so a
 -- slow/redelivered `running` report carrying an OLD count can never regress the notified
 -- count or re-spam a line the thread already carries. No row returned = the write was
@@ -436,11 +404,16 @@ RETURNING *;
 -- gate_ts must equal @expected_gate_ts and gate_generation must match
 -- @expected_gate_generation (NULL matches a legacy NULL generation). Clears gate_ts, gate_state
 -- and gate_close_pending; leaves gate_generation and gate_revision. Fenced to the caller's
--- anchor. No row = the gate moved on (a newer card), the anchor moved, or delivery is invalidated.
+-- anchor. No row = the gate moved on (a newer card), the anchor moved, delivery is invalidated, or
+-- a claim holds the anchor (PRD #4847: a claimed decision is reconciled first, never cleared over;
+-- the claim columns are nulled and gate_decided_revision is never touched).
 UPDATE slack_run_messages
-SET gate_ts = NULL, gate_state = NULL, gate_close_pending = false, updated_at = now()
+SET gate_ts = NULL, gate_state = NULL, gate_close_pending = false,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
 WHERE run_id = @run_id
   AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
+  AND gate_state IS DISTINCT FROM 'submitting'
   AND gate_ts = @expected_gate_ts
   AND gate_generation IS NOT DISTINCT FROM sqlc.narg('expected_gate_generation')::int
 RETURNING *;
@@ -453,6 +426,7 @@ UPDATE slack_run_messages
 SET gate_close_pending = true, updated_at = now()
 WHERE run_id = @run_id
   AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
+  AND gate_state IS DISTINCT FROM 'submitting'
   AND gate_ts = @expected_gate_ts
   AND gate_generation IS NOT DISTINCT FROM sqlc.narg('expected_gate_generation')::int
 RETURNING *;
@@ -471,7 +445,7 @@ RETURNING *;
 -- Replace an invalidated anchor with a fresh root (PRD #4845). Requires the OLD coordinates AND
 -- delivery_invalidated_at IS NOT NULL, so a live anchor is never repointed. Installs the new
 -- channel/root and render metadata, and resets everything bound to the old message: the gate
--- (ts, state, generation, revision, close-pending), the question anchor and the card check time,
+-- (ts, state, generation, revision, close-pending, claim columns), the question anchor and the card check time,
 -- and clears the invalidation. Keeps what describes the RUN rather than the message:
 -- milestones_notified_completed, limit_paused_at, park_kind and status_ts.
 UPDATE slack_run_messages
@@ -481,6 +455,7 @@ SET channel_id = @new_channel_id, root_ts = @new_root_ts,
     card_checked_at = NULL,
     gate_ts = NULL, gate_state = NULL, gate_generation = NULL, gate_revision = NULL,
     gate_close_pending = false, question_id = NULL, question_ts = NULL,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
     delivery_invalidated_at = NULL, updated_at = now()
 WHERE run_id = @run_id AND channel_id = @old_channel_id AND root_ts = @old_root_ts
   AND delivery_invalidated_at IS NOT NULL
@@ -543,7 +518,7 @@ LIMIT 200;
 -- sweeps run one at a time on the card writer goroutine and the notifier drain handles events
 -- serially, each handler re-reading state first: the card writer renders the run's latest state
 -- (an equal fingerprint makes no edit), handleGate dedupes on generation/revision and
--- handleQuestion on the question id. The guarded writes (SetSlackRunGateGen and the like) protect
+-- handleQuestion on the question id. The guarded writes (SetSlackRunGateGenUnclaimed and the like) protect
 -- the record, not the Slack post: two drains in two processes could each post, which the singleton
 -- rules out.
 --
@@ -642,3 +617,129 @@ WHERE m.run_id = p.run_id
 RETURNING m.run_id, p.status, COALESCE(p.invalidated, false)::boolean AS invalidated,
          COALESCE(p.needs_card, false)::boolean AS needs_card, COALESCE(p.needs_thread, false)::boolean AS needs_thread,
          COALESCE(p.status_changed, false)::boolean AS status_changed;
+
+-- name: ClaimSlackRunGate :one
+-- PRD #4847 m4: the ONE atomic claim every Slack gate decision (approve, direct reject, the
+-- Request-changes and Reject modals, the legacy reply) competes for. A compare-and-set on the
+-- anchor: gate_state moves from one of @allowed to 'submitting', fenced on the exact gate_ts and
+-- gate revision (a legacy NULL gate_revision reads as 0), and refused while a decision for this
+-- revision (or a lower one) is already recorded (gate_decided_revision). It records what was
+-- claimed, the state to restore, when, and the fresh @claim_id the winner passes to the service
+-- write as the verdict input's client_ref. No row returned = the claim was lost or refused.
+UPDATE slack_run_messages
+SET gate_state = 'submitting', gate_claim_prior_state = gate_state, gate_claim_kind = @kind::text,
+    gate_claim_id = @claim_id::uuid, gate_claimed_at = now(), updated_at = now()
+WHERE run_id = @run_id::uuid AND gate_ts = @gate_ts::text
+  AND COALESCE(gate_revision, 0) = @gate_revision::bigint
+  AND gate_state = ANY(@allowed::text[])
+  AND (gate_decided_revision IS NULL OR COALESCE(gate_revision, 0) > gate_decided_revision)
+RETURNING *;
+
+-- name: SettleSlackRunGateClaim :one
+-- The claim's verdict landed: record the decided revision and clear the gate anchor (gate_ts and
+-- gate_state, as a terminal resolve or a revise does) together with the claim columns. Fenced on
+-- the claim id, so only the claim's owner (or a reconciler that found its input) can settle;
+-- 0 rows (pgx.ErrNoRows) means the claim is no longer held and the caller must not edit Slack.
+UPDATE slack_run_messages
+SET gate_decided_revision = COALESCE(gate_revision, 0),
+    gate_ts = NULL, gate_state = NULL,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = @run_id::uuid AND gate_state = 'submitting' AND gate_claim_id = @claim_id::uuid
+RETURNING *;
+
+-- name: RestoreSlackRunGateClaim :one
+-- The claim's verdict provably did not land: put gate_state back to the state it was claimed
+-- from and drop the claim columns. Fenced on the claim id like SettleSlackRunGateClaim.
+UPDATE slack_run_messages
+SET gate_state = gate_claim_prior_state,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = @run_id::uuid AND gate_state = 'submitting' AND gate_claim_id = @claim_id::uuid
+RETURNING *;
+
+-- name: ClearSlackRunGateClaim :one
+-- The gate moved on under the claim (the run left awaiting_approval, or a newer revision exists):
+-- clear gate_ts and gate_state and the claim columns WITHOUT recording a decided revision, since
+-- no decision of this claim is known to have landed. Fenced on the claim id.
+UPDATE slack_run_messages
+SET gate_ts = NULL, gate_state = NULL,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = @run_id::uuid AND gate_state = 'submitting' AND gate_claim_id = @claim_id::uuid
+RETURNING *;
+
+-- name: SetSlackRunGateGenUnclaimed :one
+-- Generation-guarded fresh-gate anchor write (PRD #41 Decision 10d): stamp gate_ts +
+-- gate_state AND the plan generation, but ONLY when this generation is newer than
+-- what is stored: a slow notifier drain writing generation N can never clobber an
+-- anchor another drain already advanced to N+1. No row returned = the write was
+-- refused (a newer gate already exists, a claim holds the anchor, or the anchor moved), and the
+-- caller backs off.
+--
+-- gate_revision (PRD #1795 M5) is the run's plan-gate revision the card was posted for,
+-- written in the SAME guarded statement so the card's ts and the revision its buttons and
+-- replies bind to can never belong to two different gates. NULL = the run had no allocated
+-- revision (a pre-#1795 publication); a verdict from such a card sends no expected revision.
+-- DISTINCT from gate_generation, which counts plan messages, not gate presentations.
+--
+-- CLAIMED (PRD #4847): refused while a claim holds the anchor ('submitting'), so a re-card can
+-- never overwrite a claim whose verdict may be in flight. Nulls the claim columns and never
+-- touches gate_decided_revision.
+--
+-- FENCED (PRD #4845): also bound to the caller's anchor (@channel_id + @root_ts) and refused on an
+-- invalidated delivery. A fresh gate card supersedes any pending close, so gate_close_pending is
+-- cleared in the same statement.
+--
+-- An EQUAL generation is also admitted when it carries a higher revision than the stamped one
+-- (PRD #1795 M5 review): a state event read between the worker saving plan N+1's message and
+-- reporting the N+1 gate stamps a plan-N card at generation N+1, and the real N+1 gate re-cards
+-- at that same generation. A NULL stamped revision (legacy card) reads as revision 0, and a NULL
+-- incoming revision reads as 0 too, so a legacy anchor is re-carded by the first real revision
+-- at the same generation, and an older or equal revision at an equal generation is still refused.
+-- The Go twin is gateRevisionAdvanced in slacksvc/notifier_state.go; keep them equivalent.
+UPDATE slack_run_messages
+SET gate_ts = @gate_ts, gate_state = @gate_state, gate_generation = @gate_generation,
+    gate_revision = sqlc.narg(gate_revision)::bigint, gate_close_pending = false,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = @run_id
+  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
+  AND gate_state IS DISTINCT FROM 'submitting'
+  AND (gate_generation IS NULL OR gate_generation < @gate_generation
+       OR (gate_generation = @gate_generation
+           AND COALESCE(sqlc.narg(gate_revision)::bigint, 0) > COALESCE(gate_revision, 0)))
+RETURNING *;
+
+-- name: ClearSlackRunGateUnclaimed :one
+-- SetSlackRunGate's clear (NULL gate_ts and gate_state) for the notifier, refused while a claim
+-- holds the anchor, and nulling the claim columns. gate_decided_revision is never touched.
+UPDATE slack_run_messages
+SET gate_ts = NULL, gate_state = NULL,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = @run_id AND gate_state IS DISTINCT FROM 'submitting'
+RETURNING *;
+
+-- name: ClearSlackRunGateObserved :one
+-- Clears the gate anchor fenced on the gate the caller OBSERVED: only while the anchor still holds
+-- the same gate_ts and the same gate_state (NULL-safe) and no claim holds it ('submitting'), so a
+-- close edit on a card that was re-carded or re-claimed meanwhile never clears the newer gate.
+-- No row = refused. Nulls the claim columns; gate_decided_revision is never touched.
+-- FENCED (PRD #4845): also bound to the caller's anchor (@channel_id + @root_ts), refused on an
+-- invalidated delivery, and clears gate_close_pending with the gate.
+UPDATE slack_run_messages
+SET gate_ts = NULL, gate_state = NULL, gate_close_pending = false,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = @run_id
+  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
+  AND gate_ts = @gate_ts
+  AND gate_state IS NOT DISTINCT FROM @gate_state
+  AND gate_state IS DISTINCT FROM 'submitting'
+RETURNING *;
+
+-- name: GetRunUserInputByClientRef :one
+-- The verdict input a Slack gate claim enqueued (PRD #4847 m4): run_user_inputs.client_ref is
+-- the claim id, unique across all runs by run_user_inputs_client_ref_key. Absent = the verdict did not land.
+SELECT * FROM run_user_inputs WHERE run_id = @run_id AND client_ref = @client_ref;

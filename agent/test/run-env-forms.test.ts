@@ -224,6 +224,9 @@ describe("the largest claim redacts in bounded time", () => {
   const limits = JSON.parse(fs.readFileSync(new URL("../../fixtures/run-env/claim-limits.json", import.meta.url), "utf8")) as {
     max_run_env_entries: number; max_run_env_total_bytes: number; max_redact_entries: number; max_redact_total_bytes: number;
   };
+  const budget = JSON.parse(fs.readFileSync(new URL("../../fixtures/run-env/form-budget.json", import.meta.url), "utf8")) as {
+    form_chars_max: number; form_chars_per_secret_byte: number;
+  };
   const value = (seed: string, bytes: number, lineLen: number, eol = "\n", trailing = false): string => {
     let text = "";
     for (let i = 0; text.length < bytes; i++) text += crypto.createHash("sha512").update(`${seed}-${i}`).digest("base64").replace(/=+$/, "");
@@ -254,8 +257,13 @@ describe("the largest claim redacts in bounded time", () => {
   ];
   for (const [label, lineLen, eol, trailing] of cases) {
     it(`${label} values: forms stay under the bound and a 1 MiB text redacts in under 5 s`, () => {
+      // Live secret bytes are bounded by the write-time form budget (api runenv form_budget.go, per repo
+      // including its user scope), not by the decoder's raw maximum: the api refuses a write past it, so a
+      // real claim never carries more, and at the doubled decoder maximum the single-line forms alone
+      // (about 13 units per byte) would pass RUN_ENV_FORM_CHARS_MAX together with the retired entries.
+      const liveBytes = Math.min(limits.max_run_env_total_bytes, Math.floor(budget.form_chars_max / budget.form_chars_per_secret_byte));
       let live = Array.from({ length: limits.max_run_env_entries }, (_, i) =>
-        secretVar(`LIVE_${i}`, value(`live-${i}`, Math.floor(limits.max_run_env_total_bytes / limits.max_run_env_entries), i % 5 === 0 ? 0 : lineLen, eol, trailing)));
+        secretVar(`LIVE_${i}`, value(`live-${i}`, Math.floor(liveBytes / limits.max_run_env_entries), i % 5 === 0 ? 0 : lineLen, eol, trailing)));
       let old = Array.from({ length: limits.max_redact_entries }, (_, i) =>
         retired(`OLD_${i}`, value(`old-${i}`, Math.floor(limits.max_redact_total_bytes / limits.max_redact_entries), i % 5 === 0 ? 0 : lineLen, eol, trailing)));
       let claim = runEnvClaimForms(live, old);
