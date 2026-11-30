@@ -867,8 +867,8 @@ exceed `max_issues` once backfill walks past a skip), which ones
   any benign skip.
   `provider_source_unusable`: the provider is retired, its URL is off the
   operator allowlist, or its key is missing or disabled; for an organization-funded
-  provider you selected and are no longer granted, it carries the detail `not_granted`
-  and holds a one-time schedule like the other causes, until an admin restores access.
+  provider you selected and are no longer granted, the fire records only this reason
+  (the schedule preview adds the detail `not_granted`) and holds a one-time schedule like the other causes, until an admin restores access.
   `provider_lane_unsupported`: cross-check, isolated and site-list job runs do not
   support a provider yet (the run judge does, for Claude since PRD #4322 M1a and for
   Codex since #4574 M1; an ordinary job does since M1b). `provider_model_unmapped`: a model the run would use

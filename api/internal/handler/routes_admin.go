@@ -173,8 +173,8 @@ func (h *Handler) mountAdminRoutes(r chi.Router, forgeLimiter, authLimiter *mw.L
 			r.Get("/providers", h.AdminListSharedProviders)
 			r.Get("/providers/{id}", h.AdminGetSharedProvider)
 			// The recipients of an organization-funded definition (PRD #4540 M2): one keyset page of
-			// named grants with the all-users flag and the count, so `uzi admin provider get` can show
-			// it. User ids only; the writes are cookie-only, in the group below.
+			// named grants with the all-users flag and the count (`uzi admin provider get` shows the flag and
+			// the count from the definition read, not this route). User ids only; the writes are cookie-only, in the group below.
 			r.Get("/providers/{id}/grants", h.AdminListProviderGrants)
 		})
 		// Hosted worker sizes (PRD #4213 M2): the editor's read. Browser-session only (PRD: no
