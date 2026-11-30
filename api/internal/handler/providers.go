@@ -132,6 +132,12 @@ func providerDTO(row providerRow) apitypes.ProviderDTO {
 		HasKey:          row.KeySecretID.Valid,
 		KeyEnabled:      row.KeySecretID.Valid && !row.KeyDisabledAt.Valid,
 	}
+	if isOperatorRow(row) {
+		// PRD #4540 R5 (b): a recipient sees the organization key's custody STATUS only (present, enabled),
+		// never an identifier, revision or material. The caller's own key join is empty for this mode.
+		dto.HasKey = row.OperatorKeyPresent
+		dto.KeyEnabled = row.OperatorKeyPresent && !row.OperatorKeyDisabledAt.Valid
+	}
 	if row.CredentialMode.Valid {
 		mode := row.CredentialMode.String
 		dto.CredentialMode = &mode
@@ -144,6 +150,47 @@ func providerDTO(row providerRow) apitypes.ProviderDTO {
 		}
 	}
 	return dto
+}
+
+// credentialModeOperatorKey is the organization-funded credential mode of a shared definition.
+const credentialModeOperatorKey = "operator_key"
+
+// isOperatorRow reports whether a visible-provider row is an organization-funded definition.
+func isOperatorRow(row providerRow) bool {
+	return row.CredentialMode.Valid && row.CredentialMode.String == credentialModeOperatorKey
+}
+
+// reasonProviderKeyManaged is the 409 a granted caller gets from a personal-key or user Test route on an
+// organization-funded definition: the organization manages that key (PRD #4540 R7).
+const reasonProviderKeyManaged = "provider_key_managed_by_organization"
+
+// writeProviderKeyManaged answers the stable "the organization manages this key" 409.
+func writeProviderKeyManaged(w http.ResponseWriter) {
+	httpx.ErrorReason(w, http.StatusConflict,
+		"the organization manages this provider's key; there is no personal key to set, change or test",
+		reasonProviderKeyManaged)
+}
+
+// refuseOrganizationKeyRoute is the grant-aware pre-read of the user key routes (PRD #4540 R7): it reads the
+// definition as the caller sees it (GetVisibleProviderForUse) BEFORE any key read or mutation lock. A caller
+// who cannot see it (unknown, someone else's, or an organization-funded one they are not or no longer granted)
+// gets the one unknown-id 404; a granted caller of an organization-funded definition gets the managed-key 409.
+// It reports whether it answered, in which case the route stops.
+func (h *Handler) refuseOrganizationKeyRoute(w http.ResponseWriter, r *http.Request, userID, providerID uuid.UUID) bool {
+	row, err := h.q.GetVisibleProviderForUse(r.Context(), store.GetVisibleProviderForUseParams{ID: providerID, UserID: userID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeProviderError(w, errProviderNotFound)
+		return true
+	}
+	if err != nil {
+		internalProviderError(w, "get provider before a key mutation", err)
+		return true
+	}
+	if isOperatorRow(row) {
+		writeProviderKeyManaged(w)
+		return true
+	}
+	return false
 }
 
 // providersEnabled reports whether the operator configured a provider allowlist (feature on).
@@ -380,7 +427,8 @@ type revisionEdit struct {
 // providers_admin.go). The provider row is row-locked (by the rename or by the bump)
 // before the new immutable revision is inserted; the whole edit runs under the per-user
 // secret-mutation lock, and a run-create must take LockSecretMutationShared before it takes
-// LockModelProviderForShare on the provider row, or the two lock orders would cycle. Unreferenced
+// LockSelectedProviderForFreeze (the freeze lock that replaced LockModelProviderForShare there) on the
+// provider row, or the two lock orders would cycle. Unreferenced
 // old revisions are pruned in a separate statement after the commit.
 func (h *Handler) editProvider(w http.ResponseWriter, r *http.Request, userID, id uuid.UUID, rename *string, edit *revisionEdit) {
 	var row providerRow
@@ -662,6 +710,10 @@ func (h *Handler) PutMyProviderKey(w http.ResponseWriter, r *http.Request) {
 		internalProviderError(w, "get provider before sealing", err)
 		return
 	}
+	if isOperatorRow(snapshot) {
+		writeProviderKeyManaged(w)
+		return
+	}
 	var models providers.ModelMap
 	if json.Unmarshal(snapshot.ModelMap, &models) != nil || providers.ValidateProfile(snapshot.Engine, snapshot.Protocol, snapshot.AuthStyle, models) != nil {
 		httpx.Error(w, http.StatusConflict, "the provider profile is invalid")
@@ -753,6 +805,9 @@ func (h *Handler) DeleteMyProviderKey(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if h.refuseOrganizationKeyRoute(w, r, user.ID, id) {
+		return
+	}
 	err := h.withSecretLock(r.Context(), user.ID, nil, func(q *store.Queries) error {
 		if err := lockProviderForKeyMutation(r.Context(), q, id, user.ID); err != nil {
 			return err
@@ -798,6 +853,9 @@ func (h *Handler) PatchMyProviderKeyEnabled(w http.ResponseWriter, r *http.Reque
 	}
 	if req.Enabled == nil {
 		httpx.Error(w, http.StatusBadRequest, "enabled is required")
+		return
+	}
+	if h.refuseOrganizationKeyRoute(w, r, user.ID, id) {
 		return
 	}
 	var row providerRow

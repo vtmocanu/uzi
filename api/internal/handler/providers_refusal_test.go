@@ -24,6 +24,7 @@ func TestWriteProviderCreateRefusalMapsTheTypedErrors(t *testing.T) {
 		{"unmapped", &workersvc.ProviderModelUnmappedError{Model: "fable", Source: "run"}, "provider_model_unmapped"},
 		{"stale", fmt.Errorf("%w: rotated", workersvc.ErrProviderBindingStale), "provider_binding_stale"},
 		{"destination", workersvc.ErrProviderDestinationNotAllowed, "provider_destination_not_allowed"},
+		{"not granted", fmt.Errorf("inherit: %w", workersvc.ErrProviderNotGranted), "provider_not_granted"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

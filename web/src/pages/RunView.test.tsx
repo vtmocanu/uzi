@@ -6738,6 +6738,7 @@ describe("CompletionStatePanel — honest completion-interlock detail (PRD #1226
     ["run_override_unavailable", false],
     ["run_env_history_unavailable", false],
     ["phase_switch_unavailable", false],
+    ["provider_not_granted", false],
   ] as const)("a paused run held on %s with a live completion phase shows the panel: %s", (hold, shown) => {
     const { container } = render(<CompletionStatePanel run={run({ status: "paused", completion_phase: "checking", hold_reason: hold })} />);
     expect(container.textContent?.includes("Completion state") ?? false).toBe(shown);
@@ -6756,6 +6757,7 @@ describe("CompletionStatePanel — honest completion-interlock detail (PRD #1226
     ["run_override_unavailable", false],
     ["run_env_history_unavailable", false],
     ["phase_switch_unavailable", false],
+    ["provider_not_granted", false],
   ] as const)("a retained %s marker on a non-paused run with no phase shows the panel: %s", (hold, shown) => {
     const { container } = render(<CompletionStatePanel run={run({ status: "queued", completion_phase: "", hold_reason: hold })} />);
     expect(container.textContent?.includes("Completion state") ?? false).toBe(shown);

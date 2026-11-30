@@ -1825,6 +1825,24 @@ function RunOverrideHoldPanel({ run, ownerProof, busy, onResume, onCancel }: {
   </Card>;
 }
 
+// PRD #4540 M2: the organization-funded provider key this run is bound to is no longer granted to its
+// owner, so the claim parked the run and the agent was not started. It never auto-promotes; once an admin
+// restores access the owner's Resume re-queues it and the next claim decides again.
+function ProviderNotGrantedHoldPanel({ run, ownerProof, busy, onResume, onCancel }: {
+  run: Run; ownerProof: boolean; busy: boolean; onResume: () => void; onCancel: () => void;
+}) {
+  if (run.status !== "paused" || run.hold_reason !== "provider_not_granted") return null;
+  return <Card className="p-4">
+    <h2 className="text-sm font-semibold text-warn">Provider access revoked: waiting for owner</h2>
+    <p className="mt-1 text-xs text-muted">Access to the organization-funded provider key this run uses was revoked. The agent was not started for this attempt.</p>
+    <p className="mt-1 text-xs text-muted">Ask an admin for access, then Resume; the next claim checks access again and pauses the run again while it is still missing. Otherwise, Cancel the run. This run does not resume automatically.</p>
+    {ownerProof ? <div className="mt-3 flex gap-2">
+      <Button size="sm" disabled={busy} onClick={onResume}>Resume</Button>
+      <Button size="sm" variant="danger" disabled={busy} onClick={onCancel}>Cancel</Button>
+    </div> : <p className="mt-2 text-xs text-muted">Only the run owner can Resume or Cancel this hold.</p>}
+  </Card>;
+}
+
 // PRD #4416 M2: a receipted secret variable version the run was given is missing or cannot be
 // opened, so the run's output cannot be masked and the agent was not started. Resume re-attempts the
 // claim and parks again while the version is still missing; otherwise the owner cancels.
@@ -2756,6 +2774,8 @@ export function RunView() {
               ? "run_override_unavailable"
             : run?.status === "paused" && run.hold_reason === "run_env_history_unavailable"
               ? "run_env_history_unavailable"
+            : run?.status === "paused" && run.hold_reason === "provider_not_granted"
+              ? "provider_not_granted"
             : run?.status === "paused" && run.hold_reason === "phase_switch_unavailable"
               ? "phase_switch_unavailable"
             : run?.status === "paused"
@@ -2834,6 +2854,8 @@ export function RunView() {
               ? "The repository's agent definitions could not be read. The agent was not started. Only the run owner can Resume when the revision is available, or Cancel. There is no automatic retry."
             : parkKey === "run_override_unavailable"
               ? "Model choice unavailable. The run's chosen model or effort cannot run on its harness. Resume retries only if the choice has become available on that harness; otherwise Cancel and start a new run with a different choice."
+            : parkKey === "provider_not_granted"
+              ? "Provider access revoked. The organization-funded provider key this run uses is no longer granted to you. Ask an admin for access, then Resume; otherwise Cancel the run. This run does not resume automatically."
             : parkKey === "run_env_history_unavailable"
               ? "Variable history unavailable. A secret variable version the run was given can no longer be read, so its output cannot be masked. Resume retries once the variable history is restored; otherwise Cancel the run."
             : parkKey === "phase_switch_unavailable"
@@ -3039,7 +3061,7 @@ export function RunView() {
                 run.hold_reason !== "completion_blocked" &&
                 // The non-completion holds (NON_COMPLETION_HOLDS) have their own panel (an
                 // Enable, a credential add, the token-switch refusal inline) or are refused by
-                // the server; run_override_unavailable has RunOverrideHoldPanel.
+                // the server; run_override_unavailable has RunOverrideHoldPanel, provider_not_granted ProviderNotGrantedHoldPanel.
                 !isNonCompletionHold(run.hold_reason) &&
                 (canSteer ? (
                   <Button
@@ -3456,6 +3478,12 @@ export function RunView() {
         }); }}
         onCancel={() => { void cancelRun(); }} />
       <RunOverrideHoldPanel run={run} ownerProof={canSteer && run.id === id} busy={busy}
+        onResume={() => { void act(async (isCurrent) => {
+          await api.resumeRun(run.id);
+          if (isCurrent()) await refreshRun();
+        }); }}
+        onCancel={() => { void cancelRun(); }} />
+      <ProviderNotGrantedHoldPanel run={run} ownerProof={canSteer && run.id === id} busy={busy}
         onResume={() => { void act(async (isCurrent) => {
           await api.resumeRun(run.id);
           if (isCurrent()) await refreshRun();

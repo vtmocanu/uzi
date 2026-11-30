@@ -66,6 +66,10 @@ type credentialPromoteTestHooks struct {
 	// requirement evaluated as met, before the guarded promote UPDATE. A non-nil error aborts
 	// that candidate as a promotion error (rolled back).
 	beforePromote func(ctx context.Context, runID uuid.UUID) error
+	// afterLock runs inside a candidate's transaction right after the run's locked read and before
+	// the requirement is judged, so a test can commit a change (a named-grant revoke) at the point
+	// where a first-snapshot read would already be stale (D25). A non-nil error aborts the candidate.
+	afterLock func(ctx context.Context, runID uuid.UUID) error
 }
 
 // credentialPromoteQueue coalesces requested promoter passes per owner. Its zero value is ready
@@ -228,7 +232,10 @@ func (s *Service) promoteCredentialDisabledRuns(ctx context.Context, userID uuid
 // its requirement is met but a pending pause request or a spent budget settled it into a pause
 // instead (releaseCredentialDisabledHold), or "" when it stays held (or is no longer this hold).
 func (s *Service) promoteCredentialDisabledRun(ctx context.Context, userID, runID uuid.UUID) (string, error) {
-	tx, err := s.txBeginner.Begin(ctx)
+	// READ COMMITTED explicitly (PRD #4540 D25): the requirement reads below are plain statements and
+	// must each see the committed state of that statement, not the first snapshot a repeatable-read
+	// database default would pin (an organization grant revoked after the first statement).
+	tx, err := s.beginReadCommitted(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -245,6 +252,11 @@ func (s *Service) promoteCredentialDisabledRun(ctx context.Context, userID, runI
 	}
 	if err != nil {
 		return "", err
+	}
+	if h := s.credPromoteHooks; h != nil && h.afterLock != nil {
+		if err := h.afterLock(ctx, runID); err != nil {
+			return "", err
+		}
 	}
 	if run.Status != "paused" || !run.HoldReason.Valid ||
 		(run.HoldReason.String != holdCredentialDisabled && run.HoldReason.String != holdCredentialsReset &&
@@ -273,6 +285,24 @@ func (s *Service) promoteCredentialDisabledRun(ctx context.Context, userID, runI
 			})
 			if werr != nil {
 				return "", fmt.Errorf("rewrite provider hold stale: %w", werr)
+			}
+			if n != 1 {
+				return "", nil
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return "", err
+			}
+			return "paused", nil
+		}
+		if reason == holdProviderNotGranted {
+			// An organization grant was revoked while the run was parked on its destination: the
+			// hold's "resumes automatically" copy is false now, and provider_not_granted is not in the
+			// worklist, so only an explicit owner Resume re-queues it (never a promotion).
+			n, werr := q.RewriteProviderDestinationHoldNotGranted(ctx, store.RewriteProviderDestinationHoldNotGrantedParams{
+				ID: run.ID, UserID: run.UserID, ClaimGeneration: run.ClaimGeneration,
+			})
+			if werr != nil {
+				return "", fmt.Errorf("rewrite provider hold not granted: %w", werr)
 			}
 			if n != 1 {
 				return "", nil

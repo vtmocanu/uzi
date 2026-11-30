@@ -126,6 +126,8 @@ func renderAdminSharedProvider(p *uzicli.Printer, d apitypes.AdminSharedProvider
 		{"revision", fmt.Sprintf("%d", d.CurrentRevision)},
 		{"selected_user_count", fmt.Sprintf("%d", d.SelectedUserCount)},
 		{"attached_key_count", fmt.Sprintf("%d", d.AttachedKeyCount)},
+		{"operator_all_users", boolStr(d.OperatorAllUsers)},
+		{"named_grant_count", fmt.Sprintf("%d", d.NamedGrantCount)},
 		{"org_key", orgKeyCell(d)},
 		{"org_key_test", orgKeyTestCell(d)},
 		{"models", dashOr(modelsCell(d.ModelMap))},
