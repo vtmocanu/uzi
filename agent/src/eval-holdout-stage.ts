@@ -105,7 +105,7 @@ function commitTree(data: Buffer, oidLength: number): string {
   const identity = /^[^<>]* <[^<>]*> (0|[1-9][0-9]{0,19}) [+-][0-9]{4}$/;
   for (const header of ["author ", "committer "]) {
     const match = identity.exec(line.slice(header.length));
-    if (!line.startsWith(header) || !match || BigInt(match[1]!) > 0xffff_ffff_ffff_ffffn) throw invalid;
+    if (!line.startsWith(header) || !match || BigInt(match[1]!) > 0x7fff_ffff_ffff_ffffn) throw invalid;
     line = nextLine();
   }
   while (line !== "") {
