@@ -268,6 +268,9 @@ export async function runHoldoutWorker(
         authorization: claim.source.authorization,
         sha: claim.base_sha,
       }, preparation);
+      const prepared = await docker.inspectLocalImage(imageDigest, preparation);
+      if (!prepared || prepared.id !== image.id || prepared.volumes.length !== 0 ||
+          !prepared.repoDigests.some(ref => ref.endsWith(`@${imageDigest}`))) refused();
       const transport = AbortSignal.any([preparation, AbortSignal.timeout(transportMs)]);
       bundleUnconfirmed = true;
       const response = await request("bundle", transport);
