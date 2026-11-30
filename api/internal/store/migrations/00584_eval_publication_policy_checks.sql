@@ -9,4 +9,16 @@ ALTER TABLE eval_publication_policies
 -- +goose Down
 SET LOCAL lock_timeout = '5s';
 
+LOCK TABLE eval_publication_policies IN ACCESS EXCLUSIVE MODE;
+
+-- +goose StatementBegin
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM eval_publication_policies WHERE expected_checks <> '[]'::jsonb) THEN
+        RAISE EXCEPTION 'refusing to roll back 00584: eval publication policy expected checks remain';
+    END IF;
+END;
+$$;
+-- +goose StatementEnd
+
 ALTER TABLE eval_publication_policies DROP COLUMN expected_checks;

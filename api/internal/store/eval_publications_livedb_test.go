@@ -140,6 +140,7 @@ func TestEvalPublicationReadinessAndCustodyLiveDB(t *testing.T) {
 		t.Fatalf("stale policy CAS: %v", err)
 	}
 	change.OwnerUserID = uuid.New()
+	change.ExpectedRevision = saved.Revision
 	if _, err := fx.q.SetEvalPublicationPolicy(fx.ctx, change); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("foreign policy CAS: %v", err)
 	}
@@ -232,6 +233,9 @@ func TestEvalPublicationReadinessAndCustodyLiveDB(t *testing.T) {
 		t.Fatalf("detached custody: %d, %v", len(custody), err)
 	}
 	row := custody[0]
+	if row.Reason.String != "authority_revoked_before_ref" {
+		t.Fatalf("cascade lost no-send cleanup reason: %q", row.Reason.String)
+	}
 	if row.Stage != "cleanup_pending" || row.Generation != 2 || !row.AuthorityRevokedAt.Valid ||
 		row.Slot != rows[0].Slot || row.SourceRef != rows[0].SourceRef {
 		t.Fatalf("custody after cascade: %+v", row)
@@ -413,5 +417,33 @@ func TestEvalPublicationReservationContentionLiveDB(t *testing.T) {
 	}
 	if err := txB.Commit(b.ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestEvalPublicationPolicyChecksDownPreservesConfiguredChecksLiveDB(t *testing.T) {
+	_, dsn := standIsolatedDB(t, "publication_policy_down_")
+	t.Setenv("UZI_TEST_DATABASE_URL", dsn)
+	fx := publicationFixture(t, "https://github.com/example/project")
+	const checks = `[{"app_id":7,"name":"unit"}]`
+	args := store.SetEvalPublicationPolicyParams{
+		RepoID: fx.repoID, OwnerUserID: fx.userID, DraftPrEnabled: true, ExpectedChecks: []byte(checks),
+	}
+	if _, err := fx.q.SetEvalPublicationPolicy(fx.ctx, args); err != nil {
+		t.Fatal(err)
+	}
+	err := store.MigrateDownTo(fx.ctx, dsn, 581)
+	if err == nil || !strings.Contains(err.Error(), "00584: eval publication policy expected checks remain") {
+		t.Fatalf("Down with configured checks = %v", err)
+	}
+	got, err := fx.q.GetEvalPublicationPolicy(fx.ctx, store.GetEvalPublicationPolicyParams{RepoID: fx.repoID, OwnerUserID: fx.userID})
+	if err != nil || len(got.ExpectedChecks) == 0 || !strings.Contains(string(got.ExpectedChecks), "unit") || got.Revision != 1 {
+		t.Fatalf("refused Down changed the policy: %+v, %v", got, err)
+	}
+	args.ExpectedRevision, args.ExpectedChecks = 1, []byte(`[]`)
+	if _, err := fx.q.SetEvalPublicationPolicy(fx.ctx, args); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateDownTo(fx.ctx, dsn, 581); err != nil {
+		t.Fatalf("Down with empty checks: %v", err)
 	}
 }
