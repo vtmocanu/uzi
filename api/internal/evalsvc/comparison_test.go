@@ -161,6 +161,33 @@ func TestCompareIssuePairedLiveDB(t *testing.T) {
 	if _, err := f.svc.Compare(ctx, owner, []uuid.UUID{anchor, uuid.New()}, ""); !errors.Is(err, ErrNotFound) {
 		t.Errorf("partial ID lookup error: %v", err)
 	}
+
+	checkCosts := func(result Comparison, knownIssues int) {
+		t.Helper()
+		if !reflect.DeepEqual(result.TradeOff.NonDominated, []string{"a"}) ||
+			!reflect.DeepEqual(result.TradeOff.UnknownCost, []string{"b"}) ||
+			!reflect.DeepEqual(result.Composite.DroppedTerms, []string{"cost"}) {
+			t.Fatalf("descriptive cost trade-off: %+v, composite: %+v", result.TradeOff, result.Composite)
+		}
+		for _, candidate := range result.Candidates {
+			cost := candidate.Estimates.CostUSD
+			if candidate.Label == "a" {
+				if cost.N != knownIssues || cost.Value == nil || *cost.Value != 0 {
+					t.Fatalf("metered zero over %d issues: %+v", knownIssues, cost)
+				}
+			} else if cost.N != 0 || cost.Value != nil {
+				t.Fatalf("unknown cost with mixed evidence: %+v", cost)
+			}
+		}
+	}
+	checkCosts(all, 5)
+	gradeLifecycleExec(t, f, `UPDATE eval_trials t SET cost_status='subscription', cost_usd=NULL
+		FROM eval_candidates c WHERE c.id=t.candidate_id AND t.eval_id=$1 AND c.model='opus' AND t.ordinal=1`, anchor)
+	mixed, err := f.svc.Compare(ctx, owner, []uuid.UUID{anchor}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCosts(mixed, 1)
 }
 
 func TestCompareDiscoveryTimeoutLiveDB(t *testing.T) {

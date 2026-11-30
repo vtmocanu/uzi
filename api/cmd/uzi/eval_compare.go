@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
+	"github.com/vtmocanu/uzi/api/internal/evalsvc/stats"
 	"github.com/vtmocanu/uzi/api/internal/termsafe"
 	"github.com/vtmocanu/uzi/api/internal/uzicli"
 )
@@ -129,8 +131,67 @@ func renderEvalComparison(p *uzicli.Printer, body []byte) error {
 			p.Printf("%s  %s (%d paired issues%s)\n", item.name, decision, metric.N, difference)
 		}
 	}
+	renderEvalTradeOffs(p, &view)
 	for _, excluded := range view.ExcludedEvals {
 		p.Printf("Excluded eval %s  %s\n", excluded.EvalID, termsafe.CellText(excluded.Reason))
 	}
 	return nil
+}
+
+func renderEvalTradeOffs(p *uzicli.Printer, view *evalsvc.Comparison) {
+	if !view.TradeOff.Descriptive {
+		return
+	}
+	p.Printf("Quality–cost trade-offs (descriptive estimates)\n")
+	for _, candidate := range view.Candidates {
+		if candidate.Label == "" {
+			continue
+		}
+		p.Printf("  %s  quality %s, cost (USD) %s, active time (ms) %s\n", termsafe.CellText(candidate.Label),
+			evalEstimateText(candidate.Estimates.Quality, "unavailable"),
+			evalEstimateText(candidate.Estimates.CostUSD, "unknown"),
+			evalEstimateText(candidate.Estimates.ActiveMS, "unavailable"))
+	}
+	p.Printf("  Non-dominated  %s\n", evalListText(view.TradeOff.NonDominated))
+	if len(view.TradeOff.UnknownCost) != 0 {
+		p.Printf("  Unknown cost  %s\n", evalListText(view.TradeOff.UnknownCost))
+	}
+	if len(view.TradeOff.UnavailableQuality) != 0 {
+		p.Printf("  Unavailable quality  %s\n", evalListText(view.TradeOff.UnavailableQuality))
+	}
+
+	composite := view.Composite
+	p.Printf("Composite (descriptive estimates)  %s\n", termsafe.CellText(composite.Status))
+	p.Printf("  Weights (%s, out of 100)  %s\n", termsafe.CellText(composite.WeightSource), evalWeightsText(composite.Weights))
+	p.Printf("  Effective weights  %s\n", evalWeightsText(composite.EffectiveWeights))
+	if len(composite.DroppedTerms) != 0 {
+		p.Printf("  Dropped terms  %s\n", evalListText(composite.DroppedTerms))
+	}
+	for i, score := range composite.Scores {
+		if score != nil {
+			p.Printf("  %s  %.4g\n", termsafe.CellText(view.Candidates[i].Label), *score)
+		}
+	}
+}
+
+func evalWeightsText(w stats.Weights) string {
+	return fmt.Sprintf("quality %.4g, cost %.4g, active time %.4g", w.Quality, w.Cost, w.ActiveTime)
+}
+
+func evalEstimateText(estimate stats.Estimate, fallback string) string {
+	if estimate.Value == nil {
+		return fallback
+	}
+	return fmt.Sprintf("%.4g (n=%d issues)", *estimate.Value, estimate.N)
+}
+
+func evalListText(values []string) string {
+	if len(values) == 0 {
+		return "none"
+	}
+	fields := slices.Clone(values)
+	for i, value := range fields {
+		fields[i] = termsafe.CellText(value)
+	}
+	return strings.Join(fields, ", ")
 }

@@ -55,3 +55,16 @@ Repeated evals on the same repository and issue contribute one paired observatio
 A **95% Wilson interval** shows the uncertainty in each candidate's model-review pass rate, even with very few trials. Read it alongside the denominator and ungraded count. Infrastructure failures are listed separately. The individual pass-rate intervals are descriptive.
 
 A **95% bootstrap interval** shows the uncertainty in a paired difference in lead-reviewer quality, metered cost, or active time. The comparison repeatedly resamples whole issues so each draw keeps the two candidates together. The random seed is fixed by the selected eval IDs. A metric shows `insufficient data` when fewer than three issues pair or its interval includes zero. A single eval with two passes out of three versus three out of three shows both rates and `insufficient data` for the difference.
+
+## Compare trade-offs and save weights
+
+The comparison lists candidates on the quality–cost trade-off set. Another candidate dominates only if it has at least as much quality and costs no more, with a strict improvement on one of those measures. Subscription and unreported costs appear separately as `unknown`. A missing quality estimate also prevents a dominance decision. The trade-off set and composite are descriptive estimates.
+
+```sh
+uzi eval weights set --quality 60 --cost 25 --active-time 15
+uzi eval compare <eval-id> --json
+```
+
+The three weights are shared across your comparisons and default to equal. Use values from 0 through 100 in increments of 0.01 and give at least one term positive weight. The API accepts `PUT /api/evals/weights` with JSON such as `{"quality":60,"cost":25,"active_time":15}`. Saving requires a user-scoped CLI token or a browser session with CSRF protection. The comparison response includes the saved or default weights and the weights actually applied.
+
+The composite maps quality from its 1–5 rubric to 0–1 as `(score - 1) / 4`. Cost and active time use `best / value`. A genuine best value of zero gives zero-valued candidates 1 and positive-valued candidates 0 on that term. If either candidate lacks a value, the comparison names the omitted term and redistributes its weight among available terms in proportion to their saved weights. The composite is unavailable when no positive weight remains.

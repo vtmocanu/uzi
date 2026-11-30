@@ -35,6 +35,8 @@ type Comparison struct {
 	Quality                  ComparisonMetric       `json:"quality"`
 	CostUSD                  ComparisonMetric       `json:"cost_usd"`
 	ActiveMS                 ComparisonMetric       `json:"active_ms"`
+	TradeOff                 stats.TradeOff         `json:"trade_off"`
+	Composite                stats.Composite        `json:"composite"`
 }
 
 type ComparisonExclusion struct {
@@ -54,6 +56,7 @@ type ComparisonCandidate struct {
 	InfrastructureFailures []uuid.UUID              `json:"infrastructure_failures"`
 	StoppedTrials          []ComparisonStoppedTrial `json:"stopped_trials"`
 	QualityExcludedTrials  []uuid.UUID              `json:"quality_excluded_trials"`
+	Estimates              stats.Estimates          `json:"estimates"`
 }
 
 type ComparisonStoppedTrial struct {
@@ -124,6 +127,10 @@ func (s *Service) Compare(ctx context.Context, owner uuid.UUID, ids []uuid.UUID,
 	if err != nil {
 		return Comparison{}, err
 	}
+	weights, weightSource, err := loadComparisonWeights(ctx, q, owner)
+	if err != nil {
+		return Comparison{}, err
+	}
 	comparison := Comparison{PassRateDifferenceStatus: "insufficient data", EvalIDs: []uuid.UUID{}, ExcludedEvals: []ComparisonExclusion{}}
 	matching := make(map[uuid.UUID]*comparisonEval, len(evals))
 	selected := make([]uuid.UUID, 0, len(evals))
@@ -148,7 +155,7 @@ func (s *Service) Compare(ctx context.Context, owner uuid.UUID, ids []uuid.UUID,
 		selected = append(selected, e.ID)
 	}
 	if len(selected) == 0 {
-		return compareIssues(comparison, matching, selected)
+		return compareIssues(comparison, matching, selected, weights, weightSource)
 	}
 	rows, err := q.ListEvalComparisonTrials(ctx, store.ListEvalComparisonTrialsParams{OwnerID: owner, Ids: selected})
 	if err != nil {
@@ -162,7 +169,7 @@ func (s *Service) Compare(ctx context.Context, owner uuid.UUID, ids []uuid.UUID,
 		return Comparison{}, err
 	}
 	slices.SortFunc(selected, func(a, b uuid.UUID) int { return compareEvalRecency(*matching[a], *matching[b]) })
-	return compareIssues(comparison, matching, selected)
+	return compareIssues(comparison, matching, selected, weights, weightSource)
 }
 
 func (c *Comparison) exclude(e *comparisonEval, reason string) {

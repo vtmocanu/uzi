@@ -609,6 +609,7 @@ var wantRouteMounts = []routeMount{
 	{"GET", "/api/evals", noLimiter},
 	{"GET", "/api/evals/{id}/report", noLimiter},
 	{"GET", "/api/evals/compare", noLimiter},
+	{"PUT", "/api/evals/weights", noLimiter},
 	{"POST", "/api/evals/{id}/cancel", noLimiter},
 	{"DELETE", "/api/evals/{id}", noLimiter},
 	{"GET", "/api/runs/", noLimiter},

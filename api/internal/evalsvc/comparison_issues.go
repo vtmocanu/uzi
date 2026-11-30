@@ -20,14 +20,15 @@ type comparisonSnapshotTrials struct {
 }
 
 type comparisonSide struct {
-	count     CandidateReport
-	graded    bool
-	infra     []uuid.UUID
-	noQuality []uuid.UUID
-	stopped   []ComparisonStoppedTrial
-	quality   comparisonMean
-	cost      comparisonMean
-	active    comparisonMean
+	count       CandidateReport
+	graded      bool
+	infra       []uuid.UUID
+	noQuality   []uuid.UUID
+	stopped     []ComparisonStoppedTrial
+	quality     comparisonMean
+	cost        comparisonMean
+	unknownCost bool
+	active      comparisonMean
 }
 
 type comparisonMean struct {
@@ -40,7 +41,7 @@ func (m *comparisonMean) add(value *big.Rat) {
 	m.n++
 }
 
-func compareIssues(result Comparison, evals map[uuid.UUID]*comparisonEval, ids []uuid.UUID) (Comparison, error) {
+func compareIssues(result Comparison, evals map[uuid.UUID]*comparisonEval, ids []uuid.UUID, weights stats.WeightUnits, weightSource string) (Comparison, error) {
 	// Preserve the query order for snapshot recency and deterministic bootstrap inputs.
 	snapshotsByIssue := make(map[comparisonIssue][]*comparisonSnapshotTrials)
 	var issues []comparisonIssue
@@ -81,6 +82,7 @@ func compareIssues(result Comparison, evals map[uuid.UUID]*comparisonEval, ids [
 		}
 	})
 	var quality, cost, active []float64
+	var issueValues [][2]stats.IssueValues
 	for _, issue := range issues {
 		snapshot := result.chooseSnapshot(snapshotsByIssue[issue])
 		if snapshot == nil {
@@ -90,7 +92,10 @@ func compareIssues(result Comparison, evals map[uuid.UUID]*comparisonEval, ids [
 			result.EvalIDs = append(result.EvalIDs, e.ID)
 		}
 		a, b := snapshot.sides[0], snapshot.sides[1]
+		var values [2]stats.IssueValues
 		for i, side := range snapshot.sides {
+			values[i] = stats.IssueValues{Quality: side.quality.mean(), CostUSD: side.cost.mean(),
+				ActiveMS: side.active.mean(), UnknownCost: side.unknownCost}
 			candidate := &result.Candidates[i]
 			candidate.Passes += side.count.Passes
 			candidate.N += side.count.Denominator
@@ -100,6 +105,7 @@ func compareIssues(result Comparison, evals map[uuid.UUID]*comparisonEval, ids [
 			candidate.QualityExcludedTrials = append(candidate.QualityExcludedTrials, side.noQuality...)
 			candidate.StoppedTrials = append(candidate.StoppedTrials, side.stopped...)
 		}
+		issueValues = append(issueValues, values)
 		quality = appendPairedDifference(quality, a.quality, b.quality)
 		cost = appendPairedDifference(cost, a.cost, b.cost)
 		active = appendPairedDifference(active, a.active, b.active)
@@ -117,6 +123,12 @@ func compareIssues(result Comparison, evals map[uuid.UUID]*comparisonEval, ids [
 	result.Quality = result.metric(quality, seed, true)
 	result.CostUSD = result.metric(cost, seed, false)
 	result.ActiveMS = result.metric(active, seed, false)
+	labels := [2]string{result.Candidates[0].Label, result.Candidates[1].Label}
+	estimates, tradeOff, composite := stats.Describe(issueValues, labels, weights, weightSource)
+	result.TradeOff, result.Composite = tradeOff, composite
+	for i, estimate := range estimates {
+		result.Candidates[i].Estimates = estimate
+	}
 	return result, nil
 }
 
@@ -200,6 +212,10 @@ func (s *comparisonSide) addTrial(row store.ListEvalComparisonTrialsRow, cross b
 			return errors.New("invalid metered trial cost")
 		}
 		s.cost.add(cost)
+	} else if row.CostStatus.Valid {
+		// A finalized subscription or unreported trial makes the candidate's
+		// descriptive cost unknown even when other trials were metered.
+		s.unknownCost = true
 	}
 	if trial.Status != "completed" || trial.PatchSize == nil || *trial.PatchSize <= 0 {
 		return nil
@@ -235,12 +251,18 @@ func comparisonQuality(raw []byte) (*big.Rat, error) {
 	return big.NewRat(int64(sum), int64(len(scores))), nil
 }
 
+func (m *comparisonMean) mean() *big.Rat {
+	if m.n == 0 {
+		return nil
+	}
+	return new(big.Rat).Quo(&m.sum, big.NewRat(int64(m.n), 1))
+}
+
 func appendPairedDifference(differences []float64, a, b comparisonMean) []float64 {
 	if a.n == 0 || b.n == 0 {
 		return differences
 	}
-	aMean := new(big.Rat).Quo(&a.sum, big.NewRat(int64(a.n), 1))
-	bMean := new(big.Rat).Quo(&b.sum, big.NewRat(int64(b.n), 1))
+	aMean, bMean := a.mean(), b.mean()
 	difference, _ := aMean.Sub(aMean, bMean).Float64()
 	return append(differences, difference)
 }
