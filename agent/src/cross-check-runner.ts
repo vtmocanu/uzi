@@ -451,10 +451,11 @@ export class CrossCheckRunner {
         body: { status: "completed", claim_generation: claim.claim_generation },
       });
     } catch (err) {
+      // Sampled at catch entry, before the custody recheck below can await.
+      const localAbort = cancel.signal.aborted;
       if (isStaleClaimRefusal(err) || steering?.claimLost()) return;
       if (checkerClaimRefused(err) && await custodyLost()) return;
       // Classify before the close: a slow close must not relabel the failure.
-      const localAbort = cancel.signal.aborted;
       if (timedOut) reason = "model_timeout";
       else if (!cancel.signal.aborted && err instanceof CrossCheckCheckerUnavailableError) reason = "checker_unavailable";
       else if (err instanceof CrossCheckMalformedError) reason = "malformed";

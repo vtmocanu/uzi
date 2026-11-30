@@ -95,6 +95,16 @@ it("proxies with throwing traps and primitives collapse to other", () => {
   }
 });
 
+it("one prototype snapshot selects both the name and the status gate", () => {
+  // A proxy that answers RequestError.prototype first and Error.prototype afterwards must not yield an
+  // Error identity carrying an HTTP status (or the reverse).
+  let reads = 0;
+  const target = Object.create(RequestError.prototype, { status: { value: 502, enumerable: true } });
+  const flip = new Proxy(target, { getPrototypeOf: () => (reads++ === 0 ? RequestError.prototype : Error.prototype) });
+  assert.deepEqual(crossCheckErrorIdentity(flip, false), { error_name: "RequestError", local_abort: false, http_status: 502 });
+  assert.equal(reads, 1);
+});
+
 const SUBREASONS = ["invalid_json", "verdict_schema", "finding_schema", "findings_cap", "code_findings", "result_cap", "unknown",
   "foreign_item", "delta_after_completion", "invalid_item_identity", "stream_cap", "completion_invalid", "stream_mismatch",
   "invalid_phase", "structured_output_retries"] as const;

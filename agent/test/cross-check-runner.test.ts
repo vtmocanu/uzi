@@ -458,8 +458,12 @@ const diagnosticRunnerModes = [
 ] as const;
 
 for (const stage of ["plan", "code"] as const) {
- for (const mode of diagnosticRunnerModes) {
-  it("malformed diagnostic runner " + stage + " " + mode, async () => {
+ for (const mode of diagnosticRunnerModes) for (const extras of [false, true]) {
+  // Compatibility rows (typed and returned-invalid verdicts) pass on the base revision too; their
+  // candidate-only identity extras live in a separate "malformed identity extras" test.
+  const compat = mode.startsWith("typed ") || mode.startsWith("returned ");
+  if (extras && !compat) continue;
+  it((extras ? "malformed identity extras " : "malformed diagnostic runner ") + stage + " " + mode, async () => {
    const root = await fs.mkdtemp(path.join(path.resolve(import.meta.dirname, "../../.uzi/scratch"), "malformed-diagnostic-"));
    const recorded = recordingLogger();
    const sentinel = "SENTINEL-malformed-provider-output-3432";
@@ -567,6 +571,7 @@ for (const stage of ["plan", "code"] as const) {
     const warning = warnings[0]!;
     const baseKeys = ["level", "msg", "run_id", "stage", "subreason", ...(baseHasName ? ["error_name"] : [])];
     assert.deepEqual(Object.fromEntries(baseKeys.map((k) => [k, warning[k]])), baseExpected);
+    if (!extras) return;
     // Candidate-only: the safe identity extras, and no persisted execution diagnostic for a malformed verdict.
     assert.deepEqual(warning, { ...baseExpected, error_name: baseHasName ? baseName : "CrossCheckMalformedError", local_abort: false });
     assert.deepEqual(persisted, []);

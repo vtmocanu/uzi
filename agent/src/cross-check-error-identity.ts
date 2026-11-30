@@ -11,8 +11,10 @@ import { CodexAppServerAuthError } from "./codex/appserver-auth.js";
  * Issue #4897: a worker-log identity for a cross-check failure that can never carry error text. Every
  * value is a fixed literal chosen by exact prototype match or a validated number or allowlisted code;
  * `.constructor`, `.message` and an own or inherited `.name` property are never read (a genuine
- * DOMException's name comes only from the native getter), so a spoofed or hostile error cannot
- * brand itself into the log.
+ * DOMException's name comes only from the native getter), so a hostile error cannot put its own
+ * text into the log. The class is a bounded hint, not an authenticated identity: an object built on
+ * a recognised prototype (Object.create) reports that class. The prototype is read once and the same
+ * snapshot selects both the name and whether a status may be read.
  */
 export interface CrossCheckErrorIdentity {
   readonly error_name: string;
@@ -48,8 +50,7 @@ function ownData(obj: unknown, key: string): unknown {
   return d && "value" in d ? d.value : undefined;
 }
 
-function nameOf(error: object): string {
-  const proto: unknown = Object.getPrototypeOf(error);
+function nameOf(error: object, proto: unknown): string {
   if (proto === DOMException.prototype) {
     const getter = Object.getOwnPropertyDescriptor(DOMException.prototype, "name")?.get;
     const native: unknown = getter?.call(error);
@@ -68,7 +69,7 @@ export function crossCheckErrorIdentity(error: unknown, localAbort: boolean): Cr
     if (typeof code !== "string") code = ownData(ownData(error, "cause"), "code");
     const errorCode = typeof code === "string" && CODES.has(code) ? code : undefined;
     return Object.freeze({
-      error_name: nameOf(error), local_abort: localAbort,
+      error_name: nameOf(error, proto), local_abort: localAbort,
       ...(httpStatus !== undefined ? { http_status: httpStatus } : {}),
       ...(errorCode !== undefined ? { error_code: errorCode } : {}),
     });
