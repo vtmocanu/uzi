@@ -39,8 +39,44 @@ import (
 // microsecond, the precision the statements compare at). Every section must end with all its keys
 // present, generated at that instant, and no failure recorded. Every line starts with
 // "SLOTS-EVIDENCE".
+//
+// The table must hold the full 14,011,200 sample rows before anything is deleted, or the test fails;
+// only UZI_SLOTS_EVIDENCE_SMOKE=1 lets a smaller table through, and then the verdict is SMOKE and
+// never PASS.
 
-const slotsStoredPrefix = "SLOTS-EVIDENCE "
+const (
+	slotsStoredPrefix = "SLOTS-EVIDENCE "
+
+	// slotsStoredFullRows is the PRD seed the live harness plants: 500 workers x 90 days
+	// (12,960,000 rows) plus 10 workers x 365 days (1,051,200 rows). The pass is only a PRD
+	// measurement against exactly that table.
+	slotsStoredFullRows = 14_011_200
+	slotsStoredBound    = 5 * time.Minute
+)
+
+// slotsStoredCheckRows refuses a table that is not the full seed. With smokeAllowed (the explicit
+// UZI_SLOTS_EVIDENCE_SMOKE=1) it accepts any table and reports the run as a smoke run instead.
+func slotsStoredCheckRows(rows int64, smokeAllowed bool) (smoke bool, err error) {
+	if rows == slotsStoredFullRows {
+		return false, nil
+	}
+	if smokeAllowed {
+		return true, nil
+	}
+	return false, fmt.Errorf("worker_capacity_samples holds %d rows, want the full seed of %d; run the live harness at scale 1 first (or set UZI_SLOTS_EVIDENCE_SMOKE=1 for a smoke run that never reports PASS)", rows, slotsStoredFullRows)
+}
+
+// slotsStoredVerdict is SMOKE for a smoke run, else MISS when the pass took longer than the bound,
+// else PASS.
+func slotsStoredVerdict(elapsed time.Duration, smoke bool) string {
+	switch {
+	case smoke:
+		return "SMOKE"
+	case elapsed > slotsStoredBound:
+		return "MISS"
+	}
+	return "PASS"
+}
 
 // slotsStoredRecHandler collects slog records so the scheduler's own log lines can be re-logged.
 type slotsStoredRecHandler struct {
@@ -102,6 +138,13 @@ func TestAnalyticsCapacitySlotsStoredPassEvidenceLiveDB(t *testing.T) {
 		t.Fatalf("count samples: %v", err)
 	}
 	logf("STORED-PASS SETUP seed_runs=%d worker_capacity_samples=%d clock=%s pool_max_conns=%d", seedRuns, samples, pinned.Format(time.RFC3339Nano), prod.Config().MaxConns)
+	smoke, err := slotsStoredCheckRows(samples, os.Getenv("UZI_SLOTS_EVIDENCE_SMOKE") == "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if smoke {
+		logf("STORED-PASS SMOKE worker_capacity_samples=%d, not the full %d: the verdict is SMOKE and no PRD pass is claimed", samples, slotsStoredFullRows)
+	}
 
 	if _, err := prod.Exec(ctx, `DELETE FROM analytics_precomputed_docs`); err != nil {
 		t.Fatalf("empty docs: %v", err)
@@ -205,11 +248,8 @@ func TestAnalyticsCapacitySlotsStoredPassEvidenceLiveDB(t *testing.T) {
 		logf("STORED-PASS INCOMPLETE elapsed=%s variants_total=%d problems=%s", elapsed.Round(time.Millisecond), variants, strings.Join(problems, "; "))
 		t.Fatalf("the pass did not publish every section cleanly after %s: %s", elapsed, strings.Join(problems, "; "))
 	}
-	verdict := "PASS"
-	if elapsed > 5*time.Minute {
-		verdict = "MISS"
-	}
-	logf("STORED-PASS %s wall=%s sections=%d variants_total=%d worker_capacity_samples=%d limit=5m0s", verdict, elapsed.Round(time.Millisecond), len(sections), variants, samples)
+	verdict := slotsStoredVerdict(elapsed, smoke)
+	logf("STORED-PASS %s wall=%s sections=%d variants_total=%d worker_capacity_samples=%d limit=%s", verdict, elapsed.Round(time.Millisecond), len(sections), variants, samples, slotsStoredBound)
 	if verdict == "MISS" {
 		t.Errorf("the stored all-time pass took %s, over the 5 minute bound; stop and ask the maintainer (no rollup table or index is added by the harness)", elapsed)
 	}

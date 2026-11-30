@@ -248,3 +248,86 @@ func TestSlotsEvSeedShape(t *testing.T) {
 		t.Error("slotsEvOnGrid wrong for the pinned clock")
 	}
 }
+
+func TestSlotsEvSmokeReasonsAndVerdict(t *testing.T) {
+	// Derived from the seed's shape, apart from the literal 14,011,200 the PRD fixes.
+	fleet := int64(slotsEvFleetOwners*slotsEvWorkersPerOwner) * slotsEvFleetDays * slotsEvGridPerDay
+	top := int64(slotsEvWorkersPerOwner) * slotsEvTopDays * slotsEvGridPerDay
+	if full := int64(slotsEvFullRows); full != fleet+top || full != 14_011_200 {
+		t.Fatalf("slotsEvFullRows = %d, the seed shape gives %d", full, fleet+top)
+	}
+	if got := slotsEvSmokeReasons(1, 20, slotsEvFullRows); len(got) != 0 {
+		t.Errorf("a full run has reasons %v", got)
+	}
+	if got := slotsEvSmokeReasons(1, 500, slotsEvFullRows); len(got) != 0 {
+		t.Errorf("more runs than the minimum has reasons %v", got)
+	}
+	for name, tc := range map[string]struct {
+		scale float64
+		runs  int
+		rows  int64
+		want  int
+	}{
+		"scale":                {0.05, 20, slotsEvFullRows, 1},
+		"runs":                 {1, 19, slotsEvFullRows, 1},
+		"reused small table":   {1, 20, 771840, 1},
+		"reused empty table":   {1, 20, 0, 1},
+		"one row short":        {1, 20, slotsEvFullRows - 1, 1},
+		"one row over":         {1, 20, slotsEvFullRows + 1, 1},
+		"scale, runs and rows": {0.05, 3, 771840, 3},
+	} {
+		if got := slotsEvSmokeReasons(tc.scale, tc.runs, tc.rows); len(got) != tc.want {
+			t.Errorf("%s: %d reasons %v, want %d", name, len(got), got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		p95   time.Duration
+		smoke bool
+		want  string
+	}{
+		{time.Second, false, "PASS"},
+		{slotsEvP95Limit, false, "PASS"},
+		{slotsEvP95Limit + time.Nanosecond, false, "MISS"},
+		{time.Millisecond, true, "SMOKE"},
+		{time.Minute, true, "SMOKE"},
+	} {
+		if got := slotsEvVerdict(tc.p95, tc.smoke); got != tc.want {
+			t.Errorf("verdict(%s, smoke=%v) = %s, want %s", tc.p95, tc.smoke, got, tc.want)
+		}
+	}
+}
+
+func TestSlotsEvStoredRowCheckAndVerdict(t *testing.T) {
+	if slotsStoredFullRows != slotsEvFullRows {
+		t.Fatalf("the stored file's seed size %d differs from the live harness's %d", slotsStoredFullRows, slotsEvFullRows)
+	}
+	if smoke, err := slotsStoredCheckRows(slotsStoredFullRows, false); smoke || err != nil {
+		t.Errorf("full table: smoke=%v err=%v", smoke, err)
+	}
+	if smoke, err := slotsStoredCheckRows(slotsStoredFullRows, true); smoke || err != nil {
+		t.Errorf("full table with the smoke escape: smoke=%v err=%v", smoke, err)
+	}
+	for _, rows := range []int64{0, 771840, slotsStoredFullRows - 1, slotsStoredFullRows + 1} {
+		if smoke, err := slotsStoredCheckRows(rows, false); err == nil || smoke {
+			t.Errorf("%d rows without the escape: smoke=%v err=%v, want an error", rows, smoke, err)
+		}
+		if smoke, err := slotsStoredCheckRows(rows, true); err != nil || !smoke {
+			t.Errorf("%d rows with the escape: smoke=%v err=%v, want smoke", rows, smoke, err)
+		}
+	}
+	for _, tc := range []struct {
+		elapsed time.Duration
+		smoke   bool
+		want    string
+	}{
+		{time.Minute, false, "PASS"},
+		{slotsStoredBound, false, "PASS"},
+		{slotsStoredBound + time.Nanosecond, false, "MISS"},
+		{time.Second, true, "SMOKE"},
+		{time.Hour, true, "SMOKE"},
+	} {
+		if got := slotsStoredVerdict(tc.elapsed, tc.smoke); got != tc.want {
+			t.Errorf("verdict(%s, smoke=%v) = %s, want %s", tc.elapsed, tc.smoke, got, tc.want)
+		}
+	}
+}

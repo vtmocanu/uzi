@@ -56,7 +56,8 @@ import (
 //     30d and 90d. Each has one warm-up request (the first, not counted) and at least
 //     UZI_EVIDENCE_RUNS timed requests. A response counts only when it is 200 with a non-null slots
 //     object and at least one bucket with sampled_slots > 0; anything else is fatal. Per case it logs
-//     n, median, p95 (nearest rank), max, bytes and the in-scope sample count.
+//     n, median, p95 (nearest rank, pcRank), max, bytes and the in-scope sample count. The median is
+//     the nearest-rank 50th percentile, which for an even n is the LOWER of the two middle values.
 //  4. Per case, EXPLAIN (ANALYZE, FORMAT JSON) of the slots statement with the same parameters in a
 //     production snapshot (force_custom_plan, jit off): Workers Launched, execution time, index names.
 //  5. Per admin case, the slots statement alone with max_parallel_workers_per_gather = 0, on a
@@ -66,7 +67,11 @@ import (
 //  7. The reader's own time for the stored build: the slots statement on the admin all-users
 //     window=all bounds, on a stored-build snapshot.
 //
-// Every case ends in PASS (p95 at most 4 s) or MISS, and the test fails at the end if any missed.
+// Every case ends in PASS (p95 at most 4 s) or MISS, and the test fails at the end if any missed,
+// but only a FULL run can pass: UZI_EVIDENCE_RUNS of at least 20, UZI_SLOTS_EVIDENCE_SCALE 1 and a
+// table holding exactly the 14,011,200 planned rows. Any other run is a SMOKE run: its CASE and
+// VERDICT lines say SMOKE, never PASS or MISS, no PRD pass is claimed, and the bound does not fail
+// the test.
 // The handler clock is pinned at pcNowRFC, the history retention is off (the route's default
 // without UZI_HISTORY_RETENTION). Every line starts with "SLOTS-EVIDENCE".
 //
@@ -91,6 +96,11 @@ const (
 
 	// slotsEvP95Limit is the PRD pass bound for every live case.
 	slotsEvP95Limit = 4 * time.Second
+
+	// slotsEvFullRows is the PRD seed: 500 workers x 90 days plus 10 workers x 365 days.
+	slotsEvFullRows = 14_011_200
+	// slotsEvMinRuns is the fewest timed requests per case a PASS verdict rests on.
+	slotsEvMinRuns = 20
 )
 
 // slotsEvSeedSQL inserts the grid points k = $9 .. LEAST($10, points) (k counts back from $8 in
@@ -300,13 +310,13 @@ func slotsEvEnsureSeed(ctx context.Context, pool *pgxpool.Pool, plan slotsEvPlan
 }
 
 // slotsEvTableReport logs the row count and the table plus index size, and docker system df when
-// the docker CLI answers.
-func slotsEvTableReport(ctx context.Context, pool *pgxpool.Pool, logf func(string, ...any)) error {
+// the docker CLI answers. It returns the row count.
+func slotsEvTableReport(ctx context.Context, pool *pgxpool.Pool, logf func(string, ...any)) (int64, error) {
 	var rows, total, heap, idx int64
 	if err := pool.QueryRow(ctx, `SELECT count(*), pg_total_relation_size('worker_capacity_samples'),
 	    pg_relation_size('worker_capacity_samples'), pg_indexes_size('worker_capacity_samples')
 	  FROM worker_capacity_samples`).Scan(&rows, &total, &heap, &idx); err != nil {
-		return err
+		return 0, err
 	}
 	logf("TABLE worker_capacity_samples rows=%d total_bytes=%d heap_bytes=%d index_bytes=%d total=%.2fGiB", rows, total, heap, idx, float64(total)/(1<<30))
 	dctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -314,12 +324,39 @@ func slotsEvTableReport(ctx context.Context, pool *pgxpool.Pool, logf func(strin
 	out, err := exec.CommandContext(dctx, "docker", "system", "df").CombinedOutput()
 	if err != nil {
 		logf("DOCKER-DF unavailable: %v", err)
-		return nil
+		return rows, nil
 	}
 	for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		logf("DOCKER-DF %s", l)
 	}
-	return nil
+	return rows, nil
+}
+
+// slotsEvSmokeReasons lists why a run cannot be a PRD pass; empty means a full run. runs is the timed
+// requests per case, tableRows the worker_capacity_samples row count the measurement ran against.
+func slotsEvSmokeReasons(scale float64, runs int, tableRows int64) []string {
+	var why []string
+	if scale != 1 {
+		why = append(why, fmt.Sprintf("UZI_SLOTS_EVIDENCE_SCALE=%g, not 1", scale))
+	}
+	if runs < slotsEvMinRuns {
+		why = append(why, fmt.Sprintf("UZI_EVIDENCE_RUNS=%d, fewer than %d", runs, slotsEvMinRuns))
+	}
+	if tableRows != slotsEvFullRows {
+		why = append(why, fmt.Sprintf("worker_capacity_samples holds %d rows, not the planned %d", tableRows, slotsEvFullRows))
+	}
+	return why
+}
+
+// slotsEvVerdict is PASS or MISS against the p95 bound, or SMOKE for a run that is not a full one.
+func slotsEvVerdict(p95 time.Duration, smoke bool) string {
+	switch {
+	case smoke:
+		return "SMOKE"
+	case p95 > slotsEvP95Limit:
+		return "MISS"
+	}
+	return "PASS"
 }
 
 // slotsEvResponse is the part of a Capacity response the harness reads.
@@ -550,8 +587,6 @@ func slotsEvBuildSnapshot(ctx context.Context, pool *pgxpool.Pool, fn func(ctx c
 	return sess.RunBuild(ctx, func(ctx context.Context, s *store.AnalyticsSnapshot, _ int64) error { return fn(ctx, s) })
 }
 
-func slotsEvMs(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
-
 func slotsEvPlanLine(info slotsEvPlanInfo) string {
 	return fmt.Sprintf("workers_planned=%d workers_launched=%d exec_ms=%.1f indexes=%s", info.workersPlanned, info.workersLaunched, info.execMS, strings.Join(info.indexes, ","))
 }
@@ -626,8 +661,14 @@ func TestAnalyticsCapacitySlotsEvidenceLiveDB(t *testing.T) {
 	if err := slotsEvEnsureSeed(ctx, prod, plan, now, logf); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	if err := slotsEvTableReport(ctx, prod, logf); err != nil {
+	tableRows, err := slotsEvTableReport(ctx, prod, logf)
+	if err != nil {
 		t.Fatalf("table report: %v", err)
+	}
+	smokeWhy := slotsEvSmokeReasons(scale, runs, tableRows)
+	smoke := len(smokeWhy) > 0
+	if smoke {
+		logf("SMOKE this is not a full run (%s): the CASE and VERDICT lines say SMOKE and no PRD pass is claimed", strings.Join(smokeWhy, "; "))
 	}
 
 	// The top owner's window=all calendar must start at or before the first sample, or the year of
@@ -707,13 +748,13 @@ func TestAnalyticsCapacitySlotsEvidenceLiveDB(t *testing.T) {
 		if inScope != firstSamples {
 			t.Errorf("%s: the response's buckets hold %d samples but the table has %d in scope for [%s, %s)", c.name, firstSamples, inScope, first.From.UTC().Format(time.RFC3339), pcNowRFC)
 		}
-		verdict := "PASS"
-		if p95 > slotsEvP95Limit {
-			verdict, missed = "MISS", missed+1
+		verdict := slotsEvVerdict(p95, smoke)
+		if verdict == "MISS" {
+			missed++
 		}
 		logf("CASE %s %s n=%d warmup_ms=%.1f median_ms=%.1f p95_ms=%.1f max_ms=%.1f bytes=%d buckets=%d in_scope_samples=%d from=%s limit_p95_ms=%.0f",
-			verdict, c.name, len(durs), slotsEvMs(warm), slotsEvMs(pcRank(sorted, 0.5)), slotsEvMs(p95), slotsEvMs(sorted[len(sorted)-1]),
-			size, len(first.Slots.Buckets), inScope, first.From.UTC().Format(time.RFC3339), slotsEvMs(slotsEvP95Limit))
+			verdict, c.name, len(durs), pcMs(warm), pcMs(pcRank(sorted, 0.5)), pcMs(p95), pcMs(sorted[len(sorted)-1]),
+			size, len(first.Slots.Buckets), inScope, first.From.UTC().Format(time.RFC3339), pcMs(slotsEvP95Limit))
 
 		// Parallel workers: the statement EXPLAINed under the live route's snapshot settings.
 		var info slotsEvPlanInfo
@@ -744,7 +785,7 @@ func TestAnalyticsCapacitySlotsEvidenceLiveDB(t *testing.T) {
 			logf("SERIAL %s max_parallel_workers_per_gather=0 error=%v", c.name, err)
 			continue
 		}
-		logf("SERIAL %s max_parallel_workers_per_gather=0 slots_statement_first_ms=%.1f slots_statement_second_ms=%.1f (informational; stored-build snapshot, 10 minute statement timeout)", c.name, slotsEvMs(first), slotsEvMs(second))
+		logf("SERIAL %s max_parallel_workers_per_gather=0 slots_statement_first_ms=%.1f slots_statement_second_ms=%.1f (informational; stored-build snapshot, 10 minute statement timeout)", c.name, pcMs(first), pcMs(second))
 	}
 
 	// Concurrency, informational: four admin 90d requests released together. The admission gate
@@ -780,9 +821,9 @@ func TestAnalyticsCapacitySlotsEvidenceLiveDB(t *testing.T) {
 		wg.Wait()
 		parts := make([]string, conc)
 		for i, r := range results {
-			parts[i] = fmt.Sprintf("%d:%.1fms", r.code, slotsEvMs(r.dur))
+			parts[i] = fmt.Sprintf("%d:%.1fms", r.code, pcMs(r.dur))
 		}
-		logf("CONCURRENT %s requests=%d admins=%d admission_capacity=%d wall_ms=%.1f status:duration=[%s] (informational)", c.name, conc, conc, d.admission.Capacity(), slotsEvMs(time.Since(wall)), strings.Join(parts, " "))
+		logf("CONCURRENT %s requests=%d admins=%d admission_capacity=%d wall_ms=%.1f status:duration=[%s] (informational)", c.name, conc, conc, d.admission.Capacity(), pcMs(time.Since(wall)), strings.Join(parts, " "))
 	}
 
 	// The reader's own time for the stored build: the admin all-users window=all bounds.
@@ -810,11 +851,15 @@ func TestAnalyticsCapacitySlotsEvidenceLiveDB(t *testing.T) {
 			logf("READER admin-all-users-all-time error=%v", err)
 		} else {
 			logf("READER admin-all-users-all-time slots_statement_first_ms=%.1f slots_statement_second_ms=%.1f %s (the reader's own time inside a stored-build snapshot)",
-				slotsEvMs(first), slotsEvMs(second), slotsEvPlanLine(info))
+				pcMs(first), pcMs(second), slotsEvPlanLine(info))
 		}
 	}
 
-	logf("VERDICT cases=%d missed=%d (PASS is p95 at most %s)", len(cases), missed, slotsEvP95Limit)
+	if smoke {
+		logf("VERDICT SMOKE cases=%d (no PRD pass claimed: %s)", len(cases), strings.Join(smokeWhy, "; "))
+	} else {
+		logf("VERDICT %s cases=%d missed=%d (PASS is p95 at most %s)", map[bool]string{true: "MISS", false: "PASS"}[missed > 0], len(cases), missed, slotsEvP95Limit)
+	}
 	if missed > 0 {
 		t.Errorf("%d of %d live cases missed the p95 bound of %s; stop and ask the maintainer (no rollup table or index is added by the harness)", missed, len(cases), slotsEvP95Limit)
 	}
