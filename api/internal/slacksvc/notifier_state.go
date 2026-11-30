@@ -811,8 +811,17 @@ func (n *Notifier) closeGate(ctx context.Context, rc store.GetSlackRunContextRow
 // delivered clears the flag; a skipped or retryable edit keeps it for a later pass; a permanent
 // failure resets the gate so a fresh card is posted, which is what reset reports.
 func (n *Notifier) repairPendingClose(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, base string) (reset bool, st step) {
+	if n.cardStore == nil {
+		return false, stepOK
+	}
+	// Backing off after a failed repair: the wake armed with it comes back, so a card pass, sweep
+	// or redundant event in between makes no edit (the same back-off closeGate honours).
+	if n.cards.gateCloseWaiting(rc.ID, n.cards.now()) {
+		return false, stepOK
+	}
 	closedTs, closedGen := anchor.GateTs, anchor.GateGeneration
 	clearFlag := func() step {
+		n.cards.gateCloseDone(rc.ID)
 		if _, err := n.cardStore.ClearSlackGateClosePendingIf(ctx, store.ClearSlackGateClosePendingIfParams{
 			RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
 			ExpectedGateTs: closedTs, ExpectedGateGeneration: closedGen,
@@ -833,6 +842,7 @@ func (n *Notifier) repairPendingClose(ctx context.Context, rc store.GetSlackRunC
 		return false, clearFlag()
 	case res.Outcome == editPermanent:
 		n.logf("reopen gate card", res.Err)
+		n.cards.gateCloseDone(rc.ID)
 		row, err := n.cardStore.ResetSlackGateForRepost(ctx, store.ResetSlackGateForRepostParams{
 			RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
 			ExpectedGateTs: closedTs, ExpectedGateGeneration: closedGen,
@@ -852,6 +862,9 @@ func (n *Notifier) repairPendingClose(ctx context.Context, rc store.GetSlackRunC
 		}
 		at := n.cards.gateCloseRetryAt(rc.ID, n.nextAdmission(PriorityDecision))
 		n.WakeAt(rc.ID, at, gateCloseWakePrefix+at.UTC().Format(time.RFC3339Nano))
+	case res.Outcome == editSkipped && res.Verdict == VerdictMismatch:
+		// The owner's DM moved: ask the card writer to replace the root.
+		n.markCard(rc.ID, PriorityStatus)
 	}
 	// Skipped or retryable: the flag stays, and the sweep and the writer's thread check retry it.
 	return false, stepOK
