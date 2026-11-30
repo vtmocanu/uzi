@@ -42,8 +42,7 @@ import (
 // it); a DO or routine body reached through a prefix other than a leading DO / CREATE ... AS (a
 // statement leads at the start, after BEGIN ATOMIC, and inside a dollar body after BEGIN, THEN,
 // ELSE or LOOP), which is read as a literal; a depth-0 token spelled BEGIN, THEN, ELSE or LOOP
-// inside a dollar body always counts as a statement start (an over-scan, fail-safe); a quote or
-// dollar opener in a sqlc annotation tail, which can open a literal hiding the next line; a line starting "-- name:" inside a multiline dollar
+// inside a dollar body always counts as a statement start (an over-scan, fail-safe); a line starting "-- name:" inside a multiline dollar
 // literal in a query file, which splits the query there; COPY
 // run_usage FROM; U&"..." identifiers; functions defined at or below migration 00549; the scope of
 // UPDATE, INSERT and MERGE (checked for the lock only); TRUNCATE ... CASCADE on a table that
@@ -764,6 +763,11 @@ func TestSqlcStatementsRejectTrailingStatement(t *testing.T) {
 	if st, err := sqlcStatements("-- name: X :exec $$text$$\nSELECT 1;"); err != nil || nonEmptyStatements(st) != 1 {
 		t.Errorf("dollar span in the annotation tail: got %d statements, %v; want 1, nil", nonEmptyStatements(st), err)
 	}
+	// A dollar opener in the annotation tail cannot hide the next line: the tail is blanked, so the
+	// DELETE is still found (the base lexed the tail as a body and found it too).
+	if st, err := sqlcStatements("-- name: X :exec $q$\nDELETE FROM run_usage WHERE run_id::text = '$q$';\n"); err != nil || len(st) != 2 || len(runUsageWrites(st[1].norm, st[1].mask)) != 1 {
+		t.Errorf("dollar opener in the annotation tail hid the DELETE: %v, %v", st, err)
+	}
 	// An inline comment on the annotation line is still a comment.
 	if _, err := sqlcStatements("-- name: X :exec -- note;\nSELECT 1;"); err != nil {
 		t.Errorf("annotation with an inline comment rejected: %v", err)
@@ -845,8 +849,8 @@ type sqlStmt struct {
 }
 
 // sqlcStatements splits a sqlc query file at each "-- name:" marker (on the raw text, before
-// lexing) and lexes each part. After the first part, the statement starts on the line after the
-// annotation tail, so a DO or CREATE there leads its statement.
+// lexing) and lexes each part. After the first part, the annotation tail is blanked and the
+// statement starts on the line after it, so a DO or CREATE there leads its statement.
 func sqlcStatements(text string) ([]sqlStmt, error) {
 	var out []sqlStmt
 	for idx, part := range regexp.MustCompile(`(?m)^-- name:`).Split(text, -1) {
@@ -857,7 +861,10 @@ func sqlcStatements(text string) ([]sqlStmt, error) {
 				start = e + 1
 			}
 		}
-		norm, mask, err := lexSQLFrom(part, start)
+		// The annotation tail is sqlc metadata, not SQL: blank it (same length) so a quote or dollar
+		// opener there cannot open a literal that hides the statement on the next line.
+		src := strings.Repeat(" ", start) + part[start:]
+		norm, mask, err := lexSQLFrom(src, start)
 		if err != nil {
 			return nil, err
 		}

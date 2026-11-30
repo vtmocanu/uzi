@@ -45,17 +45,15 @@ import (
 //     that dollar body) verbatim, without an error.
 //
 // Entry points: lexSQL starts the first statement at byte 0; lexSQLFrom(s, start) starts it at
-// start (sqlcStatements skips its annotation tail that way, so a DO or CREATE on the next line
-// starts the statement); lexSQLAllBodies treats every dollar span as a body (the Go-literal scan,
+// start (sqlcStatements blanks its annotation tail and starts there, so a DO or CREATE on the
+// next line starts the statement); lexSQLAllBodies treats every dollar span as a body (the Go-literal scan,
 // whose contract is that more text counts, never less).
 //
 // Not handled (recorded limits of the guard built on this lexer): dynamic SQL assembled and run
 // through EXECUTE format(...), including a dollar literal executed inside a body (EXECUTE $q$...$q$,
 // EXECUTE format($q$...$q$, x), or q := $q$...$q$; EXECUTE q), which is text; a DO or routine body
 // reached through any other prefix shape, which is a literal; a depth-0 token spelled BEGIN, THEN,
-// ELSE or LOOP inside a body always counts as a statement start (an over-scan, fail-safe); a quote
-// or dollar opener in a sqlc annotation tail, which is lexed as SQL and can move the statement
-// start or open a literal that hides the next line; a line starting "-- name:" inside a multiline
+// ELSE or LOOP inside a body always counts as a statement start (an over-scan, fail-safe); a line starting "-- name:" inside a multiline
 // dollar literal in a sqlc query file, which sqlcStatements splits there on the raw text; COPY run_usage FROM; U&"..." / U&'...' escapes; function bodies defined at or below
 // migration 00549, which the migration scan skips; TRUNCATE ... CASCADE, which empties run_usage
 // through its foreign key (migration 00062) without naming it; and a function or DO body given as
