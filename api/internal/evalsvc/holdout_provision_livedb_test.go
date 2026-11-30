@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -339,6 +340,322 @@ func TestHoldoutProvisionLiveDB(t *testing.T) {
 		_, err = retired.ObserveHoldoutCreate(ctx, attempt, stopped.Revision, podObs)
 		want(t, err, ErrNotFound)
 		assertDenied(retired)
+	})
+
+	newBound := func(t *testing.T) (HoldoutProvision, HoldoutProfileEvidence, HoldoutCustodyIdentity, uuid.UUID) {
+		t.Helper()
+		ctx := t.Context()
+		attempt, evalID := newAttempt(t, owner, repo)
+		a := issue(t, reserve(t, attempt), HoldoutProvisionSecret)
+		p := observe(t, a.HoldoutProvision, HoldoutCreateObservation{
+			Resource: HoldoutProvisionSecret, Outcome: HoldoutCreateSucceeded, UID: uuid.NewString(),
+		})
+		p = observe(t, issue(t, p, HoldoutProvisionPod).HoldoutProvision, HoldoutCreateObservation{
+			Resource: HoldoutProvisionPod, Outcome: HoldoutCreateSucceeded, UID: uuid.NewString(), NodeName: "node-1",
+		})
+		e := HoldoutProfileEvidence{PodUID: p.PodUID, NodeName: p.NodeName, ImageDigest: image, LocalImageID: image,
+			Rootless: true, Preloaded: true, OuterCgroupEnforced: true, CgroupControlsHidden: true,
+			CPUMillis: 1000, MemoryBytes: 2 << 30, PIDs: 128, ScratchBytes: 512 << 20, StageBytes: 256 << 20}
+		must(t, pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&e.ObservedAt))
+		p, err := svc.BindHoldoutPod(ctx, attempt, p.Revision, e)
+		must(t, err)
+		return p, e, HoldoutCustodyIdentity{
+			AttemptID: attempt, RunID: *p.RunID, WorkerID: *p.WorkerID, PodUID: p.PodUID,
+			ImageDigest: image, JoinTokenHash: sha256.Sum256([]byte(a.JoinToken)),
+		}, evalID
+	}
+	dbNow := func(t *testing.T) time.Time {
+		t.Helper()
+		var now time.Time
+		must(t, pool.QueryRow(t.Context(), `SELECT clock_timestamp()`).Scan(&now))
+		return now
+	}
+	snapshot := func(t *testing.T, attempt uuid.UUID) (time.Time, string) {
+		t.Helper()
+		var observed time.Time
+		var authority string
+		must(t, pool.QueryRow(t.Context(), `SELECT profile_verified_at,
+			(to_jsonb(a)-'profile_verified_at')::text FROM eval_holdout_attempts a WHERE id=$1`, attempt).
+			Scan(&observed, &authority))
+		return observed, authority
+	}
+
+	t.Run("same bound profile refresh", func(t *testing.T) {
+		ctx := t.Context()
+		p, e, id, _ := newBound(t)
+		refresh := func() {
+			t.Helper()
+			before, authority := snapshot(t, p.AttemptID)
+			e.ObservedAt = dbNow(t)
+			got, err := svc.BindHoldoutPod(ctx, p.AttemptID, p.Revision, e)
+			must(t, err)
+			observed, after := snapshot(t, p.AttemptID)
+			if !reflect.DeepEqual(got, p) || authority != after || !observed.Equal(e.ObservedAt) || !observed.After(before) {
+				t.Fatal("refresh did not advance only the observation")
+			}
+		}
+		// The initial observation can age before claim, without granting release.
+		exec(t, `UPDATE eval_holdout_attempts SET created_at=clock_timestamp()-interval '1 minute',
+			profile_verified_at=clock_timestamp()-interval '31 seconds' WHERE id=$1`, p.AttemptID)
+		refresh()
+		claim, err := svc.ClaimHoldout(ctx, id)
+		must(t, err)
+		id.ClaimGeneration = claim.ClaimGeneration
+		exec(t, `UPDATE eval_holdout_attempts SET profile_verified_at=clock_timestamp()-interval '31 seconds' WHERE id=$1`, p.AttemptID)
+		plain, err := svc.ReleaseHoldoutBundle(ctx, id, box)
+		want(t, err, ErrStateConflict)
+		if plain != nil {
+			t.Fatal("expired evidence returned plaintext")
+		}
+		exec(t, `UPDATE instance_intake_pause SET active=true,since=clock_timestamp() WHERE id`)
+		t.Cleanup(func() {
+			execHoldoutPlacement(t, context.Background(), pool, `UPDATE instance_intake_pause SET active=false,since=NULL WHERE id`)
+		})
+		refresh()
+		plain, err = svc.ReleaseHoldoutBundle(ctx, id, box)
+		must(t, err)
+		if !bytes.Equal(plain, []byte(manifest)) {
+			t.Fatal("refreshed custody returned a different bundle")
+		}
+		refresh()
+		_, err = svc.ReleaseHoldoutBundle(ctx, id, box)
+		want(t, err, ErrStateConflict)
+		must(t, svc.ReserveHoldoutLaunch(ctx, id))
+		refresh()
+		want(t, svc.ReserveHoldoutLaunch(ctx, id), ErrStateConflict)
+	})
+
+	t.Run("proactive refresh after acquisition", func(t *testing.T) {
+		ctx := t.Context()
+		p, e, id, _ := newBound(t)
+		claim, err := svc.ClaimHoldout(ctx, id)
+		must(t, err)
+		id.ClaimGeneration = claim.ClaimGeneration
+		exec(t, `UPDATE eval_holdout_attempts SET created_at=clock_timestamp()-interval '2 minutes',
+			profile_verified_at=clock_timestamp()-interval '60 seconds' WHERE id=$1`, p.AttemptID)
+		e.ObservedAt = dbNow(t)
+		_, err = svc.BindHoldoutPod(ctx, p.AttemptID, p.Revision, e)
+		must(t, err)
+		plain, err := svc.ReleaseHoldoutBundle(ctx, id, box)
+		must(t, err)
+		if !bytes.Equal(plain, []byte(manifest)) {
+			t.Fatal("first release returned the wrong bundle")
+		}
+		must(t, svc.ReserveHoldoutLaunch(ctx, id))
+		exec(t, `UPDATE eval_holdout_attempts SET profile_verified_at=clock_timestamp()-interval '60 seconds'
+			WHERE id=$1`, p.AttemptID)
+		exitCode := int32(1)
+		must(t, svc.FinishHoldoutVerification(ctx, id, HoldoutVerificationResult{
+			Verdict: "red", ElapsedMS: 1,
+			Evidence: &HoldoutVerificationEvidence{BuildSucceeded: true, ExitCode: &exitCode, DeclaredCase: "failed"},
+		}))
+	})
+
+	t.Run("bound refresh refuses invalid evidence", func(t *testing.T) {
+		p, evidence, _, _ := newBound(t)
+		ctx := t.Context()
+		// Keep one old observation eligible for a strictly newer but expired
+		// submission. All refusals must leave the exact durable rows intact.
+		exec(t, `UPDATE eval_holdout_attempts SET created_at=clock_timestamp()-interval '1 minute',
+			profile_verified_at=clock_timestamp()-interval '45 seconds' WHERE id=$1`, p.AttemptID)
+		before, authority := snapshot(t, p.AttemptID)
+		now := dbNow(t)
+		for _, tc := range []struct {
+			name string
+			edit func(*HoldoutProfileEvidence)
+			want error
+		}{
+			{"pod", func(e *HoldoutProfileEvidence) { e.PodUID = uuid.NewString() }, ErrStateConflict},
+			{"node", func(e *HoldoutProfileEvidence) { e.NodeName = "other-node" }, ErrStateConflict},
+			{"image", func(e *HoldoutProfileEvidence) { e.ImageDigest = "sha256:" + strings.Repeat("f", 64) }, ErrStateConflict},
+			{"local image ID", func(e *HoldoutProfileEvidence) { e.LocalImageID = "" }, ErrInvalidRequest},
+			{"limits", func(e *HoldoutProfileEvidence) { e.PIDs++ }, ErrInvalidRequest},
+			{"duplicate", func(e *HoldoutProfileEvidence) { e.ObservedAt = before }, ErrStateConflict},
+			{"older", func(e *HoldoutProfileEvidence) { e.ObservedAt = before.Add(-time.Second) }, ErrStateConflict},
+			{"predates attempt", func(e *HoldoutProfileEvidence) { e.ObservedAt = now.Add(-2 * time.Minute) }, ErrStateConflict},
+			{"stale but newer", func(e *HoldoutProfileEvidence) { e.ObservedAt = now.Add(-30 * time.Second) }, ErrStateConflict},
+			{"future", func(e *HoldoutProfileEvidence) { e.ObservedAt = now.Add(time.Minute) }, ErrStateConflict},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e := evidence
+				e.ObservedAt = now
+				tc.edit(&e)
+				got, err := svc.BindHoldoutPod(t.Context(), p.AttemptID, p.Revision, e)
+				want(t, err, tc.want)
+				if got != (HoldoutProvision{}) {
+					t.Fatal("rejected refresh returned provision coordinates")
+				}
+			})
+		}
+		evidence.ObservedAt = now
+		_, err := svc.BindHoldoutPod(ctx, p.AttemptID, p.Revision-1, evidence)
+		want(t, err, ErrRevisionConflict)
+		after, unchanged := snapshot(t, p.AttemptID)
+		if !after.Equal(before) || authority != unchanged {
+			t.Fatal("rejected evidence changed durable custody")
+		}
+	})
+
+	t.Run("bound refresh checks live policy", func(t *testing.T) {
+		p, e, _, evalID := newBound(t)
+		for _, tc := range []struct {
+			name, sql string
+			args      []any
+			want      error
+		}{
+			{"disabled", `UPDATE app_settings SET value='false' WHERE key=$1`, []any{HoldoutsEnabledKey}, ErrHoldoutDisabled},
+			{"image denied", `DELETE FROM eval_holdout_images WHERE digest=$1`, []any{image}, ErrHoldoutImageDenied},
+			{"instance generation", `UPDATE eval_holdout_attempts SET instance_generation=instance_generation+1 WHERE id=$1`, []any{p.AttemptID}, ErrAdmissionChanged},
+			{"image generation", `UPDATE eval_holdout_attempts SET image_generation=image_generation+1 WHERE id=$1`, []any{p.AttemptID}, ErrAdmissionChanged},
+			{"stale attachment", `INSERT INTO eval_holdouts (eval_id,version,bundle_digest,image_digest,base_sha,ciphertext)
+				SELECT eval_id,version+1,bundle_digest,image_digest,base_sha,ciphertext FROM eval_holdouts WHERE eval_id=$1`, []any{evalID}, ErrAdmissionChanged},
+			{"missing ciphertext", `UPDATE eval_holdouts SET ciphertext=NULL WHERE eval_id=$1`, []any{evalID}, ErrAdmissionChanged},
+			{"base mismatch", `UPDATE eval_holdouts SET base_sha=$2 WHERE eval_id=$1`, []any{evalID, strings.Repeat("b", 40)}, ErrAdmissionChanged},
+			{"run used", `UPDATE runs SET claim_generation=1 WHERE id=$1`, []any{*p.RunID}, ErrStateConflict},
+			{"expired", `UPDATE eval_holdout_attempts SET deadline_at=clock_timestamp()-interval '1 second' WHERE id=$1`, []any{p.AttemptID}, ErrStateConflict},
+			{"revoked", `UPDATE eval_holdout_attempts SET state='revoked' WHERE id=$1`, []any{p.AttemptID}, ErrStateConflict},
+			{"deleting", `UPDATE eval_holdout_attempts SET delete_requested=true WHERE id=$1`, []any{p.AttemptID}, ErrHoldoutTeardown},
+			{"missing join", `UPDATE eval_holdout_attempts SET join_token_hash=NULL WHERE id=$1`, []any{p.AttemptID}, ErrStateConflict},
+			{"stopping", `UPDATE eval_holdout_provisions SET stopping=true WHERE attempt_id=$1`, []any{p.AttemptID}, ErrStateConflict},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				tx, err := pool.Begin(ctx)
+				must(t, err)
+				defer func() { _ = tx.Rollback(ctx) }()
+				_, err = tx.Exec(ctx, tc.sql, tc.args...)
+				must(t, err)
+				e := e
+				must(t, tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&e.ObservedAt))
+				_, err = New(tx, nil, nil).BindHoldoutPod(ctx, p.AttemptID, p.Revision, e)
+				want(t, err, tc.want)
+			})
+		}
+	})
+
+	t.Run("bound refresh refuses reverse lock contention", func(t *testing.T) {
+		p, e, _, _ := newBound(t)
+		for _, tc := range []struct {
+			sql string
+			id  uuid.UUID
+		}{
+			{`SELECT id FROM users WHERE id=$1 FOR UPDATE`, owner},
+			{`SELECT id FROM forge_connections WHERE id=$1 FOR UPDATE`, conn},
+			{`SELECT id FROM repos WHERE id=$1 FOR UPDATE`, repo},
+			{`SELECT id FROM runs WHERE id=$1 FOR UPDATE`, *p.RunID},
+			{`SELECT attempt_id FROM eval_holdout_provisions WHERE attempt_id=$1 FOR UPDATE`, p.AttemptID},
+		} {
+			func() {
+				ctx := t.Context()
+				tx, err := pool.Begin(ctx)
+				must(t, err)
+				defer func() { _ = tx.Rollback(ctx) }()
+				var locked uuid.UUID
+				must(t, tx.QueryRow(ctx, tc.sql, tc.id).Scan(&locked))
+				e.ObservedAt = dbNow(t)
+				_, err = svc.BindHoldoutPod(ctx, p.AttemptID, p.Revision, e)
+				if !errors.Is(err, ErrHoldoutPlacementBusy) {
+					t.Fatalf("lock %q: error=%v, want %v", tc.sql, err, ErrHoldoutPlacementBusy)
+				}
+			}()
+		}
+	})
+
+	t.Run("bound refresh and stop commit orders", func(t *testing.T) {
+		ctx := t.Context()
+		p, e, id, _ := newBound(t)
+		refreshTx, err := pool.Begin(ctx)
+		must(t, err)
+		defer func() { _ = refreshTx.Rollback(ctx) }()
+		e.ObservedAt = dbNow(t)
+		_, err = New(refreshTx, nil, nil).BindHoldoutPod(ctx, p.AttemptID, p.Revision, e)
+		must(t, err)
+		_, err = svc.StopHoldoutProvision(ctx, p.AttemptID, p.Revision)
+		want(t, err, ErrHoldoutPlacementBusy)
+		must(t, refreshTx.Commit(ctx))
+		p, err = svc.StopHoldoutProvision(ctx, p.AttemptID, p.Revision)
+		must(t, err)
+		e.ObservedAt = dbNow(t)
+		_, err = svc.BindHoldoutPod(ctx, p.AttemptID, p.Revision, e)
+		want(t, err, ErrStateConflict)
+		_, err = svc.ClaimHoldout(ctx, id)
+		want(t, err, ErrStateConflict)
+	})
+
+	t.Run("concurrent bound refresh accepts observation once", func(t *testing.T) {
+		p, e, _, _ := newBound(t)
+		e.ObservedAt = dbNow(t)
+		out := make(chan error, 2)
+		for range 2 {
+			go func() {
+				_, err := svc.BindHoldoutPod(t.Context(), p.AttemptID, p.Revision, e)
+				out <- err
+			}()
+		}
+		first, second := <-out, <-out
+		if first == nil {
+			want(t, second, ErrStateConflict)
+		} else {
+			want(t, first, ErrStateConflict)
+			want(t, second, nil)
+		}
+	})
+
+	t.Run("waiting bound refresh preserves committed launch", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+		defer cancel()
+		p, e, id, _ := newBound(t)
+		claim, err := svc.ClaimHoldout(ctx, id)
+		must(t, err)
+		id.ClaimGeneration = claim.ClaimGeneration
+		_, err = svc.ReleaseHoldoutBundle(ctx, id, box)
+		must(t, err)
+		launchTx, err := pool.Begin(ctx)
+		must(t, err)
+		defer func() { _ = launchTx.Rollback(context.Background()) }()
+		must(t, New(launchTx, nil, nil).ReserveHoldoutLaunch(ctx, id))
+		var launchedAuthority string
+		must(t, launchTx.QueryRow(ctx, `SELECT (to_jsonb(a)-'profile_verified_at')::text
+			FROM eval_holdout_attempts a WHERE id=$1`, p.AttemptID).Scan(&launchedAuthority))
+
+		refreshConn, err := pool.Acquire(ctx)
+		must(t, err)
+		defer refreshConn.Release()
+		launchPID, refreshPID := launchTx.Conn().PgConn().PID(), refreshConn.Conn().PgConn().PID()
+		e.ObservedAt = dbNow(t)
+		done := make(chan error, 1)
+		go func() {
+			_, err := New(refreshConn, nil, nil).BindHoldoutPod(ctx, p.AttemptID, p.Revision, e)
+			done <- err
+		}()
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			var blocked bool
+			err = pool.QueryRow(ctx, `SELECT $1::int = ANY(pg_blocking_pids($2::int))`, launchPID, refreshPID).Scan(&blocked)
+			if err != nil {
+				cancel()
+				refreshErr := <-done
+				t.Fatalf("waiting for refresh: %v (refresh returned %v)", err, refreshErr)
+			}
+			if blocked {
+				break
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("refresh finished before launch commit: %v", err)
+			case <-ticker.C:
+			case <-ctx.Done():
+			}
+		}
+		commitErr := launchTx.Commit(ctx)
+		refreshErr := <-done
+		must(t, commitErr)
+		must(t, refreshErr)
+		observed, authority := snapshot(t, p.AttemptID)
+		if !observed.Equal(e.ObservedAt) || authority != launchedAuthority {
+			t.Fatal("refresh changed the committed launch or failed to store the observation")
+		}
 	})
 
 	for _, parent := range []string{"eval", "forge connection", "account"} {

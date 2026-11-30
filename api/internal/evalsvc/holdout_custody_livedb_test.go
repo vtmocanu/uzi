@@ -14,10 +14,40 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/vtmocanu/uzi/api/internal/secretbox"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
+
+type holdoutValidationDB struct {
+	DB
+	attempt uuid.UUID
+}
+
+func (db holdoutValidationDB) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := db.DB.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return holdoutValidationTx{Tx: tx, attempt: db.attempt}, nil
+}
+
+type holdoutValidationTx struct {
+	pgx.Tx
+	attempt uuid.UUID
+}
+
+// Advance the evidence's effective age between the real spend and validation SQL.
+func (tx holdoutValidationTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if strings.Contains(sql, "SET bundle_validated_at=") {
+		if _, err := tx.Tx.Exec(ctx, `UPDATE eval_holdout_attempts
+			SET profile_verified_at=clock_timestamp()-interval '31 seconds' WHERE id=$1`, tx.attempt); err != nil {
+			return pgconn.CommandTag{}, err
+		}
+	}
+	return tx.Tx.Exec(ctx, sql, args...)
+}
 
 func TestHoldoutCustodyLiveDB(t *testing.T) {
 	dsn := os.Getenv("UZI_TEST_DATABASE_URL")
@@ -243,6 +273,117 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 			}
 		}
 		t.Fatal("finished attempt was not visible as cleanup work")
+	})
+
+	t.Run("30 second prelaunch fence", func(t *testing.T) {
+		ctx := t.Context()
+		age := func(attempt uuid.UUID) {
+			exec(t, `UPDATE eval_holdout_attempts SET created_at=clock_timestamp()-interval '2 minutes',
+				profile_verified_at=clock_timestamp()-interval '60 seconds' WHERE id=$1`, attempt)
+		}
+		readSpend := func(attempt uuid.UUID, wantSpent bool) {
+			t.Helper()
+			var spent, validated, launched bool
+			wantError(t, pool.QueryRow(ctx, `SELECT bundle_released_at IS NOT NULL, bundle_validated_at IS NOT NULL,
+				launch_reserved_at IS NOT NULL FROM eval_holdout_attempts WHERE id=$1`, attempt).
+				Scan(&spent, &validated, &launched), nil)
+			if spent != wantSpent || validated || launched {
+				t.Fatalf("spent=%v validated=%v launched=%v, want spent=%v with no validation or launch", spent, validated, launched, wantSpent)
+			}
+		}
+
+		t.Run("release", func(t *testing.T) {
+			id, _, _ := place(t)
+			age(id.AttemptID)
+			id.ClaimGeneration = okClaim(t, id).ClaimGeneration
+			wantReleaseError(t, id, box, ErrStateConflict)
+			readSpend(id.AttemptID, false)
+			wantError(t, svc.FinishHoldoutVerification(t.Context(), id,
+				HoldoutVerificationResult{Verdict: "ungradable", Reason: "base_setup_failed"}), nil)
+		})
+		t.Run("lock wait", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			id, _, _ := place(t)
+			id.ClaimGeneration = okClaim(t, id).ClaimGeneration
+			exec(t, `UPDATE eval_holdout_attempts SET created_at=clock_timestamp()-interval '2 minutes',
+				profile_verified_at=clock_timestamp()-interval '29 seconds' WHERE id=$1`, id.AttemptID)
+			lock, err := pool.Begin(ctx)
+			wantError(t, err, nil)
+			defer func() { _ = lock.Rollback(context.Background()) }()
+			var lockPID int32
+			wantError(t, lock.QueryRow(ctx, `SELECT pg_backend_pid() FROM eval_holdout_attempts
+				WHERE id=$1 FOR UPDATE`, id.AttemptID).Scan(&lockPID), nil)
+			waiter, err := pool.Acquire(ctx)
+			wantError(t, err, nil)
+			defer waiter.Release()
+			waiterPID := waiter.Conn().PgConn().PID()
+			done := make(chan error, 1)
+			go func() {
+				_, err := New(waiter, nil, nil).ReleaseHoldoutBundle(ctx, id, box)
+				done <- err
+			}()
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				var ready bool
+				err = lock.QueryRow(ctx, `SELECT $1::int = ANY(pg_blocking_pids($2::int))
+					AND profile_verified_at <= clock_timestamp()-interval '30 seconds'
+					FROM eval_holdout_attempts WHERE id=$3`, lockPID, waiterPID, id.AttemptID).Scan(&ready)
+				if err != nil {
+					cancel()
+					<-done
+					t.Fatal(err)
+				}
+				if ready {
+					break
+				}
+				select {
+				case releaseErr := <-done:
+					t.Fatalf("release completed before lock commit: %v", releaseErr)
+				case <-ticker.C:
+				case <-ctx.Done():
+					<-done
+					t.Fatal(ctx.Err())
+				}
+			}
+			err = lock.Commit(ctx)
+			releaseErr := <-done
+			wantError(t, err, nil)
+			wantError(t, releaseErr, ErrStateConflict)
+			readSpend(id.AttemptID, false)
+		})
+
+		t.Run("validation", func(t *testing.T) {
+			id, _, _ := place(t)
+			id.ClaimGeneration = okClaim(t, id).ClaimGeneration
+			exec(t, `UPDATE eval_holdout_attempts SET created_at=clock_timestamp()-interval '1 minute' WHERE id=$1`, id.AttemptID)
+			plain, err := New(holdoutValidationDB{DB: pool, attempt: id.AttemptID}, nil, nil).
+				ReleaseHoldoutBundle(t.Context(), id, box)
+			wantError(t, err, ErrHoldoutUnavailable)
+			if plain != nil {
+				t.Fatal("expired validation returned plaintext")
+			}
+			readSpend(id.AttemptID, true)
+			wantReleaseError(t, id, box, ErrStateConflict)
+			wantError(t, svc.ReserveHoldoutLaunch(t.Context(), id), ErrStateConflict)
+		})
+		t.Run("launch", func(t *testing.T) {
+			id, _, _ := place(t)
+			id.ClaimGeneration = okClaim(t, id).ClaimGeneration
+			_, err := svc.ReleaseHoldoutBundle(t.Context(), id, box)
+			wantError(t, err, nil)
+			age(id.AttemptID)
+			var deadline time.Time
+			wantError(t, pool.QueryRow(t.Context(), `SELECT deadline_at FROM eval_holdout_attempts WHERE id=$1`, id.AttemptID).Scan(&deadline), nil)
+			wantError(t, svc.ReserveHoldoutLaunch(t.Context(), id), ErrStateConflict)
+			var deadlineUnspent bool
+			wantError(t, pool.QueryRow(t.Context(), `SELECT launch_reserved_at IS NULL
+				AND deadline_at=$2 FROM eval_holdout_attempts WHERE id=$1`, id.AttemptID, deadline).Scan(&deadlineUnspent), nil)
+			if !deadlineUnspent {
+				t.Fatal("denied launch changed launch state or deadline")
+			}
+		})
 	})
 
 	t.Run("current profile policy deadline and ciphertext", func(t *testing.T) {

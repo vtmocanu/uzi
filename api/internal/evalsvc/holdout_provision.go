@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/vtmocanu/uzi/api/internal/jointoken"
 )
@@ -137,7 +138,7 @@ func holdoutProvisionError(err error) error {
 	switch err {
 	case nil, ErrInvalidRequest, ErrNotFound, ErrRevisionConflict, ErrStateConflict,
 		ErrAdmissionChanged, ErrHoldoutIntakePaused, ErrHoldoutPlacementBusy,
-		ErrHoldoutDisabled, ErrHoldoutTeardown, ErrHoldoutUnavailable:
+		ErrHoldoutDisabled, ErrHoldoutTeardown, ErrHoldoutUnavailable, ErrHoldoutImageDenied:
 		return err
 	default:
 		return ErrHoldoutProvisionUnavailable
@@ -326,27 +327,89 @@ func (o HoldoutCreateObservation) valid() bool {
 		(o.NodeName == "" || (o.Resource == HoldoutProvisionPod && holdoutIdentityPattern.MatchString(o.NodeName)))
 }
 
+// BindHoldoutPod binds the observed pod or refreshes evidence for the
+// same binding. A refresh only advances the attempt's observation timestamp.
 func (s *Service) BindHoldoutPod(ctx context.Context, attempt uuid.UUID, revision int64, e HoldoutProfileEvidence) (HoldoutProvision, error) {
 	if attempt == uuid.Nil || revision <= 0 || !e.valid() {
 		return HoldoutProvision{}, ErrInvalidRequest
 	}
 	return holdoutProvisionTx(ctx, s, func(ctx context.Context, tx pgx.Tx) (HoldoutProvision, error) {
-		p, err := s.lockLiveHoldoutProvision(ctx, tx, attempt, revision)
+		placement := HoldoutPlacement{AttemptID: attempt, ImageDigest: e.ImageDigest}
+		err := tx.QueryRow(ctx, `SELECT a.eval_id,e.owner_user_id
+			FROM eval_holdout_attempts a JOIN evals e ON e.id=a.eval_id WHERE a.id=$1`, attempt).
+			Scan(&placement.EvalID, &placement.OwnerID)
+		if err != nil {
+			return HoldoutProvision{}, mapNotFound(err)
+		}
+		eval, err := s.holdoutDraft(ctx, tx, placement.OwnerID, placement.EvalID)
 		if err != nil {
 			return HoldoutProvision{}, err
 		}
-		if p.Pod != HoldoutCreateSucceeded || p.PodUID != e.PodUID || p.NodeName != e.NodeName || p.ImageDigest != e.ImageDigest {
+		placement.RepoID = eval.RepoID
+
+		var instanceGeneration, imageGeneration int64
+		var bound bool
+		err = tx.QueryRow(ctx, `SELECT version,run_id,worker_id,instance_generation,image_generation,pod_uid IS NOT NULL
+			FROM eval_holdout_attempts
+			WHERE id=$1 AND eval_id=$2 AND run_id IS NOT NULL AND worker_id IS NOT NULL
+			  AND ((pod_uid IS NULL AND state='pending' AND profile_verified_at IS NULL)
+			       OR (pod_uid=$3 AND prepared_image_digest=$4 AND profile_verified_at IS NOT NULL))
+			  AND join_token_hash IS NOT NULL
+			  AND ((state='pending' AND claim_generation IS NULL) OR (state='active' AND claim_generation > 0))
+			  AND NOT delete_requested AND teardown_confirmed_at IS NULL
+			FOR UPDATE`, attempt, placement.EvalID, e.PodUID, e.ImageDigest).
+			Scan(&placement.Version, &placement.RunID, &placement.WorkerID, &instanceGeneration, &imageGeneration, &bound)
+		if err != nil {
+			return HoldoutProvision{}, holdoutCustodyMutationError(err)
+		}
+
+		// Account deletion can take the owner row before cascading to the eval.
+		var owner uuid.UUID
+		err = tx.QueryRow(ctx, `SELECT id FROM users WHERE id=$1 FOR KEY SHARE NOWAIT`, placement.OwnerID).Scan(&owner)
+		if err != nil {
+			return HoldoutProvision{}, mapNotFound(err)
+		}
+		var bundleDigest string
+		if err := lockHoldoutPlacementPolicy(ctx, tx, placement, eval.BaseSha, instanceGeneration, imageGeneration, &bundleDigest); err != nil {
+			return HoldoutProvision{}, err
+		}
+		if !bound {
+			if err := checkHoldoutFreshIntake(ctx, tx); err != nil {
+				return HoldoutProvision{}, err
+			}
+		}
+		p, err := lockHoldoutProvision(ctx, tx, attempt, revision)
+		if err != nil {
+			return HoldoutProvision{}, err
+		}
+		if p.Bound != bound || p.Stopping || p.ProcessStopped || p.Stopped ||
+			p.Secret != HoldoutCreateSucceeded || p.Pod != HoldoutCreateSucceeded ||
+			p.PodUID != e.PodUID || p.NodeName != e.NodeName || !p.matchesPlacement(placement) {
 			return HoldoutProvision{}, ErrStateConflict
 		}
-		tag, err := tx.Exec(ctx, `UPDATE eval_holdout_attempts SET pod_uid=$2,prepared_image_digest=$3,profile_verified_at=$4
-			WHERE id=$1 AND pod_uid IS NULL AND join_token_hash IS NOT NULL AND profile_verified_at IS NULL
-			  AND deadline_at > clock_timestamp() AND $4::timestamptz BETWEEN created_at AND clock_timestamp()
-			  AND $4::timestamptz >= clock_timestamp()-interval '30 seconds'`, attempt, e.PodUID, e.ImageDigest, e.ObservedAt)
+
+		// Sample the database clock after acquiring the authority locks.
+		const observationFence = `
+			  AND a.deadline_at > observed.db_now AND $2::timestamptz >= a.created_at
+			  AND $2::timestamptz <= observed.db_now AND $2::timestamptz > observed.db_now-interval '30 seconds'`
+		var tag pgconn.CommandTag
+		if bound {
+			tag, err = tx.Exec(ctx, `WITH observed AS (SELECT clock_timestamp() AS db_now)
+				UPDATE eval_holdout_attempts a SET profile_verified_at=$2 FROM observed
+				WHERE a.id=$1 AND $2::timestamptz > a.profile_verified_at`+observationFence, attempt, e.ObservedAt)
+		} else {
+			tag, err = tx.Exec(ctx, `WITH observed AS (SELECT clock_timestamp() AS db_now)
+				UPDATE eval_holdout_attempts a SET profile_verified_at=$2,pod_uid=$3,prepared_image_digest=$4
+				FROM observed WHERE a.id=$1`+observationFence, attempt, e.ObservedAt, e.PodUID, e.ImageDigest)
+		}
 		if err != nil {
 			return HoldoutProvision{}, err
 		}
 		if tag.RowsAffected() != 1 {
 			return HoldoutProvision{}, ErrStateConflict
+		}
+		if bound {
+			return p, nil
 		}
 		p.Bound = true
 		return saveHoldoutProvision(ctx, tx, p)

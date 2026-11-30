@@ -77,7 +77,7 @@ func (s *Service) ClaimHoldout(ctx context.Context, id HoldoutCustodyIdentity) (
 	}
 	err = tx.QueryRow(ctx, `UPDATE eval_holdout_attempts a
 		SET state='active', claim_generation=1
-		WHERE id=$1 AND state='pending' AND claim_generation IS NULL`+holdoutAdmissionTimeFence+
+		WHERE id=$1 AND state='pending' AND claim_generation IS NULL`+holdoutClaimTimeFence+
 		` RETURNING claim_generation`, id.AttemptID).Scan(&claim.ClaimGeneration)
 	if err != nil {
 		return HoldoutClaim{}, holdoutCustodyMutationError(err)
@@ -110,7 +110,7 @@ func (s *Service) ReleaseHoldoutBundle(ctx context.Context, id HoldoutCustodyIde
 		FROM eval_holdouts h
 		WHERE id=$1 AND bundle_released_at IS NULL
 		  AND h.eval_id=$2 AND h.version=$3 AND octet_length(h.ciphertext) <= $4`+
-		holdoutAdmissionTimeFence+` RETURNING h.ciphertext`,
+		holdoutPrelaunchTimeFence+` RETURNING h.ciphertext`,
 		id.AttemptID, claim.EvalID, claim.Version, holdoutMaxCiphertextBytes).Scan(&ciphertext)
 	if err != nil {
 		return nil, holdoutCustodyMutationError(err)
@@ -122,7 +122,7 @@ func (s *Service) ReleaseHoldoutBundle(ctx context.Context, id HoldoutCustodyIde
 		fmt.Sprintf("%x", sha256.Sum256(plain)) == claim.BundleDigest
 	if valid {
 		tag, err := tx.Exec(ctx, `UPDATE eval_holdout_attempts a SET bundle_validated_at=clock_timestamp()
-			WHERE id=$1 AND bundle_validated_at IS NULL`+holdoutAdmissionTimeFence, id.AttemptID)
+			WHERE id=$1 AND bundle_validated_at IS NULL`+holdoutPrelaunchTimeFence, id.AttemptID)
 		if err != nil {
 			return nil, err
 		}
@@ -153,7 +153,7 @@ func (s *Service) ReserveHoldoutLaunch(ctx context.Context, id HoldoutCustodyIde
 	err = tx.QueryRow(ctx, `UPDATE eval_holdout_attempts a SET launch_reserved_at=clock_timestamp(),
 		    deadline_at=clock_timestamp()+interval '185 seconds'
 		WHERE id=$1 AND bundle_validated_at IS NOT NULL AND launch_reserved_at IS NULL`+
-		holdoutAdmissionTimeFence+` RETURNING true`, id.AttemptID).Scan(&reserved)
+		holdoutPrelaunchTimeFence+` RETURNING true`, id.AttemptID).Scan(&reserved)
 	if err != nil {
 		return holdoutCustodyMutationError(err)
 	}
@@ -233,9 +233,13 @@ func (r HoldoutVerificationResult) valid() bool {
 const holdoutResultTimeFence = `
 		AND a.deadline_at > clock_timestamp()`
 
-const holdoutAdmissionTimeFence = holdoutResultTimeFence + `
+const holdoutClaimTimeFence = holdoutResultTimeFence + `
 		AND a.profile_verified_at BETWEEN a.created_at AND clock_timestamp()
 		AND a.profile_verified_at > clock_timestamp()-interval '180 seconds'`
+
+const holdoutPrelaunchTimeFence = holdoutResultTimeFence + `
+		AND a.profile_verified_at BETWEEN a.created_at AND clock_timestamp()
+		AND a.profile_verified_at > clock_timestamp()-interval '30 seconds'`
 
 func holdoutCustodyMutationError(err error) error {
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -302,34 +306,46 @@ func (s *Service) lockHoldoutCustody(ctx context.Context, tx pgx.Tx, id HoldoutC
 		return HoldoutClaim{}, ErrStateConflict
 	}
 
+	if err := lockHoldoutPlacementPolicy(ctx, tx, claim.HoldoutPlacement, claim.BaseSHA,
+		instanceGeneration, imageGeneration, &claim.BundleDigest); err != nil {
+		return HoldoutClaim{}, err
+	}
+	return claim, nil
+}
+
+// The caller holds settings, owner, eval and attempt locks. The run and its
+// source ownership must survive until the custody transaction commits.
+func lockHoldoutPlacementPolicy(ctx context.Context, tx pgx.Tx, placement HoldoutPlacement, baseSHA string,
+	instanceGeneration, imageGeneration int64, bundleDigest *string,
+) error {
 	var latestVersion int32
 	var currentInstance, currentImage int64
 	var attached bool
-	err = tx.QueryRow(ctx, `SELECT version,bundle_digest,
+	err := tx.QueryRow(ctx, `SELECT version,bundle_digest,
 		       (base_sha=$2 AND image_digest=$3 AND ciphertext IS NOT NULL AND octet_length(ciphertext)>0),
 		       COALESCE((SELECT generation FROM eval_holdout_policy_generations WHERE policy_key=''),0),
 		       COALESCE((SELECT generation FROM eval_holdout_policy_generations WHERE policy_key=$3),0)
 		FROM eval_holdouts WHERE eval_id=$1 ORDER BY version DESC LIMIT 1 FOR SHARE`,
-		claim.EvalID, claim.BaseSHA, id.ImageDigest).
-		Scan(&latestVersion, &claim.BundleDigest, &attached, &currentInstance, &currentImage)
+		placement.EvalID, baseSHA, placement.ImageDigest).
+		Scan(&latestVersion, bundleDigest, &attached, &currentInstance, &currentImage)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return HoldoutClaim{}, ErrAdmissionChanged
+		return ErrAdmissionChanged
 	}
 	if err != nil {
-		return HoldoutClaim{}, err
+		return err
 	}
-	if !attached || latestVersion != claim.Version || instanceGeneration != currentInstance || imageGeneration != currentImage {
-		return HoldoutClaim{}, ErrAdmissionChanged
+	if !attached || latestVersion != placement.Version || instanceGeneration != currentInstance || imageGeneration != currentImage {
+		return ErrAdmissionChanged
 	}
-	if err := checkHoldoutImage(ctx, tx, id.ImageDigest); err != nil {
-		return HoldoutClaim{}, err
+	if err := checkHoldoutImage(ctx, tx, placement.ImageDigest); err != nil {
+		return err
 	}
 
 	var ownedRepo uuid.UUID
 	err = tx.QueryRow(ctx, `SELECT r.id FROM repos r JOIN forge_connections c ON c.id=r.connection_id
-		WHERE r.id=$1 AND c.user_id=$2 FOR SHARE OF r,c NOWAIT`, claim.RepoID, claim.OwnerID).Scan(&ownedRepo)
+		WHERE r.id=$1 AND c.user_id=$2 FOR SHARE OF r,c NOWAIT`, placement.RepoID, placement.OwnerID).Scan(&ownedRepo)
 	if err != nil {
-		return HoldoutClaim{}, holdoutPlacementLockError(holdoutCustodyMutationError(err))
+		return holdoutPlacementLockError(holdoutCustodyMutationError(err))
 	}
 
 	// The ordinary run is a placement coordinate. Its ownership must still
@@ -338,9 +354,9 @@ func (s *Service) lockHoldoutCustody(ctx context.Context, tx pgx.Tx, id HoldoutC
 	err = tx.QueryRow(ctx, `SELECT id FROM runs
 		WHERE id=$1 AND user_id=$2 AND repo_id=$3 AND kind=$4 AND issue_iid IS NULL
 		  AND status='queued' AND worker_id IS NULL AND claim_generation=0
-		FOR SHARE NOWAIT`, id.RunID, claim.OwnerID, claim.RepoID, runkind.EvalHoldout).Scan(&run)
+		FOR SHARE NOWAIT`, placement.RunID, placement.OwnerID, placement.RepoID, runkind.EvalHoldout).Scan(&run)
 	if err != nil {
-		return HoldoutClaim{}, holdoutPlacementLockError(holdoutCustodyMutationError(err))
+		return holdoutPlacementLockError(holdoutCustodyMutationError(err))
 	}
-	return claim, nil
+	return nil
 }
