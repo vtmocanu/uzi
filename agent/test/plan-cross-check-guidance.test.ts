@@ -217,7 +217,7 @@ describe("worker-managed tool caches are not run artifacts", () => {
 test("both checker families wire the shared plan brief into trusted instructions", () => {
   const claude = readFileSync(new URL("../src/claude-cross-check.ts", import.meta.url), "utf8");
   const codex = readFileSync(new URL("../src/codex/cross-check.ts", import.meta.url), "utf8");
-  assert.match(claude, /brief:\s*code\s*\?[\s\S]{0,200}:\s*crossCheckBrief\("Read, Grep and Glob"\)/);
+  assert.match(claude, /brief:\s*grading\s*\?\s*EVAL_GRADE_BRIEF\s*:\s*code\s*\?[\s\S]{0,200}:\s*crossCheckBrief\("Read, Grep and Glob"\)/);
   assert.match(codex, /const BRIEF = crossCheckBrief\("Read and Search"\)/);
   assert.match(codex, /developerInstructions:[\s\S]{0,200}: BRIEF/);
 });
