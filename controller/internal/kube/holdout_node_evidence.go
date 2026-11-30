@@ -67,7 +67,10 @@ func (s HoldoutNodeEvidence) ObserveHoldoutRuntime(ctx context.Context, pod Hold
 	if err != nil {
 		return HoldoutRuntimeEvidence{}, err
 	}
-	if record == nil || record.ProcessesStopped || record.Runtime.ImageDigest != digest {
+	if record != nil && record.ProcessesStopped {
+		return HoldoutRuntimeEvidence{}, errHoldoutDaemonLost
+	}
+	if record == nil || record.Runtime.ImageDigest != digest {
 		return HoldoutRuntimeEvidence{}, errors.New("no current prepared holdout runtime evidence")
 	}
 	return record.Runtime, nil

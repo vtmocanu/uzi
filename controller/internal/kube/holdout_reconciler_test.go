@@ -344,6 +344,7 @@ func TestHoldoutReconcilerDaemonLossRevokes(t *testing.T) {
 		read   int
 		status corev1.ContainerStatus
 	}{
+		{"trusted stop arrives before Pod status", 0, corev1.ContainerStatus{}},
 		{"workload read sees restarted daemon", 1, corev1.ContainerStatus{
 			RestartCount: 1, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
 		}},
@@ -389,7 +390,7 @@ func TestHoldoutReconcilerDaemonLossRevokes(t *testing.T) {
 			reads := 0
 			f.kube.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
 				reads++
-				if reads < tc.read {
+				if tc.read == 0 || reads < tc.read {
 					return false, nil, nil
 				}
 				lost := pod.DeepCopy()
@@ -398,12 +399,15 @@ func TestHoldoutReconcilerDaemonLossRevokes(t *testing.T) {
 				lost.Status.InitContainerStatuses = append(lost.Status.InitContainerStatuses, status)
 				return true, lost, nil
 			})
+			if tc.read == 0 {
+				f.evidence(t, e, true, false)
+			}
 			f.api.lastEvidence = apiclient.HoldoutProfileEvidence{}
 			f.pass(t)
 			if !f.api.p.Stopping || f.api.p.ProcessStopped || f.api.p.Stopped || !f.api.lastEvidence.ObservedAt.IsZero() {
 				t.Fatal("daemon loss must revoke the provision without refreshing custody or claiming teardown")
 			}
-			if reads != tc.read {
+			if tc.read != 0 && reads != tc.read {
 				t.Fatalf("daemon loss took %d Pod reads, want %d", reads, tc.read)
 			}
 		})

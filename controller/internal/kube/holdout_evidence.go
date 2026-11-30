@@ -76,6 +76,9 @@ func (l HoldoutLifecycle) ObservePreparedHoldout(ctx context.Context, attemptID,
 		return HoldoutRuntimeEvidence{}, err
 	}
 	evidence, err := source.ObserveHoldoutRuntime(ctx, identity, imageDigest)
+	if errors.Is(err, errHoldoutDaemonLost) {
+		return HoldoutRuntimeEvidence{}, err
+	}
 	if verifyErr := verifyPod(); verifyErr != nil {
 		return HoldoutRuntimeEvidence{}, verifyErr
 	}
