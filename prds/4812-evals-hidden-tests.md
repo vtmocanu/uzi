@@ -186,6 +186,8 @@ entry points and leave workflow files untouched.
 Ship `eval_holdout`, the hosted profile, the admin image allowlist, encrypted
 bundle storage, and `uzi eval holdout set|verify`. A holdout draft can verify
 on an enabled profile. Admission of a holdout-enabled eval starts with M2.
+Document pinned-base verification, the hosted profile, retention and rollout
+in the eval guide, sync the embedded copy, and add a shipping changelog fragment.
 Acceptance: fake the supported hosted pod and Docker client to exercise
 examples 1 and 3 through verification. Missing offline dependencies are setup
 failure. A changed bundle invalidates verification. An ordinary worker and a
@@ -197,8 +199,9 @@ stale pod receive no bundle, and the capability defaults off.
 
 Require a matching receipt at confirm. Execute the verified holdout against
 eligible frozen trials and show its separate result and joined pass rule
-through CLI and API. Add hosted setup, images, release evidence and retention
-to `docs/evals.md`, run `task docs:sync`, and add a shipping changelog fragment.
+through CLI and API. M2 owns frozen-trial settlement, `FinishEvalAfterGrades`
+integration, joined reporting and spend stops. Extend the eval guide and
+shipping changelog for those behaviors.
 Acceptance: examples 1 and 2 end to end using the fake seam. Cover every
 mapping row, atomic start racing replacement, and stale result/cancel races.
 Document the owner-held live isolation issue as the gate to enablement.
