@@ -15,11 +15,11 @@ func holdoutRenderInput() (HoldoutPodSpec, RenderConfig) {
 		AttemptID:      "68bd0d7d-9d34-4019-b0ee-3999a6498141",
 		WorkerID:       "8310c85b-4b7a-45b3-89bf-af6c5f8759dc",
 		JoinSecretName: "attempt-join",
-		WorkerImage:    "worker:holdout",
+		WorkerImage:    "worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		WorkerCommand:  []string{"/usr/local/bin/holdout-worker"},
 	}, RenderConfig{
 		DockerNamespace:    "docker-workers",
-		DinDImage:          "docker:28-dind-rootless",
+		DinDImage:          "docker@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 		ServiceAccountName: "worker-pulls",
 		DinDLimitCPU:       "4",
 		DinDLimitMemory:    "6Gi",
@@ -50,7 +50,7 @@ func TestRenderHoldoutPodAttemptIdentityAndLifecycle(t *testing.T) {
 	}
 	if pod.Name != "uzi-holdout-"+attempt.AttemptID || pod.Namespace != cfg.DockerNamespace ||
 		pod.Labels[LabelHoldoutAttemptID] != attempt.AttemptID || pod.Labels[LabelWorkerID] != attempt.WorkerID ||
-		pod.Labels[LabelManagedBy] != ValueManagedBy || pod.Labels[LabelComponent] != "holdout" ||
+		pod.Labels[LabelManagedBy] != holdoutManagedBy || pod.Labels[LabelComponent] != "holdout" ||
 		pod.Labels[LabelName] != ValueName {
 		t.Fatalf("unexpected Pod metadata: %+v", pod.ObjectMeta)
 	}

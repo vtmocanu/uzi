@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
@@ -18,10 +19,13 @@ const (
 	LabelHoldoutAttemptID = "uzi.dev/holdout-attempt-id"
 	HoldoutStagePath      = "/var/lib/uzi-holdout/stage"
 	holdoutNamePrefix     = "uzi-holdout-"
+	holdoutManagedBy      = "uzi-holdout"
 	holdoutStageVolume    = "holdout-stage"
 	holdoutJoinVolume     = "holdout-join"
 	holdoutDeadline       = int64(300)
 )
+
+var holdoutPinnedImage = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}$`)
 
 // HoldoutPodSpec is resolved by the controller for one provisioned attempt.
 // WorkerCommand and WorkerArgs select the trusted one-shot worker entrypoint.
@@ -43,11 +47,11 @@ func RenderHoldoutPod(attempt HoldoutPodSpec, cfg RenderConfig) (*corev1.Pod, er
 	if cfg.DinDNonRootless {
 		return nil, errors.New("holdout requires rootless DinD: DinDNonRootless is enabled")
 	}
-	if cfg.DockerNamespace == "" || cfg.DinDImage == "" {
+	if cfg.DockerNamespace == "" || !holdoutPinnedImage.MatchString(cfg.DinDImage) {
 		return nil, errors.New("holdout requires a configured rootless Docker tier")
 	}
 	name := holdoutNamePrefix + attempt.AttemptID
-	if attempt.AttemptID == "" || len(validation.IsDNS1123Label(name)) != 0 {
+	if attempt.AttemptID == "" || len(validation.IsDNS1123Label(attempt.AttemptID)) != 0 || len(validation.IsDNS1123Label(name)) != 0 {
 		return nil, fmt.Errorf("invalid holdout attempt ID %q", attempt.AttemptID)
 	}
 	if attempt.WorkerID == "" || len(validation.IsValidLabelValue(attempt.WorkerID)) != 0 {
@@ -56,7 +60,7 @@ func RenderHoldoutPod(attempt HoldoutPodSpec, cfg RenderConfig) (*corev1.Pod, er
 	if len(validation.IsDNS1123Subdomain(attempt.JoinSecretName)) != 0 {
 		return nil, fmt.Errorf("invalid holdout join Secret name %q", attempt.JoinSecretName)
 	}
-	if attempt.WorkerImage == "" || len(attempt.WorkerCommand) == 0 || attempt.WorkerCommand[0] == "" {
+	if !holdoutPinnedImage.MatchString(attempt.WorkerImage) || len(attempt.WorkerCommand) == 0 || attempt.WorkerCommand[0] == "" {
 		return nil, errors.New("holdout requires a trusted worker image and one-shot command")
 	}
 
@@ -127,7 +131,7 @@ func RenderHoldoutPod(attempt HoldoutPodSpec, cfg RenderConfig) (*corev1.Pod, er
 			Labels: map[string]string{
 				LabelName:             ValueName,
 				LabelComponent:        "holdout",
-				LabelManagedBy:        ValueManagedBy,
+				LabelManagedBy:        holdoutManagedBy,
 				LabelWorkerID:         attempt.WorkerID,
 				LabelHoldoutAttemptID: attempt.AttemptID,
 			},

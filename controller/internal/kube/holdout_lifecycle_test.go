@@ -1,0 +1,245 @@
+package kube
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+)
+
+type holdoutTestStore struct {
+	intent           HoldoutIntent
+	outcomeAttempts  int
+	conflictOutcomes bool
+}
+
+func (s *holdoutTestStore) LoadHoldoutIntent(context.Context, string) (HoldoutIntent, error) {
+	return s.intent, nil
+}
+
+func (s *holdoutTestStore) SwapHoldoutIntent(_ context.Context, next HoldoutIntent) (bool, error) {
+	if next.Create == HoldoutCreateSucceeded && s.intent.Create == HoldoutCreateOutstanding {
+		s.outcomeAttempts++
+		if s.conflictOutcomes {
+			return false, nil
+		}
+	}
+	if next.Revision != s.intent.Revision {
+		return false, nil
+	}
+	next.Revision++
+	s.intent = next
+	return true, nil
+}
+
+type holdoutTestFence func(context.Context, HoldoutPodIdentity) (bool, error)
+
+func (fn holdoutTestFence) HoldoutPodFenced(ctx context.Context, pod HoldoutPodIdentity) (bool, error) {
+	return fn(ctx, pod)
+}
+
+func holdoutLifecycleFixture() (HoldoutLifecycle, *fake.Clientset, *holdoutTestStore) {
+	spec, cfg := holdoutRenderInput()
+	store := &holdoutTestStore{intent: HoldoutIntent{Spec: spec, Namespace: cfg.DockerNamespace, JoinSecretUID: "secret-uid"}}
+	client := fake.NewSimpleClientset(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name: spec.JoinSecretName, Namespace: cfg.DockerNamespace, UID: store.intent.JoinSecretUID,
+	}})
+	return HoldoutLifecycle{Client: client, Config: cfg, Store: store}, client, store
+}
+
+func holdoutPass(t *testing.T, l HoldoutLifecycle, s *holdoutTestStore, stop bool) HoldoutProgress {
+	t.Helper()
+	got, err := l.Reconcile(t.Context(), s.intent.Spec.AttemptID, stop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func requireHoldoutPending(t *testing.T, got HoldoutProgress) {
+	t.Helper()
+	if got != (HoldoutProgress{}) {
+		t.Fatalf("expected pending progress, got %+v", got)
+	}
+}
+
+func markHoldoutTerminal(pod *corev1.Pod) {
+	pod.Status.Phase = corev1.PodSucceeded
+	for _, c := range pod.Spec.Containers {
+		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{
+			Name: c.Name, State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}},
+		})
+	}
+	for _, c := range pod.Spec.InitContainers {
+		pod.Status.InitContainerStatuses = append(pod.Status.InitContainerStatuses, corev1.ContainerStatus{
+			Name: c.Name, State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}},
+		})
+	}
+}
+
+func TestHoldoutLifecycleLostReplyAndLateCreate(t *testing.T) {
+	l, client, store := holdoutLifecycleFixture()
+	var late *corev1.Pod
+	client.PrependReactor("create", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if store.intent.Create != HoldoutCreateOutstanding {
+			t.Fatal("POST preceded durable create intent")
+		}
+		if late != nil {
+			t.Fatal("duplicate POST after unknown outcome")
+		}
+		late = action.(ktesting.CreateAction).GetObject().(*corev1.Pod).DeepCopy()
+		late.UID = "late-uid"
+		return true, nil, errors.New("upstream response includes sensitive material")
+	})
+	got, err := l.Reconcile(t.Context(), store.intent.Spec.AttemptID, false)
+	requireHoldoutPending(t, got)
+	if err == nil || strings.Contains(err.Error(), "sensitive material") {
+		t.Fatalf("expected a redacted unresolved outcome, got %v", err)
+	}
+
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	if store.intent.PodUID != "" || store.intent.Stopped {
+		t.Fatal("absence supplied pod identity or stop proof")
+	}
+
+	markHoldoutTerminal(late)
+	if err := client.Tracker().Add(late); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		requireHoldoutPending(t, holdoutPass(t, l, store, false))
+	}
+	if store.intent.PodUID != late.UID || !store.intent.Stopped || store.intent.Create != HoldoutCreateOutstanding {
+		t.Fatalf("late observation failed to record exact stop independently of create outcome: %+v", store.intent)
+	}
+	for _, action := range client.Actions() {
+		if action.Matches("delete", "pods") || action.GetResource().Resource == "secrets" {
+			t.Fatalf("cleanup crossed unresolved create barrier: %s %s", action.GetVerb(), action.GetResource().Resource)
+		}
+	}
+}
+
+func TestHoldoutLifecycleTerminalUIDAndCleanup(t *testing.T) {
+	l, client, store := holdoutLifecycleFixture()
+	var created *corev1.Pod
+	client.PrependReactor("create", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		created = action.(ktesting.CreateAction).GetObject().(*corev1.Pod).DeepCopy()
+		created.UID = "server-uid"
+		return true, created, client.Tracker().Add(created)
+	})
+	requireHoldoutPending(t, holdoutPass(t, l, store, false))
+	if store.intent.Create != HoldoutCreateSucceeded || holdoutPass(t, l, store, false).PodUID != "server-uid" {
+		t.Fatal("controller-observed UID was unavailable after durable create outcome")
+	}
+
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	terminal := created.DeepCopy()
+	markHoldoutTerminal(terminal)
+	terminal.UID = "replacement"
+	gvr := corev1.SchemeGroupVersion.WithResource("pods")
+	if err := client.Tracker().Update(gvr, terminal, created.Namespace); err != nil {
+		t.Fatal(err)
+	}
+	progress, err := l.Reconcile(t.Context(), store.intent.Spec.AttemptID, true)
+	requireHoldoutPending(t, progress)
+	if err == nil || store.intent.Stopped {
+		t.Fatal("replacement UID supplied stop proof")
+	}
+
+	terminal.UID = created.UID
+	// Phase and worker termination alone leave the daemon's stop unproven.
+	partial := terminal.DeepCopy()
+	partial.Status.InitContainerStatuses = nil
+	if err := client.Tracker().Update(gvr, partial, created.Namespace); err != nil {
+		t.Fatal(err)
+	}
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	if store.intent.Stopped {
+		t.Fatal("incomplete terminal status supplied stop proof")
+	}
+	if err := client.Tracker().Update(gvr, terminal, created.Namespace); err != nil {
+		t.Fatal(err)
+	}
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	if !store.intent.Stopped {
+		t.Fatal("exact terminal pod did not produce durable stop proof")
+	}
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	if !holdoutPass(t, l, store, true).Cleaned {
+		t.Fatal("expected cleanup after both objects were removed")
+	}
+	var deleted []types.UID
+	for _, action := range client.Actions() {
+		if action.GetVerb() == "delete" {
+			opts := action.(ktesting.DeleteAction).GetDeleteOptions()
+			if opts.Preconditions == nil || opts.Preconditions.UID == nil {
+				t.Fatal("delete lacked UID precondition")
+			}
+			deleted = append(deleted, *opts.Preconditions.UID)
+		}
+	}
+	if len(deleted) != 2 || deleted[0] != created.UID || deleted[1] != store.intent.JoinSecretUID {
+		t.Fatalf("unexpected cleanup targets: %v", deleted)
+	}
+}
+
+func TestHoldoutLifecycleAbsentKnownPodNeedsFence(t *testing.T) {
+	l, _, store := holdoutLifecycleFixture()
+	store.intent.Create = HoldoutCreateSucceeded
+	store.intent.PodUID = "missing-uid"
+	store.intent.NodeName = "trusted-node"
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	if store.intent.Stopped {
+		t.Fatal("absence of a known pod supplied stop proof")
+	}
+	l.Fence = holdoutTestFence(func(ctx context.Context, got HoldoutPodIdentity) (bool, error) {
+		want := HoldoutPodIdentity{
+			Namespace: store.intent.Namespace, Name: "uzi-holdout-" + store.intent.Spec.AttemptID,
+			UID: "missing-uid", NodeName: "trusted-node",
+		}
+		if got != want {
+			t.Fatalf("fence got %+v, want %+v", got, want)
+		}
+		if _, ok := ctx.Deadline(); !ok {
+			t.Fatal("fence had no deadline")
+		}
+		return true, nil
+	})
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	if !holdoutPass(t, l, store, true).Cleaned {
+		t.Fatal("trusted fence did not allow cleanup")
+	}
+}
+
+func TestHoldoutLifecycleBoundsOutcomeCAS(t *testing.T) {
+	l, client, store := holdoutLifecycleFixture()
+	store.conflictOutcomes = true
+	client.PrependReactor("create", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		pod := action.(ktesting.CreateAction).GetObject().(*corev1.Pod).DeepCopy()
+		pod.UID = "server-uid"
+		return true, pod, client.Tracker().Add(pod)
+	})
+	got, err := l.Reconcile(t.Context(), store.intent.Spec.AttemptID, false)
+	requireHoldoutPending(t, got)
+	if err == nil || store.outcomeAttempts != 3 || store.intent.Create != HoldoutCreateOutstanding {
+		t.Fatalf("expected bounded CAS with unresolved outcome, attempts=%d err=%v", store.outcomeAttempts, err)
+	}
+	requireHoldoutPending(t, holdoutPass(t, l, store, false))
+	requireHoldoutPending(t, holdoutPass(t, l, store, false))
+	for _, action := range client.Actions()[1:] {
+		if !action.Matches("get", "pods") {
+			t.Fatalf("unexpected action after failed outcome write: %s", action.GetVerb())
+		}
+	}
+}

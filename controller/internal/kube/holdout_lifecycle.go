@@ -1,0 +1,263 @@
+package kube
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+)
+
+const holdoutReconcileTimeout = 10 * time.Second
+
+type HoldoutCreateOutcome uint8
+
+const (
+	HoldoutCreateUnissued HoldoutCreateOutcome = iota
+	HoldoutCreateOutstanding
+	HoldoutCreateSucceeded
+	HoldoutCreateNeverCommitted
+)
+
+// HoldoutIntent is a durable reservation for one attempt. Spec, Namespace and
+// JoinSecretUID are immutable. The caller provisions a private, immutable join
+// Secret whose name is never reused and revokes API authority on stop.
+type HoldoutIntent struct {
+	Spec          HoldoutPodSpec
+	Namespace     string
+	JoinSecretUID types.UID
+	Revision      uint64
+
+	Create        HoldoutCreateOutcome
+	StopRequested bool
+	PodUID        types.UID
+	NodeName      string
+	Stopped       bool
+}
+
+// HoldoutIntentStore must provide linearizable reads and durable compare-and-swap
+// writes keyed by attempt ID. A successful swap advances Revision. An ambiguous
+// write returns an error. Only the caller that receives a successful transition
+// to Outstanding may dispatch Create, once. NeverCommitted requires authoritative
+// proof that the dispatch did not and cannot commit, including any sender that
+// still holds permission to dispatch. Kubernetes absence is insufficient.
+// The store must retain reservations across restarts and never recycle attempt IDs.
+type HoldoutIntentStore interface {
+	LoadHoldoutIntent(ctx context.Context, attemptID string) (HoldoutIntent, error)
+	SwapHoldoutIntent(ctx context.Context, next HoldoutIntent) (bool, error)
+}
+
+// HoldoutPodIdentity binds stop evidence to the exact workload on its assigned node.
+type HoldoutPodIdentity struct {
+	Namespace string
+	Name      string
+	UID       types.UID
+	NodeName  string
+}
+
+// HoldoutNodeFence returns true only with trusted evidence that the exact pod
+// and all its processes can no longer run, including after node recovery.
+type HoldoutNodeFence interface {
+	HoldoutPodFenced(context.Context, HoldoutPodIdentity) (bool, error)
+}
+
+// HoldoutLifecycle uses a controller-owned namespace where only trusted
+// controllers can create the reserved pod name or modify pod identity/status.
+// The client must not replay an ambiguous POST. Dependencies must honor context
+// cancellation. A nil Fence leaves ambiguous stop observations pending.
+type HoldoutLifecycle struct {
+	Client kubernetes.Interface
+	Config RenderConfig
+	Store  HoldoutIntentStore
+	Fence  HoldoutNodeFence
+}
+
+type HoldoutProgress struct {
+	// PodUID is exposed for authorization only after the durable create barrier.
+	PodUID types.UID
+	// Cleaned means the create barrier, stop proof and UID-scoped cleanup are complete.
+	Cleaned bool
+}
+
+// Reconcile performs a bounded pass. A zero progress result without an error
+// asks the caller to reconcile again. stop must follow revocation of API
+// authority. The caller must check its durable authorization state before
+// granting authority to a returned PodUID.
+func (l HoldoutLifecycle) Reconcile(ctx context.Context, attemptID string, stop bool) (HoldoutProgress, error) {
+	if l.Client == nil || l.Store == nil {
+		return HoldoutProgress{}, errors.New("holdout lifecycle dependencies are missing")
+	}
+	ctx, cancel := context.WithTimeout(ctx, holdoutReconcileTimeout)
+	defer cancel()
+	intent, pod, err := l.load(ctx, attemptID)
+	if err != nil {
+		return HoldoutProgress{}, err
+	}
+
+	if stop && !intent.StopRequested {
+		intent.StopRequested = true
+		_, err := l.save(ctx, intent)
+		return HoldoutProgress{}, err
+	}
+
+	if !intent.StopRequested && intent.Create == HoldoutCreateUnissued {
+		return HoldoutProgress{}, l.create(ctx, intent, pod)
+	}
+	return l.observe(ctx, intent, pod)
+}
+
+func (l HoldoutLifecycle) load(ctx context.Context, attemptID string) (HoldoutIntent, *corev1.Pod, error) {
+	intent, err := l.Store.LoadHoldoutIntent(ctx, attemptID)
+	if err != nil {
+		return HoldoutIntent{}, nil, errors.New("load holdout intent")
+	}
+	if intent.Spec.AttemptID != attemptID || intent.Namespace != l.Config.DockerNamespace ||
+		intent.JoinSecretUID == "" || intent.Create > HoldoutCreateNeverCommitted ||
+		(intent.Create == HoldoutCreateSucceeded && intent.PodUID == "") ||
+		(intent.NodeName != "" && intent.PodUID == "") ||
+		(intent.Stopped && (!intent.StopRequested || intent.PodUID == "")) ||
+		((intent.Create == HoldoutCreateUnissued || intent.Create == HoldoutCreateNeverCommitted) && intent.PodUID != "") {
+		return HoldoutIntent{}, nil, errors.New("invalid holdout intent")
+	}
+	pod, err := RenderHoldoutPod(intent.Spec, l.Config)
+	if err != nil {
+		return HoldoutIntent{}, nil, errors.New("render reserved holdout pod")
+	}
+	return intent, pod, nil
+}
+
+func (l HoldoutLifecycle) save(ctx context.Context, intent HoldoutIntent) (bool, error) {
+	saved, err := l.Store.SwapHoldoutIntent(ctx, intent)
+	if err != nil {
+		return false, errors.New("persist holdout intent")
+	}
+	return saved, nil
+}
+
+func (l HoldoutLifecycle) create(ctx context.Context, intent HoldoutIntent, pod *corev1.Pod) error {
+	intent.Create = HoldoutCreateOutstanding
+	saved, err := l.save(ctx, intent)
+	if err != nil || !saved {
+		return err
+	}
+	created, err := l.Client.CoreV1().Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
+	if err != nil {
+		// Even a rejection can describe only the last transport attempt.
+		return errors.New("holdout pod create outcome is unresolved")
+	}
+	// A concurrent observer or stop request can advance the revision while the
+	// POST is in flight. Merge its changes through at most three CAS attempts.
+	for range 3 {
+		current, _, err := l.load(ctx, intent.Spec.AttemptID)
+		if err != nil {
+			return err
+		}
+		if current.Create != HoldoutCreateOutstanding || !observeHoldoutPod(&current, pod, created) {
+			return errors.New("holdout create response conflicts with durable intent")
+		}
+		current.Create = HoldoutCreateSucceeded
+		saved, err := l.save(ctx, current)
+		if err != nil || saved {
+			return err
+		}
+	}
+	return errors.New("holdout create outcome could not be persisted")
+}
+
+func observeHoldoutPod(intent *HoldoutIntent, expected, observed *corev1.Pod) bool {
+	if observed == nil || observed.UID == "" || observed.Name != expected.Name || observed.Namespace != expected.Namespace ||
+		observed.Labels[LabelManagedBy] != holdoutManagedBy ||
+		observed.Labels[LabelHoldoutAttemptID] != expected.Labels[LabelHoldoutAttemptID] ||
+		observed.Labels[LabelWorkerID] != expected.Labels[LabelWorkerID] ||
+		(intent.PodUID != "" && intent.PodUID != observed.UID) ||
+		(intent.NodeName != "" && observed.Spec.NodeName != "" && intent.NodeName != observed.Spec.NodeName) {
+		return false
+	}
+	intent.PodUID = observed.UID
+	if observed.Spec.NodeName != "" {
+		intent.NodeName = observed.Spec.NodeName
+	}
+	return true
+}
+
+func (l HoldoutLifecycle) observe(ctx context.Context, intent HoldoutIntent, expected *corev1.Pod) (HoldoutProgress, error) {
+	pods := l.Client.CoreV1().Pods(expected.Namespace)
+	pod, err := pods.Get(ctx, expected.Name, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return HoldoutProgress{}, errors.New("observe holdout pod")
+	}
+	present := err == nil
+	if present {
+		if intent.Create == HoldoutCreateUnissued || intent.Create == HoldoutCreateNeverCommitted {
+			return HoldoutProgress{}, errors.New("unexpected pod at reserved holdout name")
+		}
+		previous := intent
+		if !observeHoldoutPod(&intent, expected, pod) {
+			return HoldoutProgress{}, errors.New("holdout pod identity mismatch")
+		}
+		if intent.PodUID != previous.PodUID || intent.NodeName != previous.NodeName {
+			_, err := l.save(ctx, intent)
+			return HoldoutProgress{}, err
+		}
+	}
+
+	if !intent.StopRequested {
+		if present && intent.Create == HoldoutCreateSucceeded && pod.DeletionTimestamp == nil &&
+			pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded {
+			return HoldoutProgress{PodUID: intent.PodUID}, nil
+		}
+		return HoldoutProgress{}, nil
+	}
+	if intent.PodUID != "" && !intent.Stopped {
+		return HoldoutProgress{}, l.proveStopped(ctx, intent, expected.Name, pod, present)
+	}
+	if intent.Create == HoldoutCreateOutstanding {
+		return HoldoutProgress{}, nil
+	}
+	if present {
+		err := pods.Delete(ctx, expected.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &intent.PodUID}})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return HoldoutProgress{}, errors.New("delete stopped holdout pod")
+		}
+		return HoldoutProgress{}, nil
+	}
+	// There is no dispatch from a stopped Unissued intent. For an issued
+	// intent, absence can only reach here after resolution and any stop proof.
+	secrets := l.Client.CoreV1().Secrets(intent.Namespace)
+	secret, err := secrets.Get(ctx, intent.Spec.JoinSecretName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return HoldoutProgress{Cleaned: true}, nil
+	}
+	if err != nil || secret == nil || secret.UID != intent.JoinSecretUID {
+		return HoldoutProgress{}, errors.New("observe reserved holdout join Secret")
+	}
+	err = secrets.Delete(ctx, intent.Spec.JoinSecretName,
+		metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &intent.JoinSecretUID}})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return HoldoutProgress{}, errors.New("delete holdout join Secret")
+	}
+	return HoldoutProgress{}, nil
+}
+
+func (l HoldoutLifecycle) proveStopped(ctx context.Context, intent HoldoutIntent, name string, pod *corev1.Pod, present bool) error {
+	stopped := present && podStopped(*pod)
+	if !stopped && l.Fence != nil && intent.NodeName != "" {
+		var err error
+		stopped, err = l.Fence.HoldoutPodFenced(ctx, HoldoutPodIdentity{
+			Namespace: intent.Namespace, Name: name, UID: intent.PodUID, NodeName: intent.NodeName,
+		})
+		if err != nil {
+			return errors.New("check holdout node fence")
+		}
+	}
+	if !stopped {
+		return nil
+	}
+	intent.Stopped = true
+	_, err := l.save(ctx, intent)
+	return err
+}
