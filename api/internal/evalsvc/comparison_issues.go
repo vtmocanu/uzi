@@ -83,6 +83,7 @@ func compareIssues(result Comparison, evals map[uuid.UUID]*comparisonEval, ids [
 	})
 	var quality, cost, active []float64
 	var issueValues [][2]stats.IssueValues
+	passPairs := 0
 	for _, issue := range issues {
 		snapshot := result.chooseSnapshot(snapshotsByIssue[issue])
 		if snapshot == nil {
@@ -107,7 +108,12 @@ func compareIssues(result Comparison, evals map[uuid.UUID]*comparisonEval, ids [
 		}
 		issueValues = append(issueValues, values)
 		quality = appendPairedDifference(quality, a.quality, b.quality)
-		cost = appendPairedDifference(cost, a.cost, b.cost)
+		if !a.unknownCost && !b.unknownCost {
+			cost = appendPairedDifference(cost, a.cost, b.cost)
+		}
+		if a.count.Denominator > 0 && b.count.Denominator > 0 {
+			passPairs++
+		}
 		active = appendPairedDifference(active, a.active, b.active)
 	}
 
@@ -118,6 +124,10 @@ func compareIssues(result Comparison, evals map[uuid.UUID]*comparisonEval, ids [
 			passRate := float64(candidate.Passes) / float64(candidate.N)
 			candidate.PassRate = &passRate
 		}
+	}
+	result.PassRateDifferenceStatus = "not assessed"
+	if passPairs < 3 {
+		result.PassRateDifferenceStatus = "insufficient data"
 	}
 	seed := comparisonSeed(ids)
 	result.Quality = result.metric(quality, seed, true)

@@ -131,7 +131,7 @@ func (s *Service) Compare(ctx context.Context, owner uuid.UUID, ids []uuid.UUID,
 	if err != nil {
 		return Comparison{}, err
 	}
-	comparison := Comparison{PassRateDifferenceStatus: "insufficient data", EvalIDs: []uuid.UUID{}, ExcludedEvals: []ComparisonExclusion{}}
+	comparison := Comparison{EvalIDs: []uuid.UUID{}, ExcludedEvals: []ComparisonExclusion{}}
 	matching := make(map[uuid.UUID]*comparisonEval, len(evals))
 	selected := make([]uuid.UUID, 0, len(evals))
 	for i := range evals {

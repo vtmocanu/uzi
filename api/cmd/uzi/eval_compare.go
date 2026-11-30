@@ -109,7 +109,7 @@ func renderEvalComparison(p *uzicli.Printer, body []byte) error {
 		name   string
 		metric evalsvc.ComparisonMetric
 	}{
-		{"Quality", view.Quality}, {"Cost (USD)", view.CostUSD}, {"Active time (ms)", view.ActiveMS},
+		{"Quality", view.Quality}, {"Metered cost (USD)", view.CostUSD}, {"Active time (ms)", view.ActiveMS},
 	} {
 		metric := item.metric
 		difference := ""

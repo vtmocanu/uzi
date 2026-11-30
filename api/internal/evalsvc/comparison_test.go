@@ -119,7 +119,7 @@ func TestCompareIssuePairedLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantExclusions := []ComparisonExclusion{{EvalID: mismatch, Reason: "fingerprint_mismatch"}, {EvalID: newerUnpaired, Reason: "superseded_snapshot"}}
-	if all.Fingerprint != one.Fingerprint || len(all.EvalIDs) != 6 || !reflect.DeepEqual(all.ExcludedEvals, wantExclusions) {
+	if all.PassRateDifferenceStatus != "not assessed" || all.Fingerprint != one.Fingerprint || len(all.EvalIDs) != 6 || !reflect.DeepEqual(all.ExcludedEvals, wantExclusions) {
 		t.Fatalf("unexpected eval selection: %+v", all)
 	}
 	a, b := all.Candidates[0], all.Candidates[1]
@@ -181,13 +181,29 @@ func TestCompareIssuePairedLiveDB(t *testing.T) {
 		}
 	}
 	checkCosts(all, 5)
-	gradeLifecycleExec(t, f, `UPDATE eval_trials t SET cost_status='subscription', cost_usd=NULL
-		FROM eval_candidates c WHERE c.id=t.candidate_id AND t.eval_id=$1 AND c.model='opus' AND t.ordinal=1`, anchor)
-	mixed, err := f.svc.Compare(ctx, owner, []uuid.UUID{anchor}, "")
-	if err != nil {
-		t.Fatal(err)
+	for _, status := range []string{"subscription", "unreported"} {
+		for _, model := range []string{"opus", "sonnet"} {
+			t.Run(status+" "+model, func(t *testing.T) {
+				// Leave the original all-unreported opus issue untouched.
+				const changedTrials = `FROM eval_candidates c WHERE c.id=t.candidate_id AND t.eval_id=ANY($1::uuid[])
+					AND c.model=$2 AND t.ordinal=1 AND (t.eval_id<>$3 OR c.model<>'opus')`
+				gradeLifecycleExec(t, f, `UPDATE eval_trials t SET cost_status=$4, cost_usd=NULL `+changedTrials, ids, model, ids[1], status)
+				mixed, err := f.svc.Compare(t.Context(), owner, ids, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if model == "opus" {
+					checkCosts(mixed, 5)
+				}
+				if mixed.CostUSD.N != 0 || mixed.CostUSD.Mean != nil || mixed.CostUSD.Interval != nil ||
+					mixed.CostUSD.Status != "insufficient data" || mixed.CostUSD.BetterCandidate != "" {
+					t.Fatalf("mixed-cost issues contributed a paired cost decision: %+v", mixed.CostUSD)
+				}
+				gradeLifecycleExec(t, f, `UPDATE eval_trials t SET cost_status='metered',
+					cost_usd=CASE WHEN c.model='sonnet' THEN 0 ELSE 2 END `+changedTrials, ids, model, ids[1])
+			})
+		}
 	}
-	checkCosts(mixed, 1)
 }
 
 func TestCompareDiscoveryTimeoutLiveDB(t *testing.T) {
