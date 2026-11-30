@@ -25693,7 +25693,7 @@ export class RunRunner {
             settled.failure = undefined;
             if (flight.steering.claimFence() !== undefined) throw new StaleClaimError();
             if (flight.steering.isCancelled()) throw new Error("run cancelled");
-            // Only a Codex deferral reaches here: the fallback re-enters with `{ kind: deferral }`, so its inner authHold is
+            // For an auth hold, only a Codex deferral reaches here: the fallback re-enters with `{ kind: deferral }`, so its inner authHold is
             // undefined and failCapture records progress.failure; the deferral replaces the hold.
             await this.reportGenericFailure(claim, flight, failure.error, failure.options);
             return false;
@@ -25756,7 +25756,8 @@ export class RunRunner {
           await batcher.close(budget ? AbortSignal.any([expiry, budget.signal]) : expiry).catch(() => undefined);
         } else if (authHold && flight.steering.claimFence() === undefined && !flight.steering.isCancelled()) {
           // The inner finally left the batcher open for the hold's continuation; an unwind that never reached its
-          // authHold arm (interruption, stale claim) must still close it.
+          // authHold arm (interruption, stale claim) closes it here. Defensive: the downstream dispatch arms also close
+          // the shared, join-on-first-close flight batcher, so no test can observe this branch on its own.
           const p = this.captureProgressFor(flight, captureEpisode);
           if (p.dispositionStarted && !p.parkAcknowledged) await batcher.close().catch(() => undefined);
         }
@@ -26807,7 +26808,8 @@ export class RunRunner {
       if (!credentialRedispatch && !progress?.failure && !progress?.control && !progress?.idleParkRefusal &&
           !(opts.heldAuthenticated && !progress?.dispositionStarted) &&
           // Issue #4838: a hold whose park was sent but not yet acknowledged and whose scope is unwinding with a throw is
-          // settled by the outer continuation's authHold arm, which announces on this batcher and then closes it. A normal
+          // settled by the outer continuation's authHold arm (which announces on this batcher and then closes it), the
+          // region's outer catch, or the cancel/fence dispatch. A normal
           // return never reaches that continuation, so it still closes here.
           !(authHold && propagating && progress?.dispositionStarted && !progress.parkAcknowledged))
         await batcher.close().catch(() => undefined);
