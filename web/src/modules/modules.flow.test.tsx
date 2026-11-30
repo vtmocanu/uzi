@@ -24,6 +24,8 @@ const fed = vi.hoisted(() => ({
 vi.mock("./federation", () => fed);
 
 import { appRoutes } from "../appRoutes";
+import { setDemoMode } from "../lib/demoMode";
+import { setDemoShowModules } from "../lib/demoShowModules";
 import { mockApi } from "../mocks/mockApi";
 import { resetModuleLoaderForTests } from "./loader";
 import { resetModuleListForTests } from "./registry";
@@ -74,6 +76,8 @@ beforeEach(async () => {
 });
 afterEach(() => {
   cleanup();
+  setDemoMode(false);
+  setDemoShowModules(false);
   vi.unstubAllGlobals();
   resetModuleListForTests();
   resetModuleLoaderForTests();
@@ -339,6 +343,53 @@ describe("navigation entries", () => {
     for (const [name, why] of named) {
       expect(lines.filter((l) => l.includes(name) && l.includes(why))).toHaveLength(1);
     }
+  }, 30000);
+
+  it("demo mode hides module entries in the sidebar and command menu until the preference is on", async () => {
+    serveList([
+      { ...base, id: "wmod", label: "Work Mod", navGroup: "work" },
+      { ...base, id: "fmod", label: "Factory Mod", navGroup: "factory" },
+      { ...base, id: "mmod", label: "Own Mod", navGroup: "modules" },
+      { ...base, id: "admmod", label: "Staff Mod", navGroup: "modules", adminOnly: true },
+      { ...base, id: "tmod", label: "Tool Mod", navGroup: "modules", navSection: "Tools" },
+    ]);
+    mount("/dashboard");
+    await screen.findAllByRole("link", { name: "Own Mod" }, { timeout: 5000 });
+    // The signed-in admin sees the admin-only module too, so the gate is shown to cover it.
+    await screen.findAllByRole("link", { name: "Staff Mod" });
+    await screen.findAllByRole("link", { name: "Tool Mod" });
+    const headings = () => Array.from(document.querySelectorAll("nav p")).map((p) => p.textContent);
+    expect(headings()).toContain("Modules");
+    expect(headings()).toContain("Tools");
+
+    act(() => {
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "k", code: "KeyK", ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    const dialog = await screen.findByRole("dialog", { name: "Command menu" });
+    const optionTexts = () => within(dialog).getAllByRole("option").map((o) => o.textContent ?? "");
+    expect(optionTexts().some((t) => t.includes("Own Mod"))).toBe(true);
+
+    act(() => setDemoMode(true));
+    await waitFor(() => expect(screen.queryAllByRole("link", { name: "Own Mod" })).toHaveLength(0));
+    for (const name of ["Tool Mod", "Work Mod", "Factory Mod", "Staff Mod"]) {
+      expect(screen.queryAllByRole("link", { name })).toHaveLength(0);
+    }
+    expect(headings()).not.toContain("Modules");
+    expect(headings()).not.toContain("Tools");
+    expect(screen.getByRole("dialog", { name: "Command menu" })).toBe(dialog);
+    expect(optionTexts().some((t) => t.includes("Own Mod"))).toBe(false);
+
+    act(() => setDemoShowModules(true));
+    await waitFor(() => expect(screen.queryAllByRole("link", { name: "Own Mod" }).length).toBeGreaterThan(0));
+    for (const name of ["Tool Mod", "Work Mod", "Factory Mod", "Staff Mod"]) {
+      expect(screen.queryAllByRole("link", { name }).length).toBeGreaterThan(0);
+    }
+    expect(headings()).toContain("Modules");
+    expect(headings()).toContain("Tools");
+    expect(screen.getByRole("dialog", { name: "Command menu" })).toBe(dialog);
+    expect(optionTexts().some((t) => t.includes("Own Mod"))).toBe(true);
   }, 30000);
 
   it("the command menu hides admin-only module entries from non-admins", async () => {

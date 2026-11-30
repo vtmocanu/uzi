@@ -46,7 +46,8 @@ func (h heldSeamOwnFix) cancelledRun(t *testing.T) (uuid.UUID, uuid.UUID) {
 
 func (h heldSeamOwnFix) requested(t *testing.T, id, w uuid.UUID) bool {
 	t.Helper()
-	_, _, _, _, _, _, requested, err := h.f.svc.RunOwnership(h.f.e.ctx, h.f.wkr(w), id)
+	own, err := h.f.svc.RunOwnership(h.f.e.ctx, h.f.wkr(w), id)
+	requested := own.CancellationRequested
 	if err != nil {
 		t.Fatalf("RunOwnership: %v", err)
 	}
@@ -138,7 +139,7 @@ func TestHeldSeamOwnershipCancellationRequestedLiveDB(t *testing.T) {
 	t.Run("another worker is not owned", func(t *testing.T) {
 		id, _ := h.cancelledRun(t)
 		other := h.f.e.seedWorker(t, nil)
-		if _, _, _, _, _, _, _, err := h.f.svc.RunOwnership(h.f.e.ctx, h.f.wkr(other), id); !errors.Is(err, ErrRunNotOwned) {
+		if _, err := h.f.svc.RunOwnership(h.f.e.ctx, h.f.wkr(other), id); !errors.Is(err, ErrRunNotOwned) {
 			t.Fatalf("RunOwnership(other worker) err = %v, want ErrRunNotOwned", err)
 		}
 	})
@@ -148,7 +149,7 @@ func TestHeldSeamOwnershipCancellationRequestedLiveDB(t *testing.T) {
 		id, w := h.run(t)
 		h.f.e.exec(t, `UPDATE runs SET kind = 'cross_check', issue_iid = NULL, target_run_id = $2, report_only = true,
 			budget_wall_seconds = 600, claim_generation = 0 WHERE id = $1`, id, lead)
-		if _, _, _, _, _, _, _, err := h.f.svc.RunOwnership(h.f.e.ctx, h.f.wkr(w), id); !errors.Is(err, ErrRunNotOwned) {
+		if _, err := h.f.svc.RunOwnership(h.f.e.ctx, h.f.wkr(w), id); !errors.Is(err, ErrRunNotOwned) {
 			t.Fatalf("RunOwnership(cross_check gen 0) err = %v, want ErrRunNotOwned", err)
 		}
 	})

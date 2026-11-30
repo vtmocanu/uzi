@@ -93,6 +93,7 @@ type StateReportResult struct {
 	SupersededRevisionInputIDs  []int64                               `json:"-"`
 	CompletedPublicationReceipt *apitypes.CompletedPublicationReceipt `json:"-"`
 	CompletedPublicationReason  string                                `json:"-"`
+	PublicationHoldReceipt      *PublicationHoldReceipt               `json:"-"`
 	Run                         store.Run                             `json:"-"`
 	Applied                     bool                                  `json:"-"`
 	GateRevision                int64                                 `json:"-"`
@@ -186,7 +187,7 @@ func (s *Service) SetStateReportWithReconciliation(ctx context.Context, worker s
 		return result, err
 	}
 	result.RegistrationEvidence = evidence
-	run, applied, err := s.setState(ctx, worker, runID, req, &result.GateRevision, &result.Reconciliation)
+	run, applied, err := s.setState(ctx, worker, runID, req, &result.GateRevision, &result.Reconciliation, &result.PublicationHoldReceipt)
 	if err != nil {
 		return StateReportResult{Run: run, RegistrationEvidence: evidence}, err
 	}

@@ -81,7 +81,8 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	create := func(mode string) View {
 		t.Helper()
 		view, err := svc.Create(ctx, owner, CreateRequest{
-			RepoID: repo, IssueIID: 9, IdempotencyKey: uuid.NewString(), Publish: mode,
+			LeadReviewer: &ReviewerRequest{Harness: "claude", Model: "sonnet"},
+			RepoID:       repo, IssueIID: 9, IdempotencyKey: uuid.NewString(), Publish: mode,
 			Candidates: []Candidate{{Label: "a", Harness: "claude", Model: "sonnet", Trials: 1}, {Label: "b", Harness: "claude", Model: "sonnet", Trials: 1}},
 		})
 		if err != nil {
@@ -103,7 +104,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	src.draftRepo.Path = "g/moved"
 	src.draftRepo.TargetRef = "refs/heads/next"
 	src.base = strings.Repeat("b", 40)
-	changed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
+	changed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true, false, true)
 	if err != nil || changed.Revision != draft.Revision+1 || changed.Status != "draft" ||
 		changed.AdmissionSummary.Publication.Repository != "g/moved" ||
 		changed.AdmissionSummary.Publication.TargetRef != "refs/heads/next" ||
@@ -119,7 +120,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 0, false, nil); err != nil {
 		t.Fatal(err)
 	}
-	refreshed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
+	refreshed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true, false, true)
 	if err != nil || refreshed.Revision != draft.Revision+1 || refreshed.Status != "draft" ||
 		refreshed.AdmissionSummary.Publication.Mode != "local" ||
 		refreshed.AdmissionSummary.Publication.Reason != "repository_opted_out" ||
@@ -134,10 +135,10 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	if _, err := q.GetEvalPublicationSettings(ctx, store.GetEvalPublicationSettingsParams{EvalID: draft.ID, OwnerUserID: owner}); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("local draft retained publication settings: %v", err)
 	}
-	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision); !errors.Is(err, ErrRevisionConflict) {
+	if _, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true, false, true); !errors.Is(err, ErrRevisionConflict) {
 		t.Fatalf("prior revision: %v", err)
 	}
-	local, err := svc.Confirm(ctx, owner, draft.ID, refreshed.Revision)
+	local, err := svc.Confirm(ctx, owner, draft.ID, refreshed.Revision, true, false, true)
 	if err != nil || local.Status != "running" {
 		t.Fatalf("confirm local: %+v, %v", local, err)
 	}
@@ -156,7 +157,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	src.draftRepo.Visibility = forge.RepositoryPublic
-	replay, err := svc.Confirm(ctx, owner, local.ID, local.Revision)
+	replay, err := svc.Confirm(ctx, owner, local.ID, local.Revision, true, false, true)
 	if err != nil || replay.AdmissionSummary.Publication.Mode != "local" || replay.AdmissionSummary.Publication.PolicyRevision != 1 {
 		t.Fatalf("confirmed replay must stay frozen: %+v, %v", replay, err)
 	}
@@ -164,7 +165,8 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	// Seed settlement and a pending write at the runtime's store boundary.
 	settle := func(evalID uuid.UUID) {
 		t.Helper()
-		exec(`UPDATE evals SET status='grading', confirmed_at=now() WHERE id=$1`, evalID)
+		exec(`UPDATE evals SET status='grading', confirmed_at=now(),
+			grade_config=grade_config || '{"pairwise_confirmed":true}'::jsonb WHERE id=$1`, evalID)
 		exec(`UPDATE eval_trials SET status='completed', finished_at=now(), usage_finalized_at=now(),
 			usage_snapshot='{}', cost_status='unreported', artifact_receipt_id=gen_random_uuid(),
 			artifact_worker_id=gen_random_uuid(), artifact_claim_generation=1, artifact_digest=repeat('d',64),
@@ -204,7 +206,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	seedIntent(override.ID, 1, pubDraftPending)
 	for range 2 {
 		view, err := svc.Cancel(ctx, owner, override.ID)
-		if err != nil || view.Status != "grading" || view.Trials[0].Status != "completed" {
+		if err != nil || view.Status != "cancelled" || view.Trials[0].Status != "completed" {
 			t.Fatalf("cancel while grading: %+v, %v", view, err)
 		}
 	}
@@ -228,7 +230,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 2, true, checks); err != nil {
 		t.Fatal(err)
 	}
-	refrozen, err := svc.Confirm(ctx, owner, checksDraft.ID, checksDraft.Revision)
+	refrozen, err := svc.Confirm(ctx, owner, checksDraft.ID, checksDraft.Revision, true, false, true)
 	wantChecks := []ExpectedPublicationCheck{checks[1], checks[0]}
 	if err != nil || refrozen.Status != "draft" || refrozen.Revision != checksDraft.Revision+1 ||
 		refrozen.AdmissionSummary.Publication.PolicyRevision != 3 ||
@@ -242,7 +244,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 		json.Unmarshal(frozen.ExpectedChecks, &frozenChecks) != nil || !slices.Equal(frozenChecks, wantChecks) {
 		t.Fatalf("frozen checks: %s at revision %d, %v", frozen.ExpectedChecks, frozen.PolicyRevision, err)
 	}
-	if _, err := svc.Confirm(ctx, owner, refrozen.ID, refrozen.Revision); err != nil {
+	if _, err := svc.Confirm(ctx, owner, refrozen.ID, refrozen.Revision, true, false, true); err != nil {
 		t.Fatal(err)
 	}
 	exec(`UPDATE evals SET status='completed', finished_at=now() WHERE id=$1`, checksDraft.ID)
@@ -365,7 +367,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	}
 
 	optedOutOverride := create("draft-pr")
-	confirmedOverride, err := svc.Confirm(ctx, owner, optedOutOverride.ID, optedOutOverride.Revision)
+	confirmedOverride, err := svc.Confirm(ctx, owner, optedOutOverride.ID, optedOutOverride.Revision, true, false, true)
 	if err != nil || confirmedOverride.Status != "running" {
 		t.Fatalf("confirm override with drafts disabled: %+v, %v", confirmedOverride, err)
 	}
@@ -382,7 +384,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 		frozenOverride.PolicyRevision != 6 || !slices.Equal(overrideChecks, wantChecks) {
 		t.Fatalf("check-only update changed confirmed override settings: %+v, checks=%v, errors=%v/%v", frozenOverride, overrideChecks, err, checksErr)
 	}
-	replay, err = svc.Confirm(ctx, owner, optedOutOverride.ID, optedOutOverride.Revision)
+	replay, err = svc.Confirm(ctx, owner, optedOutOverride.ID, optedOutOverride.Revision, true, false, true)
 	if err != nil || replay.Revision != optedOutOverride.Revision ||
 		replay.AdmissionSummary.Publication.PolicyRevision != 6 ||
 		!slices.Equal(replay.AdmissionSummary.Publication.ExpectedChecks, wantChecks) {
@@ -448,7 +450,8 @@ func TestPublicationAdmissionImplicitBasePolicyLiveDB(t *testing.T) {
 		}
 	}
 	req := CreateRequest{
-		RepoID: repo, IssueIID: 9, IdempotencyKey: uuid.NewString(),
+		LeadReviewer: &ReviewerRequest{Harness: "claude", Model: "sonnet"},
+		RepoID:       repo, IssueIID: 9, IdempotencyKey: uuid.NewString(),
 		Candidates: []Candidate{{Label: "a", Harness: "claude", Model: "sonnet", Trials: 1}, {Label: "b", Harness: "claude", Model: "sonnet", Trials: 1}},
 	}
 	assertAdmission := func(view View, err error, mode, reason, base string, policyRevision int64) {
@@ -488,12 +491,12 @@ func TestPublicationAdmissionImplicitBasePolicyLiveDB(t *testing.T) {
 		setPolicy(2, false)
 		return draftBase, nil
 	}
-	if _, err := svc.Confirm(ctx, owner, local.ID, local.Revision); !errors.Is(err, ErrAdmissionChanged) {
+	if _, err := svc.Confirm(ctx, owner, local.ID, local.Revision, true, false, true); !errors.Is(err, ErrAdmissionChanged) {
 		t.Fatalf("Confirm with stale policy observation: %v", err)
 	}
 	setPolicy(3, true)
 	src.draftHead = func() (string, error) { return draftBase, nil }
-	draft, err := svc.Confirm(ctx, owner, local.ID, local.Revision)
+	draft, err := svc.Confirm(ctx, owner, local.ID, local.Revision, true, false, true)
 	assertAdmission(draft, err, publishDraftPR, "", draftBase, 4)
 	if draft.Revision != local.Revision+1 || draft.AdmissionSummary.Publication.BaseSHA != draftBase {
 		t.Fatalf("opt-in refresh revision or draft base: %+v", draft)
@@ -507,7 +510,7 @@ func TestPublicationAdmissionImplicitBasePolicyLiveDB(t *testing.T) {
 	setPolicy(4, false)
 	src.draftRepo.TargetRef = "refs/heads/next"
 	src.draftHead = func() (string, error) { return "", draftLookupErr }
-	refreshed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
+	refreshed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true, false, true)
 	assertAdmission(refreshed, err, publishLocal, "repository_opted_out", draftBase, 5)
 	if refreshed.Revision != draft.Revision+1 {
 		t.Fatalf("opt-out refresh revision = %d", refreshed.Revision)

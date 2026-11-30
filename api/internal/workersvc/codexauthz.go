@@ -703,6 +703,11 @@ func codexCredentialPreludeWithQueries(ctx context.Context, q codexAuthzStore, w
 	if row.ClaimReleasedAt.Valid {
 		return store.GetRunCodexAuthContextRow{}, ErrCodexRunNotActivelyClaimed
 	}
+	if row.RunKind == "eval_grade" {
+		if err := authorizeGradeCodexRelease(ctx, q, wkr, runID, row, scope); err != nil {
+			return store.GetRunCodexAuthContextRow{}, err
+		}
+	}
 	return row, nil
 }
 

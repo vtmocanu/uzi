@@ -40,11 +40,13 @@ const (
 	CrossCheck = "cross_check"
 	// EvalTrial is a repo-backed implementation run that reports to its eval.
 	EvalTrial = "eval_trial"
+	// EvalGrade is a repo-backed, report-only review of frozen eval artifacts.
+	EvalGrade = "eval_grade"
 )
 
-// All returns the eleven run kinds in DB runs_kind_check order.
+// All returns the run kinds in DB runs_kind_check order.
 func All() []string {
-	return []string{Issue, CIFix, Chat, Judge, SelfImprove, Prompt, Task, MRRework, Job, CrossCheck, EvalTrial}
+	return []string{Issue, CIFix, Chat, Judge, SelfImprove, Prompt, Task, MRRework, Job, CrossCheck, EvalTrial, EvalGrade}
 }
 
 // Delivery returns the run kinds that deliver work (issue #4684): issue, mr_rework,
@@ -59,7 +61,7 @@ func Delivery() []string {
 // (issue #4684): judge, cross_check, chat and eval_trial. Together with Delivery it partitions
 // All(). Each call returns a fresh slice.
 func Supporting() []string {
-	return []string{Judge, CrossCheck, Chat, EvalTrial}
+	return []string{Judge, CrossCheck, Chat, EvalTrial, EvalGrade}
 }
 
 // CodeCrossCheckable reports which lead kinds snapshot owner code consent.
@@ -89,14 +91,14 @@ func JudgeEligible(kind string) bool { return kind == Issue || kind == CIFix }
 // Mirrors the `kind NOT IN ('chat','judge','cross_check','eval_trial')` filter of CountInProgressRunsForUser,
 // ListRunsForUser and ListActiveRunsAll in store/queries/runtime.sql.
 func Listed(kind string) bool {
-	return kind != Chat && kind != Judge && kind != CrossCheck && kind != EvalTrial
+	return kind != Chat && kind != Judge && kind != CrossCheck && kind != EvalTrial && kind != EvalGrade
 }
 
 // PlanningCapable reports whether a run of this kind can have a planning turn and a plan gate:
 // every kind except chat, judge, job and the report-only cross-check child.
 // The job is created approved-by-construction and never plans. Backs handler.isPlanningPhase.
 func PlanningCapable(kind string) bool {
-	return kind != Chat && kind != Judge && kind != Job && kind != CrossCheck
+	return kind != Chat && kind != Judge && kind != Job && kind != CrossCheck && kind != EvalGrade
 }
 
 // WallTimed reports whether the sweeper's wall-clock passes (RequestWallParks / ParkRunsAtWall)
@@ -104,7 +106,7 @@ func PlanningCapable(kind string) bool {
 // (PRD #1908 D-E); cross-checks and eval trials have their own deadlines.
 // Mirrors the `kind NOT IN (...)` filter in runtime.sql.
 func WallTimed(kind string) bool {
-	return kind != Chat && kind != Judge && kind != Job && kind != CrossCheck && kind != EvalTrial
+	return kind != Chat && kind != Judge && kind != Job && kind != CrossCheck && kind != EvalTrial && kind != EvalGrade
 }
 
 // JobTypeResearch is the only job type today. JobTypes mirrors the runs_job_type_check and

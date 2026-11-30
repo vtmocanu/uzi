@@ -92,7 +92,10 @@ func TestAccountCooldownRootRetries(t *testing.T) {
 	// A different Slack root identity cannot reuse the successful render.
 	fs.msg.RootTs = "replacement"
 	n.handleHealth(ctx, healthEvent{runID: rc.ID, health: fs.rc.Health})
+	// The owner relinks to an account whose DM is D2, and the root lives there.
 	fs.msg.ChannelID = "D2"
+	fs.delivery = txt("U2")
+	fp.dmFor = map[string]string{"U2": "D2"}
 	n.handleHealth(ctx, healthEvent{runID: rc.ID, health: fs.rc.Health})
 	if len(fp.updateBlocks) != 4 {
 		t.Fatal("different Slack identity was suppressed")

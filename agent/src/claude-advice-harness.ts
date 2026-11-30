@@ -246,6 +246,7 @@ export class ClaudeAdviceHarness implements AdviceHarness {
       verbatimPrompts: true,
       settings: claudeSdkSettings(),
       systemPrompt: request.systemPrompt,
+      ...(request.label === "eval_grade" ? { tools: [] } : {}),
       permissionMode: "bypassPermissions",
       allowDangerouslySkipPermissions: true,
       includePartialMessages: false,
@@ -301,6 +302,10 @@ export class ClaudeAdviceHarness implements AdviceHarness {
         // spend of a failed call still counts.
         tracker.observeTerminal(msg);
         publish();
+        const frame = msg as { subtype?: unknown; is_error?: unknown };
+        if (request.label === "eval_grade" && (frame.subtype !== "success" || frame.is_error !== false)) {
+          throw new Error("eval grading requires a successful Claude terminal result");
+        }
         if (this.inputs.rawResultShim) {
           // Judge: hand it the RAW SDK msg, unchanged from today's onResult path.
           this.inputs.rawResultShim(msg, { isError, latest: rateLimits.latest });
@@ -311,6 +316,9 @@ export class ClaudeAdviceHarness implements AdviceHarness {
         }
         break;
       }
+    }
+    if (request.label === "eval_grade" && terminalMsg === undefined) {
+      throw new Error("eval grading requires a successful Claude terminal result");
     }
     return {
       text,

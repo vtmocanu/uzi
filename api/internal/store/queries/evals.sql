@@ -149,7 +149,9 @@ ORDER BY t.ordinal, c.label LIMIT 1;
 -- name: EvalSpendThresholdReached :one
 SELECT (e.spend_threshold_usd IS NOT NULL AND
     COALESCE((SELECT sum(t.cost_usd) FROM eval_trials t
-              WHERE t.eval_id = e.id AND t.usage_finalized_at IS NOT NULL), 0) >= e.spend_threshold_usd)::boolean
+              WHERE t.eval_id = e.id AND t.usage_finalized_at IS NOT NULL), 0)
+    + COALESCE((SELECT sum(g.cost_usd) FROM eval_gradings g
+                WHERE g.eval_id = e.id AND g.finished_at IS NOT NULL), 0) >= e.spend_threshold_usd)::boolean
 FROM evals e WHERE e.id = $1;
 
 -- name: StopEvalAdmission :exec
@@ -235,3 +237,95 @@ SELECT within_limit,
            (SELECT COALESCE(jsonb_agg(payload ORDER BY name),'[]'::jsonb) FROM templates)
         ELSE '[]'::jsonb END)::jsonb AS payload
 FROM quota;
+
+-- name: ListEvalComparisonMetadata :many
+-- Explicit IDs and discovery use different owner-scoped access paths. Hash
+-- only the two candidate configurations and frozen reviewer settings per eval.
+WITH parents AS NOT MATERIALIZED (
+    SELECT id, repo_id, issue_iid, issue_digest, base_sha, created_at, status, trial_settings, grade_config
+    FROM evals source_eval
+    WHERE source_eval.owner_user_id = @owner_id AND source_eval.id = ANY(sqlc.narg(ids)::uuid[])
+    UNION ALL
+    SELECT id, repo_id, issue_iid, issue_digest, base_sha, created_at, status, trial_settings, grade_config
+    FROM evals source_eval
+    WHERE source_eval.owner_user_id = @owner_id AND sqlc.narg(fingerprint_filter)::text IS NOT NULL
+    OFFSET 0
+)
+SELECT p.id, p.repo_id, p.issue_iid, p.issue_digest, p.base_sha, p.created_at, p.status,
+       COALESCE(c.candidates, '[]'::jsonb)::jsonb AS candidates,
+       COALESCE(identity.fingerprint, '')::text AS fingerprint,
+       ((jsonb_typeof(p.grade_config -> 'cross_reviewer') = 'object') IS TRUE)::boolean AS cross_enabled,
+       CASE
+           WHEN c.candidate_count <> 2 THEN 'requires_two_candidates'
+           WHEN c.valid_count <> 2 THEN 'frozen_candidate_unavailable'
+           WHEN c.first_hash = c.last_hash THEN 'identical_candidates'
+           WHEN grading.hash IS NULL THEN 'grading_unavailable'
+           ELSE ''
+       END::text AS exclusion
+FROM parents p
+CROSS JOIN LATERAL (
+    SELECT count(*) AS candidate_count, count(v.hash) AS valid_count,
+           min(v.hash COLLATE "C") AS first_hash, max(v.hash COLLATE "C") AS last_hash,
+           jsonb_agg(jsonb_build_object('id', ec.id, 'label', ec.label, 'fingerprint', v.hash)) AS candidates
+    FROM eval_candidates ec
+    CROSS JOIN LATERAL (
+        SELECT p.trial_settings -> 'candidates' -> ec.label AS cfg
+    ) f
+    CROSS JOIN LATERAL (
+        SELECT CASE
+            WHEN jsonb_typeof(f.cfg -> 'harness') = 'string'
+             AND (f.cfg ->> 'harness') = ec.harness
+             AND jsonb_typeof(f.cfg -> 'model') = 'string'
+             AND (f.cfg ->> 'model') NOT IN ('', 'inherit')
+             AND jsonb_typeof(f.cfg -> 'effort') IN ('string', 'null')
+            THEN encode(sha256(convert_to(jsonb_build_array(
+                f.cfg -> 'harness', ec.provider_id, ec.provider_revision,
+                f.cfg -> 'model', f.cfg -> 'effort',
+                CASE WHEN ec.provider_id IS NULL THEN ec.vendor_auth_mode END
+            )::text, 'UTF8')), 'hex') END AS hash
+    ) v
+    WHERE ec.eval_id = p.id
+) c
+CROSS JOIN LATERAL (
+    SELECT CASE
+        WHEN jsonb_typeof(p.grade_config -> 'lead_reviewer') = 'object'
+         AND jsonb_typeof(p.grade_config -> 'rubric_version') = 'number'
+        THEN encode(sha256(convert_to(jsonb_build_array(
+            p.grade_config -> 'lead_reviewer', p.grade_config -> 'lead_provider_revision', p.grade_config -> 'endpoint',
+            p.grade_config -> 'cross_reviewer', p.grade_config -> 'cross_provider_revision', p.grade_config -> 'cross_endpoint',
+            p.grade_config -> 'rubric_version'
+        )::text, 'UTF8')), 'hex') END AS hash
+) grading
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN c.candidate_count = 2 AND c.valid_count = 2
+                     AND c.first_hash <> c.last_hash AND grading.hash IS NOT NULL
+        THEN encode(sha256(convert_to(jsonb_build_array(c.first_hash, c.last_hash, grading.hash)::text, 'UTF8')), 'hex')
+        END AS fingerprint
+) identity
+WHERE sqlc.narg(fingerprint_filter)::text IS NULL OR identity.fingerprint = sqlc.narg(fingerprint_filter)::text
+LIMIT 51;
+
+-- name: ListEvalComparisonTrials :many
+-- Extract only verdicts and the six numeric criteria. Retained patch_size is
+-- sufficient for the report's denominator rule after artifact pruning.
+SELECT t.eval_id, t.id, t.candidate_id, t.status, t.patch_size,
+       t.failure_reason,
+       t.active_ms, t.cost_status, t.cost_usd,
+       COALESCE(l.result ->> 'verdict', '')::text AS lead_verdict,
+       COALESCE(x.result ->> 'verdict', '')::text AS cross_verdict,
+       jsonb_build_array(
+           l.result #> '{criteria,solves_issue,score}',
+           l.result #> '{criteria,acceptance_criteria,score}',
+           l.result #> '{criteria,correctness,score}',
+           l.result #> '{criteria,tests,score}',
+           l.result #> '{criteria,scope_discipline,score}',
+           l.result #> '{criteria,maintainability,score}'
+       )::jsonb AS lead_scores
+FROM eval_trials t
+JOIN evals e ON e.id = t.eval_id
+LEFT JOIN eval_gradings l ON l.eval_id = t.eval_id AND l.trial_id = t.id
+    AND l.mode = 'single' AND l.reviewer = 'lead'
+LEFT JOIN eval_gradings x ON x.eval_id = t.eval_id AND x.trial_id = t.id
+    AND x.mode = 'single' AND x.reviewer = 'cross'
+WHERE e.owner_user_id = @owner_id AND e.id = ANY(@ids::uuid[])
+ORDER BY t.eval_id, t.id;

@@ -27,6 +27,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/agentsource"
 	"github.com/vtmocanu/uzi/api/internal/analyticsprecompute"
 	"github.com/vtmocanu/uzi/api/internal/anthropic"
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/codexauth"
 	"github.com/vtmocanu/uzi/api/internal/codexusagepoller"
 	"github.com/vtmocanu/uzi/api/internal/config"
@@ -342,7 +343,7 @@ func run() error {
 	// linker, and the /me/slack test-DM endpoint all post through it. It reads the
 	// CURRENT bot token per call (hot-rotation safe), bounded by the Slack HTTP
 	// timeout.
-	slackPoster := slacksvc.NewPoster(settingsCache.SlackBotToken, &http.Client{Timeout: cfg.SlackHTTPTimeout})
+	slackPoster := slacksvc.NewPoster(settingsCache.SlackBotToken, &http.Client{Timeout: cfg.SlackHTTPTimeout}, slacksvc.NewSlackBudget())
 
 	// Account linker (PRD #25 M3): the email auto-match pass (fired on every socket
 	// connect) plus the link-confirmation DM round-trip (Confirm / Not-me). It is
@@ -484,13 +485,19 @@ func run() error {
 	// Reject-without-reason buttons. It rides workersvc's ownership-checked
 	// SubmitInput (via the gateSubmitter adapter, which keeps slacksvc free of a
 	// workersvc import) and reads run status itself for stale-click handling.
+	// One delivery verifier (PRD #4845) shared by the notifier, gatekeeper and replier: every
+	// outbound run call re-resolves the owner's DM right before it is made, through one cache.
+	slackDelivery := slacksvc.NewDeliveryVerifier(q, slackPoster, slog.Default())
 	slackGate := slacksvc.NewGatekeeper(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
+	slackGate.SetDeliveryVerifier(slackDelivery)
 
 	// Reply-from-Slack handler (PRD #25 M5): inbound message.im thread replies →
 	// reasoned reject during a reject-pending gate, follow_up on a live run, a nudge
 	// during an open gate, or a coalesced ephemeral otherwise. Same ownership-checked
 	// submitter as the gatekeeper.
 	slackReplier := slacksvc.NewReplier(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
+	slackReplier.SetDeliveryVerifier(slackDelivery)
+
 	// ONE per-Slack-user flood window shared by thread replies and the interactive path
 	// (question actions, modal opens, view submissions; PRD #4847).
 	slackLimiter := slacksvc.NewLimiter()
@@ -545,6 +552,12 @@ func run() error {
 		slacksvc.InboundMux{slackLinker, slackGate, slackChatActions, slackQuestions},
 		slackLimiter, slackViewRouter(slackQuestions, slackGateModals), slackPoster)
 	slackQuestions.SetModalOpener(slackInteractive)
+	// A card edit that did not reach Slack (a denied budget, an owner whose DM moved) is told to the
+	// person another way: gate modals through their ACK, answers through the async notice worker
+	// the Interactive owns (PRD #4845 x #4847), and every gate card edit re-verifies the owner's DM.
+	slackGateModals.SetDeliveryVerifier(slackDelivery)
+	slackQuestions.SetNoticeOffer(slackInteractive.NoticeOffer())
+	slackReplier.SetNoticeOffer(slackInteractive.NoticeOffer())
 	// Request changes and Reject open modals instead of entering a pending reply state (PRD
 	// #4847 module 3); the gatekeeper draws on the shared flood window and opens them through
 	// the Interactive that routes their submissions.
@@ -759,7 +772,16 @@ func run() error {
 		// PRD #4123: the seven_day / weekly-reserve park lines append the next-claim switch
 		// reason and the fix command, computed by the same weeklylimit function the run DTO uses.
 		slacksvc.WithWeeklyLimit(weeklyLimits.ForRunID),
+		slacksvc.WithDeliveryVerifier(slackDelivery),
 	)
+	// Live run card (PRD #4845): an inbound gate or answer, and a Slack link confirmation, mark the
+	// run for the card writer. All three are non-blocking.
+	slackGate.SetOnDecision(slackNotifier.MarkDecision)
+	slackReplier.SetOnDecision(slackNotifier.MarkDecision)
+	slackGateModals.SetOnDecision(slackNotifier.MarkDecision)
+	slackQuestions.SetOnDecision(slackNotifier.MarkDecision)
+	slackLinker.SetOnLinkConfirmed(slackNotifier.OnLinkConfirmed)
+
 	// An accepted threaded answer asks the notifier to refresh the question card (PRD #4847).
 	slackReplier.SetQuestionCardPublisher(slackNotifier)
 	slackQuestions.SetQuestionCardPublisher(slackNotifier)
@@ -1194,6 +1216,9 @@ func run() error {
 
 	h := handler.New(pool, q, cfg, box, svc, wsvc, pcheck, liveHub, settingsCache)
 	h.SetWeeklyLimit(weeklyLimits)
+	// The Slack live run card reads the run detail through the handler, as the owner and trimmed
+	// to what the card projects (PRD #4845). Set before slackNotifier.Run starts the card writer.
+	slackNotifier.SetRunCardSource(slackCardSource{h: h, q: q})
 	// External issue tracker connections and the repo link (PRD #4173 M4). The link and
 	// the reconnect rule run in transactions on the pool. An empty allowlist
 	// (ISSUE_TRACKER_ALLOWED_BASE_URLS) still boots: Connect then refuses every URL.
@@ -2033,6 +2058,7 @@ func (g gateSubmitter) ClaimGate(ctx context.Context, req slacksvc.GateClaimRequ
 	msg, err := g.q.ClaimSlackRunGate(ctx, store.ClaimSlackRunGateParams{
 		Kind: req.Kind, ClaimID: req.ClaimID, RunID: req.RunID, GateTs: req.GateTS,
 		GateRevision: req.GateRevision, Allowed: req.Allowed,
+		ChannelID: req.ChannelID, RootTs: req.RootTS,
 	})
 	return msg, wroteRow(err), claimWriteErr(err)
 }
@@ -2052,6 +2078,7 @@ func submitClaimedGate(ctx context.Context, req slacksvc.GateSubmitRequest, subm
 	opts := workersvc.SubmitInputOptions{
 		ExpectedGateRevision: req.ExpectedGateRevision,
 		Precondition:         workersvc.SlackGatePrecondition(req.ChannelID, req.RootTS, req.GateTS, req.GateRevision, req.ClaimID),
+		PostWrite:            workersvc.SlackGatePostWrite(req.ClaimID),
 		ClientRef:            req.ClaimID,
 	}
 	var (
@@ -2145,6 +2172,8 @@ func translateClaimedGateErr(err error) error {
 		return notWritten(slacksvc.ErrGateRevisionMismatch)
 	case errors.Is(err, workersvc.ErrGateClaimLost):
 		return notWritten(slacksvc.ErrGateClaimLost)
+	case errors.Is(err, workersvc.ErrGateDeliveryInvalidated):
+		return notWritten(slacksvc.ErrGateDeliveryInvalidated)
 	case errors.Is(err, workersvc.ErrPlanRevisionPending):
 		return notWritten(slacksvc.ErrPlanRevisionPending)
 	case errors.Is(err, workersvc.ErrReviseCapReached):
@@ -2542,4 +2571,22 @@ func stripXFF(next http.Handler) http.Handler {
 		r.Header.Del("Forwarded")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// slackCardSource is the slacksvc.RunCardSource: the run detail the live run card renders, read
+// through the handler's RunDetail as the run's owner (never widened to an admin's view) and
+// trimmed to what the card projects.
+type slackCardSource struct {
+	h *handler.Handler
+	q *store.Queries
+}
+
+func (s slackCardSource) RunCard(ctx context.Context, ownerID, runID uuid.UUID) (apitypes.RunDTO, time.Time, error) {
+	owner, err := s.q.GetUserByID(ctx, ownerID)
+	if err != nil {
+		return apitypes.RunDTO{}, time.Time{}, fmt.Errorf("load run owner: %w", err)
+	}
+	owner.IsAdmin = false
+	dto, meta, err := s.h.RunDetail(ctx, owner, runID, handler.RunDetailOptions{OwnerOnly: true, ForCard: true})
+	return dto, meta.ReadAt, err
 }

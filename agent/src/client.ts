@@ -1,3 +1,4 @@
+import { decodeEvalGradeInput, EVAL_GRADE_INPUT_LIMIT, EVAL_GRADE_PROVIDER_CAPABILITY, EVAL_GRADE_RESULT_LIMIT } from "./eval-grade-contract.js";
 import type { EvalArtifact } from "./eval-trial.js";
 import {
   validatePolicyHoldRequest, decodePolicyHoldReply, POLICY_HOLD_MAX_BYTES, normalizePolicyPreserveClaim,
@@ -169,6 +170,7 @@ export type PlanCrossCheckGateReason = "revise" | "block" | "malformed" | "model
   | "checker_unavailable" | "confinement_failed" | "timed_out" | "superseded"
   | "codex_lead_unsupported" | "planning_diff_refused" | "interrupted" | "candidate_refused" | "checker_failed"
   | "approved_not_stored" | "revisions_exhausted";
+import { PublicationAuthHoldUnavailableError } from "./forge-retry.js";
 import { decodeCodeSnapshotCleanup, type CodeSnapshotCleanup, decodeCrossCheckClaim, decodeOwnerSteering, OWNER_STEERING_HEADER, OWNER_STEERING_WIRE_MAX_BYTES, decodeCodeCrossCheckStatus, decodeCodeFindings, type CodeCrossCheckStatus, type CodeFinding, decodeCodeCrossCheckDispositions, type CodeCrossCheckDispositionBatch, type CodeCrossCheckInstructions } from "./code-cross-check-contract.js";
 
 export type ClaimResponse = ProtocolClaimResponse & { plan_cross_check_gate_reason?: PlanCrossCheckGateReason | null };
@@ -1180,7 +1182,7 @@ function validRefreshOutcome(value: unknown): value is CodexRefreshResponse["out
 
 function validateCodexReleaseResponse(
   raw: unknown,
-  expected: CodexReleaseExpectation,
+  expected: CodexReleaseExpectation | { authMode: "subscription" },
 ): CodexReleaseResponse {
   const body = responseRecord(raw);
   if (expected.authMode === "api_key") {
@@ -1195,7 +1197,8 @@ function validateCodexReleaseResponse(
     return { auth_mode: "api_key", access_token: body.access_token };
   }
 
-  if (!validGeneration(expected.minimumGeneration) || expected.chatgptAccountId.length === 0) {
+  if ("minimumGeneration" in expected &&
+      (!validGeneration(expected.minimumGeneration) || expected.chatgptAccountId.length === 0)) {
     throw codexResponseError();
   }
   if (
@@ -1210,8 +1213,10 @@ function validateCodexReleaseResponse(
     typeof body.access_token !== "string" ||
     body.access_token.length === 0 ||
     !validGeneration(body.generation) ||
-    body.generation < expected.minimumGeneration ||
-    body.chatgpt_account_id !== expected.chatgptAccountId ||
+    typeof body.chatgpt_account_id !== "string" ||
+    body.chatgpt_account_id.length === 0 ||
+    ("minimumGeneration" in expected && (body.generation < expected.minimumGeneration ||
+      body.chatgpt_account_id !== expected.chatgptAccountId)) ||
     body.chatgpt_plan_type !== null
   ) {
     throw codexResponseError();
@@ -1550,7 +1555,10 @@ const PUBLICATION_RESUME_FEATURE = "publication_resume_v1";
 /** Issue #1324 M5: the owner-hold reasons the api accepts on a publication-phase report (anything else is a 400). */
 const PUBLICATION_HOLD_REASONS: ReadonlySet<string> = new Set([
   "publication_model_required", "publication_source_unavailable", "publication_intent_mismatch",
+  "publication_forge_auth_rejected",
 ]);
+/** Issue #4838: the api can park a run transactionally on a forge authentication rejection. */
+const PUBLICATION_HOLD_FORGE_AUTH_FEATURE = "publication_hold_forge_auth_v1";
 
 /** Transport for the worker→API control plane (PRD §Worker protocol). */
 export class WorkerClient {
@@ -1561,6 +1569,7 @@ export class WorkerClient {
   private hasMemoryAuthorityClaimCapability = false;
   /** Whether this registration advertised claude_provider_v1; a provider claim is refused without it. */
   private hasClaudeProviderCapability = false;
+  private hasEvalGradeProviderCapability = false;
   private hasClaudeProviderJudgeCapability = false;
   private hasCodexProviderJudgeCapability = false;
   private hasCodexProviderCheckerCapability = false;
@@ -2160,6 +2169,7 @@ export class WorkerClient {
     this.registeredWorkerId = undefined;
     this.hasExactHoldCapability = false;
     this.hasClaudeProviderCapability = false;
+    this.hasEvalGradeProviderCapability = false;
     this.hasClaudeProviderJudgeCapability = false;
     this.hasCodexProviderJudgeCapability = false;
     this.hasCodexProviderCheckerCapability = false;
@@ -2248,6 +2258,8 @@ export class WorkerClient {
     this.hasBindinglessHoldCapability = originalCapabilities?.includes("recovery_bindingless_closed_v1") ?? false;
     this.hasMemoryAuthorityClaimCapability = originalCapabilities?.includes("worker_memory_authority_claim_v1") ?? false;
     this.hasClaudeProviderCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_CAPABILITY) ?? false;
+    this.hasEvalGradeProviderCapability = originalCapabilities?.includes("eval_grade_v1") === true &&
+      originalCapabilities.includes(EVAL_GRADE_PROVIDER_CAPABILITY);
     this.hasClaudeProviderJudgeCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_JUDGE_CAPABILITY) ?? false;
     this.hasCodexProviderJudgeCapability = originalCapabilities?.includes(CODEX_PROVIDER_JUDGE_CAPABILITY) ?? false;
     this.hasCodexProviderCheckerCapability = originalCapabilities?.includes(CODEX_PROVIDER_CHECKER_CAPABILITY) ?? false;
@@ -2916,14 +2928,17 @@ export class WorkerClient {
  *  additionally needs codex_provider_judge_v1, and a Codex CROSS-CHECK claim (issue #4574 M2)
  *  codex_provider_checker_v1. */
   private requireProviderCapability(engine: "claude" | "codex", kind?: string): void {
+    if (kind === "eval_grade" && !this.hasEvalGradeProviderCapability) {
+      throw new ProviderBindingError("eval grade capability not advertised");
+    }
     if (engine === "codex") {
       if (!this.hasCodexProviderCapability) throw new ProviderLaneUnsupportedError();
       if (kind === "judge" && !this.hasCodexProviderJudgeCapability) throw new ProviderBindingError("judge capability not advertised");
-      if (kind === "cross_check" && !this.hasCodexProviderCheckerCapability) throw new ProviderBindingError("checker capability not advertised");
+      if ((kind === "cross_check" || kind === "eval_grade") && !this.hasCodexProviderCheckerCapability) throw new ProviderBindingError("checker capability not advertised");
       return;
     }
     if (!this.hasClaudeProviderCapability) throw new ProviderBindingError("capability not advertised");
-    if (kind === "judge" && !this.hasClaudeProviderJudgeCapability) throw new ProviderBindingError("judge capability not advertised");
+    if ((kind === "judge" || kind === "eval_grade") && !this.hasClaudeProviderJudgeCapability) throw new ProviderBindingError("judge capability not advertised");
     if (kind === "job" && !this.hasClaudeProviderJobCapability) throw new ProviderBindingError("job capability not advertised");
   }
 
@@ -2963,6 +2978,13 @@ export class WorkerClient {
    */
   stampsClaimGeneration(generation?: number): boolean {
     return this.includeClaimGeneration(generation);
+  }
+
+  /** Issue #4838: whether the api advertised the forge-auth publication hold and a report at `generation` would
+   *  carry a positive, stampable `claim_generation`. Both must hold for every send of that park. */
+  canHoldPublicationForgeAuth(generation?: number): boolean {
+    return this.hasFeature(PUBLICATION_HOLD_FORGE_AUTH_FEATURE) && Number.isSafeInteger(generation) &&
+      (generation ?? 0) > 0 && this.includeClaimGeneration(generation);
   }
 
   /**
@@ -3350,11 +3372,23 @@ export class WorkerClient {
           !Number.isSafeInteger(body.claim_generation) || (body.claim_generation ?? 0) < 1 ||
           (body.handoff_checkpoint_tip !== undefined && !/^[0-9a-f]{40}$/.test(body.handoff_checkpoint_tip)))
         throw new Error("publication park requires a forge_unreachable recovery_wait, a surface and a step (or a hold reason and neither) and a positive generation");
+      if (body.publication_hold_reason === "publication_forge_auth_rejected" &&
+          !this.canHoldPublicationForgeAuth(body.claim_generation))
+        throw new PublicationAuthHoldUnavailableError("api does not advertise the forge-auth hold");
       const evidence: StateAttemptEvidence = { ambiguous: false, refusals: 0 };
       try {
         return await this.reportStateOnce(runId, path, Object.freeze({ ...body }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
       } catch (error) {
         if (evidence.refusedAfterAmbiguity) throw new Error("publication park outcome uncertain", { cause: error });
+        // Issue #4838: the api answers 503 publication_hold_unavailable only when it could not park transactionally and
+        // wrote nothing, so the hold arm retains at once instead of reconciling through ownership reads.
+        if (body.publication_hold_reason === "publication_forge_auth_rejected" && error instanceof RequestError &&
+            error.status === 503) {
+          let reason: unknown;
+          try { reason = (JSON.parse(error.body) as { reason?: unknown }).reason; } catch { /* not the hold body */ }
+          if (reason === "publication_hold_unavailable")
+            throw new PublicationAuthHoldUnavailableError("the api could not park the hold", error);
+        }
         throw error;
       }
     }
@@ -3759,6 +3793,7 @@ export class WorkerClient {
     const admissionOwned = this.codexAdmission.get(runId);
     const admissionRecord = admissionOwned?.generation === (admissionGeneration ?? body.claim_generation) ? admissionOwned : undefined;
     const incarnation = this.completionIncarnation;
+    const authHold = body.publication_hold_reason === "publication_forge_auth_rejected";
     if (MaintenanceBudget.current()) signal = AbortSignal.any([MaintenanceBudget.current()!.signal, ...(signal ? [signal] : [])]);
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
@@ -3770,6 +3805,10 @@ export class WorkerClient {
            body.status !== "recovery_wait" || !Number.isInteger(body.provider_progress_turns) ||
            (body.provider_progress_turns ?? -1) < 0 || (body.provider_progress_turns ?? 0) > 2147483647))
         throw new Error("Codex idle park requires support, a positive generation and provider progress");
+      // Issue #4838: the forge-auth park is sent at most once and revalidated on this attempt: a registration that
+      // shrank or lost its generation stamp can never turn it into an unfenced or untyped write.
+      if (authHold && (body.status !== "recovery_wait" || !this.canHoldPublicationForgeAuth(body.claim_generation)))
+        throw new PublicationAuthHoldUnavailableError("feature or claim generation unavailable");
       if (body.source_publication !== undefined) {
         const proof = body.source_publication;
         if (!this.hasFeature("refresh_publication_context_v1") ||
@@ -3926,6 +3965,9 @@ export class WorkerClient {
             ack.registrationEvidence = fields.registrationEvidence;
             this.log.info("registration evidence answered", { run_id: runId, registration_evidence: fields.registrationEvidence });
           }
+          // Issue #4838: the receipt rides an APPLIED park only; a 409 never carries one.
+          if (res.status === 200 && fields.publicationHoldReceipt !== undefined)
+            ack.publicationHoldReceipt = fields.publicationHoldReceipt;
           if (body.checkpoint_publication !== undefined && fields.checkpointPublication !== undefined) {
             ack.checkpointPublication = fields.checkpointPublication;
             this.log.info("checkpoint publication answered", { run_id: runId, checkpoint_publication: fields.checkpointPublication });
@@ -3972,6 +4014,8 @@ export class WorkerClient {
           this.log.info("state already terminal server-side, treating as success", { run_id: runId, status: body.status });
           return { applied: false, status: undefined };
         }
+        // Issue #4838: no transient re-POST of the forge-auth park; the runner reconciles through ownership.
+        if (authHold) throw err;
         if (!isTransient(err) || attempt >= this.terminalRetrySchedule.length) throw err;
         const delay = this.terminalRetrySchedule[attempt] ?? 0;
         this.log.warn("state report failed, retrying", { run_id: runId, status: body.status, attempt, delay_ms: delay });
@@ -4120,6 +4164,38 @@ export class WorkerClient {
       return { ok: false, httpStatus: res.status, reason: "malformed_response" };
     }
     return { ok: true, body: body as HeldPublicationResponse };
+  }
+
+  async fetchEvalGradeInput(runId: string, generation: number, signal: AbortSignal) {
+    const { response, deadline } = await this.evalGradeRequest("GET", runId, generation, signal);
+    return decodeEvalGradeInput(JSON.parse(await readBoundedText(response, EVAL_GRADE_INPUT_LIMIT, true, deadline)));
+  }
+
+  async postEvalGradeResult(runId: string, generation: number, result: string, signal: AbortSignal): Promise<void> {
+    if (Buffer.byteLength(result) > EVAL_GRADE_RESULT_LIMIT) throw new Error("eval grade result exceeds byte limit");
+    const { response } = await this.evalGradeRequest("POST", runId, generation, signal, result);
+    await response.body?.cancel();
+  }
+
+  private async evalGradeRequest(method: "GET" | "POST", runId: string, generation: number, signal: AbortSignal, body?: string) {
+    if (!Number.isSafeInteger(generation) || generation < 1) throw new Error("invalid eval grade generation");
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(this.httpTimeoutMs)]);
+    deadline.throwIfAborted();
+    const route = method === "GET" ? "eval-grade-input" : "eval-grade-result";
+    const endpoint = `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/${route}`;
+    const response = await (this.transport ?? fetch)(this.baseUrl + endpoint, {
+      method, body, redirect: "error", signal: deadline,
+      headers: {
+        Authorization: `Bearer ${this.token}`, "X-Client-Version": this.version,
+        "X-Eval-Claim-Generation": String(generation),
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+    });
+    if (response.status !== (method === "GET" ? 200 : 204)) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new RequestError(method, endpoint, response.status, "");
+    }
+    return { response, deadline };
   }
 
   /** Retry the same frozen upload once on a lost response or server failure. */
@@ -4914,9 +4990,10 @@ export class WorkerClient {
     signal?.throwIfAborted();
     if (budget && Date.now() >= budget.deadline) throw new Error("report HTTP deadline");
     // Bound actual streamed bytes before ownership can authorize recovery retirement.
-    return (await this.getJSON(`${WORKER_API_PREFIX}/runs/${runId}/ownership`,
+    const raw = (await this.getJSON(`${WORKER_API_PREFIX}/runs/${runId}/ownership`,
       budget ? Math.max(1, budget.deadline - Date.now()) : undefined, 16 * 1024,
       signal)) as RunOwnershipResponse;
+    return parseOwnershipPublicationHold(raw);
   }
 
   /** PRD 4416 M2: the secret variable versions a run was delivered, for a publish scan that has no live
@@ -6031,6 +6108,18 @@ export class WorkerClient {
     return validateCodexReleaseResponse(raw, expected);
   }
 
+  /** The grade claim pins the auth mode and carries only release authority. The API
+   * verifies the bound account and generation before releasing its current credentials. */
+  async releaseEvalGradeCodex(runId: string, capability: string, authMode: "api_key" | "subscription",
+    signal: AbortSignal): Promise<CodexReleaseResponse> {
+    if (!capability) throw new CodexRequestFailure("local");
+    const raw = await this.postCodexJSON(
+      `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/codex/release`,
+      { capability }, signal, "grade-release",
+    );
+    return validateCodexReleaseResponse(raw, authMode === "subscription" ? { authMode: "subscription" } : { authMode: "api_key" });
+  }
+
   /** Run the coordinated subscription refresh and release the freshly-committed auth
    *  token (POST /worker/runs/:id/codex/refresh). `req.operation_id` MUST be generated ONCE
    *  per logical refresh and RETAINED by the caller across retries: on an HTTP timeout or a
@@ -6099,7 +6188,7 @@ export class WorkerClient {
     return text ? JSON.parse(text) : undefined;
   }
 
-  private async postCodexJSON(path: string, body: unknown, signal?: AbortSignal, errorPolicy?: "release"): Promise<unknown> {
+  private async postCodexJSON(path: string, body: unknown, signal?: AbortSignal, errorPolicy?: "release" | "grade-release"): Promise<unknown> {
     let serialized: string | undefined;
     try { serialized = JSON.stringify(body); } catch { throw new CodexRequestFailure("local"); }
     const timeout = AbortSignal.timeout(this.codexHTTPTimeoutMs);
@@ -6109,14 +6198,20 @@ export class WorkerClient {
     );
     let res: Response;
     try {
-      res = await fetch(this.baseUrl + path, {
+      const send = errorPolicy === "grade-release" ? this.transport ?? fetch : fetch;
+      res = await send(this.baseUrl + path, {
         method: "POST",
         headers: { Authorization: `Bearer ${this.token}`, "X-Client-Version": this.version, "Content-Type": "application/json" },
         body: serialized,
         signal: combined,
+        ...(errorPolicy === "grade-release" ? { redirect: "error" } : {}),
       });
     } catch {
       throw failure();
+    }
+    if (errorPolicy === "grade-release" && res.status !== 200) {
+      void res.body?.cancel().catch(() => undefined);
+      throw new RequestError("POST", path, res.status, "");
     }
     if (res.status >= 400) {
       let text: string;
@@ -6124,15 +6219,18 @@ export class WorkerClient {
         text = (await readBoundedText(res, ERROR_BODY_MAX_BYTES)).trim();
       } catch {
         // Release refusals remain definite when their body is lost; refresh keeps its ambiguity contract.
-        if ((errorPolicy === "release" && !isTransientStatus(res.status)) || [400, 401, 403, 404].includes(res.status)) throw new RequestError("POST", path, res.status, "");
+        if ((errorPolicy !== undefined && !isTransientStatus(res.status)) || [400, 401, 403, 404].includes(res.status)) throw new RequestError("POST", path, res.status, "");
         throw failure();
       }
       throw new RequestError("POST", path, res.status, text);
     }
     let text: string;
     try {
-      text = await readCodexSuccessText(res);
+      text = errorPolicy === "grade-release"
+        ? await readBoundedText(res, CODEX_SUCCESS_BODY_MAX_BYTES, true, combined)
+        : await readCodexSuccessText(res);
     } catch (err) {
+      if (err instanceof ResponseBodyOverflowError) throw codexResponseError();
       if (err instanceof CodexRequestFailure && err.kind === "response") throw err;
       throw failure();
     }
@@ -6687,6 +6785,24 @@ async function readBoundedBytes(res: Response, maxBytes: number, rejectOverflow 
   }
 }
 
+/** Issue #4838: strict reading of the ownership probe's forge-auth hold fields. Each field is kept only when it has
+ *  its exact wire type (string or null; for the generation a positive safe integer or null); a wrong-typed field is
+ *  dropped, and an absent field stays absent, so neither can ever read as confirmation. */
+function parseOwnershipPublicationHold(raw: RunOwnershipResponse): RunOwnershipResponse {
+  if (!isRecord(raw)) return raw;
+  const out: RunOwnershipResponse = { ...raw };
+  const text = (v: unknown): string | null | undefined =>
+    v === null ? null : typeof v === "string" && v.length <= 256 ? v : undefined;
+  for (const key of ["recovery_wait_cause", "recovery_wait_phase", "publication_hold_reason"] as const) {
+    const parsed = text(raw[key]);
+    if (parsed === undefined) delete out[key]; else out[key] = parsed;
+  }
+  const g = raw.publication_auth_hold_generation;
+  if (g === null || (typeof g === "number" && Number.isSafeInteger(g) && g >= 1)) out.publication_auth_hold_generation = g;
+  else delete out.publication_auth_hold_generation;
+  return out;
+}
+
 /**
  * Pull `run.status` and the PRD #122 M2 effective budget out of a /state response body
  * (`{"run": <RunDTO>}`, the shape both the 200 and the 409 path return). Reads the body
@@ -6754,6 +6870,7 @@ export async function readRunAck(res: Response, maxAckBytes?: number): Promise<{
   reconciliation?: PlanCrossCheckReconciliation;
   registrationEvidence?: "recorded" | "refused";
   checkpointPublication?: CheckpointPublicationAck;
+  publicationHoldReceipt?: NonNullable<StateAck["publicationHoldReceipt"]>;
 }> {
   const pendingMarker = res.headers.get(COMPLETION_PENDING_HEADER);
   const ackCap = maxAckBytes === undefined ? undefined
@@ -6809,6 +6926,7 @@ export async function readRunAck(res: Response, maxAckBytes?: number): Promise<{
       // Issue #3859: top-level answer to a report that carried registration_evidence.
       registration_evidence?: unknown;
       checkpoint_publication?: unknown;
+      publication_hold_receipt?: unknown;
     };
     const run = parsed?.run;
     const out: {
@@ -6858,6 +6976,7 @@ export async function readRunAck(res: Response, maxAckBytes?: number): Promise<{
       reconciliation?: PlanCrossCheckReconciliation;
       registrationEvidence?: "recorded" | "refused";
       checkpointPublication?: CheckpointPublicationAck;
+      publicationHoldReceipt?: NonNullable<StateAck["publicationHoldReceipt"]>;
     } = {};
     if (isRecord(parsed) && (Object.hasOwn(parsed, "semantic_presentation") || Object.hasOwn(parsed, "semantic_approval"))) {
       try {
@@ -7017,6 +7136,13 @@ export async function readRunAck(res: Response, maxAckBytes?: number): Promise<{
     if (parsed?.checkpoint_publication === "recorded" || parsed?.checkpoint_publication === "cleared" ||
         parsed?.checkpoint_publication === "refused" || parsed?.checkpoint_publication === "unrecorded")
       out.checkpointPublication = parsed.checkpoint_publication;
+    // Issue #4838: strictly parsed, exact two-field receipt; any other shape is absent, never a confirmation.
+    const receipt = parsed?.publication_hold_receipt;
+    if (isRecord(receipt) && Object.keys(receipt).length === 2 && typeof receipt.reason === "string" &&
+        receipt.reason.length > 0 && receipt.reason.length <= 128 &&
+        typeof receipt.claim_generation === "number" && Number.isSafeInteger(receipt.claim_generation) &&
+        receipt.claim_generation >= 1)
+      out.publicationHoldReceipt = Object.freeze({ reason: receipt.reason, claim_generation: receipt.claim_generation });
     const gateRev = parsed?.gate_revision;
     if (typeof gateRev === "number" && Number.isSafeInteger(gateRev) && gateRev >= 1) out.gateRevision = gateRev;
     const reconciliation = readPlanCrossCheckReconciliation(parsed);

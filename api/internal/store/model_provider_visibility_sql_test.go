@@ -208,8 +208,10 @@ var visibilityTable = map[string]visEntry{
 		callers: []string{"handler/providers.go", "handler/providers_admin.go", "workersvc/cross_check_same_model.go"}},
 	"GetProviderBindingKeyByID": {class: classIdentity, must: []string{"WHERE id = $1 AND user_id = $2"},
 		callers: []string{"workersvc/provider_claim.go", "workersvc/provider_source.go"}},
+	// The grading input reader checks the owner, exact claim and frozen key
+	// before locking that same owner-scoped credential.
 	"LockProviderBindingKeyForShareNowait": {class: classIdentity, must: []string{"WHERE id = $1 AND user_id = $2"},
-		callers: []string{"workersvc/provider_claim.go"}},
+		callers: []string{"evalsvc/grade_result.go", "workersvc/provider_claim.go"}},
 	// The evidence key lock runs only after LockVisibleProviderForEvidence in the same transaction
 	// (TestIdentityQueryCallersArePinned checks that order in the caller).
 	"LockProviderKeyForEvidence": {class: classIdentity, must: []string{"k.id = @key_id", "k.provider_id =", "k.user_id =", "k.enablement_rev =", "k.disabled_at IS NULL"},

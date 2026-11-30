@@ -522,6 +522,9 @@ export class CodexAdviceHarness implements AdviceHarness {
         if (note.kind === "activity" && note.requestId !== undefined) {
           if (await this.appServerAuth?.handleServerRequest(transport, note, signal)) continue;
           this.refuseServerRequest(transport, note.requestId);
+          if (rendered.label === "eval_grade") throw new CodexAdviceError({
+            category: "protocol", message: "eval pairwise grading refuses tool requests",
+          });
           continue;
         }
 
@@ -620,7 +623,7 @@ export class CodexAdviceHarness implements AdviceHarness {
    *  canonical project EXPLICITLY untrusted, `project_doc_max_bytes = 0`, and NEVER a
    *  hook-trust bypass. The stock config.toml already pins these; re-asserting them here is
    *  defense-in-depth against a promoted trust. */
-  private adviceThreadConfig(cwd: string): Record<string, unknown> {
+  private adviceThreadConfig(cwd: string, grading: boolean): Record<string, unknown> {
     return {
       project_doc_max_bytes: 0,
       web_search: "disabled",
@@ -644,6 +647,7 @@ export class CodexAdviceHarness implements AdviceHarness {
         multi_agent: false,
         multi_agent_v2: false,
         enable_request_compression: false,
+        ...(grading ? { default_mode_request_user_input: false, send_message_to_user_async: false } : {}),
       },
       projects: { [cwd]: { trust_level: "untrusted" } },
     };
@@ -669,7 +673,7 @@ export class CodexAdviceHarness implements AdviceHarness {
         ephemeral: true,
         environments: [],
         dynamicTools: [],
-        config: { ...this.adviceThreadConfig(cwd),
+        config: { ...this.adviceThreadConfig(cwd, rendered.label === "eval_grade"),
           ...(this.providerBinding ? { model_context_window: this.providerBinding.model_map[resolveCodexProviderModelSlot(rendered.model, this.providerBinding.model_map)]!.context_window } : {}),
         },
         developerInstructions: rendered.systemPrompt,

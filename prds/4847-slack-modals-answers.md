@@ -171,6 +171,28 @@ The shared files are the same as #4845 lists. Each PRD ships one additive migrat
 - `submitting` and the legacy pending states reset with `gate_state` on a swap;
 - the combined relink tests (awaiting approval, awaiting input) exist.
 
+### Implemented on the combined branch
+
+Both PRDs share one branch, so the couplings above are implemented there, not deferred:
+
+- Question and gate edits go through the verified DM with a fresh anchor re-read per operation, at decision priority. A direct reply falls back to an ephemeral message. A modal verdict or answer gets a verified async notice: at most one queue offer to a bounded notice worker after the ACK attempt; delivery is best-effort (dropped and logged when the notice worker is full).
+- Claims, gate and answer preconditions are fenced against invalidated delivery.
+- A held claim is reconciled before an anchor swap, and the swap refuses a live claim.
+- The decided revision is recorded inside the claimed verdict's transaction and survives a swap.
+- The swap leaves the receipt table untouched and resets `gate_state` (including the legacy pending states) and the claim columns. A held `submitting` claim is never reset by the swap: it is reconciled first, and the swap refuses while it is held, so a committed verdict keeps its decided revision.
+- A claim and a pending gate close exclude each other. The close is bound to the exact gate it closes and is repaired if the run returns to that gate.
+- Sweep recovery treats a NULL revision as zero, skips decided revisions and reconciles stale claims.
+- `SetOnDecision` covers modal verdicts and question actions.
+- Combined relink tests (awaiting approval, awaiting input) exist.
+
+Accepted residuals:
+
+- A card-writer swap between the final anchor re-read and the Slack HTTP call can leave a stale edit on the old message.
+- A crash between the post and the swap leaves an orphan root message.
+- A question-card refresh held only in memory is lost on a crash; a later press gets "Already submitted".
+- A notice is dropped (and logged) when the notice worker is saturated.
+- In the no-live-card (uncarded) mode, a skipped close edit leaves the old card's buttons; a press gets "already handled".
+
 ## Testing decisions
 
 - **Transport** (`socket_test.go`, via the new `handleInteractive` seam with a fake acker):

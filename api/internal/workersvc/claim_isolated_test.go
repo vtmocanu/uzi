@@ -112,7 +112,8 @@ func TestRunOwnershipPurposeCheck(t *testing.T) {
 			run.EgressProfileID = bound
 		}
 		s := New(&fakeStore{runOwned: run}, nil, testParams())
-		status, _, gen, _, _, _, _, err := s.RunOwnership(context.Background(), store.Worker{ID: uuid.New(), IsolatedLane: tc.lane}, run.ID)
+		own, err := s.RunOwnership(context.Background(), store.Worker{ID: uuid.New(), IsolatedLane: tc.lane}, run.ID)
+		status, gen := own.Status, own.ClaimGeneration
 		switch {
 		case tc.owned && (err != nil || status != "running" || gen != 3):
 			t.Errorf("%s: RunOwnership = %q, %d, %v; want the owned run", name, status, gen, err)

@@ -37,8 +37,20 @@ func (s *Service) Advance(ctx context.Context, ownerID, evalID uuid.UUID) error 
 	if err != nil {
 		return mapNotFound(err)
 	}
-	if row.Status != "running" {
+	if row.Status != "running" && row.Status != "grading" {
 		return nil
+	}
+	if len(row.GradeConfig) != 0 && row.SpendThresholdUsd.Valid {
+		stopped, err := s.stopGradedEvalAtSpendThreshold(ctx, tx, q, row)
+		if err != nil {
+			return err
+		}
+		if stopped {
+			if err := trimIfEvalTerminal(ctx, tx, row.ID, row.OwnerUserID); err != nil {
+				return err
+			}
+			return tx.Commit(ctx)
+		}
 	}
 	// A savepoint lets a permanent refusal discard any partly prepared run
 	// before marking the parent and remaining trials in the outer transaction.
@@ -48,7 +60,9 @@ func (s *Service) Advance(ctx context.Context, ownerID, evalID uuid.UUID) error 
 	}
 	defer func() { _ = attempt.Rollback(ctx) }()
 	nextQ := q.WithTx(attempt)
-	err = s.advanceLocked(ctx, nextQ, row)
+	if row.Status == "running" {
+		err = s.advanceLocked(ctx, nextQ, row)
+	}
 	if err == nil {
 		if err := attempt.Commit(ctx); err != nil {
 			return err
@@ -65,6 +79,11 @@ func (s *Service) Advance(ctx context.Context, ownerID, evalID uuid.UUID) error 
 			EvalReason:  pgconv.Text(workersvc.EvalConfigurationInvalidated),
 			TrialReason: pgconv.Text(workersvc.EvalConfigurationInvalidated),
 		}); err != nil {
+			return err
+		}
+	}
+	if err == nil {
+		if err := s.advanceGradeLocked(ctx, tx, q, row); err != nil {
 			return err
 		}
 	}
@@ -100,6 +119,8 @@ func (s *Service) advanceLocked(ctx context.Context, q *store.Queries, row store
 			return err
 		}
 		if reached {
+			// Advance handles graded spend stops before reaching this path.
+			// Confirm can also reach it with a zero threshold and no admitted work.
 			return q.StopEvalAdmission(ctx, store.StopEvalAdmissionParams{
 				EvalID: row.ID, Status: "completed", TrialReason: pgconv.Text(spendThresholdReason),
 			})

@@ -642,7 +642,7 @@ export interface BoundaryProcessHandle {
   readonly stdout: Readable | null;
   readonly stderr: Readable | null;
   /** Completion includes cleanup of the whole owned root or process group. */
-  readonly completed: Promise<{ readonly code: number; readonly softTimedOut?: true }>;
+  readonly completed: Promise<{ readonly code: number; readonly softTimedOut?: true; readonly signal?: string }>;
   /** Idempotently stop only this child and await its whole-root cleanup. */
   cancel(): Promise<void>;
 }
@@ -782,7 +782,7 @@ export interface AdviceModelUsage {
 export type AdviceUsageSnapshot = Readonly<Record<string, AdviceModelUsage>>;
 
 export interface AdviceRequest {
-  label: "judge" | "review" | "summary" | "now" | "coverage";
+  label: "judge" | "review" | "summary" | "now" | "coverage" | "eval_grade";
   systemPrompt: string;
   prompt: string;
   model?: string;

@@ -4762,9 +4762,20 @@ board row for an owner hold is shorter: `Publishing held · Resume
 - Owner hold: `publishing held: <reason>`, with a fixed sentence per
   `publication_hold_reason` (`publication_retry_exhausted`,
   `publication_custodian_unavailable`, `publication_model_required`,
-  `publication_source_unavailable`, `publication_intent_mismatch`). An
-  unrecognised reason is shown as unrecognised, and an unrecognised phase as a
-  generic parked line.
+  `publication_source_unavailable`, `publication_intent_mismatch`,
+  `publication_forge_auth_rejected`). An unrecognised reason is shown as
+  unrecognised, and an unrecognised phase as a generic parked line.
+- `publication_forge_auth_rejected` (the forge rejected the credentials while
+  publishing; the work is kept) prints: `The forge rejected this run's
+  credentials. Check or update the token in Settings → Forge, then Resume.`
+  `uzi run recovery` prints the same sentence. `uzi run set-token` is refused
+  while this hold is in place. After you fix the token, Resume queues one
+  publication-only episode with the current token. If the forge's REST API still
+  rejects the token, the next claim's token check fails and the run ends `failed`
+  with fail origin `guardrail_blocked`; only the fresh claim hold is released and
+  the original custody hold and work survive for recovery. If REST accepts it but
+  git still rejects, the run holds again. See [Forge auth rejection at
+  publication](./run-recovery-wait.md#forge-auth-rejection-at-publication).
 
 A hold prints `Owner Resume or Cancel; no automatic resume.`, then
 `uzi run resume <id>` (starts a new publication-only attempt; no model work)

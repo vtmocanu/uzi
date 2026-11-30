@@ -310,7 +310,7 @@ func (s *Service) appendMessages(ctx context.Context, wkr store.Worker, runID uu
 	if err != nil {
 		return obs, err
 	}
-	if run.Kind == runkind.EvalTrial && run.Harness != harnessCodex {
+	if (run.Kind == runkind.EvalTrial || run.Kind == runkind.EvalGrade) && run.Harness != harnessCodex {
 		if stamps := collectUsageStamps(inserted); len(stamps) > 0 {
 			if err := applyUsageStampsLocked(ctx, store.New(tx), runID, stamps); err != nil {
 				return obs, err
@@ -322,7 +322,7 @@ func (s *Service) appendMessages(ctx context.Context, wkr store.Worker, runID uu
 	}
 	// Usage-tail stamps derive from the committed frames and own their transaction.
 	// The child has no transaction beginner, so they cannot nest under the run lock.
-	if run.Kind != runkind.EvalTrial {
+	if run.Kind != runkind.EvalTrial && run.Kind != runkind.EvalGrade {
 		if err := s.foldUsageTailStamps(ctx, run, msgs); err != nil {
 			return obs, err
 		}
@@ -1079,7 +1079,7 @@ const codexUsageCheckpointEvent = "codex_usage_checkpoint"
 // checkpointEligible reports whether run is one whose usage checkpoints are metered: a Codex
 // cross-check checker. Every other run keeps result-only metering.
 func checkpointEligible(run store.Run) bool {
-	return run.Kind == runkind.CrossCheck && run.Harness == harnessCodex
+	return (run.Kind == runkind.CrossCheck || run.Kind == runkind.EvalGrade) && run.Harness == harnessCodex
 }
 
 // isUsageCheckpointFrame reports whether m is a status frame carrying the checkpoint event.

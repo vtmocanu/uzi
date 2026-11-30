@@ -42,11 +42,11 @@ func TestClearSlackRunLimitPauseLiveDB(t *testing.T) {
 	// anchor (e.g. TestSetSlackRunQuestionLiveDB) in the same single-process sweep.
 	chanID := "D-" + f.runID.String()
 	rootTs := "root-" + f.runID.String()
-	anchor, err := f.q.UpsertSlackRunMessage(ctx, store.UpsertSlackRunMessageParams{
+	anchor, err := f.q.InsertSlackRunAnchor(ctx, store.InsertSlackRunAnchorParams{
 		RunID: f.runID, ChannelID: chanID, RootTs: rootTs,
 	})
 	if err != nil {
-		t.Fatalf("UpsertSlackRunMessage: %v", err)
+		t.Fatalf("InsertSlackRunAnchor: %v", err)
 	}
 	if anchor.LimitPausedAt.Valid {
 		t.Fatalf("a fresh anchor carries no park marker: %+v", anchor.LimitPausedAt)
@@ -56,7 +56,7 @@ func TestClearSlackRunLimitPauseLiveDB(t *testing.T) {
 	// park kind (PRD #1190) so a later resume can be worded honestly. Only a real Postgres
 	// proves the park_kind column write and read-back — the fake NotifierStore runs no SQL.
 	if _, err := f.q.SetSlackRunLimitPause(ctx, store.SetSlackRunLimitPauseParams{
-		RunID: f.runID, At: at1, ParkKind: pgtype.Text{String: "paused", Valid: true},
+		RunID: f.runID, ChannelID: chanID, RootTs: rootTs, At: at1, ParkKind: pgtype.Text{String: "paused", Valid: true},
 	}); err != nil {
 		t.Fatalf("SetSlackRunLimitPause: %v", err)
 	}
@@ -75,7 +75,7 @@ func TestClearSlackRunLimitPauseLiveDB(t *testing.T) {
 	// no row returned (pgx.ErrNoRows), and the marker is left untouched. This is the case
 	// that fails if `AND limit_paused_at = @at` is ever dropped.
 	if _, err := f.q.ClearSlackRunLimitPause(ctx, store.ClearSlackRunLimitPauseParams{
-		RunID: f.runID, At: at2,
+		RunID: f.runID, ChannelID: chanID, RootTs: rootTs, At: at2,
 	}); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("a stale clear (at2 != stored at1) must be refused with no row, got err=%v", err)
 	}
@@ -90,7 +90,7 @@ func TestClearSlackRunLimitPauseLiveDB(t *testing.T) {
 	// The matching clear (at1 == the stored value) succeeds, returns the row, and leaves
 	// the column NULL/invalid so a redelivered `running` can never re-post the resume line.
 	cleared, err := f.q.ClearSlackRunLimitPause(ctx, store.ClearSlackRunLimitPauseParams{
-		RunID: f.runID, At: at1,
+		RunID: f.runID, ChannelID: chanID, RootTs: rootTs, At: at1,
 	})
 	if err != nil {
 		t.Fatalf("ClearSlackRunLimitPause (matching at1): %v", err)

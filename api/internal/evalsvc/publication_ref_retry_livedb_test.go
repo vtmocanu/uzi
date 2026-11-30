@@ -151,14 +151,16 @@ func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting 
 	q := store.New(fixture.pool)
 	svc := New(fixture.pool, src, workersvc.New(q, nil, workersvc.Params{}))
 	created, err := svc.Create(ctx, fixture.owner, CreateRequest{
-		RepoID: fixture.repo, IssueIID: 9, Publish: "draft-pr", IdempotencyKey: uuid.NewString(),
+		LeadReviewer: &ReviewerRequest{Harness: "claude", Model: "sonnet"},
+		RepoID:       fixture.repo, IssueIID: 9, Publish: "draft-pr", IdempotencyKey: uuid.NewString(),
 		Candidates: []Candidate{{Label: "a", Harness: "claude", Model: "sonnet", Trials: 1},
 			{Label: "b", Harness: "claude", Model: "sonnet", Trials: 1}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture.exec(`UPDATE evals SET status='grading', confirmed_at=now() WHERE id=$1`, created.ID)
+	fixture.exec(`UPDATE evals SET status='grading', confirmed_at=now(),
+			grade_config=grade_config || '{"pairwise_confirmed":true}'::jsonb WHERE id=$1`, created.ID)
 	fixture.exec(`UPDATE eval_trials SET status='completed', finished_at=now(), usage_finalized_at=now(),
 		usage_snapshot='{}', cost_status='unreported', artifact_receipt_id=gen_random_uuid(),
 		artifact_worker_id=gen_random_uuid(), artifact_claim_generation=1, artifact_digest=$2,

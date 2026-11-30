@@ -26,6 +26,10 @@ var (
 	// the writer's claim (restored, replaced, settled or cleared) or names another gate. Nothing
 	// was written.
 	ErrGateClaimLost = errors.New("the gate claim is no longer held")
+	// ErrGateDeliveryInvalidated is what SlackGatePrecondition returns when the claim is still
+	// held but the anchor's delivery was invalidated (PRD #4845): the card the decision was made
+	// on is gone, so nothing was written and the claim stays restorable.
+	ErrGateDeliveryInvalidated = errors.New("the gate card's delivery was invalidated")
 	// ErrGateClaimNotApplicable refuses Precondition/ClientRef on any kind but approve_plan,
 	// reject_plan and revise_plan.
 	ErrGateClaimNotApplicable = errors.New("a gate claim applies only to approve_plan, reject_plan and revise_plan")
@@ -72,8 +76,39 @@ func SlackGatePrecondition(channelID, rootTS, gateTS string, gateRevision int64,
 			!m.GateTs.Valid || m.GateTs.String != gateTS || rev != gateRevision {
 			return ErrGateClaimLost
 		}
+		if m.DeliveryInvalidatedAt.Valid {
+			return ErrGateDeliveryInvalidated
+		}
 		return nil
 	}
+}
+
+// SlackGatePostWrite builds the SubmitInputOptions.PostWrite for a Slack gate verdict (PRD
+// #4845): inside the verdict's own transaction, immediately before COMMIT, it records the decided
+// revision on the held claim (store.RecordSlackGateDecidedRevision), so a committed verdict can
+// never exist without it, whichever of the writer, the reconciler or a crash settles the claim.
+// It must affect exactly one row; any other count returns ErrGateClaimLost and the transaction
+// rolls back. The claim holds the anchor lock taken by SlackGatePrecondition, so the row is
+// there unless the precondition was bypassed.
+func SlackGatePostWrite(claimID uuid.UUID) func(context.Context, *store.Queries, store.Run) error {
+	return func(ctx context.Context, q *store.Queries, run store.Run) error {
+		n, err := q.RecordSlackGateDecidedRevision(ctx, store.RecordSlackGateDecidedRevisionParams{RunID: run.ID, ClaimID: claimID})
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return ErrGateClaimLost
+		}
+		return nil
+	}
+}
+
+// runGatePostWrite runs opts.PostWrite, when set, on the claimed transaction right before COMMIT.
+func runGatePostWrite(ctx context.Context, tx pgx.Tx, run store.Run, opts SubmitInputOptions) error {
+	if opts.PostWrite == nil {
+		return nil
+	}
+	return opts.PostWrite(ctx, store.New(tx), run)
 }
 
 // setClaimedGateTimeouts bounds lock and statement waits before the first lock is taken;
@@ -171,6 +206,9 @@ func (s *Service) submitClaimedVerdict(ctx context.Context, userID, runID uuid.U
 	opts.fanOutSink = &fanOut
 	res, err := s.boundClaimControlService(q).submitInputForRun(ctx, userID, runID, run, kind, body, nil, opts)
 	if err != nil {
+		return SubmitInputResult{}, err
+	}
+	if err := runGatePostWrite(ctx, tx, run, opts); err != nil {
 		return SubmitInputResult{}, err
 	}
 	if err := commitGateTx(ctx, tx, true); err != nil {
@@ -325,9 +363,14 @@ func (s *Service) reconcileUnlanded(ctx context.Context, tx pgx.Tx, q *store.Que
 		claimRev = anchor.GateRevision.Int64
 	}
 	if err == nil && run.Status == "awaiting_approval" && run.GateRevision == claimRev {
-		old, err := claimIsStale(ctx, tx, anchor)
-		if err != nil {
-			return res, err
+		// An invalidated anchor (PRD #4845) counts as stale at once: its card is gone, so waiting
+		// out the 30 s window would only hold up the swap that replaces it.
+		old := anchor.DeliveryInvalidatedAt.Valid
+		if !old {
+			old, err = claimIsStale(ctx, tx, anchor)
+			if err != nil {
+				return res, err
+			}
 		}
 		if !old {
 			res.Outcome = GateReconcilePending

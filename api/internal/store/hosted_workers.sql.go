@@ -563,6 +563,12 @@ WHERE w.id = ANY($1::uuid[])
                       AND r.kind = 'eval_trial'
                       AND r.status = 'queued'
                       AND r.claim_generation = 0))
+      OR (w.last_heartbeat_at IS NOT NULL
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_grade'
+                      AND NOT fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
       OR (w.online_since IS NOT NULL
           AND NOT ('codex_runtime_v3' = ANY(w.protocol_capabilities))
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
@@ -1069,6 +1075,12 @@ WHERE w.ephemeral
           AND NOT ('eval_trial_v1' = ANY(w.protocol_capabilities))
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
                       AND r.kind = 'eval_trial'
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
+      OR (w.last_heartbeat_at IS NOT NULL
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_grade'
+                      AND NOT fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
                       AND r.status = 'queued'
                       AND r.claim_generation = 0))
       OR (w.online_since IS NOT NULL

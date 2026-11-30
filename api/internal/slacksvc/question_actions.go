@@ -87,6 +87,55 @@ type QuestionActions struct {
 
 	opener ModalOpener
 	cards  QuestionCardPublisher
+
+	// onDecision is told, without blocking, when an answer landed (PRD #4845: the card writer
+	// refreshes the root). Nil = nobody listens.
+	onDecision func(runID uuid.UUID)
+	// noticeOffer hands an async notice to the process-lifetime notice worker (SetNoticeOffer).
+	noticeOffer NoticeOffer
+	// slots holds a modal answer's notice until the transport reports the ACK went out.
+	slots slotRegistry
+}
+
+// SetOnDecision registers the listener told after an answer landed. Call once at startup; the
+// listener must not block.
+func (q *QuestionActions) SetOnDecision(fn func(runID uuid.UUID)) { q.onDecision = fn }
+
+// SetNoticeOffer wires the async notice worker the answer notice is handed to. Call once at
+// startup; without it a notice that is wanted is dropped with a warning.
+func (q *QuestionActions) SetNoticeOffer(o NoticeOffer) { q.noticeOffer = o }
+
+// answerSubmittedText is the notice sent when the question card's edit did not reach Slack.
+func answerSubmittedText(label string) string {
+	if label = strings.TrimSpace(label); label != "" {
+		return "Answer submitted · " + EscapeMrkdwn(label)
+	}
+	return "Answer submitted"
+}
+
+// answered tells the listeners an answer landed and asks the notifier to refresh the question
+// card. The slot (nil without a publisher) sends the person a notice when that edit did not reach
+// Slack; ackDone says whether the surface has an ACK to wait for first (a modal) or not.
+func (q *QuestionActions) answered(v verified, label string, ackDone bool, sub *ViewSubmission) {
+	if q.onDecision != nil {
+		q.onDecision(v.run.ID)
+	}
+	if q.cards == nil {
+		return
+	}
+	slackID, ownerID, runID, channelID := v.slackID, v.user.ID, v.run.ID, v.anchor.ChannelID
+	text := answerSubmittedText(label)
+	slot := newNoticeSlot(func(nctx context.Context) {
+		if err := postVerifiedNotice(nctx, q.store, q.svc, q.poster, slackID, ownerID, runID, channelID, text); err != nil {
+			q.logf("post answer notice", err)
+		}
+	}, ackDone, q.noticeOffer)
+	if sub != nil {
+		q.slots.put(*sub, slot)
+	}
+	q.cards.PublishQuestionCard(QuestionCardRequest{
+		RunID: runID, QuestionID: v.anchor.QuestionID.String, QuestionTS: v.anchor.QuestionTs.String, Slot: slot,
+	})
 }
 
 // NewQuestionActions builds the handler. base resolves the instance's public URL for the
@@ -110,10 +159,12 @@ var (
 	_ ViewHandler    = (*QuestionActions)(nil)
 
 	_ LateRefusalNotifier = (*QuestionActions)(nil)
+	_ AfterResponder      = (*QuestionActions)(nil)
 )
 
 // verified is everything the verification proved, for the effect that follows it.
 type verified struct {
+	slackID string
 	user    store.User
 	run     store.Run
 	anchor  store.SlackRunMessage
@@ -125,7 +176,7 @@ type verified struct {
 // (a button's container, or a modal's private_metadata) names the anchor's live question card.
 // It returns a non-empty refusal text when the request must not proceed.
 func (q *QuestionActions) verify(ctx context.Context, slackID string, runID uuid.UUID, questionID, digest string, bind func(store.SlackRunMessage) bool) (verified, string) {
-	var v verified
+	v := verified{slackID: slackID}
 	user, err := q.store.GetConfirmedUserBySlackID(ctx, pgconv.Text(slackID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return v, answerUnlinkedText
@@ -170,7 +221,7 @@ func (q *QuestionActions) verify(ctx context.Context, slackID string, runID uuid
 	_, err = q.store.GetAnswerSubmissionReceipt(ctx, store.GetAnswerSubmissionReceiptParams{RunID: runID, QuestionID: anchor.QuestionID.String})
 	switch {
 	case err == nil:
-		q.refreshCard(runID)
+		q.refreshCard(runID) // an already-submitted refresh carries no notice slot
 		return v, answerAlreadyText
 	case !errors.Is(err, pgx.ErrNoRows):
 		q.logf("read receipt", err)
@@ -267,7 +318,8 @@ func (q *QuestionActions) HandleBlockAction(ctx context.Context, a BlockAction) 
 		q.reportSubmitFailure(nctx, err, slackID, v)
 		return
 	}
-	q.refreshCard(runID)
+	// A button press has no ACK to wait for: the notice may go as soon as the edit is known to miss.
+	q.answered(v, label, true, nil)
 }
 
 // openAnswerModal opens the Answer modal for a verified press.
@@ -339,9 +391,10 @@ func (q *QuestionActions) noticeUncertain(ctx context.Context, slackID string, v
 	}
 }
 
+// refreshCard asks for a plain question-card refresh with no notice (an already-submitted press).
 func (q *QuestionActions) refreshCard(runID uuid.UUID) {
 	if q.cards != nil {
-		q.cards.PublishQuestionCard(runID)
+		q.cards.PublishQuestionCard(QuestionCardRequest{RunID: runID})
 	}
 }
 

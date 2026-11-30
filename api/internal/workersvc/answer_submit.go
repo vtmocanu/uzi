@@ -55,7 +55,7 @@ type AnswerOptions struct {
 // SlackAnswerAnchorPrecondition builds the AnswerOptions.Precondition for a Slack answer. It
 // locks the run's slack_run_messages row and refuses with ErrAnswerCardReplaced unless
 // channel, root ts, question ts and question id all still match the coordinates the answer
-// was written against (a missing anchor or a re-card counts as replaced). A non-empty
+// was written against (a missing anchor, a re-card or an invalidated delivery counts as replaced). A non-empty
 // questionDigest must also equal runquestion.Digest of the newest stored question payload: the
 // run row is already locked and the worker's message append takes the same lock, so this closes
 // the window between the handler's preflight and the enqueue for a same-id re-park whose
@@ -69,7 +69,8 @@ func SlackAnswerAnchorPrecondition(channelID, rootTS, questionTS, questionID, qu
 		if err != nil {
 			return err
 		}
-		if m.ChannelID != channelID || m.RootTs != rootTS ||
+		// An invalidated delivery (PRD #4845) is a replaced card: no input, no receipt.
+		if m.DeliveryInvalidatedAt.Valid || m.ChannelID != channelID || m.RootTs != rootTS ||
 			!m.QuestionTs.Valid || m.QuestionTs.String != questionTS ||
 			!m.QuestionID.Valid || m.QuestionID.String != questionID {
 			return ErrAnswerCardReplaced

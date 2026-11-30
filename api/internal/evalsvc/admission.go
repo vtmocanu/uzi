@@ -26,41 +26,52 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if err != nil {
 		return View{}, err
 	}
+	pairwiseMax := maxPairwiseRuns(req)
+	pairwiseDigest, err := digestJSON(struct {
+		RequestDigest   string `json:"request_digest"`
+		MaxPairwiseRuns int32  `json:"max_pairwise_runs"`
+	}{requestDigest, pairwiseMax})
+	if err != nil {
+		return View{}, err
+	}
 	key := store.GetEvalByIdempotencyKeyParams{OwnerUserID: ownerID, IdempotencyKey: req.IdempotencyKey}
-	if view, err := replayCreate(ctx, s.db, s.q, key, requestDigest); !errors.Is(err, pgx.ErrNoRows) {
+	if view, err := replayCreate(ctx, s.db, s.q, key, requestDigest, pairwiseDigest); !errors.Is(err, pgx.ErrNoRows) {
 		return view, err
 	}
-	repo, err := getOwnedRepo(ctx, s.q, ownerID, req.RepoID)
-	if err != nil {
-		return View{}, err
-	}
-	if len(req.Candidates) != 2 {
-		return View{}, fmt.Errorf("%w: new evals require candidates a and b", ErrInvalidRequest)
-	}
-	observed, err := s.observePublication(ctx, ownerID, repo.ID, req.Publish)
-	if err != nil {
-		return View{}, err
-	}
-	if observed.scope.ConnectionID != repo.ConnectionID || observed.scope.ForgeProjectID != repo.ForgeProjectID ||
-		observed.scope.ForgeType != repo.ForgeType || observed.scope.BaseUrl != repo.BaseUrl {
-		return View{}, ErrAdmissionChanged
-	}
-	var issue forge.Issue
-	var base string
-	if req.BaseSHA == "" && observed.reason == "" {
-		issue, err = s.openIssue(ctx, ownerID, repo, req.IssueIID)
-		if err == nil {
-			base, err = s.observeDraftTargetHead(ctx, ownerID, repo.ID, observed)
+	// An older request can replay even if the winning insert commits between
+	// the optimistic lookup and the owner lock. It has no need to reach the forge.
+	var observed publicationObservation
+	var issueTitle, issueBody, base, issueDigest string
+	if req.LeadReviewer != nil && len(req.Candidates) == 2 {
+		repo, err := getOwnedRepo(ctx, s.q, ownerID, req.RepoID)
+		if err != nil {
+			return View{}, err
 		}
-	} else {
-		issue, base, err = s.freezeSource(ctx, ownerID, repo, req)
-	}
-	if err != nil {
-		return View{}, err
-	}
-	issueDigest, err := digestJSON([2]string{issue.Title, issue.Description})
-	if err != nil {
-		return View{}, err
+		observed, err = s.observePublication(ctx, ownerID, repo.ID, req.Publish)
+		if err != nil {
+			return View{}, err
+		}
+		if observed.scope.ConnectionID != repo.ConnectionID || observed.scope.ForgeProjectID != repo.ForgeProjectID ||
+			observed.scope.ForgeType != repo.ForgeType || observed.scope.BaseUrl != repo.BaseUrl {
+			return View{}, ErrAdmissionChanged
+		}
+		var issue forge.Issue
+		if req.BaseSHA == "" && observed.reason == "" {
+			issue, err = s.openIssue(ctx, ownerID, repo, req.IssueIID)
+			if err == nil {
+				base, err = s.observeDraftTargetHead(ctx, ownerID, repo.ID, observed)
+			}
+		} else {
+			issue, base, err = s.freezeSource(ctx, ownerID, repo, req)
+		}
+		if err != nil {
+			return View{}, err
+		}
+		issueTitle, issueBody = issue.Title, issue.Description
+		issueDigest, err = digestJSON([2]string{issueTitle, issueBody})
+		if err != nil {
+			return View{}, err
+		}
 	}
 	threshold, err := numericThreshold(req.SpendThresholdUSD)
 	if err != nil {
@@ -82,8 +93,14 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if err := q.LockEvalOwner(ctx, ownerID); err != nil {
 		return View{}, err
 	}
-	if view, err := replayCreate(ctx, tx, q, key, requestDigest); !errors.Is(err, pgx.ErrNoRows) {
+	if view, err := replayCreate(ctx, tx, q, key, requestDigest, pairwiseDigest); !errors.Is(err, pgx.ErrNoRows) {
 		return view, err
+	}
+	if req.LeadReviewer == nil {
+		return View{}, fmt.Errorf("%w: new evals require lead_reviewer", ErrInvalidRequest)
+	}
+	if len(req.Candidates) != 2 {
+		return View{}, fmt.Errorf("%w: new evals require candidates a and b", ErrInvalidRequest)
 	}
 	nonterminal, err := q.CountNonTerminalEvalsForOwner(ctx, ownerID)
 	if err != nil {
@@ -92,7 +109,8 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if nonterminal >= 2 {
 		return View{}, fmt.Errorf("%w: owner already has two non-terminal evals", ErrInvalidRequest)
 	}
-	if _, err := getOwnedRepo(ctx, q, ownerID, repo.ID); err != nil {
+	repo, err := getOwnedRepo(ctx, q, ownerID, req.RepoID)
+	if err != nil {
 		return View{}, err
 	}
 	hasEnv, err := hasRepoEnv(ctx, tx, ownerID, repo.ID)
@@ -103,7 +121,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 		IssueDigest: issueDigest, BaseSHA: base, TrialWallSeconds: trialWallSeconds,
 		SpendThresholdUSD: req.SpendThresholdUSD, HasRepoEnv: hasEnv,
 		CapacityNotice: "Each trial uses an ordinary run slot at normal priority.",
-		SpendNotice:    "Only metered costs from prior trials count. Subscription and unreported costs are unknown. The threshold provides no hard cost ceiling.",
+		SpendNotice:    "Only metered costs from prior trials and grades count. Subscription and unreported costs are unknown. The threshold provides no hard cost ceiling.",
 	}
 	frozen := make([]store.CreateEvalCandidateParams, 0, len(req.Candidates))
 	for _, candidate := range req.Candidates {
@@ -149,20 +167,34 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if err != nil {
 		return View{}, err
 	}
+	grading, err := s.freezeGrading(ctx, q, ownerID, *req.LeadReviewer, req.CrossReviewer, summary.MaxTrials)
+	if err != nil {
+		return View{}, err
+	}
+	grading.MaxPairwiseRuns = pairwiseMax
+	grading.AdmissionNotice += " Pairwise grading requires an M3-capable API and worker fleet. Keep older binaries out of service while pairwise drafts or evals are active."
+	summary.Grading = &grading.GradingConsent
+	rawGrading, err := json.Marshal(grading)
+	if err != nil {
+		return View{}, err
+	}
 	raw, err := json.Marshal(storedAdmission{
-		AdmissionSummary: summary, RequestDigest: requestDigest, RequestedPublication: req.Publish,
+		AdmissionSummary: summary, RequestDigest: pairwiseDigest, RequestedPublication: req.Publish,
 	})
 	if err != nil {
 		return View{}, err
 	}
 	row, err := q.CreateEval(ctx, store.CreateEvalParams{
 		OwnerUserID: ownerID, RepoID: repo.ID, IdempotencyKey: req.IdempotencyKey,
-		IssueIid: req.IssueIID, IssueTitle: issue.Title, IssueBody: issue.Description,
+		IssueIid: req.IssueIID, IssueTitle: issueTitle, IssueBody: issueBody,
 		IssueDigest: issueDigest, BaseSha: base, MaxTrials: summary.MaxTrials, TrialWallSeconds: trialWallSeconds,
 		SpendThresholdUsd: threshold, AdmissionSummary: raw, TrialSettings: rawSettings,
 	})
 	if err != nil {
 		return View{}, mapNotFound(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE evals SET grade_config = $1 WHERE id = $2`, rawGrading, row.ID); err != nil {
+		return View{}, err
 	}
 	if err := freezePublication(ctx, q, row, summary.Publication); err != nil {
 		return View{}, err
@@ -217,7 +249,7 @@ func estimateSpend(ctx context.Context, q *store.Queries, ownerID, repoID uuid.U
 	return &total, nil
 }
 
-func replayCreate(ctx context.Context, db store.DBTX, q *store.Queries, key store.GetEvalByIdempotencyKeyParams, requestDigest string) (View, error) {
+func replayCreate(ctx context.Context, db store.DBTX, q *store.Queries, key store.GetEvalByIdempotencyKeyParams, requestDigest, pairwiseDigest string) (View, error) {
 	row, err := q.GetEvalByIdempotencyKey(ctx, key)
 	if err != nil {
 		return View{}, err
@@ -226,13 +258,16 @@ func replayCreate(ctx context.Context, db store.DBTX, q *store.Queries, key stor
 	if err := json.Unmarshal(row.AdmissionSummary, &summary); err != nil {
 		return View{}, err
 	}
+	if summary.Grading != nil && summary.Grading.MaxPairwiseRuns > 0 {
+		requestDigest = pairwiseDigest
+	}
 	if summary.RequestDigest != requestDigest {
 		return View{}, ErrIdempotencyConflict
 	}
 	return loadView(ctx, db, row)
 }
 
-func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision int32) (View, error) {
+func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision int32, confirmGrading, confirmCrossGrading bool, confirmPairwise ...bool) (View, error) {
 	if revision <= 0 {
 		return View{}, ErrInvalidRequest
 	}
@@ -297,6 +332,9 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if row.Revision != revision {
 		return View{}, ErrRevisionConflict
 	}
+	if err := s.checkGradingConsent(ctx, q, row, confirmGrading, confirmCrossGrading, len(confirmPairwise) > 0 && confirmPairwise[0]); err != nil {
+		return View{}, err
+	}
 	if row.Status != "draft" {
 		if !row.ConfirmedAt.Valid {
 			return View{}, ErrRevisionConflict
@@ -354,6 +392,12 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 			return View{}, err
 		}
 	}
+	if admission.Grading != nil && admission.Grading.MaxPairwiseRuns > 0 {
+		// The constraint on confirmed evals also fences pre-pairwise confirm queries.
+		if _, err := tx.Exec(ctx, `UPDATE evals SET grade_config = grade_config || '{"pairwise_confirmed":true}'::jsonb WHERE id=$1`, id); err != nil {
+			return View{}, err
+		}
+	}
 	row, err = q.ConfirmEval(ctx, store.ConfirmEvalParams{ID: id, OwnerUserID: ownerID, Revision: revision})
 	if err != nil {
 		return View{}, err
@@ -363,8 +407,17 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 			return View{}, err
 		}
 	}
-	if err := s.advanceLocked(ctx, q, row); err != nil {
-		return View{}, err
+	var stopped bool
+	if admission.Grading != nil && admission.Grading.MaxPairwiseRuns > 0 && row.SpendThresholdUsd.Valid {
+		stopped, err = s.stopGradedEvalAtSpendThreshold(ctx, tx, q, row)
+		if err != nil {
+			return View{}, err
+		}
+	}
+	if !stopped {
+		if err := s.advanceLocked(ctx, q, row); err != nil {
+			return View{}, err
+		}
 	}
 	view, err := s.getView(ctx, tx, q, ownerID, id)
 	if err != nil {

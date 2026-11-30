@@ -1,13 +1,19 @@
 package handler
 
 import (
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
+	"github.com/vtmocanu/uzi/api/internal/clitoken"
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
@@ -23,6 +29,8 @@ func (h *Handler) mountEvalRoutes(r chi.Router, forgeLimiter *mw.Limiter) {
 		r.Put("/evals/publication/{repo}", h.configureEvalPublicationPolicy)
 		r.With(forgeLimiter.PerUserMiddleware).Post("/evals/publication/verify-cleanup/{publication-id}", h.verifyEvalPublicationCleanup)
 		r.Get("/evals", h.listEvals)
+		r.Get("/evals/compare", h.compareEvals)
+		r.Put("/evals/weights", h.setEvalWeights)
 		r.Get("/evals/{id}/report", h.reportEval)
 		r.Post("/evals/{id}/cancel", h.cancelEval)
 		r.Delete("/evals/{id}", h.deleteEval)
@@ -70,14 +78,17 @@ func (h *Handler) confirmEval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Revision int32 `json:"revision"`
+		Revision               int32 `json:"revision"`
+		ConfirmGrading         bool  `json:"confirm_grading"`
+		ConfirmPairwiseGrading bool  `json:"confirm_pairwise_grading,omitempty"`
+		ConfirmCrossGrading    bool  `json:"confirm_cross_grading"`
 	}
 	if err := httpx.DecodeJSONStrict(r, &req); err != nil {
 		httpx.RespondDecodeError(w, err, "invalid eval confirmation body")
 		return
 	}
 	user, _ := mw.UserFromContext(r.Context())
-	view, err := h.evalSvc.Confirm(r.Context(), user.ID, id, req.Revision)
+	view, err := h.evalSvc.Confirm(r.Context(), user.ID, id, req.Revision, req.ConfirmGrading, req.ConfirmCrossGrading, req.ConfirmPairwiseGrading)
 	if err == nil && view.Status == "draft" {
 		httpx.JSON(w, http.StatusConflict, struct {
 			evalsvc.View
@@ -117,6 +128,74 @@ func (h *Handler) listEvals(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.JSON(w, http.StatusOK, page)
+}
+
+func evalCompareSelector(query url.Values) ([]uuid.UUID, string, bool) {
+	ids, hasIDs := query["ids"]
+	fingerprints, hasFingerprint := query["fingerprint"]
+	if hasIDs == hasFingerprint {
+		return nil, "", false
+	}
+	if hasFingerprint {
+		if len(fingerprints) != 1 || len(fingerprints[0]) != 64 {
+			return nil, "", false
+		}
+		if _, err := hex.DecodeString(fingerprints[0]); err != nil {
+			return nil, "", false
+		}
+		return nil, strings.ToLower(fingerprints[0]), true
+	}
+	if len(ids) != 1 || strings.Count(ids[0], ",") >= 50 {
+		return nil, "", false
+	}
+	values := strings.Split(ids[0], ",")
+	parsed := make([]uuid.UUID, 0, len(values))
+	seen := make(map[uuid.UUID]bool, len(values))
+	for _, value := range values {
+		id, err := uuid.Parse(value)
+		if err != nil || id == uuid.Nil {
+			return nil, "", false
+		}
+		if !seen[id] {
+			seen[id] = true
+			parsed = append(parsed, id)
+		}
+	}
+	return parsed, "", true
+}
+
+func (h *Handler) setEvalWeights(w http.ResponseWriter, r *http.Request) {
+	if credential, ok := mw.CLICredentialFromContext(r.Context()); ok && credential.Scope != clitoken.ScopeUser {
+		httpx.Error(w, http.StatusForbidden, "eval weights require a user-scoped CLI token")
+		return
+	}
+	var req apitypes.EvalWeightRequest
+	if err := httpx.DecodeJSONStrictBounded(r, &req, 1024); err != nil {
+		httpx.RespondDecodeError(w, err, "invalid eval weights")
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	if err := h.evalSvc.SetWeights(r.Context(), user.ID, req); err != nil {
+		writeEvalError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) compareEvals(w http.ResponseWriter, r *http.Request) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	ids, fingerprint, ok := evalCompareSelector(query)
+	if err != nil || !ok {
+		httpx.Error(w, http.StatusBadRequest, "provide up to 50 eval IDs or one SHA-256 fingerprint")
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	comparison, err := h.evalSvc.Compare(r.Context(), user.ID, ids, fingerprint)
+	if err != nil {
+		writeEvalError(w, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, comparison)
 }
 
 func (h *Handler) reportEval(w http.ResponseWriter, r *http.Request) {

@@ -2461,7 +2461,7 @@ for (const [id, status, retry] of [
 }
 // Issue #1324: publication-phase forge parks (the run finished its work; the forge was
 // unreachable while publishing). Open /runs/run-forge-publication-timed (with a wait limit),
-// -timed-nolimit (limit disabled), -hold (limit reached), -hold-custody / -hold-model (other
+// -timed-nolimit (limit disabled), -hold (limit reached), -hold-custody / -hold-model / -hold-auth (other
 // fixed blockers), or -hold-unknown (an unrecognised reason). The -branch fixture has no
 // merge request yet. The forge park count is the pre-clone budget and stays out of these.
 for (const [id, retry, reason, limit, mrIid] of [
@@ -2471,6 +2471,7 @@ for (const [id, retry, reason, limit, mrIid] of [
   ["run-forge-publication-hold", null, "publication_retry_exhausted", 7200, 42],
   ["run-forge-publication-hold-custody", null, "publication_custodian_unavailable", 7200, 42],
   ["run-forge-publication-hold-model", null, "publication_model_required", undefined, null],
+  ["run-forge-publication-hold-auth", null, "publication_forge_auth_rejected", 7200, 42],
   ["run-forge-publication-hold-unknown", null, "publication_future_reason", 7200, 42],
 ] as const) {
   mockRuns.push({

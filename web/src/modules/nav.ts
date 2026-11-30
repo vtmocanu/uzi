@@ -5,6 +5,8 @@
 import { useMemo } from "react";
 import { NAV_SECTIONS, type NavDef, type NavSection } from "../components/navItems";
 import { moduleMotionKey } from "../components/sidebarMotion";
+import { useDemoMode } from "../lib/demoMode";
+import { useDemoShowModules } from "../lib/demoShowModules";
 import { moduleIcon } from "./icons";
 import type { ModuleEntry } from "./manifest";
 import { useModules } from "./registry";
@@ -57,8 +59,19 @@ export function mergeModuleNav(sections: NavSection[], modules: ModuleEntry[]): 
   return merged;
 }
 
-// The merged sections for the current module list; re-renders when the list resolves.
+// Demo mode hides every configured module entry point (issue #4883) unless the per-device
+// "Show modules in demo mode" preference is on. /m/<id> still works: ModulePage reads the
+// registry directly, not these sections.
+export function navSectionsFor(modules: ModuleEntry[], demoMode: boolean, showModules: boolean): NavSection[] {
+  if (demoMode && !showModules) return NAV_SECTIONS;
+  return mergeModuleNav(NAV_SECTIONS, modules);
+}
+
+// The merged sections for the current module list; re-renders when the list resolves or
+// either demo flag changes.
 export function useNavSections(): NavSection[] {
   const { modules } = useModules();
-  return useMemo(() => mergeModuleNav(NAV_SECTIONS, modules), [modules]);
+  const demoMode = useDemoMode();
+  const showModules = useDemoShowModules();
+  return useMemo(() => navSectionsFor(modules, demoMode, showModules), [modules, demoMode, showModules]);
 }

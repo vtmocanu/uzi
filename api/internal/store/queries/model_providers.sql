@@ -54,7 +54,7 @@ WHERE id = @id AND owner_user_id = @owner_user_id::uuid AND retired_at IS NULL
 RETURNING current_revision;
 
 -- name: PruneModelProviderRevisions :execrows
--- Deletes non-current revisions without a run or eval candidate reference (any status).
+-- Deletes non-current revisions without a run or frozen eval candidate or reviewer reference (any status).
 -- Run this after the edit commits so a run or draft that froze the previous revision
 -- under LockModelProviderForShare is visible to this statement.
 DELETE FROM model_provider_revisions rev
@@ -70,7 +70,13 @@ WHERE rev.provider_id = @provider_id
   AND NOT EXISTS (
         SELECT 1 FROM eval_candidates c
          WHERE c.provider_id = rev.provider_id
-           AND c.provider_revision = rev.revision);
+           AND c.provider_revision = rev.revision)
+  AND NOT EXISTS (
+        SELECT 1 FROM evals e WHERE
+          e.grade_config @> jsonb_build_object('lead_reviewer', jsonb_build_object('provider', rev.provider_id),
+                                             'lead_provider_revision', rev.revision)
+          OR e.grade_config @> jsonb_build_object('cross_reviewer', jsonb_build_object('provider', rev.provider_id),
+                                                'cross_provider_revision', rev.revision));
 
 -- name: LockModelProviderForShare :one
 -- The freeze lock for run creation: a creator takes this share lock before it reads the current
@@ -464,7 +470,7 @@ UPDATE model_providers SET retired_at = COALESCE(retired_at, now())
 WHERE id = @id AND owner_user_id IS NULL AND credential_mode IN ('per_user_key', 'operator_key');
 
 -- name: PruneSharedModelProviderRevisions :execrows
--- Applies the same run and eval candidate retention as PruneModelProviderRevisions.
+-- Applies the same run, eval candidate and reviewer retention as PruneModelProviderRevisions.
 -- Run this after the edit commits.
 -- Authorized caller: admin edit.
 DELETE FROM model_provider_revisions rev
@@ -480,7 +486,13 @@ WHERE rev.provider_id = @id
   AND NOT EXISTS (
         SELECT 1 FROM eval_candidates c
          WHERE c.provider_id = rev.provider_id
-           AND c.provider_revision = rev.revision);
+           AND c.provider_revision = rev.revision)
+  AND NOT EXISTS (
+        SELECT 1 FROM evals e WHERE
+          e.grade_config @> jsonb_build_object('lead_reviewer', jsonb_build_object('provider', rev.provider_id),
+                                             'lead_provider_revision', rev.revision)
+          OR e.grade_config @> jsonb_build_object('cross_reviewer', jsonb_build_object('provider', rev.provider_id),
+                                                'cross_provider_revision', rev.revision));
 
 -- name: DeleteSharedProviderKeys :many
 -- Deletes every user's key attached to one shared definition and returns the ids, so the delete's
