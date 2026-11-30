@@ -272,7 +272,7 @@ func TestFixture(t *testing.T) {
 		}
 		os.Exit(0)
 	case "replaced-directory":
-		if writeErr := os.WriteFile(path, []byte(xml), 0o600); writeErr != nil {
+		if writeErr := os.WriteFile(path, []byte(xml), 0o600); writeErr != nil { //nolint:gosec // The launcher supplies the private synthetic report path.
 			os.Exit(99)
 		}
 		dir := filepath.Dir(path)

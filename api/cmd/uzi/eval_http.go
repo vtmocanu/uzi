@@ -57,6 +57,19 @@ func evalHTTP(ctx context.Context, env Env, gf *globalFlags, method, path string
 
 	if resp.StatusCode/100 != 2 {
 		if private {
+			if resp.StatusCode == http.StatusConflict {
+				var failure struct {
+					Reason string `json:"reason"`
+				}
+				if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&failure) == nil {
+					switch failure.Reason {
+					case "holdout_teardown_pending":
+						return nil, uzicli.Exitf(uzicli.ExitConflict, "holdout_teardown_pending: retry after cleanup is confirmed")
+					case "holdout_verification_attempts_exhausted":
+						return nil, uzicli.Exitf(uzicli.ExitConflict, "holdout_verification_attempts_exhausted: replace the attachment before retrying")
+					}
+				}
+			}
 			return nil, evalStatusError(resp.StatusCode, nil)
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))

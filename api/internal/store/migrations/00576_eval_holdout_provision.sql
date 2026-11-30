@@ -43,7 +43,7 @@ CREATE INDEX eval_holdout_attempts_expiry_idx ON eval_holdout_attempts (deadline
 SET LOCAL lock_timeout = '5s';
 SET LOCAL transaction_timeout = '30s';
 
-LOCK TABLE eval_holdout_provisions IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE eval_holdout_attempts, eval_holdout_provisions IN ACCESS EXCLUSIVE MODE;
 -- +goose StatementBegin
 DO $$
 BEGIN

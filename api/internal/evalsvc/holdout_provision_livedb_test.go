@@ -449,5 +449,13 @@ func TestHoldoutProvisionLiveDB(t *testing.T) {
 		if !stopped.Stopped {
 			t.Fatal("no-create attempt remained pending")
 		}
+		exec(t, `UPDATE eval_holdout_provisions SET cleaned_at=clock_timestamp()-interval '25 hours' WHERE attempt_id=$1`, attempt)
+		must(t, svc.maintainHoldoutCustody(ctx))
+		_, err = svc.LoadHoldoutProvision(ctx, attempt)
+		want(t, err, ErrNotFound)
+		_, err = svc.StopHoldoutProvision(ctx, attempt, 0)
+		want(t, err, ErrStateConflict)
+		_, err = svc.LoadHoldoutProvision(ctx, attempt)
+		want(t, err, ErrNotFound)
 	})
 }

@@ -201,8 +201,9 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 			go func() { launches <- New(pool, nil, nil).ReserveHoldoutLaunch(ctx, id) }()
 		}
 		first, second := <-launches, <-launches
-		if !((first == nil && errors.Is(second, ErrStateConflict)) ||
-			(second == nil && errors.Is(first, ErrStateConflict))) {
+		firstWon := first == nil && errors.Is(second, ErrStateConflict)
+		secondWon := second == nil && errors.Is(first, ErrStateConflict)
+		if !firstWon && !secondWon {
 			t.Fatalf("competing launch reservations: %v, %v", first, second)
 		}
 		wantError(t, svc.FinishHoldoutVerification(ctx, stale, red), ErrStateConflict)

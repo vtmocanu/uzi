@@ -132,6 +132,7 @@ func (h *holdoutCLIRouteHarness) wantReceipt(t *testing.T, expected uuid.UUID) {
 			bytes.Contains(done.stdout, []byte("private <fixture>")) || bytes.Contains(done.stdout, []byte("Fixture.Red")) {
 			t.Fatal("compiled CLI did not return the pinned, sanitized red receipt")
 		}
+		t.Log("compiled CLI queued verification and returned the exact sanitized red receipt through the TLS route and fake-backed worker")
 	case <-time.After(20 * time.Second):
 		t.Fatal("compiled CLI did not receive the terminal holdout receipt")
 	}

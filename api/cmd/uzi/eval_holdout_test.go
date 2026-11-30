@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/vtmocanu/uzi/api/internal/evalholdout"
 	"github.com/vtmocanu/uzi/api/internal/uzicli"
@@ -102,6 +104,71 @@ func TestEvalHoldoutVerify(t *testing.T) {
 				t.Errorf("exit = %d, expected public holdout metadata only", code)
 			}
 		})
+	}
+}
+
+type holdoutTestTransport func(*http.Request) (*http.Response, error)
+
+func (roundTrip holdoutTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return roundTrip(r)
+}
+
+func TestEvalHoldoutVerifyPollsThroughLaunchDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := fakeEnv(nil)
+		client := &http.Client{Transport: holdoutTestTransport(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPost {
+				return &http.Response{
+					StatusCode: http.StatusAccepted,
+					Body:       io.NopCloser(strings.NewReader(`{"attempt_id":"` + evalHoldoutAttempt + `","verification":"pending","version":2,"revision":3}`)),
+				}, nil
+			}
+			// The server admits launch just before the 300-second preparation
+			// deadline and can accept results for another 185 seconds.
+			select {
+			case <-time.After(483 * time.Second):
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"attempt_id":"` + evalHoldoutAttempt + `","verification":"red","version":2,"revision":3}`)),
+				}, nil
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		})}
+		env.NewClient = func(uzicli.Settings) uzicli.Client {
+			return &uzicli.HTTPClient{BaseURL: "https://api.example.test", Token: "uzc_test", HTTP: client}
+		}
+		out, _, code := runCLI(t, env, "eval", "holdout", "verify", evalTestID, "--json")
+		if code != uzicli.ExitOK || !strings.Contains(out, `"verification": "red"`) {
+			t.Fatalf("late valid settlement did not appear in the receipt, exit=%d", code)
+		}
+	})
+}
+
+func TestEvalHoldoutVerifyDistinguishesRetryFromExhaustion(t *testing.T) {
+	for _, reason := range []string{"holdout_teardown_pending", "holdout_verification_attempts_exhausted"} {
+		t.Run(reason, func(t *testing.T) {
+			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = io.WriteString(w, `{"reason":"`+reason+`","error":"private diagnostic"}`)
+			}, false, "holdout", "verify", evalTestID)
+			if code != uzicli.ExitConflict || !strings.Contains(stderr, reason) || strings.Contains(out+stderr, "private diagnostic") {
+				t.Fatal("private retry status was not exposed by its closed reason")
+			}
+		})
+	}
+}
+
+func TestEvalDeleteReportsPendingHoldoutCleanup(t *testing.T) {
+	code, _, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete || r.URL.Path != "/api/evals/"+evalTestID {
+			t.Error("unexpected deletion request")
+		}
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"reason":"holdout_teardown_pending","error":"holdout cleanup is pending"}`)
+	}, false, "delete", evalTestID)
+	if code != uzicli.ExitConflict || !strings.Contains(stderr, "holdout_teardown_pending") {
+		t.Fatal("delete did not expose the retryable holdout cleanup status")
 	}
 }
 

@@ -371,9 +371,10 @@ func (s *Service) StopHoldoutProvision(ctx context.Context, attempt uuid.UUID, r
 		return HoldoutProvision{}, ErrInvalidRequest
 	}
 	return holdoutProvisionTx(ctx, s, func(ctx context.Context, tx pgx.Tx) (HoldoutProvision, error) {
-		var hasCustody bool
-		err := tx.QueryRow(ctx, `SELECT pod_uid IS NOT NULL OR join_token_hash IS NOT NULL OR profile_verified_at IS NOT NULL
-			FROM eval_holdout_attempts WHERE id=$1 FOR UPDATE NOWAIT`, attempt).Scan(&hasCustody)
+		var hasCustody, cleaned bool
+		err := tx.QueryRow(ctx, `SELECT pod_uid IS NOT NULL OR join_token_hash IS NOT NULL OR profile_verified_at IS NOT NULL,
+			teardown_confirmed_at IS NOT NULL
+			FROM eval_holdout_attempts WHERE id=$1 FOR UPDATE NOWAIT`, attempt).Scan(&hasCustody, &cleaned)
 		attemptExists := err == nil
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return HoldoutProvision{}, err
@@ -383,7 +384,7 @@ func (s *Service) StopHoldoutProvision(ctx context.Context, attempt uuid.UUID, r
 			if revision != 0 {
 				return HoldoutProvision{}, ErrRevisionConflict
 			}
-			if hasCustody {
+			if hasCustody || cleaned {
 				return HoldoutProvision{}, ErrStateConflict
 			}
 			p, err = scanHoldoutProvision(tx.QueryRow(ctx, `INSERT INTO eval_holdout_provisions (attempt_id,namespace,stopping)
