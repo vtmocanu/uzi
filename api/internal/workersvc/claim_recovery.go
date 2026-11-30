@@ -782,10 +782,24 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		if payload != nil && payload.ResumeGateRetainable != nil {
 			final := false
 			if live, ok := q.(pgxClaimFinishTx); ok {
-				var rerr error
-				if final, rerr = gateRetainable(ctx, live.Queries, locked, payload); rerr != nil {
-					slog.Warn("workersvc: final gate retainable derivation", "run_id", locked.ID, "error", rerr)
-					final = false
+				// The read runs in a savepoint so a server-side SQL error cannot leave the claim
+				// transaction aborted (25P02) and fail the later statements and Commit.
+				sp, berr := live.tx.Begin(ctx)
+				if berr != nil {
+					slog.Warn("workersvc: final gate retainable savepoint", "run_id", locked.ID, "error", berr)
+				} else {
+					var rerr error
+					final, rerr = gateRetainable(ctx, store.New(sp), locked, payload)
+					if rerr != nil {
+						slog.Warn("workersvc: final gate retainable derivation", "run_id", locked.ID, "error", rerr)
+						final = false
+						if rbErr := sp.Rollback(ctx); rbErr != nil {
+							slog.Warn("workersvc: final gate retainable savepoint rollback", "run_id", locked.ID, "error", rbErr)
+						}
+					} else if cerr := sp.Commit(ctx); cerr != nil {
+						slog.Warn("workersvc: final gate retainable savepoint release", "run_id", locked.ID, "error", cerr)
+						final = false
+					}
 				}
 			}
 			payload.ResumeGateRetainable = &final

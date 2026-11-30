@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/capability"
@@ -218,6 +219,9 @@ func gateRetainable(ctx context.Context, q gateRetainableReader, run store.Run, 
 		return false, nil
 	}
 	rev, err := q.GetRunGatePresentationRevision(ctx, store.GetRunGatePresentationRevisionParams{RunID: run.ID, PresentationID: id})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil // an unpublished id is a plain negative
+	}
 	if err != nil {
 		return false, err
 	}
