@@ -102,7 +102,7 @@ func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting 
 		t.Fatal(err)
 	}
 
-	var discoveries, updates atomic.Int32
+	var discoveries, updates, uploadDiscoveries atomic.Int32
 	var failReadback atomic.Bool
 	backendPath := filepath.Join(strings.TrimSpace(string(git("", "--exec-path"))), "git-http-backend")
 	if _, err := os.Stat(backendPath); err != nil {
@@ -114,9 +114,12 @@ func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting 
 			w.WriteHeader(discoveryStatus)
 			return
 		}
-		if r.URL.Query().Get("service") == "git-upload-pack" && failReadback.Load() {
-			w.WriteHeader(http.StatusBadGateway)
-			return
+		if r.URL.Query().Get("service") == "git-upload-pack" {
+			uploadDiscoveries.Add(1)
+			if failReadback.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 		}
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git-receive-pack") {
 			updates.Add(1)
@@ -217,9 +220,13 @@ func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting 
 			t.Fatalf("lost reply did not keep pending custody: stage=%s reason=%s updates=%d", retry.Stage, retry.Reason.String, updates.Load())
 		}
 		failReadback.Store(false)
+		beforeReconcile := uploadDiscoveries.Load()
 		fixture.exec(`UPDATE eval_publications SET next_attempt_at=clock_timestamp() WHERE id=$1`, first.ID)
 		if err := r.process(ctx, read()); err != nil {
 			t.Fatal(err)
+		}
+		if reads := uploadDiscoveries.Load() - beforeReconcile; reads != 1 {
+			t.Fatalf("ambiguous generation made %d upload discoveries, want one reconciliation read", reads)
 		}
 		held := read()
 		tip, exists, err := pushbroker.ReadEvalTip(ctx, pushbroker.ListRefsOptions{CloneURL: code.url}, first.SourceRef)
