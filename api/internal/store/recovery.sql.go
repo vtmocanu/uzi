@@ -2641,6 +2641,7 @@ INSERT INTO recovery_captures
 SELECT h.id, $1, $2, $3, $4::text,
        $5, $6, $7, 'preparing', $8::text
 FROM recovery_custody_holds h
+JOIN runs r ON r.id = h.run_id AND r.kind <> 'eval_holdout'
 WHERE h.run_id = $1
   AND h.user_id = $2
   AND h.original_worker_id = $3
