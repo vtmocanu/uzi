@@ -69,8 +69,9 @@ publication is independent. Implementation and validation leave
   Apply the overlay without following symlinks or changing any candidate-touched
   path or directory topology. Replace a base file only after matching its
   expected content. Mount the resulting tree read-only.
-- Add an admin-only holdout image allowlist through the API and CLI
-  (`uzi admin holdout-image add|list|remove`); its web admin page ships with the
+- Add an admin-only holdout image allowlist. The CLI exposes only
+  `uzi admin holdout-image list`. The add and remove API endpoints require an
+  admin browser session and CSRF protection. The admin page ships with the
   Evals tab (#4814). Admins allowlist immutable image digests. Owners choose one approved digest
   before verifying an eval. Use that exact image's embedded tools and offline
   dependency inputs exclusively. The controller prepares the pinned image
@@ -192,7 +193,7 @@ stale pod receive no bundle, and the capability defaults off.
 
 ### M2. Check frozen trial artifacts and report results
 
-**Blocked by** M1.
+**Blocked by** M1. Dispatch as a separate run after M1 is reviewed and merged.
 
 Require a matching receipt at confirm. Execute the verified holdout against
 eligible frozen trials and show its separate result and joined pass rule
@@ -208,6 +209,9 @@ Document the owner-held live isolation issue as the gate to enablement.
 
 ## Decision Log
 
+- Keep admin CLI access read-only under PRD #64 Decision 5. M1 provides the
+  image list CLI and browser-session add and remove API endpoints. The admin
+  page follows with #4814.
 - Use owner-curated file manifests to make extraction, validation and secrecy
   auditable. Only the grader-independent holdout compartment reads the tests.
 - Reuse run-bound hosted provisioning and the private rootless sidecar. The
