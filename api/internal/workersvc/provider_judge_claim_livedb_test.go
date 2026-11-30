@@ -3,6 +3,7 @@ package workersvc
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -717,25 +718,127 @@ func TestProviderJudgeClaimSignalScrubsKeyBeforeClipLiveDB(t *testing.T) {
 // provider rung (CountOnlineWorkersSatisfyingProvider with the run's kind), not reasonNoCrossCheckWorker.
 // It clears once a capable worker is online.
 func TestQueuedReasonNoCodexProviderCheckerCapableWorkerLiveDB(t *testing.T) {
-	e := setupInterlockLiveDB(t)
-	svc := e.permitService(t)
-	row := func(runID [16]byte) store.ListActiveRunsForHealthRow {
-		return store.ListActiveRunsForHealthRow{ID: runID, UserID: e.userID, Status: "queued", Health: healthOK, Harness: harnessCodex, Kind: runkind.CrossCheck,
-			ModelProviderKeyMode: pgtype.Text{String: "user_key", Valid: true}}
+	f := laneFixture(t)
+	ctx, svc := f.env.ctx, f.svc
+	// A real Codex provider (openai_responses, bearer, default map) with a sealed key, owned by the child's owner.
+	prov, err := f.env.q.InsertModelProvider(ctx, store.InsertModelProviderParams{OwnerUserID: f.userID, Name: "codex-" + uuid.NewString(), Engine: "codex"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	run := e.seedQueuedRun(t, nil, nil)
-	w := e.seedWorker(t, append([]string{capability.CrossCheckV1}, pjCodexBaseCaps...))
-	got := svc.queuedReason(e.ctx, time.Now(), row(run), thWithLimit(testCustodyLimit))
-	if got != reasonNoProviderCapableWorker {
-		t.Fatalf("queuedReason with only codex_provider_v1 workers = %q, want %q", got, reasonNoProviderCapableWorker)
+	if err := f.env.q.InsertModelProviderRevision(ctx, store.InsertModelProviderRevisionParams{ProviderID: prov.ID, Revision: 1, Protocol: "openai_responses",
+		BaseUrl: pvBase, AuthStyle: "bearer", ModelMap: []byte(`{"default":{"model":"gateway"}}`)}); err != nil {
+		t.Fatal(err)
 	}
-	e.exec(t, `UPDATE workers SET protocol_capabilities = $2 WHERE id = $1`, w, append([]string{capability.CrossCheckV1}, pjCodexJudgeCaps()...))
+	key, err := f.env.q.InsertProviderKeySecret(ctx, store.InsertProviderKeySecretParams{UserID: f.userID, Label: prov.ID.String(), Ciphertext: []byte("ct"), SealedWith: "master",
+		ProviderID: pgtype.UUID{Bytes: prov.ID, Valid: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keyRev int64
+	if err := f.env.pool.QueryRow(ctx, `SELECT enablement_rev FROM user_secrets WHERE id=$1`, key.ID).Scan(&keyRev); err != nil {
+		t.Fatal(err)
+	}
+	// ONE statement binds the persisted plan-stage checker child to the provider and clears the vendor
+	// Codex columns (the exclusivity check forbids both at once).
+	f.env.exec(`UPDATE runs SET model_provider_id=$2, model_provider_revision=1, model_provider_key_mode='user_key',
+		model_provider_key_secret_id=$3, model_provider_key_rev=$4, codex_secret_id=NULL, codex_auth_mode=NULL WHERE id=$1`, f.runID, prov.ID, key.ID, keyRev)
+	want := bindingParams{
+		ProviderID: pgtype.UUID{Bytes: prov.ID, Valid: true},
+		Revision:   pgtype.Int4{Int32: 1, Valid: true},
+		KeyMode:    pgtype.Text{String: "user_key", Valid: true},
+		KeySecret:  pgtype.UUID{Bytes: key.ID, Valid: true},
+		KeyRev:     pgtype.Int8{Int64: keyRev, Valid: true},
+	}
+	child := mustRun(t, f.env, f.runID)
+	if child.Kind != runkind.CrossCheck || child.Harness != harnessCodex || child.Status != "queued" {
+		t.Fatalf("child kind=%q harness=%q status=%q, want a queued codex cross_check", child.Kind, child.Harness, child.Status)
+	}
+	if got := bindingOfRun(child); got != want {
+		t.Fatalf("persisted provider binding = %+v, want %+v", got, want)
+	}
+	if child.CodexSecretID.Valid || child.CodexAuthMode.Valid {
+		t.Fatalf("persisted child kept vendor Codex columns: secret=%v mode=%v", child.CodexSecretID, child.CodexAuthMode)
+	}
+	// check returns the health projection and reason exactly as queuedReason consumes them.
+	check := func() (*healthEligibilityResult, string) {
+		now := time.Now()
+		rows, lerr := f.env.q.ListActiveRunsForHealth(ctx, CodexCuratedModels())
+		if lerr != nil {
+			t.Fatal(lerr)
+		}
+		var r store.ListActiveRunsForHealthRow
+		found := false
+		for _, row := range rows {
+			if row.ID == f.runID {
+				r, found = row, true
+			}
+		}
+		if !found {
+			t.Fatal("child missing from ListActiveRunsForHealth")
+		}
+		if r.ModelProviderKeyMode != want.KeyMode || r.Kind != runkind.CrossCheck || r.Harness != harnessCodex {
+			t.Fatalf("health row kind=%q harness=%q key mode=%v, want a provider-bound codex cross_check", r.Kind, r.Harness, r.ModelProviderKeyMode)
+		}
+		th := thWithLimit(testCustodyLimit)
+		counts, perr := svc.workerEligibilityForHealth(ctx, now, f.runID, svc.capabilityAwareOn(ctx))
+		proj := &healthEligibilityResult{counts: counts, err: perr}
+		reason := svc.queuedReasonWithEligibility(ctx, now, r, th, proj)
+		if direct := svc.queuedReason(ctx, now, r, th); direct != reason {
+			t.Fatalf("queuedReason = %q, but the shared projection gave %q", direct, reason)
+		}
+		return proj, reason
+	}
+	noCapable := func(step string) {
+		t.Helper()
+		proj, reason := check()
+		if proj.err != nil {
+			t.Fatalf("%s: eligibility projection errored: %v", step, proj.err)
+		}
+		if proj.counts.StrictEligible != 0 || proj.counts.Claimable != 0 {
+			t.Fatalf("%s: counts = %+v, want StrictEligible=0 and Claimable=0", step, proj.counts)
+		}
+		if reason != reasonNoProviderCapableWorker {
+			t.Fatalf("%s: queuedReason = %q, want %q", step, reason, reasonNoProviderCapableWorker)
+		}
+	}
+	setCaps := func(extra ...string) {
+		var base []string
+		if err := f.env.pool.QueryRow(ctx, `SELECT protocol_capabilities FROM workers WHERE id=$1`, f.workerID).Scan(&base); err != nil {
+			t.Fatal(err)
+		}
+		f.env.exec(`UPDATE workers SET protocol_capabilities=$2, last_heartbeat_at=now() WHERE id=$1`, f.workerID, append(base, extra...))
+	}
+	// The fixture worker's existing caps plus the Codex provider trio, without the checker capability.
+	setCaps(codexProviderTrioMissing(ctx, t, f)...)
+	noCapable("provider trio only")
 	// The judge capability alone does not satisfy a checker.
-	if got := svc.queuedReason(e.ctx, time.Now(), row(run), thWithLimit(testCustodyLimit)); got != reasonNoProviderCapableWorker {
-		t.Fatalf("queuedReason with a judge-capable worker = %q, want %q", got, reasonNoProviderCapableWorker)
+	setCaps(capability.CodexProviderJudgeV1)
+	noCapable("provider trio plus judge capability")
+	setCaps(capability.CodexProviderCheckerV1)
+	proj, reason := check()
+	if proj.err != nil {
+		t.Fatalf("checker-capable worker: eligibility projection errored: %v", proj.err)
 	}
-	e.exec(t, `UPDATE workers SET protocol_capabilities = $2 WHERE id = $1`, w, append(append([]string{capability.CrossCheckV1}, pjCodexBaseCaps...), capability.CodexProviderCheckerV1))
-	if got := svc.queuedReason(e.ctx, time.Now(), row(run), thWithLimit(testCustodyLimit)); got == reasonNoProviderCapableWorker {
-		t.Fatalf("queuedReason with a checker-capable worker = %q, want no provider capability reason", got)
+	if proj.counts.StrictEligible < 1 || proj.counts.Claimable < 1 {
+		t.Fatalf("checker-capable worker: counts = %+v, want StrictEligible>=1 and Claimable>=1 after adding %s", proj.counts, capability.CodexProviderCheckerV1)
 	}
+	if reason != reasonPlanCrossCheckWaiting {
+		t.Fatalf("checker-capable worker: queuedReason = %q, want %q", reason, reasonPlanCrossCheckWaiting)
+	}
+}
+
+// codexProviderTrioMissing returns the codexProviderTrio capabilities the fixture worker does not already advertise.
+func codexProviderTrioMissing(ctx context.Context, t *testing.T, f crossCheckContentionFixture) []string {
+	t.Helper()
+	var have []string
+	if err := f.env.pool.QueryRow(ctx, `SELECT protocol_capabilities FROM workers WHERE id=$1`, f.workerID).Scan(&have); err != nil {
+		t.Fatal(err)
+	}
+	var missing []string
+	for _, c := range codexProviderTrio {
+		if !slices.Contains(have, c) {
+			missing = append(missing, c)
+		}
+	}
+	return missing
 }
