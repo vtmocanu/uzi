@@ -157,9 +157,10 @@ func operatorSelectedClaude(fx *clFix) *opDef {
 
 // TestOperatorSourceIsRefusedByTheClaudeCheckerLaneLiveDB pins the existing blanket refusal (R12: no new
 // mode column on GetUserProviderLaneSources, PRD D27): the lane read reports an organization-funded
-// selection exactly as it reports a personal one, so checkerLaneDecision refuses a Claude checker for it, and
-// a Codex checker under an organization-funded Claude lead (no Codex source) is refused at creation with no
-// child. PRD #4322 M2 lifts the Claude-checker refusal and flips the Claude rows here.
+// selection exactly as it reports a personal one, so checkerLaneDecision refuses a Claude checker for it, while
+// a Codex checker under an organization-funded Claude lead (no Codex source) takes the vendor Codex lane and
+// gets a vendor child, as for a personal Claude provider since #4822. PRD #4322 M2 lifts the Claude-checker
+// refusal and flips the Claude rows here.
 func TestOperatorSourceIsRefusedByTheClaudeCheckerLaneLiveDB(t *testing.T) {
 	t.Run("the lane read decides a Claude checker refused", func(t *testing.T) {
 		fx := newCLFix(t)
@@ -176,12 +177,12 @@ func TestOperatorSourceIsRefusedByTheClaudeCheckerLaneLiveDB(t *testing.T) {
 				t.Errorf("leadBound=%t: Claude checker decision = %d, want Refused", leadBound, got)
 			}
 		}
-		if got := checkerLaneDecision(true, HarnessCodex, sources); got != checkerLaneRefused {
-			t.Errorf("Codex checker under the organization-funded lead = %d, want Refused", got)
+		if got := checkerLaneDecision(true, HarnessCodex, sources); got != checkerLaneVendor {
+			t.Errorf("Codex checker under the organization-funded lead = %d, want Vendor", got)
 		}
 	})
 	for _, stage := range []string{"plan", "code"} {
-		t.Run(stage+"/creation under an organization-funded lead is refused with no child", func(t *testing.T) {
+		t.Run(stage+"/creation under an organization-funded lead gets a vendor Codex child", func(t *testing.T) {
 			fx := newCLFix(t)
 			operatorSelectedClaude(fx)
 			lead := fx.lead(stage, true)
@@ -189,9 +190,8 @@ func TestOperatorSourceIsRefusedByTheClaudeCheckerLaneLiveDB(t *testing.T) {
 				t.Fatalf("lead key mode = %q, want operator_key", lead.ModelProviderKeyMode.String)
 			}
 			w := fx.worker(clCaps(append(clProviderCaps, clCheckerCap)...))
-			before := fx.runCount()
 			cc, err := fx.submit(w, lead.ID, stage)
-			fx.wantUnavailable(stage, cc, err, before)
+			fx.wantVendorChild(cc, err)
 		})
 	}
 }

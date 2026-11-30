@@ -208,8 +208,10 @@ var visibilityTable = map[string]visEntry{
 		grantAware: true, callers: []string{"workersvc/run_provider_names.go"}},
 	"ListVisibleProviders": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["ListVisibleProviders"],
 		grantAware: true, callers: []string{"handler/providers.go"}},
+	// evalsvc/credential.go (eval candidate freeze) takes LockModelProviderForShare first, which admits no
+	// operator_key definition, so an organization-funded selection is refused before this grant-aware read.
 	"GetVisibleProviderForUse": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["GetVisibleProviderForUse"],
-		grantAware: true, callers: []string{"handler/providers.go", "handler/providers_probe.go", "handler/providers_source.go"}},
+		grantAware: true, callers: []string{"evalsvc/credential.go", "handler/providers.go", "handler/providers_probe.go", "handler/providers_source.go"}},
 	// The select lock (R6): FOR SHARE, the same predicate; the grant and usability are re-read by a separate
 	// statement after it (a locking statement's own predicate sees its pre-wait snapshot).
 	"LockProviderForSelect": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["LockProviderForSelect"],
