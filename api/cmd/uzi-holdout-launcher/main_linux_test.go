@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -70,6 +71,51 @@ func TestLauncherRefusesNonQuiescentBuild(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(l.scratch); err != nil || len(entries) != 0 {
 		t.Fatalf("scratch touched with active build descendants: %v %v", entries, err)
+	}
+}
+
+func TestStopBuildDescendants(t *testing.T) {
+	var calls []string
+	reaped := false
+	kill := func(pid int, signal unix.Signal) error {
+		if pid != -1 {
+			t.Fatalf("kill targeted PID %d", pid)
+		}
+		switch signal {
+		case unix.SIGKILL:
+			calls = append(calls, "kill")
+			return nil
+		case 0:
+			calls = append(calls, "probe")
+			if !reaped {
+				t.Fatal("probed process absence before reaping")
+			}
+			return unix.ESRCH
+		default:
+			t.Fatalf("unexpected signal %v", signal)
+			return unix.EINVAL
+		}
+	}
+	wait := func(pid int, status *unix.WaitStatus, options int, usage *unix.Rusage) (int, error) {
+		if pid != -1 || options != unix.WNOHANG || status != nil || usage != nil {
+			t.Fatal("expected a nonblocking reap for any child")
+		}
+		calls = append(calls, "reap")
+		if reaped {
+			return -1, unix.ECHILD
+		}
+		reaped = true
+		return 42, nil
+	}
+
+	if stopBuildDescendants(2, kill, wait) || len(calls) != 0 {
+		t.Fatal("attempted namespace-wide cleanup outside PID 1")
+	}
+	if !stopBuildDescendants(1, kill, wait) {
+		t.Fatal("refused a quiescent private namespace")
+	}
+	if want := []string{"kill", "reap", "kill", "reap", "probe"}; !slices.Equal(calls, want) {
+		t.Fatalf("got %v, want %v", calls, want)
 	}
 }
 

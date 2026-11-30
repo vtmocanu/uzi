@@ -53,7 +53,10 @@ func main() {
 		os.Exit(1)
 	}
 
-	l := launcher{stage: "/stage", scratch: "/scratch", binPath: executablePath, quiesce: stopBuildDescendants}
+	l := launcher{
+		stage: "/stage", scratch: "/scratch", binPath: executablePath,
+		quiesce: func() bool { return stopBuildDescendants(os.Getpid(), unix.Kill, unix.Wait4) },
+	}
 	if err := l.serve(os.Args[1:], os.Stdin, os.Stdout); err != nil {
 		os.Exit(1)
 	}
@@ -125,17 +128,20 @@ func (l launcher) run(input io.Reader) outcome {
 // PID 1 owns the private container PID namespace and adopts orphaned children.
 // Signal the namespace as a whole so setsid and process-group changes cannot
 // leave a build descendant running when the test's report path is created.
-func stopBuildDescendants() bool {
-	if os.Getpid() != 1 {
+func stopBuildDescendants(namespacePID int,
+	kill func(int, unix.Signal) error,
+	wait func(int, *unix.WaitStatus, int, *unix.Rusage) (int, error),
+) bool {
+	if namespacePID != 1 {
 		return false
 	}
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		if err := unix.Kill(-1, unix.SIGKILL); err != nil && err != unix.ESRCH {
+		if err := kill(-1, unix.SIGKILL); err != nil && err != unix.ESRCH {
 			return false
 		}
-		pid, err := unix.Wait4(-1, nil, unix.WNOHANG, nil)
-		if err == unix.ECHILD && unix.Kill(-1, 0) == unix.ESRCH {
+		pid, err := wait(-1, nil, unix.WNOHANG, nil)
+		if err == unix.ECHILD && kill(-1, 0) == unix.ESRCH {
 			return true
 		}
 		if err != nil && err != unix.ECHILD && err != unix.EINTR {
