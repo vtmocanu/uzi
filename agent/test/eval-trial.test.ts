@@ -374,12 +374,16 @@ test("eval artifact upload retries identical bytes and sends size-only oversize"
 describe("eval worker delivery", () => {
   const requests: Request[] = [];
   let refuseMessages = false;
+  let observeArtifactUpload: (() => void) | undefined;
   installHarness({
     fetch: async (url, init) => {
       const call = new Request(url, init);
       requests.push(call);
       const path = new URL(call.url).pathname;
-      if (path.endsWith("/eval-artifact")) return new Response(null, { status: 204 });
+      if (path.endsWith("/eval-artifact")) {
+        observeArtifactUpload?.();
+        return new Response(null, { status: 204 });
+      }
       if (refuseMessages && path.endsWith("/messages")) return new Response(null, { status: 503 });
       return fetch(url, init);
     },
@@ -520,19 +524,29 @@ describe("eval worker delivery", () => {
       if (hasGitleaks && (outcome === "artifact" || outcome === "limit_wait" || outcome === "publication_finding")) {
         restartGitCache({ gitleaksBin: "/usr/local/bin/gitleaks" });
       }
-      let scanTimeout: AbortSignal | undefined;
+      let timedOutAtUpload = false;
       if (outcome === "publication_timeout") {
         const executable = path.join(fx.dataDir, "publication-timeout-scanner");
+        const marker = "publication-scanner-started";
         fs.writeFileSync(executable, `#!${process.execPath}
+require("node:fs").writeFileSync(${JSON.stringify(path.join(fx.dataDir, marker))}, "");
 process.stdin.resume();
 setInterval(() => {}, 1000);
 `, { mode: 0o700 });
         restartGitCache({ gitleaksBin: executable });
-        const timeout = AbortSignal.timeout.bind(AbortSignal);
-        t.mock.method(AbortSignal, "timeout", (ms: number) => {
-          if (ms !== 10_000) return timeout(ms);
-          scanTimeout = timeout(250);
-          return scanTimeout;
+        const deadline = new AbortController();
+        observeArtifactUpload = () => { timedOutAtUpload = deadline.signal.aborted; };
+        t.after(() => { observeArtifactUpload = undefined; });
+        const scan = git.scanEvalPublication.bind(git);
+        t.mock.method(git, "scanEvalPublication", async (inputs: Parameters<typeof scan>[0], signal: AbortSignal) => {
+          const watcher = fs.watch(fx.dataDir, (_event, name) => {
+            if (name === marker) deadline.abort(new DOMException("Scan deadline elapsed", "TimeoutError"));
+          });
+          try {
+            return await scan(inputs, AbortSignal.any([signal, deadline.signal]));
+          } finally {
+            watcher.close();
+          }
         });
       }
       if (outcome === "scan_error") t.mock.method(git, "scanObjectsForRunEnv", async () => ({ trusted: false, reason: "fixture" }));
@@ -630,7 +644,7 @@ setInterval(() => {}, 1000);
         assert.equal(uploads.length, 1, JSON.stringify(states.at(-1)));
         const upload = requests.find(call => call.url.endsWith("/eval-artifact"))!;
         if (outcome === "publication_timeout") {
-          assert.equal(scanTimeout?.reason?.name, "TimeoutError");
+          assert.equal(timedOutAtUpload, true, "the scanner starts and times out before upload");
         }
         if (outcome === "publication_finding" || outcome === "publication_timeout") {
           assert.equal(upload.headers.get("X-Eval-Publication-Scan"), null);
