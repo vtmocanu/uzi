@@ -6,6 +6,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -208,6 +209,9 @@ func (l HoldoutLifecycle) observe(ctx context.Context, intent HoldoutIntent, exp
 	if !intent.StopRequested {
 		if present && intent.Create == HoldoutCreateSucceeded && pod.DeletionTimestamp == nil &&
 			pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded {
+			if !holdoutPodShapeMatches(expected, pod) {
+				return HoldoutProgress{}, errors.New("observed holdout pod has unsupported shape")
+			}
 			return HoldoutProgress{PodUID: intent.PodUID}, nil
 		}
 		return HoldoutProgress{}, nil
@@ -241,6 +245,48 @@ func (l HoldoutLifecycle) observe(ctx context.Context, intent HoldoutIntent, exp
 		return HoldoutProgress{}, errors.New("delete holdout join Secret")
 	}
 	return HoldoutProgress{}, nil
+}
+
+// Check the authorization-critical settings on the observed pod. Kubernetes
+// supplies defaults for unrelated fields, so a full spec comparison would
+// also reject an unmodified pod. Node and cgroup evidence are separate checks.
+func holdoutPodShapeMatches(expected, observed *corev1.Pod) bool {
+	want, got := &expected.Spec, &observed.Spec
+	return !got.HostNetwork && !got.HostPID && !got.HostIPC &&
+		(got.ShareProcessNamespace == nil || !*got.ShareProcessNamespace) &&
+		got.AutomountServiceAccountToken != nil && !*got.AutomountServiceAccountToken &&
+		got.EnableServiceLinks != nil && !*got.EnableServiceLinks &&
+		len(got.EphemeralContainers) == 0 &&
+		got.RestartPolicy == want.RestartPolicy &&
+		apiequality.Semantic.DeepEqual(got.ActiveDeadlineSeconds, want.ActiveDeadlineSeconds) &&
+		apiequality.Semantic.DeepEqual(got.SecurityContext, want.SecurityContext) &&
+		apiequality.Semantic.DeepEqual(got.Volumes, want.Volumes) &&
+		apiequality.Semantic.DeepEqual(got.NodeSelector, want.NodeSelector) &&
+		apiequality.Semantic.DeepEqual(got.RuntimeClassName, want.RuntimeClassName) &&
+		holdoutContainersMatch(want.Containers, got.Containers) &&
+		holdoutContainersMatch(want.InitContainers, got.InitContainers)
+}
+
+func holdoutContainersMatch(want, got []corev1.Container) bool {
+	if len(want) != len(got) {
+		return false
+	}
+	for i, a := range want {
+		b := got[i]
+		if a.Name != b.Name || a.Image != b.Image ||
+			!apiequality.Semantic.DeepEqual(a.Command, b.Command) ||
+			!apiequality.Semantic.DeepEqual(a.Args, b.Args) ||
+			!apiequality.Semantic.DeepEqual(a.Env, b.Env) ||
+			!apiequality.Semantic.DeepEqual(a.EnvFrom, b.EnvFrom) ||
+			!apiequality.Semantic.DeepEqual(a.SecurityContext, b.SecurityContext) ||
+			!apiequality.Semantic.DeepEqual(a.RestartPolicy, b.RestartPolicy) ||
+			!apiequality.Semantic.DeepEqual(a.VolumeMounts, b.VolumeMounts) ||
+			!apiequality.Semantic.DeepEqual(a.Resources, b.Resources) ||
+			len(b.VolumeDevices) != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (l HoldoutLifecycle) proveStopped(ctx context.Context, intent HoldoutIntent, name string, pod *corev1.Pod, present bool) error {

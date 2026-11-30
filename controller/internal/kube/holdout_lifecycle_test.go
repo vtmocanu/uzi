@@ -192,6 +192,46 @@ func TestHoldoutLifecycleTerminalUIDAndCleanup(t *testing.T) {
 	}
 }
 
+func TestHoldoutLifecycleRefusesModifiedPodShape(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		modify func(*corev1.Pod)
+	}{
+		{"rootful daemon", func(p *corev1.Pod) {
+			p.Spec.InitContainers[1].SecurityContext.RunAsUser = ptr(int64(0))
+			p.Spec.InitContainers[1].SecurityContext.RunAsNonRoot = ptr(false)
+		}},
+		{"node profile", func(p *corev1.Pod) {
+			p.Spec.NodeSelector = map[string]string{"profile": "different"}
+		}},
+		{"host PID namespace", func(p *corev1.Pod) { p.Spec.HostPID = true }},
+		{"unexpected writable volume", func(p *corev1.Pod) {
+			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts,
+				corev1.VolumeMount{Name: "unexpected", MountPath: "/extra"})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, client, store := holdoutLifecycleFixture()
+			client.PrependReactor("create", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+				created := action.(ktesting.CreateAction).GetObject().(*corev1.Pod).DeepCopy()
+				created.UID = "modified-uid"
+				tc.modify(created)
+				return true, created, client.Tracker().Add(created)
+			})
+			requireHoldoutPending(t, holdoutPass(t, l, store, false))
+			got, err := l.Reconcile(t.Context(), store.intent.Spec.AttemptID, false)
+			requireHoldoutPending(t, got)
+			if err == nil {
+				t.Fatal("modified pod shape did not fail closed")
+			}
+			requireHoldoutPending(t, holdoutPass(t, l, store, true))
+			if !store.intent.StopRequested {
+				t.Fatal("modified pod shape prevented recording stop intent")
+			}
+		})
+	}
+}
+
 func TestHoldoutLifecycleAbsentKnownPodNeedsFence(t *testing.T) {
 	l, _, store := holdoutLifecycleFixture()
 	store.intent.Create = HoldoutCreateSucceeded
