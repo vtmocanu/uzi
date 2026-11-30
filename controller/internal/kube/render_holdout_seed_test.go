@@ -24,7 +24,7 @@ func TestHoldoutSeedCopiesOnlyStoppedImageStore(t *testing.T) {
 		"containers/old.json":         "stopped runtime state",
 		"network/old.db":              "old network state",
 	} {
-		if err := os.WriteFile(filepath.Join(source, name), []byte(value), 0o700); err != nil {
+		if err := os.WriteFile(filepath.Join(source, name), []byte(value), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -35,8 +35,9 @@ func TestHoldoutSeedCopiesOnlyStoppedImageStore(t *testing.T) {
 		t.Helper()
 		to := t.TempDir()
 		owner := fmt.Sprintf("%d:%d", os.Geteuid(), os.Getegid())
+		//nolint:gosec // Fixed script and private synthetic directories.
 		cmd := exec.CommandContext(t.Context(), "/bin/bash", "-c", holdoutSeedScript,
-			"holdout-image-seed", from, to, maxBytes, maxEntries, owner) //nolint:gosec // Fixed script and private fixture directories.
+			"holdout-image-seed", from, to, maxBytes, maxEntries, owner)
 		return filepath.Join(to, "engine"), cmd.Run()
 	}
 	store, err := run(t, source, "1048576", "100")
@@ -67,8 +68,9 @@ func TestHoldoutSeedCopiesOnlyStoppedImageStore(t *testing.T) {
 	}
 	// Cutting at a tar block boundary can produce a valid-looking partial
 	// stream. The bootstrap has to measure bytes before any extraction.
+	//nolint:gosec // Fixed arguments and a private synthetic directory.
 	tar := exec.CommandContext(t.Context(), "tar", "--one-file-system", "--format=pax", "--numeric-owner",
-		"--acls", "--xattrs", "--xattrs-include=*", "-C", source, "-cf", "-", "image/vfs", "vfs") //nolint:gosec // Synthetic private directories.
+		"--acls", "--xattrs", "--xattrs-include=*", "-C", source, "-cf", "-", "image/vfs", "vfs")
 	data, err := tar.Output()
 	if err != nil || len(data) <= 512 {
 		t.Fatalf("create synthetic transfer: %v", err)
