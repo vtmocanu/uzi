@@ -653,7 +653,8 @@ delivery, under the definition row `FOR SHARE NOWAIT` with plain grant and custo
 is **one statement** (`GetOperatorBindingGrant`; a missing grant is `provider_not_granted`). Revocation is therefore at the **next claim**; a delivered claim keeps its
 authority. Those transactions begin READ COMMITTED explicitly, because a named-grant revoke locks the
 definition row without updating it. Refusal is `provider_not_granted`; the selection-based paths
-(preview, create, freeze) report it as `provider_source_unusable` with detail `not_granted`. Lock orders,
+(preview, create, freeze) report it as `provider_source_unusable` with the cause `not_granted` (the previews
+return it as `refusal_detail`; a create or freeze 409 carries the reason, with the cause named in its message). Lock orders,
 migrations and the M2 rollback: [adr/4324-admin-shared-providers.md](adr/4324-admin-shared-providers.md);
 rationale: [PRD #4540](prds/4540-organization-funded-provider-keys.md); user and incident docs:
 [docs/providers.md](docs/providers.md#organization-key).
