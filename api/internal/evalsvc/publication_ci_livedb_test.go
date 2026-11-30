@@ -18,16 +18,18 @@ import (
 
 type publicationCIForge struct {
 	publicationForgeFixture
-	runs             []forge.DraftCheckRun
-	lists, reads     int
-	listErr, readErr error
-	beforeRead       func(context.Context)
-	beforeList       func(context.Context)
-	expectedSHA      string
+	runs                                              []forge.DraftCheckRun
+	lists, reads                                      int
+	listErr, readErr                                  error
+	beforeRead                                        func(context.Context)
+	beforeList                                        func(context.Context)
+	expectedSHA                                       string
+	requestedListRepo, requestedReadRepo, requestedPR int64
 }
 
-func (f *publicationCIForge) ListDraftCheckRuns(ctx context.Context, _ forge.DraftRepository, sha string) ([]forge.DraftCheckRun, error) {
+func (f *publicationCIForge) ListDraftCheckRuns(ctx context.Context, repo forge.DraftRepository, sha string) ([]forge.DraftCheckRun, error) {
 	f.lists++
+	f.requestedListRepo = repo.ID
 	if f.expectedSHA != "" && sha != f.expectedSHA {
 		return nil, errors.New("poll did not request the neutral SHA")
 	}
@@ -40,8 +42,9 @@ func (f *publicationCIForge) ListDraftCheckRuns(ctx context.Context, _ forge.Dra
 	return f.runs, f.listErr
 }
 
-func (f *publicationCIForge) GetDraftMergeRequest(ctx context.Context, _ forge.DraftRepository, _ int64) (forge.DraftMergeRequest, error) {
+func (f *publicationCIForge) GetDraftMergeRequest(ctx context.Context, repo forge.DraftRepository, number int64) (forge.DraftMergeRequest, error) {
 	f.reads++
+	f.requestedReadRepo, f.requestedPR = repo.ID, number
 	if f.beforeRead != nil {
 		f.beforeRead(ctx)
 	}
@@ -162,6 +165,10 @@ func (f publicationCIFixture) currentDraft(t *testing.T) store.EvalPublication {
 func TestPublicationCIPicksUpAnotherReplicaWhileCleanupIsFutureLiveDB(t *testing.T) {
 	first := newPublicationCIFixture(t, time.Minute)
 	second := newPublicationCIFixture(t, time.Minute)
+	second.exec(t, "UPDATE eval_publications SET pr_number=5 WHERE id=$1", second.draft.ID)
+	second.draft = second.currentDraft(t)
+	second.code.pr.IID = second.draft.PrNumber.Int64
+	second.code.runs[0].PullRequests[0].IID = second.code.pr.IID
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	if first.draft.ForgeProjectID == second.draft.ForgeProjectID {
@@ -221,6 +228,11 @@ func TestPublicationCIPicksUpAnotherReplicaWhileCleanupIsFutureLiveDB(t *testing
 	close(ticks)
 	<-stopped // Shutdown after pass two prevents a later pass from masking a miss.
 	for _, f := range []publicationCIFixture{first, second} {
+		if f.code.requestedListRepo != f.draft.ForgeProjectID || f.code.requestedReadRepo != f.draft.ForgeProjectID ||
+			f.code.requestedPR != f.draft.PrNumber.Int64 {
+			t.Fatalf("request coordinates: listing repo=%d read repo=%d PR=%d, want repo=%d PR=%d",
+				f.code.requestedListRepo, f.code.requestedReadRepo, f.code.requestedPR, f.draft.ForgeProjectID, f.draft.PrNumber.Int64)
+		}
 		row := f.currentDraft(t)
 		if got := f.check(t); got.State != "passed" || got.ObservedPrID != f.draft.PrID ||
 			row.NextAttemptAt != f.draft.NextAttemptAt || row.Stage != pubPublished || !row.Slot.Valid {
