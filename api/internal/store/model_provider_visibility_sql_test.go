@@ -811,6 +811,9 @@ func TestIdentityQueryCallersArePinned(t *testing.T) {
 	for _, pin := range grantCallOrderPins {
 		checkCallOrder(t, files[pin.file], pin, true)
 	}
+	for _, pin := range definitionCallOrderPins {
+		checkCallOrder(t, files[pin.file], pin, true)
+	}
 	if got := operatorKeyAliasViolations(files); len(got) != 0 {
 		t.Errorf("production files import operatorkey under a non-default name (the Seal/Open caller pin cannot see them):\n  %s", strings.Join(got, "\n  "))
 	}
@@ -1085,6 +1088,58 @@ var grantCallOrderPins = []callOrderPin{
 		[]string{"SetOperatorAllUsers"}},
 	{handlerGrants, "AdminRevokeProviderRecipients", []string{"LockSharedModelProviderForEdit"},
 		[]string{"SetOperatorAllUsers", "DeleteAllModelProviderGrants"}},
+}
+
+// definitionCallOrderPins are the shared definition edit and retire handlers (PRD #4540 M2, R6): they take
+// the definition row (LockSharedModelProviderForEdit) first, the same first lock every grant and key writer
+// takes, so an edit or a retire serializes with a grant, all-users or key write on one definition and the
+// claim finisher's definition-row fence never sees a half-applied definition.
+var definitionCallOrderPins = []callOrderPin{
+	{handlerAdmin, "AdminPatchSharedProvider", []string{"LockSharedModelProviderForEdit"},
+		[]string{"RenameSharedModelProvider", "BumpSharedModelProviderRevision", "InsertModelProviderRevision"}},
+	{handlerAdmin, "AdminRetireSharedProvider", []string{"LockSharedModelProviderForEdit"},
+		[]string{"RetireSharedModelProvider"}},
+}
+
+// TestDefinitionCallOrderPinFiresOnProductionReorder runs the pin over the REAL production source of the
+// two definition writers with their lock mutated: a lock call replaced by a read-only one (no lock), and a
+// lock moved to after the first write each name a violation, while the unmutated source is clean.
+func TestDefinitionCallOrderPinFiresOnProductionReorder(t *testing.T) {
+	src := productionGoFiles(t)[handlerAdmin]
+	const lock = "q.LockSharedModelProviderForEdit("
+	for _, pin := range definitionCallOrderPins {
+		body := functionSource(t, src, pin.fn)
+		if strings.Count(body, lock) != 1 {
+			t.Fatalf("%s: want exactly one %s in the production source", pin.fn, lock)
+		}
+		checkCallOrder(t, src, pin, true)
+		noLock := strings.Replace(src, body, strings.Replace(body, lock, "q.GetSharedModelProviderAdmin(", 1), 1)
+		checkCallOrder(t, noLock, pin, false)
+		// The lock moved after the first write: the write call is renamed-in-place ahead of it.
+		write := "q." + pin.writes[0] + "("
+		if strings.Count(body, write) != 1 {
+			t.Fatalf("%s: want exactly one %s in the production source", pin.fn, write)
+		}
+		moved := strings.Replace(body, write, "q.GetSharedModelProviderAdmin(", 1)
+		moved = strings.Replace(moved, lock, write+"r.Context(), id)\n_, _ = "+lock, 1)
+		checkCallOrder(t, strings.Replace(src, body, moved, 1), pin, false)
+	}
+}
+
+// functionSource returns the text of one top-level function of src, from its func keyword to the
+// next top-level function (or the end of the file).
+func functionSource(t *testing.T, src, name string) string {
+	t.Helper()
+	i := strings.Index(src, ") "+name+"(")
+	if i < 0 {
+		t.Fatalf("no method %s in the source", name)
+	}
+	i = strings.LastIndex(src[:i], "\nfunc ") + 1
+	end := strings.Index(src[i+1:], "\nfunc ")
+	if end < 0 {
+		return src[i:]
+	}
+	return src[i : i+1+end]
 }
 
 // grantWriterExemptions are the exempt writers that are query statements (the FK cascades have none).

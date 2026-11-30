@@ -877,3 +877,67 @@ func TestProviderGrantCapLiveDB(t *testing.T) {
 		t.Errorf("admin_grant_add lines after the race = %d, want 1", n)
 	}
 }
+
+// beforeQueryTx wraps a real transaction: beforeQuery runs before each multi-row Query statement (the page
+// read), not before the QueryRow that read the definition, the flag and the count.
+type beforeQueryTx struct {
+	pgx.Tx
+	beforeQuery func()
+}
+
+func (h beforeQueryTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if h.beforeQuery != nil {
+		h.beforeQuery()
+	}
+	return h.Tx.Query(ctx, sql, args...)
+}
+
+// TestProviderGrantReadsShareOneSnapshotLiveDB: the all-users flag, the count and the page of GET grants are
+// one REPEATABLE READ snapshot. A recipient added and the all-users switch committed between the first read
+// and the page read (by other connections) appear in none of the three values.
+func TestProviderGrantReadsShareOneSnapshotLiveDB(t *testing.T) {
+	s := newOpFx(t)
+	id := s.op.ID
+	var original []string
+	for range 2 {
+		u := s.seedUser(t)
+		s.mustGrant(t, id, u)
+		original = append(original, u.String())
+	}
+	late := s.seedUser(t)
+	ran := 0
+	s.f.h.secretBeginTx = func(ctx context.Context) (pgx.Tx, error) {
+		tx, err := s.f.pool.Begin(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return beforeQueryTx{Tx: tx, beforeQuery: func() {
+			if ran > 0 {
+				return // the hook's own writes run through this seam too
+			}
+			ran++
+			s.mustGrant(t, id, late)
+			if rec := s.adminDo(t, http.MethodPut, opPath(id, "all-users"), `{"enabled":true}`); rec.Code != http.StatusNoContent {
+				t.Errorf("all-users in the hook = %d", rec.Code)
+			}
+		}}, nil
+	}
+	defer func() { s.f.h.secretBeginTx = nil }()
+	code, page, body := s.readGrants(t, id, "")
+	s.f.h.secretBeginTx = nil
+	if ran != 1 {
+		t.Fatalf("the interleaving hook ran %d times, want once", ran)
+	}
+	var got []string
+	for _, g := range page.Grants {
+		got = append(got, g.UserID)
+	}
+	if code != http.StatusOK || page.OperatorAllUsers || page.NamedGrantCount != 2 ||
+		strings.Join(slices.Sorted(slices.Values(got)), ",") != strings.Join(slices.Sorted(slices.Values(original)), ",") {
+		t.Fatalf("read = %d %s, want the snapshot before the commits: all-users off, count 2, the two original recipients", code, body)
+	}
+	// The commits did happen: a read after them sees them.
+	if _, after, _ := s.readGrants(t, id, ""); !after.OperatorAllUsers || after.NamedGrantCount != 3 || len(after.Grants) != 3 {
+		t.Errorf("a later read = %+v, want all-users on, count 3 and 3 recipients", after)
+	}
+}

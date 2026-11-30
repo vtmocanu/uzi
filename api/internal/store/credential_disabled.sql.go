@@ -412,15 +412,19 @@ UPDATE runs SET
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE runs.id = $2 AND runs.worker_id = $3
+  -- Fenced to the claim the caller was issued: a same-worker reclaim bumps claim_generation, and an earlier
+  -- request's park must not hold the newer claim.
+  AND runs.claim_generation = $4::bigint
   AND $1::text IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed', 'provider_binding_stale', 'provider_not_granted')
   AND runs.kind = 'chat'
   AND runs.status = 'claimed'
 `
 
 type ParkCredentialDisabledChatRunParams struct {
-	HoldReason string      `json:"hold_reason"`
-	ID         uuid.UUID   `json:"id"`
-	WorkerID   pgtype.UUID `json:"worker_id"`
+	HoldReason      string      `json:"hold_reason"`
+	ID              uuid.UUID   `json:"id"`
+	WorkerID        pgtype.UUID `json:"worker_id"`
+	ClaimGeneration int64       `json:"claim_generation"`
 }
 
 // The chat lane's twin of ParkCredentialDisabledRun (PRD #1732 D2/D14). ClaimChatRun has no
@@ -429,7 +433,12 @@ type ParkCredentialDisabledChatRunParams struct {
 // a disabled row or every Anthropic token is disabled (no default), and the promoter queues it
 // again once the slot has an enabled default. worker_id is kept as resume affinity.
 func (q *Queries) ParkCredentialDisabledChatRun(ctx context.Context, arg ParkCredentialDisabledChatRunParams) (int64, error) {
-	result, err := q.db.Exec(ctx, parkCredentialDisabledChatRun, arg.HoldReason, arg.ID, arg.WorkerID)
+	result, err := q.db.Exec(ctx, parkCredentialDisabledChatRun,
+		arg.HoldReason,
+		arg.ID,
+		arg.WorkerID,
+		arg.ClaimGeneration,
+	)
 	if err != nil {
 		return 0, err
 	}

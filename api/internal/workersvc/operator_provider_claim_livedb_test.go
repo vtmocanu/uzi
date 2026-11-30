@@ -939,9 +939,11 @@ func TestOperatorFreshResumeTransferRefusedWhenNotGrantedLiveDB(t *testing.T) {
 		name         string
 		grantFirst   bool
 		revokeAtHook bool
+		rotateKey    bool // the key is replaced after the run froze its binding and before the transfer's claim
 	}{
-		{"denied at the preliminary decision", false, false},
-		{"revoked between assembly and the final decision", true, true},
+		{"denied at the preliminary decision", false, false, false},
+		{"revoked between assembly and the final decision", true, true, false},
+		{"key rotated after the freeze", true, false, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFCFix(t, true)
@@ -952,6 +954,10 @@ func TestOperatorFreshResumeTransferRefusedWhenNotGrantedLiveDB(t *testing.T) {
 			}
 			f.env.exec(`UPDATE workers SET protocol_capabilities = protocol_capabilities || $2::text[] WHERE id = $1`, f.w2, []string{capability.ClaudeProviderV1})
 			d.bindRun(f.run)
+			frozenCustody, frozenRev := d.custody, d.custRev
+			if c.rotateKey {
+				d.replaceKey()
+			}
 			frid := f.pending()
 			trace := traceService(t, f.env, f.svc, false, nil)
 			if c.revokeAtHook {
@@ -977,7 +983,7 @@ func TestOperatorFreshResumeTransferRefusedWhenNotGrantedLiveDB(t *testing.T) {
 			if err := f.env.pool.QueryRow(f.env.ctx, `SELECT hold_reason FROM runs WHERE id = $1`, f.run).Scan(&hold); err != nil || hold != nil {
 				t.Fatalf("hold_reason = %v (%v), want none: no provider_not_granted park", hold, err)
 			}
-			d.wantBound(f.run, d.custody, d.custRev)
+			d.wantBound(f.run, frozenCustody, frozenRev)
 			f.wantOnlyRecoveryWaitPublished()
 			if c.revokeAtHook {
 				if n := sinkReads(trace); n != 1 {
@@ -1348,5 +1354,222 @@ func TestOperatorInheritAcceptsAnIntactBindingAndPromotionDecidesByOperatorArmLi
 	}
 	if reason, err := f.svc.providerHoldRefusal(f.env.ctx, q, run); err != nil || reason != "" {
 		t.Fatalf("providerHoldRefusal = (%q, %v), want an intact binding (empty)", reason, err)
+	}
+}
+
+// TestOperatorChatStaleClaimGenerationDoesNothingLiveDB: a same-worker reclaim (the never-started sweep
+// requeues while keeping affinity, and ClaimChatRun bumps claim_generation) between assembly and the finisher
+// leaves the earlier request holding an obsolete claim. Its finisher delivers nothing and neither parks nor
+// otherwise touches the newer claim, whether the stale payload is still valid or the grant was revoked, and
+// the preliminary-refusal park is fenced to the claim generation it was issued for.
+func TestOperatorChatStaleClaimGenerationDoesNothingLiveDB(t *testing.T) {
+	setup := func(t *testing.T) (f *opClaim, wkr store.Worker, run store.Run, payload *ChatClaimPayload, runID uuid.UUID) {
+		t.Helper()
+		f = newOpClaim(t)
+		f.d.grant()
+		runID = f.chatRun(t)
+		wkr = f.worker(t)
+		var err error
+		run, err = f.svc.claimChatRun(f.env.ctx, wkr, f.chatClaimParams(wkr))
+		if err != nil || run.ID != runID {
+			t.Fatalf("claimChat = (%v, %v)", run.ID, err)
+		}
+		payload, err = f.svc.assembleChatClaim(f.env.ctx, wkr, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, wkr, run, payload, runID
+	}
+	// reclaim is the newer claim: same worker, same status, claim_generation bumped.
+	reclaim := func(f *opClaim, runID uuid.UUID) {
+		f.env.exec(`UPDATE runs SET claim_generation = claim_generation + 1 WHERE id = $1`, runID)
+	}
+	wantNewerClaimUntouched := func(t *testing.T, f *opClaim, runID uuid.UUID, staleGen int64) {
+		t.Helper()
+		r := mustRun(t, f.env, runID)
+		if r.Status != "claimed" || r.HoldReason.Valid || r.ClaimGeneration != staleGen+1 {
+			t.Fatalf("newer claim: status=%s hold=%v generation=%d, want claimed with no hold at generation %d", r.Status, r.HoldReason, r.ClaimGeneration, staleGen+1)
+		}
+	}
+	t.Run("finisher with a valid stale payload delivers nothing", func(t *testing.T) {
+		f, wkr, run, payload, runID := setup(t)
+		reclaim(f, runID)
+		if got, err := f.svc.finishChatClaim(f.env.ctx, wkr, run, payload); err != nil || got != nil {
+			t.Fatalf("finishChatClaim = (%v, %v), want zero deliveries", got != nil, err)
+		}
+		wantNewerClaimUntouched(t, f, runID, run.ClaimGeneration)
+	})
+	t.Run("finisher after a revoke does not park the newer claim", func(t *testing.T) {
+		f, wkr, run, payload, runID := setup(t)
+		f.d.revoke()
+		reclaim(f, runID)
+		if got, err := f.svc.finishChatClaim(f.env.ctx, wkr, run, payload); err != nil || got != nil {
+			t.Fatalf("finishChatClaim = (%v, %v), want zero deliveries", got != nil, err)
+		}
+		wantNewerClaimUntouched(t, f, runID, run.ClaimGeneration)
+	})
+	t.Run("preliminary-refusal park does not park the newer claim", func(t *testing.T) {
+		f, wkr, run, _, runID := setup(t)
+		reclaim(f, runID)
+		if err := f.svc.parkChatCredentialDisabled(f.env.ctx, wkr, run, "provider_not_granted"); err != nil {
+			t.Fatal(err)
+		}
+		wantNewerClaimUntouched(t, f, runID, run.ClaimGeneration)
+	})
+}
+
+// opLaneFix is one terminal-settling lane (judge or job) of an organization-bound run, claimed through its
+// real claim path, with a hook seam between assembly and the finisher.
+type opLaneFix struct {
+	d      *opDef
+	runID  uuid.UUID
+	env    codexTestEnv
+	hook   func(func(*ClaimPayload))
+	claim  func() (*ClaimPayload, error)
+	unbind func()
+}
+
+func newOpLane(t *testing.T, lane string) *opLaneFix {
+	t.Helper()
+	switch lane {
+	case "judge":
+		p := newPJFix(t)
+		d := newOpDef(t, p.env, p.userID)
+		d.grant()
+		judge := p.createdJudge()
+		d.bindRun(judge.ID)
+		return &opLaneFix{d: d, runID: judge.ID, env: p.env,
+			hook: func(fn func(*ClaimPayload)) {
+				p.svc.claimHooks = &claimTestHooks{afterAssembly: func(_ context.Context, _ store.Run, pl *ClaimPayload, _ error) { fn(pl) }}
+			},
+			claim:  func() (*ClaimPayload, error) { return p.svc.Claim(p.env.ctx, p.worker(), nil) },
+			unbind: func() { unbindRun(p.env, judge.ID) }}
+	default:
+		p := newPJobFix(t)
+		d := newOpDef(t, p.env, p.userID)
+		d.grant()
+		job := p.mustCreate()
+		d.bindRun(job.ID)
+		w := p.jobWorker(pjobWorkerCaps...)
+		return &opLaneFix{d: d, runID: job.ID, env: p.env,
+			hook: func(fn func(*ClaimPayload)) {
+				p.svc.claimHooks = &claimTestHooks{afterAssembly: func(_ context.Context, _ store.Run, pl *ClaimPayload, _ error) { fn(pl) }}
+			},
+			claim:  func() (*ClaimPayload, error) { return p.claim(w) },
+			unbind: func() { unbindRun(p.env, job.ID) }}
+	}
+}
+
+// unbindRun makes the run an unbound (vendor) row.
+func unbindRun(env codexTestEnv, id uuid.UUID) {
+	env.exec(`UPDATE runs SET model_provider_id = NULL, model_provider_revision = NULL, model_provider_key_mode = NULL,
+	    model_provider_key_secret_id = NULL, model_provider_key_rev = NULL WHERE id = $1`, id)
+}
+
+// wantSettledStale asserts the run failed terminally as provider_binding_stale and was never paused.
+func (l *opLaneFix) wantSettledStale(t *testing.T) {
+	t.Helper()
+	r := mustRun(t, l.env, l.runID)
+	if r.Status != "failed" || !strings.Contains(r.FailureReason.String, "provider_binding_stale") || r.HoldReason.Valid {
+		t.Fatalf("run %s: status=%s reason=%q hold=%v, want failed with provider_binding_stale and no hold", l.runID, r.Status, r.FailureReason.String, r.HoldReason)
+	}
+}
+
+// TestOperatorNoBypassJudgeAndJobLanesLiveDB: the judge and job lanes settle through finishRunClaim like the
+// issue lane, so each payload shape that would skip the final decision (a binding missing opened facts, a
+// mismatched custody id or key_rev, an unexpected binding on an unbound row, a bound row with no payload
+// binding) refuses with zero deliveries and a terminal provider_binding_stale settlement.
+func TestOperatorNoBypassJudgeAndJobLanesLiveDB(t *testing.T) {
+	mutations := map[string]func(b *ClaimProviderBinding, d *opDef){
+		"another custody id":         func(b *ClaimProviderBinding, _ *opDef) { b.CustodyID = uuid.New() },
+		"another key_rev":            func(b *ClaimProviderBinding, d *opDef) { b.KeyRev = d.custRev + 1 },
+		"no key mode":                func(b *ClaimProviderBinding, _ *opDef) { b.KeyMode = "" },
+		"every opened fact stripped": func(b *ClaimProviderBinding, _ *opDef) { b.KeyMode, b.CustodyID, b.KeyRev = "", uuid.Nil, 0 },
+	}
+	for _, lane := range []string{"judge", "job"} {
+		for name, mutate := range mutations {
+			t.Run(lane+"/"+name, func(t *testing.T) {
+				l := newOpLane(t, lane)
+				ran := 0
+				l.hook(func(p *ClaimPayload) {
+					ran++
+					if p == nil || p.Secrets.Provider == nil {
+						t.Errorf("assembly delivered no organization binding to mutate")
+						return
+					}
+					mutate(p.Secrets.Provider, l.d)
+				})
+				if p, err := l.claim(); err != nil || p != nil {
+					t.Fatalf("Claim = (%v, %v), want zero deliveries", p != nil, err)
+				}
+				if ran != 1 {
+					t.Fatalf("the hook ran %d times", ran)
+				}
+				l.wantSettledStale(t)
+			})
+		}
+		t.Run(lane+"/a bound row whose payload carries no binding", func(t *testing.T) {
+			l := newOpLane(t, lane)
+			l.hook(func(p *ClaimPayload) { p.Secrets.Provider = nil })
+			if p, err := l.claim(); err != nil || p != nil {
+				t.Fatalf("Claim = (%v, %v), want zero deliveries", p != nil, err)
+			}
+			l.wantSettledStale(t)
+		})
+		t.Run(lane+"/an unexpected binding on an unbound row", func(t *testing.T) {
+			l := newOpLane(t, lane)
+			l.unbind()
+			l.hook(func(p *ClaimPayload) {
+				if p == nil {
+					t.Errorf("assembly delivered no payload")
+					return
+				}
+				p.Secrets.Provider = &ClaimProviderBinding{ProviderID: l.d.op.String(), Revision: 1, Engine: "claude", Credential: "smuggled",
+					KeyMode: providerKeyModeOperator, CustodyID: l.d.custody, KeyRev: l.d.custRev}
+			})
+			if p, err := l.claim(); err != nil || p != nil {
+				t.Fatalf("Claim = (%v, %v), want zero deliveries", p != nil, err)
+			}
+			l.wantSettledStale(t)
+		})
+	}
+}
+
+// TestOperatorFailureBeforeFinishCommitLeavesOnlyTheClaimLiveDB: an error injected inside the finisher after
+// its write (the park of a revoked grant, or a delivery's last statement) and before its commit rolls the
+// finisher back whole. Only the step-1 claimed row survives: nothing is delivered, nothing settles, and no
+// hold or failure is recorded.
+func TestOperatorFailureBeforeFinishCommitLeavesOnlyTheClaimLiveDB(t *testing.T) {
+	boom := errors.New("injected failure before the finisher commit")
+	for _, c := range []struct {
+		name   string
+		revoke bool
+	}{{"settlement write", true}, {"delivery", false}} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newOpClaim(t)
+			f.d.grant()
+			runID := f.issue(t)
+			ran := 0
+			f.svc.claimHooks = &claimTestHooks{
+				afterAssembly: func(context.Context, store.Run, *ClaimPayload, error) {
+					if c.revoke {
+						f.d.revoke()
+					}
+				},
+				beforeFinishCommit: func(context.Context) error { ran++; return boom },
+			}
+			p, err := f.claim(t)
+			if !errors.Is(err, boom) || p != nil {
+				t.Fatalf("Claim = (%v, %v), want zero deliveries and the injected error", p != nil, err)
+			}
+			if ran != 1 {
+				t.Fatalf("the injected failure ran %d times", ran)
+			}
+			r := mustRun(t, f.env, runID)
+			if r.Status != "claimed" || r.HoldReason.Valid || r.FailureReason.Valid || r.FailOrigin.Valid || r.ClaimReleasedAt.Valid {
+				t.Fatalf("run %s: status=%s hold=%v failure=%v released=%v, want only the step-1 claimed row", runID, r.Status, r.HoldReason, r.FailureReason, r.ClaimReleasedAt)
+			}
+			f.wantBindingUnchanged(t, runID)
+		})
 	}
 }

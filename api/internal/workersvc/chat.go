@@ -305,8 +305,8 @@ func (s *Service) finishChatClaimTx(ctx context.Context, wkr store.Worker, run s
 	if err != nil {
 		return chatFinishIdle, err
 	}
-	if locked.Status != "claimed" || locked.Kind != runkind.Chat {
-		return chatFinishIdle, nil // cancelled or reclaimed since: deliver nothing
+	if locked.Status != "claimed" || locked.Kind != runkind.Chat || locked.ClaimGeneration != run.ClaimGeneration {
+		return chatFinishIdle, nil // cancelled or reclaimed (a same-worker reclaim bumps the generation) since: deliver nothing
 	}
 	if providerBoundRun(locked) || binding != nil {
 		// PRD #4320 module 5 (D9): same lock order as the vendor arm (the chat row, then the frozen key
@@ -319,7 +319,7 @@ func (s *Service) finishChatClaimTx(ctx context.Context, wkr store.Worker, run s
 		}
 		if reason != "" {
 			n, err := q.ParkCredentialDisabledChatRun(ctx, store.ParkCredentialDisabledChatRunParams{
-				ID: run.ID, WorkerID: pgconv.UUID(wkr.ID), HoldReason: reason,
+				ID: run.ID, WorkerID: pgconv.UUID(wkr.ID), ClaimGeneration: run.ClaimGeneration, HoldReason: reason,
 			})
 			if err != nil {
 				return chatFinishIdle, fmt.Errorf("park chat on %s: %w", reason, err)
@@ -342,7 +342,7 @@ func (s *Service) finishChatClaimTx(ctx context.Context, wkr store.Worker, run s
 			return chatFinishIdle, err
 		case disabled:
 			n, err := q.ParkCredentialDisabledChatRun(ctx, store.ParkCredentialDisabledChatRunParams{
-				ID: run.ID, WorkerID: pgconv.UUID(wkr.ID), HoldReason: holdCredentialDisabled,
+				ID: run.ID, WorkerID: pgconv.UUID(wkr.ID), ClaimGeneration: run.ClaimGeneration, HoldReason: holdCredentialDisabled,
 			})
 			if err != nil {
 				return chatFinishIdle, fmt.Errorf("park chat on credential_disabled: %w", err)
@@ -367,7 +367,7 @@ func (s *Service) finishChatClaimTx(ctx context.Context, wkr store.Worker, run s
 		}
 		if reset {
 			n, err := q.ParkCredentialDisabledChatRun(ctx, store.ParkCredentialDisabledChatRunParams{
-				ID: run.ID, WorkerID: pgconv.UUID(wkr.ID), HoldReason: holdCredentialsReset,
+				ID: run.ID, WorkerID: pgconv.UUID(wkr.ID), ClaimGeneration: run.ClaimGeneration, HoldReason: holdCredentialsReset,
 			})
 			if err != nil {
 				return chatFinishIdle, fmt.Errorf("park chat on credentials_reset: %w", err)
@@ -409,7 +409,7 @@ func (s *Service) chatCreatedBeforeReset(ctx context.Context, run store.Run) (bo
 // account reset (PRD #3989 M3).
 func (s *Service) parkChatCredentialDisabled(ctx context.Context, wkr store.Worker, run store.Run, holdReason string) error {
 	n, err := s.q.ParkCredentialDisabledChatRun(ctx, store.ParkCredentialDisabledChatRunParams{
-		ID: run.ID, WorkerID: pgconv.UUID(wkr.ID), HoldReason: holdReason,
+		ID: run.ID, WorkerID: pgconv.UUID(wkr.ID), ClaimGeneration: run.ClaimGeneration, HoldReason: holdReason,
 	})
 	if err != nil {
 		return fmt.Errorf("park chat on %s: %w", holdReason, err)

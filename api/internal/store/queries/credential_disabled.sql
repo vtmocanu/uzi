@@ -143,6 +143,9 @@ UPDATE runs SET
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE runs.id = @id AND runs.worker_id = @worker_id
+  -- Fenced to the claim the caller was issued: a same-worker reclaim bumps claim_generation, and an earlier
+  -- request's park must not hold the newer claim.
+  AND runs.claim_generation = @claim_generation::bigint
   AND @hold_reason::text IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed', 'provider_binding_stale', 'provider_not_granted')
   AND runs.kind = 'chat'
   AND runs.status = 'claimed';
