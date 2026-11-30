@@ -129,6 +129,8 @@ func TestReplierResolveClearIsBoundToTheResolvedGate(t *testing.T) {
 		if newer.GateTs.String == ts || newer.GateRevision.Int64 != 4 {
 			t.Fatalf("the restored gate must be re-carded by the newer revision: %+v", newer)
 		}
+		// These exercise the fake claimer's claim-id fence; the real SQL fence is proven by the store
+		// LiveDB test TestOldClaimCannotTouchANewerGateLiveDB.
 		if _, wrote, _ := sub.cl.SettleGateClaim(context.Background(), e.rc.ID, claimID); wrote {
 			t.Fatal("the old claim's settle wrote")
 		}

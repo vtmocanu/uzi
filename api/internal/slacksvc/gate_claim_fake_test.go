@@ -115,7 +115,7 @@ func (c *fakeClaimer) ClaimGate(_ context.Context, req GateClaimRequest) (store.
 	rev := anchorRevision(a)
 	// The same fences as store.ClaimSlackRunGate (PRD #4845): the caller's anchor coordinates, a
 	// live delivery and no pending gate close.
-	if (req.ChannelID != "" && (a.ChannelID != req.ChannelID || a.RootTs != req.RootTS)) ||
+	if a.ChannelID != req.ChannelID || a.RootTs != req.RootTS ||
 		a.DeliveryInvalidatedAt.Valid || a.GateClosePending {
 		return store.SlackRunMessage{}, false, nil
 	}

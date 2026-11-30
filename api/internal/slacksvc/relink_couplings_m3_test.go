@@ -360,6 +360,40 @@ func TestOrderingRelinkThenClaimIsRefusedByTheFence(t *testing.T) {
 	}
 }
 
+// The anchor is invalidated between the press's anchor read and its claim, and not yet swapped:
+// the gate_ts and revision still match, so only the delivery_invalidated fence can refuse it.
+func TestOrderingInvalidatedNotYetSwappedClaimIsRefusedByTheFence(t *testing.T) {
+	e := newLiveEnv(t, "awaiting_approval")
+	e.withPlan()
+	e.state("awaiting_approval")
+	old := *e.ls.row
+	sub := liveGateSub(e)
+	g := NewGatekeeper(e.ls, sub, e.fp, nil)
+	sub.cl.beforeClaim = func(c *fakeClaimer, _ GateClaimRequest) {
+		sub.cl.beforeClaim = nil
+		c.mutate(func(r *store.SlackRunMessage) {
+			r.DeliveryInvalidatedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+		})
+	}
+	press := gateAction(ActionGateApprove, e.rc.ID)
+	press.MessageTS = old.GateTs.String
+	g.HandleBlockAction(context.Background(), press)
+
+	row := e.ls.row
+	if row.GateTs.String != old.GateTs.String || anchorRevision(*row) != anchorRevision(old) {
+		t.Fatalf("precondition: the gate coordinates must still match so only the fence can refuse: %+v", row)
+	}
+	if len(sub.cl.claims) != 1 || len(sub.cl.submits) != 0 || len(sub.cl.landed) != 0 || sub.cl.settled != 0 {
+		t.Fatalf("the claim must be refused and nothing written: claims %+v submits %+v", sub.cl.claims, sub.cl.submits)
+	}
+	if row.GateState.String != gateStateOpen || row.GateClaimID.Valid {
+		t.Fatalf("the invalidated gate must be untouched by the refused claim: %+v", row)
+	}
+	if last := e.fp.ephemerals[len(e.fp.ephemerals)-1]; last.text != gateCardReplacedText {
+		t.Fatalf("the presser must be told the card was replaced: %+v", e.fp.ephemerals)
+	}
+}
+
 // The press's fallback and the card text never reach a DM the owner left: a deactivated actor
 // gets no async notice for a modal verdict that landed with its card edit denied.
 func TestModalNoticeIsNotSentToADeactivatedActor(t *testing.T) {

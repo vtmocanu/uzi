@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/slack-go/slack"
 )
@@ -70,5 +71,66 @@ func TestCloseRepairWithoutCardStoreIsANoOp(t *testing.T) {
 	reset, st := e.n.repairPendingClose(context.Background(), *e.rc(), &anchor, "base")
 	if reset || st != stepOK || len(editsAt(e, gateTs)) != 0 {
 		t.Fatalf("reset=%v step=%v edits=%d", reset, st, len(editsAt(e, gateTs)))
+	}
+}
+
+// After a retryable repair failure the armed gate-close wake re-drives the repair once the back-off
+// has passed: the edit is made again, the pending flag clears, and exactly two edits were made.
+func TestCloseRepairRetryWakeRedrivesAfterTheBackoff(t *testing.T) {
+	e, gateTs := closeRepairEnv(t)
+	failing := true
+	e.fp.updErr = func(_ int, ts string, _ []slack.Block) error {
+		if failing && ts == gateTs {
+			return errors.New("slack unavailable")
+		}
+		return nil
+	}
+	e.backToApproval()
+	if len(editsAt(e, gateTs)) != 1 || !e.row().GateClosePending {
+		t.Fatalf("the first repair must try once and keep the flag: edits %d row %+v", len(editsAt(e, gateTs)), e.row())
+	}
+	failing = false
+	e.settle()
+	if len(editsAt(e, gateTs)) != 1 || !e.row().GateClosePending {
+		t.Fatalf("nothing may be re-driven before the back-off has passed: edits %d", len(editsAt(e, gateTs)))
+	}
+	e.clk.advance(backoffFor(1) + time.Second)
+	e.settle()
+	if got := len(editsAt(e, gateTs)); got != 2 {
+		t.Fatalf("the wake must re-drive the repair exactly once: %d edits", got)
+	}
+	if e.row().GateClosePending {
+		t.Fatalf("the delivered repair must clear the flag: %+v", e.row())
+	}
+}
+
+// A successful repair resets the close back-off: a later failure arms the first interval again,
+// not an escalated one.
+func TestCloseRepairSuccessResetsTheBackoff(t *testing.T) {
+	e, gateTs := closeRepairEnv(t)
+	failing := true
+	e.fp.updErr = func(_ int, ts string, _ []slack.Block) error {
+		if failing && ts == gateTs {
+			return errors.New("slack unavailable")
+		}
+		return nil
+	}
+	e.backToApproval() // first failure: one fail recorded
+	failing = false
+	e.clk.advance(backoffFor(1) + time.Second)
+	e.settle() // the wake repairs the card and clears the flag
+	if e.row().GateClosePending {
+		t.Fatalf("precondition: the repair must have succeeded: %+v", e.row())
+	}
+
+	failing = true
+	e.row().GateClosePending = true
+	e.backToApproval()
+	w := e.n.cards
+	w.mu.Lock()
+	st := w.gateClose[e.id]
+	w.mu.Unlock()
+	if st.fails != 1 || !st.retryAt.Equal(w.now().Add(backoffFor(1))) {
+		t.Fatalf("a failure after a success must arm the first interval: fails %d retryAt %v now %v", st.fails, st.retryAt, w.now())
 	}
 }

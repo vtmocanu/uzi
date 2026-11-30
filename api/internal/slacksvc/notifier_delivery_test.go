@@ -999,7 +999,9 @@ func TestResolveClearDoesNotWipeANewerGate(t *testing.T) {
 		if newer.GateTs.String == old.GateTs.String || newer.GateRevision.Int64 != 4 {
 			t.Fatalf("the restored gate must be re-carded by the newer revision: %+v", newer)
 		}
-		// The old claim's late settle and clear are fenced on its claim id and match nothing.
+		// The old claim's late settle and clear are fenced on its claim id and match nothing. This
+		// exercises the fake claimer's claim-id fence; the real SQL fence is proven by the store
+		// LiveDB test TestOldClaimCannotTouchANewerGateLiveDB.
 		if _, wrote, _ := cl.SettleGateClaim(context.Background(), e.rc.ID, claimID); wrote {
 			t.Fatal("a late settle by the old claim id wrote")
 		}
@@ -1013,7 +1015,7 @@ func TestResolveClearDoesNotWipeANewerGate(t *testing.T) {
 }
 
 // A legacy anchor with a NULL generation and revision claims at revision 0 with no expected
-// revision, settles, and a NULL-generation gate clears (NULL matches NULL).
+// revision, settles, and a NULL-generation gate clears.
 func TestResolveClearLegacyNullGeneration(t *testing.T) {
 	legacy := func(e *liveEnv) {
 		e.ls.row = &store.SlackRunMessage{
@@ -1040,6 +1042,8 @@ func TestResolveClearLegacyNullGeneration(t *testing.T) {
 		}
 	})
 	t.Run("a claim on a legacy gate clears by claim id", func(t *testing.T) {
+		// This exercises the fake claimer's claim-id fence; the real SQL fence is proven by the store
+		// LiveDB test TestOldClaimCannotTouchANewerGateLiveDB.
 		e := newLiveEnv(t, "awaiting_approval")
 		legacy(e)
 		cl := newLiveClaimer(e.ls)
@@ -1057,12 +1061,14 @@ func TestResolveClearLegacyNullGeneration(t *testing.T) {
 			t.Fatalf("a clear drops the gate and records no decision: %+v", e.ls.row)
 		}
 	})
-	t.Run("the notifier's close of a NULL-generation gate clears it", func(t *testing.T) {
+	t.Run("the notifier's observed close clears a legacy gate with no card", func(t *testing.T) {
+		// This runs the uncarded observed-state clear; it does not prove NULL-matches-NULL
+		// generation binding, which the store LiveDB tests cover.
 		e := newLiveEnv(t, "awaiting_approval")
 		legacy(e)
 		e.state("running")
 		if len(e.ls.gateSet) != 1 || e.ls.row.GateTs.Valid {
-			t.Fatalf("the legacy gate must clear (NULL matches NULL): %+v / %+v", e.ls.gateSet, e.ls.row)
+			t.Fatalf("the legacy gate must clear via the observed clear: %+v / %+v", e.ls.gateSet, e.ls.row)
 		}
 	})
 }
