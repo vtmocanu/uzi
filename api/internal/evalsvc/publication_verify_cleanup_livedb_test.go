@@ -63,7 +63,9 @@ func TestVerifyPublicationCleanupSettlesDriftAtomicallyLiveDB(t *testing.T) {
 	git.tip.Store("")
 	f.code.url = git.url
 	f.code.pr.State = forge.MRStateClosed
-	f.code.pr.BaseSHA = strings.Repeat("c", 40)
+	listed := f.code.pr
+	listed.BaseSHA = strings.Repeat("c", 40)
+	f.code.boundPRs = []forge.DraftMergeRequest{listed}
 
 	failure := errors.New("fixture settlement failure")
 	observer, err := store.OpenPool(ctx, f.pool.Config().ConnString())

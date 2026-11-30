@@ -158,6 +158,7 @@ func (e publicationEffect) verifyCleanupReadback(ctx context.Context) (proof pub
 			!samePublicationPR(pr, prs[0]) || prs[0].State != forge.MRStateClosed {
 			return proof
 		}
+		proof.baseDrift = proof.baseDrift || publicationCIBaseDrift(row, prs[0])
 		confirmedPR = true
 	} else {
 		prs, err := e.listBoundDrafts(ctx)

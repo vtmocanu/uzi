@@ -1388,6 +1388,7 @@ func newPublicationDraftEffect(t *testing.T) (publicationEffect, *publicationFor
 func TestPublicationDraftManualReadbackKeepsAcknowledgement(t *testing.T) {
 	effect, host := newPublicationDraftEffect(t)
 	ack := host.pr
+	ack.BaseSHA = strings.Repeat("c", 40)
 	host.pr = forge.DraftMergeRequest{}
 	host.create = func(forge.DraftRepository, forge.DraftMergeRequestInput) (forge.DraftMergeRequest, error) {
 		return ack, nil
@@ -1399,7 +1400,7 @@ func TestPublicationDraftManualReadbackKeepsAcknowledgement(t *testing.T) {
 		return nil
 	}
 	result := effect.createDraft(t.Context())
-	if result.stage != pubManual || result.pr != ack || host.labelled != 0 {
+	if result.stage != pubManual || result.pr != ack || result.base != ack.BaseSHA || !result.baseDrift || host.labelled != 0 {
 		t.Fatalf("manual readback lost custody identity or labelled a draft: %+v, labels=%d", result, host.labelled)
 	}
 }

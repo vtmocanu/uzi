@@ -539,23 +539,23 @@ func (e publicationEffect) createDraft(ctx context.Context) publicationResult {
 		}
 		return publicationNext(pubManual, "draft_refusal_unverified")
 	}
-	if err != nil && (!e.matchesPR(created) || created.State != forge.MRStateOpened) {
+	acknowledged := e.matchesPR(created) && created.State == forge.MRStateOpened
+	if err != nil && !acknowledged {
 		created = forge.DraftMergeRequest{}
 	}
 	result := e.reconcileDraft(ctx, created, false)
-	if !result.readUnresolved {
-		if result.stage == pubManual && e.matchesPR(created) && created.State == forge.MRStateOpened {
-			result.pr = created
-		}
-		return result
+	if result.readUnresolved {
+		delayed := publicationWait(pubDraftPending, result.reason, publicationPendingLease)
+		delayed.baseDrift = result.baseDrift
+		result = delayed
 	}
-	// Persist a positive create response so reconciliation retains its identity.
-	delayed := publicationWait(pubDraftPending, result.reason, publicationPendingLease)
-	delayed.baseDrift = result.baseDrift
-	if e.matchesPR(created) && created.State == forge.MRStateOpened {
-		delayed.pr, delayed.base = created, created.BaseSHA
+	// A validated acknowledgement supplies custody evidence even when the
+	// independent readback is incomplete or contradictory.
+	if acknowledged && (result.stage == pubManual || result.stage == pubDraftPending) {
+		result.pr, result.base = created, created.BaseSHA
+		result.baseDrift = result.baseDrift || publicationBaseChanged(row.GuardedTargetSha.String, created.BaseSHA)
 	}
-	return delayed
+	return result
 }
 
 func (e publicationEffect) reconcileDraft(ctx context.Context, ack forge.DraftMergeRequest, revoked bool) publicationResult {
