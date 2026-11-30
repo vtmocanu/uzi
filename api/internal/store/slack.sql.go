@@ -107,7 +107,7 @@ type ClaimSlackCardSweepRow struct {
 // is apitypes.IsTerminalRunStatus) UNION the run ids of the anchors that can need work while their
 // run is terminal (an invalidated delivery, a pending gate close, an open gate, a carded card not
 // yet final), and m2 is filtered by a single = ANY against it. The anchor-side terms (m0) mirror
-// the partial index slack_run_messages_sweep_work_idx (migration 00561). Do not split this into
+// the partial index slack_run_messages_sweep_work_idx (migration 00577). Do not split this into
 // "run_id = ANY(live) OR <predicate on m2>": that form lets the planner Seq Scan the anchors and
 // then search the live-run array linearly per row (anchors x live runs).
 // The run row is fetched per anchor by primary key through the lateral subquery r. OFFSET 0 IS
@@ -171,7 +171,7 @@ WHERE run_id = $3::uuid AND gate_ts = $4::text
   AND COALESCE(gate_revision, 0) = $5::bigint
   AND gate_state = ANY($6::text[])
   AND (gate_decided_revision IS NULL OR COALESCE(gate_revision, 0) > gate_decided_revision)
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type ClaimSlackRunGateParams struct {
@@ -215,6 +215,11 @@ func (q *Queries) ClaimSlackRunGate(ctx context.Context, arg ClaimSlackRunGatePa
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -222,11 +227,6 @@ func (q *Queries) ClaimSlackRunGate(ctx context.Context, arg ClaimSlackRunGatePa
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -237,7 +237,7 @@ SET gate_ts = NULL, gate_state = NULL,
     gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
     updated_at = now()
 WHERE run_id = $1::uuid AND gate_state = 'submitting' AND gate_claim_id = $2::uuid
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type ClearSlackRunGateClaimParams struct {
@@ -266,6 +266,11 @@ func (q *Queries) ClearSlackRunGateClaim(ctx context.Context, arg ClearSlackRunG
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -273,11 +278,6 @@ func (q *Queries) ClearSlackRunGateClaim(ctx context.Context, arg ClearSlackRunG
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -292,7 +292,7 @@ WHERE run_id = $1
   AND gate_state IS DISTINCT FROM 'submitting'
   AND gate_ts = $4
   AND gate_generation IS NOT DISTINCT FROM $5::int
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type ClearSlackRunGateIfParams struct {
@@ -334,6 +334,11 @@ func (q *Queries) ClearSlackRunGateIf(ctx context.Context, arg ClearSlackRunGate
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -341,11 +346,6 @@ func (q *Queries) ClearSlackRunGateIf(ctx context.Context, arg ClearSlackRunGate
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -360,7 +360,7 @@ WHERE run_id = $1
   AND gate_ts = $4
   AND gate_state IS NOT DISTINCT FROM $5
   AND gate_state IS DISTINCT FROM 'submitting'
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type ClearSlackRunGateObservedParams struct {
@@ -401,6 +401,11 @@ func (q *Queries) ClearSlackRunGateObserved(ctx context.Context, arg ClearSlackR
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -408,11 +413,6 @@ func (q *Queries) ClearSlackRunGateObserved(ctx context.Context, arg ClearSlackR
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -423,7 +423,7 @@ SET gate_ts = NULL, gate_state = NULL,
     gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
     updated_at = now()
 WHERE run_id = $1 AND gate_state IS DISTINCT FROM 'submitting'
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 // SetSlackRunGate's clear (NULL gate_ts and gate_state) for the notifier, refused while a claim
@@ -446,6 +446,11 @@ func (q *Queries) ClearSlackRunGateUnclaimed(ctx context.Context, runID uuid.UUI
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -453,11 +458,6 @@ func (q *Queries) ClearSlackRunGateUnclaimed(ctx context.Context, runID uuid.UUI
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -467,7 +467,7 @@ UPDATE slack_run_messages
 SET limit_paused_at = NULL, updated_at = now()
 WHERE run_id = $1 AND limit_paused_at = $2
   AND channel_id = $3 AND root_ts = $4 AND delivery_invalidated_at IS NULL
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type ClearSlackRunLimitPauseParams struct {
@@ -509,6 +509,11 @@ func (q *Queries) ClearSlackRunLimitPause(ctx context.Context, arg ClearSlackRun
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -516,11 +521,6 @@ func (q *Queries) ClearSlackRunLimitPause(ctx context.Context, arg ClearSlackRun
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -1039,7 +1039,7 @@ func (q *Queries) GetSlackRunContext(ctx context.Context, id uuid.UUID) (GetSlac
 }
 
 const getSlackRunMessage = `-- name: GetSlackRunMessage :one
-SELECT run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision FROM slack_run_messages WHERE run_id = $1
+SELECT run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending FROM slack_run_messages WHERE run_id = $1
 `
 
 // The DM anchor for a run (threading + edit target). Absent = not yet notified.
@@ -1061,6 +1061,11 @@ func (q *Queries) GetSlackRunMessage(ctx context.Context, runID uuid.UUID) (Slac
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -1068,17 +1073,12 @@ func (q *Queries) GetSlackRunMessage(ctx context.Context, runID uuid.UUID) (Slac
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
 
 const getSlackRunMessageByRoot = `-- name: GetSlackRunMessageByRoot :one
-SELECT run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision FROM slack_run_messages WHERE channel_id = $1 AND root_ts = $2
+SELECT run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending FROM slack_run_messages WHERE channel_id = $1 AND root_ts = $2
 `
 
 type GetSlackRunMessageByRootParams struct {
@@ -1107,6 +1107,11 @@ func (q *Queries) GetSlackRunMessageByRoot(ctx context.Context, arg GetSlackRunM
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -1114,11 +1119,6 @@ func (q *Queries) GetSlackRunMessageByRoot(ctx context.Context, arg GetSlackRunM
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -1156,7 +1156,7 @@ func (q *Queries) GetUserSlackLink(ctx context.Context, id uuid.UUID) (GetUserSl
 const insertSlackChatAnchor = `-- name: InsertSlackChatAnchor :one
 INSERT INTO slack_run_messages (run_id, channel_id, root_ts, status_ts, updated_at)
 VALUES ($1, $2, $3, $4, now())
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type InsertSlackChatAnchorParams struct {
@@ -1196,6 +1196,11 @@ func (q *Queries) InsertSlackChatAnchor(ctx context.Context, arg InsertSlackChat
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -1203,11 +1208,6 @@ func (q *Queries) InsertSlackChatAnchor(ctx context.Context, arg InsertSlackChat
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -1219,7 +1219,7 @@ VALUES ($1, $2, $3, $4, $5,
         $6, $7,
         CASE WHEN $4::text IS NOT NULL THEN now() END, now())
 ON CONFLICT (run_id) DO NOTHING
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type InsertSlackRunAnchorParams struct {
@@ -1265,6 +1265,11 @@ func (q *Queries) InsertSlackRunAnchor(ctx context.Context, arg InsertSlackRunAn
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -1272,11 +1277,6 @@ func (q *Queries) InsertSlackRunAnchor(ctx context.Context, arg InsertSlackRunAn
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -1285,7 +1285,7 @@ const invalidateSlackRunDelivery = `-- name: InvalidateSlackRunDelivery :one
 UPDATE slack_run_messages
 SET delivery_invalidated_at = COALESCE(delivery_invalidated_at, now()), updated_at = now()
 WHERE run_id = $1 AND channel_id = $2 AND root_ts = $3
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type InvalidateSlackRunDeliveryParams struct {
@@ -1316,6 +1316,11 @@ func (q *Queries) InvalidateSlackRunDelivery(ctx context.Context, arg Invalidate
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -1323,11 +1328,6 @@ func (q *Queries) InvalidateSlackRunDelivery(ctx context.Context, arg Invalidate
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -1455,7 +1455,7 @@ SET card_seq = $1, card_rendered_status = $2, card_checked_at = now(),
     updated_at = now()
 WHERE run_id = $4
   AND channel_id = $5 AND root_ts = $6 AND delivery_invalidated_at IS NULL
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type RecordSlackCardCheckParams struct {
@@ -1495,6 +1495,11 @@ func (q *Queries) RecordSlackCardCheck(ctx context.Context, arg RecordSlackCardC
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -1502,11 +1507,6 @@ func (q *Queries) RecordSlackCardCheck(ctx context.Context, arg RecordSlackCardC
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -1519,7 +1519,7 @@ SET card_fingerprint = $1, card_seq = $2,
     updated_at = now()
 WHERE run_id = $5
   AND channel_id = $6 AND root_ts = $7 AND delivery_invalidated_at IS NULL
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type RecordSlackCardRenderParams struct {
@@ -1562,6 +1562,11 @@ func (q *Queries) RecordSlackCardRender(ctx context.Context, arg RecordSlackCard
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -1569,11 +1574,6 @@ func (q *Queries) RecordSlackCardRender(ctx context.Context, arg RecordSlackCard
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -1584,7 +1584,7 @@ SET gate_state = gate_claim_prior_state,
     gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
     updated_at = now()
 WHERE run_id = $1::uuid AND gate_state = 'submitting' AND gate_claim_id = $2::uuid
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type RestoreSlackRunGateClaimParams struct {
@@ -1612,6 +1612,11 @@ func (q *Queries) RestoreSlackRunGateClaim(ctx context.Context, arg RestoreSlack
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -1619,11 +1624,6 @@ func (q *Queries) RestoreSlackRunGateClaim(ctx context.Context, arg RestoreSlack
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -1636,7 +1636,7 @@ WHERE run_id = $1
   AND gate_state IS DISTINCT FROM 'submitting'
   AND gate_ts = $4
   AND gate_generation IS NOT DISTINCT FROM $5::int
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type SetSlackGateClosePendingIfParams struct {
@@ -1674,6 +1674,11 @@ func (q *Queries) SetSlackGateClosePendingIf(ctx context.Context, arg SetSlackGa
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -1681,11 +1686,6 @@ func (q *Queries) SetSlackGateClosePendingIf(ctx context.Context, arg SetSlackGa
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -1702,7 +1702,7 @@ WHERE run_id = $5
   AND (gate_generation IS NULL OR gate_generation < $3
        OR (gate_generation = $3
            AND COALESCE($4::bigint, 0) > COALESCE(gate_revision, 0)))
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type SetSlackRunGateGenUnclaimedParams struct {
@@ -1769,6 +1769,11 @@ func (q *Queries) SetSlackRunGateGenUnclaimed(ctx context.Context, arg SetSlackR
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -1776,11 +1781,6 @@ func (q *Queries) SetSlackRunGateGenUnclaimed(ctx context.Context, arg SetSlackR
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -1790,7 +1790,7 @@ UPDATE slack_run_messages
 SET gate_ts = $1, gate_state = $2, updated_at = now()
 WHERE run_id = $3 AND gate_ts = $4 AND gate_state = $5
   AND channel_id = $6 AND root_ts = $7 AND delivery_invalidated_at IS NULL
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type SetSlackRunGateIfParams struct {
@@ -1836,6 +1836,11 @@ func (q *Queries) SetSlackRunGateIf(ctx context.Context, arg SetSlackRunGateIfPa
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -1843,11 +1848,6 @@ func (q *Queries) SetSlackRunGateIf(ctx context.Context, arg SetSlackRunGateIfPa
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -1857,7 +1857,7 @@ UPDATE slack_run_messages
 SET limit_paused_at = $1, park_kind = $2, updated_at = now()
 WHERE run_id = $3
   AND channel_id = $4 AND root_ts = $5 AND delivery_invalidated_at IS NULL
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type SetSlackRunLimitPauseParams struct {
@@ -1906,6 +1906,11 @@ func (q *Queries) SetSlackRunLimitPause(ctx context.Context, arg SetSlackRunLimi
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -1913,11 +1918,6 @@ func (q *Queries) SetSlackRunLimitPause(ctx context.Context, arg SetSlackRunLimi
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -1927,7 +1927,7 @@ UPDATE slack_run_messages
 SET milestones_notified_completed = $1, updated_at = now()
 WHERE run_id = $2 AND (milestones_notified_completed IS NULL OR milestones_notified_completed < $1)
   AND channel_id = $3 AND root_ts = $4 AND delivery_invalidated_at IS NULL
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type SetSlackRunMilestoneNotifiedParams struct {
@@ -1972,6 +1972,11 @@ func (q *Queries) SetSlackRunMilestoneNotified(ctx context.Context, arg SetSlack
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -1979,11 +1984,6 @@ func (q *Queries) SetSlackRunMilestoneNotified(ctx context.Context, arg SetSlack
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -1993,7 +1993,7 @@ UPDATE slack_run_messages
 SET question_id = $1, question_ts = $2, updated_at = now()
 WHERE run_id = $3
   AND channel_id = $4 AND root_ts = $5 AND delivery_invalidated_at IS NULL
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type SetSlackRunQuestionParams struct {
@@ -2042,6 +2042,11 @@ func (q *Queries) SetSlackRunQuestion(ctx context.Context, arg SetSlackRunQuesti
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -2049,11 +2054,6 @@ func (q *Queries) SetSlackRunQuestion(ctx context.Context, arg SetSlackRunQuesti
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -2170,7 +2170,7 @@ SET gate_decided_revision = COALESCE(gate_revision, 0),
     gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
     updated_at = now()
 WHERE run_id = $1::uuid AND gate_state = 'submitting' AND gate_claim_id = $2::uuid
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type SettleSlackRunGateClaimParams struct {
@@ -2200,6 +2200,11 @@ func (q *Queries) SettleSlackRunGateClaim(ctx context.Context, arg SettleSlackRu
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -2207,11 +2212,6 @@ func (q *Queries) SettleSlackRunGateClaim(ctx context.Context, arg SettleSlackRu
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -2228,7 +2228,7 @@ SET channel_id = $1, root_ts = $2,
     delivery_invalidated_at = NULL, updated_at = now()
 WHERE run_id = $7 AND channel_id = $8 AND root_ts = $9
   AND delivery_invalidated_at IS NOT NULL
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
 `
 
 type SwapSlackRunAnchorParams struct {
@@ -2277,6 +2277,11 @@ func (q *Queries) SwapSlackRunAnchor(ctx context.Context, arg SwapSlackRunAnchor
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 		&i.CardFingerprint,
 		&i.CardSeq,
 		&i.CardRenderedStatus,
@@ -2284,11 +2289,6 @@ func (q *Queries) SwapSlackRunAnchor(ctx context.Context, arg SwapSlackRunAnchor
 		&i.CardFinalAt,
 		&i.DeliveryInvalidatedAt,
 		&i.GateClosePending,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
 	)
 	return i, err
 }

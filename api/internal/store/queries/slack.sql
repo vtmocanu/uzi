@@ -527,7 +527,7 @@ LIMIT 200;
 -- is apitypes.IsTerminalRunStatus) UNION the run ids of the anchors that can need work while their
 -- run is terminal (an invalidated delivery, a pending gate close, an open gate, a carded card not
 -- yet final), and m2 is filtered by a single = ANY against it. The anchor-side terms (m0) mirror
--- the partial index slack_run_messages_sweep_work_idx (migration 00561). Do not split this into
+-- the partial index slack_run_messages_sweep_work_idx (migration 00577). Do not split this into
 -- "run_id = ANY(live) OR <predicate on m2>": that form lets the planner Seq Scan the anchors and
 -- then search the live-run array linearly per row (anchors x live runs).
 -- The run row is fetched per anchor by primary key through the lateral subquery r. OFFSET 0 IS
