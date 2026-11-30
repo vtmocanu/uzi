@@ -1,9 +1,9 @@
 # PRD #4812: Owner-curated eval holdouts
 
-**Status**: Draft  
+**Status**: Active\
 **Priority**: Normal  
 **Umbrella**: #4808  
-**Blocked by**: #4809, #4810
+**Prerequisites merged**: #4809, #4810
 
 ## Problem
 
@@ -181,7 +181,7 @@ entry points and leave workflow files untouched.
 
 ### M1. Verify a holdout against the pinned base
 
-**Blocked by** #4809 and #4810.
+M1 builds on the merged #4809 and #4810.
 
 Ship `eval_holdout`, the hosted profile, the admin image allowlist, encrypted
 bundle storage, and `uzi eval holdout set|verify`. A holdout draft can verify
@@ -192,6 +192,44 @@ Acceptance: fake the supported hosted pod and Docker client to exercise
 examples 1 and 3 through verification. Missing offline dependencies are setup
 failure. A changed bundle invalidates verification. An ordinary worker and a
 stale pod receive no bundle, and the capability defaults off.
+
+#### M1 verification evidence
+
+- The compiled `uzi eval holdout verify` queued an exact attempt through the mounted
+  owner API over TLS. The fake-backed controller and Docker path returned a red
+  receipt. The CLI and API agreed on the attempt, revision, bundle hash, pinned base,
+  image digest and persisted elapsed time.
+- PostgreSQL 18.7 race coverage executed in evalsvc, handler, hostedsvc, workersvc and
+  store. It exercised owner and admin isolation, mounted CSRF and Bearer
+  authorization, ordinary hosted and Compose refusals, intake pause, both policy
+  commit orders, deadline fencing, parent cascades and concurrent release, process
+  restart around binding commit, cleanup and rollback lock order. The ordinary draft
+  confirm-and-replay case passed.
+- LiveDB registry checks passed in `TestIntakePauseAdmissionTableLiveDB`,
+  `TestOutcomeKindFunctionLiveDB`, `TestUsagePrimaryKindFunctionLiveDB`,
+  `TestHibernationAutoIdlenessLiveDB`, `TestLeadLaneAgreementLiveDB` and
+  `TestRunEnvLaneFunctionLiveDB`. Go registry and SQL policy checks passed. The
+  tracked-source sweep traced the fixture loaders, mirrored sets, hardcoded kind
+  censuses, ordinary claim and placement queries, and outcome, usage, recovery and
+  display classifications.
+- The agent selections included terminal inventory, PR description round trip, plan
+  and code cross-check guidance, credential and provider censuses, run-env lane,
+  worker and recovery tests. Web exercised the run-kind contract, issue-line and
+  affected display and mock consumers. Docker, controller, Git, manifest and JUnit
+  fixtures covered the bounded setup and result contracts.
+- Pinned sqlc v1.31.1 generation and the explicit drift check passed. API, controller,
+  agent and web static checks passed, along with the applicable migration, Helm,
+  changelog, token hygiene, secret scan and SAST checks.
+- The compiled CLI proof took 1.21 seconds on a migrated local test database. The
+  selected agent tests took 37.3 seconds locally. Deadline regressions use virtual
+  time or controlled database timestamps. Exact-head CI job timing and critical-path
+  impact are pending.
+- Phase 78 assertions passed through `task test:e2e-lib` and the forge fake passed
+  `task test:forge-fake`. The full Compose phase 78 remains unrun. Exact-head agent,
+  API, controller, web and repo PR CI remains a landing obligation.
+- #4815 remains pending and unverified. The real hosted node, runtime and daemon still
+  need to demonstrate effective limits, isolation, and positive removal of the pod,
+  volumes and join material before enablement.
 
 ### M2. Check frozen trial artifacts and report results
 
@@ -209,12 +247,13 @@ Document the owner-held live isolation issue as the gate to enablement.
 ## Landing obligations
 
 - full agent suite: exact-head PR CI
+- Existing exact-head CI for affected API, controller, web and repo lanes.
 
 ## Decision Log
 
 - Keep admin CLI access read-only under PRD #64 Decision 5. M1 provides the
-  image list CLI and browser-session add and remove API endpoints. The admin
-  page follows with #4814.
+  image list CLI and browser-session add and remove API endpoints with CSRF
+  protection. The admin page follows with #4814.
 - Use owner-curated file manifests to make extraction, validation and secrecy
   auditable. Only the grader-independent holdout compartment reads the tests.
 - Reuse run-bound hosted provisioning and the private rootless sidecar. The
