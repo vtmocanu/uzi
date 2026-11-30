@@ -254,11 +254,15 @@ it("a park the api never commits (500) is retained, never retried and never anno
 });
 
 it("a 200 that raced an owner Resume ends the flight kept: queued at G, nothing announced, nothing more reported", async () => {
+  const releaseReasons: string[] = [];
   const h = await holdAtPush(({ claim }) => {
     api.stateAckWire = (body, run) => body.publication_hold_reason === HOLD
       ? { status: 200, body: { run: { ...run, status: "queued" } } } : undefined;
     api.ownershipWire.set(claim.run_id, ownershipAfterPark(claim.run_id,
       { status: "queued", claim_generation: GEN, claim_released: false, publication_auth_hold_generation: GEN }));
+  }, FEATURES, true, r => {
+    const original = proto(r).retainStoppedSource!.bind(r);
+    proto(r).retainStoppedSource = async (...a) => { releaseReasons.push(String(a[2])); return original(...a); };
   });
   assert.equal(parks(h.claim.run_id).length, 1);
   assert.equal(failed(h.claim.run_id).length, 0);
@@ -268,6 +272,11 @@ it("a 200 that raced an owner Resume ends the flight kept: queued at G, nothing 
   const config = gitIn(bare, ["config", "--list"]);
   assert.doesNotMatch(config, /uzi-stopped/, "no stopped marker");
   assert.doesNotMatch(config, /reclaimed/, "no reclaimed ledger entry");
+  // The park-keep exit: the recovery journal still names a clone that exists, and the cleanup-time settle ran as a park keep.
+  const journaled = /uzi-recovery\.[^\n]*\.clone=(\{.+\})/.exec(config)?.[1];
+  const clonePath = journaled ? (JSON.parse(journaled) as { clonePath: string }).clonePath : undefined;
+  assert.ok(clonePath && fs.existsSync(clonePath), `the journaled clone is retained: ${journaled}`);
+  assert.ok(releaseReasons.includes("recovery_park_keep"), `the park-keep settle ran: ${releaseReasons.join(",")}`);
 });
 
 it("a 200 that raced an owner Cancel retains with no announcement", async () => {
@@ -410,13 +419,95 @@ it("the failure hook journals nothing while an enrollment is unsettled", async (
   assert.equal(failed(claim.run_id).length, 0);
 });
 
+// The REAL enrollPublication runs below; only the api's answers are scripted.
+const enrollClaim = (iid: number) => gitlabClaim(iid, {
+  claim_generation: GEN, repo: { id: REPO_ID, url: "https://gitlab.example.test/org/repo", clone_url: fx.originPath, default_branch: "main" },
+});
+
+/** A lost enrollment ack, then a throw in the held reconciliation loop; `during` runs while the flag is set by production. */
+async function lostEnrollmentThenThrow(iid: number, during: (r: RunRunner, claim: ReturnType<typeof gitlabClaim>, flight: unknown) => Promise<void>,
+  boom: Error = new Error("held loop boom")) {
+  client.protocolFeatures = FEATURES;
+  api.publicationIntentWire = () => "drop";
+  const outbox = await mkOutbox();
+  const claim = enrollClaim(iid);
+  const r = build(outbox);
+  let calls = 0;
+  proto(r).waitRecoveryRetry = async (flight) => {
+    if (++calls === 1) await during(r, claim, flight);
+    throw boom;
+  };
+  await r.execute(claim);
+  return { claim, outbox, calls };
+}
+
+it("a lost enrollment ack then a held-loop throw retains: no terminal report, and the failure hook and generic report journal nothing", async () => {
+  const h = await lostEnrollmentThenThrow(nextIid++, async (r, claim, flight) => {
+    const f = flight as { publicationEnrollmentUncertain?: boolean; terminalWinner?: string };
+    assert.equal(f.publicationEnrollmentUncertain, true, "production set the flag before the first enrollment request");
+    await proto(r).handlePermanentFailure!(claim, flight, "hook during enrollment");
+    assert.equal(f.terminalWinner, undefined);
+    await proto(r).reportGenericFailure!(claim, flight, new Error("generic during enrollment"));
+    assert.equal(failed(claim.run_id).length, 0, "the generic report retains too");
+  });
+  assert.equal(h.calls, 1);
+  assert.equal(failed(h.claim.run_id).length, 0, "retained, not failed");
+  assert.equal(parks(h.claim.run_id).length, 0);
+  assert.equal(h.outbox.hasPendingTerminal(h.claim.run_id, GEN), false, "nothing journaled");
+});
+
+it("an unsettled enrollment retains before the input-receipt give-up settle, so no stopped-source release runs for it", async () => {
+  const settles: string[] = [];
+  const receipt = Object.assign(new Error("input receipt give-up"), { name: "InputReceiptError" });
+  const h = await lostEnrollmentThenThrow(nextIid++, async (r) => {
+    const original = proto(r).retainStoppedSource!.bind(r);
+    proto(r).retainStoppedSource = async (...a) => { settles.push(String(a[2])); return original(...a); };
+  }, receipt);
+  assert.equal(failed(h.claim.run_id).length, 0, "retained, not failed");
+  assert.equal(h.outbox.hasPendingTerminal(h.claim.run_id, GEN), false);
+  assert.ok(!settles.includes("input_receipt_unconfirmed"), `the failure dispatch retained first: ${settles.join(",")}`);
+});
+
+it("a not_enrolled answer clears the fence: a later failure still reports failed", async () => {
+  client.protocolFeatures = FEATURES;
+  // A definitive decline: the api proves nothing was stored.
+  api.publicationIntentWire = () => ({ status: 409, body: { error: "disabled", reason: "publication_resume_disabled" } });
+  const outbox = await mkOutbox();
+  const claim = enrollClaim(nextIid++);
+  const r = build(outbox);
+  git.pushBranch = async () => { throw new Error("push exploded after a definite not_enrolled"); };
+  await r.execute(claim);
+  assert.equal(api.publicationIntentRequests.filter(q => q.runId === claim.run_id).length >= 1, true, "enrollment was attempted");
+  assert.equal(failed(claim.run_id).length, 1, JSON.stringify(states(claim.run_id).map(b => b.status)));
+  assert.match(String(failed(claim.run_id)[0]!.failure_reason), /push exploded/);
+});
+
+it("a park the api cannot write transactionally (503 publication_hold_unavailable) retains at once: one send, no ownership reads", async () => {
+  let readsAfterPark = 0;
+  const h = await holdAtPush(({ claim }) => {
+    api.stateAckWire = (body) => body.publication_hold_reason === HOLD
+      ? { status: 503, body: { error: "publication hold unavailable", reason: "publication_hold_unavailable" } } : undefined;
+    api.ownershipWire.set(claim.run_id, res => {
+      if (api.states.some(st => st.runId === claim.run_id && st.body.publication_hold_reason === HOLD)) readsAfterPark++;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "running", claim_generation: GEN, claim_released: false }));
+    });
+  });
+  assert.equal(parks(h.claim.run_id).length, 1, "the park was sent exactly once");
+  assert.equal(readsAfterPark, 0, "no reconcile reads for a definite nothing-written answer");
+  assert.equal(failed(h.claim.run_id).length, 0);
+  assert.equal(announced(h.claim.run_id), false);
+});
+
 // ---- the bound on reads, capture failures, and the next claim --------------------------------------------------------
 
 it("when every ownership read fails the flight ends after the bound with nothing reported at G", async () => {
+  let readsAfterPark = 0;
   const h = await holdAtPush(({ claim }) => {
     api.afterPersistState(claim.run_id, b => b.publication_hold_reason === HOLD, "drop");
     api.ownershipWire.set(claim.run_id, res => {
       if (api.states.some(st => st.runId === claim.run_id && st.body.publication_hold_reason === HOLD)) {
+        readsAfterPark++;
         res.writeHead(503, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "down" }));
         return;
@@ -425,11 +516,10 @@ it("when every ownership read fails the flight ends after the bound with nothing
       res.end(JSON.stringify({ status: "running", claim_generation: GEN, claim_released: false }));
     });
   });
-  const reads = api.ownershipRequests.filter(id => id === h.claim.run_id).length;
   assert.equal(parks(h.claim.run_id).length, 1, "sent once");
   assert.equal(failed(h.claim.run_id).length, 0);
   assert.equal(announced(h.claim.run_id), false);
-  assert.ok(reads >= 1 && reads <= 8, `bounded reads: ${reads}`);
+  assert.equal(readsAfterPark, 3, "exactly the reconcile read budget");
   assert.equal(h.registry.has(h.claim.run_id), false, "the flight ended");
 });
 

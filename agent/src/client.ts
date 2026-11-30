@@ -3368,6 +3368,15 @@ export class WorkerClient {
         return await this.reportStateOnce(runId, path, Object.freeze({ ...body }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
       } catch (error) {
         if (evidence.refusedAfterAmbiguity) throw new Error("publication park outcome uncertain", { cause: error });
+        // Issue #4838: the api answers 503 publication_hold_unavailable only when it could not park transactionally and
+        // wrote nothing, so the hold arm retains at once instead of reconciling through ownership reads.
+        if (body.publication_hold_reason === "publication_forge_auth_rejected" && error instanceof RequestError &&
+            error.status === 503) {
+          let reason: unknown;
+          try { reason = (JSON.parse(error.body) as { reason?: unknown }).reason; } catch { /* not the hold body */ }
+          if (reason === "publication_hold_unavailable")
+            throw new PublicationAuthHoldUnavailableError("the api could not park the hold", error);
+        }
         throw error;
       }
     }

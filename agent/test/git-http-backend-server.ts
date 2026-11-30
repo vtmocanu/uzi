@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import type { AddressInfo } from "node:net";
 
 /** A node server running `git http-backend` for upload-pack and answering receive-pack (or everything) with 401. */
-export async function backendServer(root: string, opts: { denyAll?: boolean; redirectTo?: string; host?: string; denyReceive?: boolean } = {}) {
+export async function backendServer(root: string, opts: { denyAll?: boolean; redirectTo?: string; host?: string; port?: number; denyReceive?: boolean } = {}) {
   const arrivals: string[] = [];
   // Mutable so a test can start denying after the clone has been served.
   const control = { denyAll: opts.denyAll ?? false, denyReceive: opts.denyReceive ?? true };
@@ -51,7 +51,7 @@ export async function backendServer(root: string, opts: { denyAll?: boolean; red
       res.end(out.subarray(split + 4));
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, opts.host ?? "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => server.listen(opts.port ?? 0, opts.host ?? "127.0.0.1", resolve));
   const port = (server.address() as AddressInfo).port;
   return { port, arrivals, control, origin: `http://127.0.0.1:${port}`, url: `http://127.0.0.1:${port}/remote.git`,
     close: () => new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }) };

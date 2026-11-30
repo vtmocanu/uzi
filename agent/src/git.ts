@@ -7559,6 +7559,8 @@ export class GitCache {
           kind: "floor_unreachable", step: "floor_refresh", detail: "remote unreachable during floor refresh",
           rawDetail: execDetail(classifyExecFailure(cause)).rawDetail,
         });
+        // defensive: an auth challenge is not a transient stderr class, so this cannot fire today; it keeps the
+        // "wrapper marked only when its cause is" symmetry should the classifier ever overlap.
         if (authRejected) forgeAuthRejectedErrors.add(wrapper);
         throw wrapper;
       }

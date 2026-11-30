@@ -431,8 +431,9 @@ it("does not mark a challenge from a redirect target on another host or port", a
   }
   for (const target of ["host", "port"] as const) {
     const f = await authFixture();
-    const b = await backendServer(f.fx.dataDir, { denyAll: true, host: "0.0.0.0" });
-    const a = await backendServer(f.fx.dataDir, { redirectTo: target === "host" ? `http://127.0.0.2:${b.port}` : b.origin, host: "0.0.0.0" });
+    // B listens only where the redirect names it: 127.0.0.2 for the host-only change, 127.0.0.1 for the port change.
+    const b = await backendServer(f.fx.dataDir, { denyAll: true, ...(target === "host" ? { host: "127.0.0.2" } : {}) });
+    const a = await backendServer(f.fx.dataDir, { redirectTo: target === "host" ? `http://127.0.0.2:${b.port}` : b.origin });
     try {
       // The PAT is scoped to a third origin, so the initial redirect from A is followed to B.
       const third = `http://127.0.0.1:${a.port + (target === "host" ? 1 : 2) % 60000}/remote.git`;
@@ -449,13 +450,15 @@ it("does not mark a challenge when insteadOf points the remote at another host",
     return;
   }
   const f = await authFixture();
-  const server = await backendServer(f.fx.dataDir, { denyAll: true, host: "0.0.0.0" });
+  const server = await backendServer(f.fx.dataDir, { denyAll: true });
+  // The rewritten host answers on its own loopback alias at the same port.
+  const alias = await backendServer(f.fx.dataDir, { denyAll: true, host: "127.0.0.2", port: server.port });
   try {
     f.setRemoteUrl(server.url);
     git(f.bare, "config", `url.http://127.0.0.2:${server.port}/.insteadOf`, `http://127.0.0.1:${server.port}/`);
     await assert.rejects(f.push(server.url, true), (e: unknown) => { assert.ok(!marked(e)); return true; });
-    assert.ok(server.arrivals.length > 0);
-  } finally { await server.close(); f.fx.cleanup(); }
+    assert.ok(alias.arrivals.length > 0, "the rewritten host was contacted");
+  } finally { await alias.close(); await server.close(); f.fx.cleanup(); }
 });
 
 // ---- #4838: exit evidence through a real boundary scope ----------------------------------------------------

@@ -82,6 +82,15 @@ describe("TickSpawner (issue #1597 M2)", () => {
     assert.equal(sp.cancelledAny(), false);
   });
 
+  it("a child killed by a signal completes with code 128 and the signal name (issue #4838 exit evidence)", async () => {
+    const ac = new AbortController();
+    const sp = new TickSpawner({ signal: ac.signal });
+    const h = await sp.spawn(req([NODE, "-e", "process.kill(process.pid, 'SIGTERM'); setInterval(() => {}, 1000);"]));
+    assert.deepEqual(await h.completed, { code: 128, signal: "SIGTERM" });
+    await sp.settled();
+    assert.equal(sp.cancelledAny(), false);
+  });
+
   it("cancel is child-only, idempotent, and waits for group cleanup", async () => {
     const ac = new AbortController();
     const sp = new TickSpawner({ signal: ac.signal, killGraceMs: 50 });

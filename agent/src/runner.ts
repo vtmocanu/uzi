@@ -25693,16 +25693,7 @@ export class RunRunner {
             settled.failure = undefined;
             if (flight.steering.claimFence() !== undefined) throw new StaleClaimError();
             if (flight.steering.isCancelled()) throw new Error("run cancelled");
-            if (authHold) {
-              // Issue #4838: retained, never a terminal report (cancel and stale claim above keep their authority).
-              runLog.warn("publication forge-auth hold: capture failure retained without a terminal report", {
-                run_id: flight.runId, error: flight.redactText(errMessage(failure.error)),
-              });
-              flight.preserveRecoveryClone = true;
-              flight.preserveSession = true;
-              this.retainForPublicationReconciliation(flight, "auth_hold_capture_failed");
-              return false;
-            }
+            // No authHold arm: failCapture returns early for the hold, so it never records progress.failure.
             await this.reportGenericFailure(claim, flight, failure.error, failure.options);
             return false;
           }
@@ -25710,6 +25701,8 @@ export class RunRunner {
             if (settled.parkAcknowledged) return true;
             if (authHold) {
               // Issue #4838: the capture scope expired around the send. Reconcile through ownership, never re-send.
+              // Inline rather than markParkKeep: that closure and its pendingRelease belong to the in-region
+              // invocation, which this continuation never shares (it is declared after the early region return).
               const outcome = await this.reconcilePublicationAuthHold(flight, this.shutdownSignal.signal);
               return this.settlePublicationAuthHold(flight, batcher, outcome, settled, () => {
                 flight.preserveRecoveryClone = true;
@@ -26706,12 +26699,13 @@ export class RunRunner {
               return false;
             }
             if (reportError instanceof ServerWallParkedError) {
+              // The server's own wall park, not proof of this hold: no announcement, retirement or acknowledgment.
               keepClone();
               return true;
             }
             if (reportError instanceof PublicationAuthHoldUnavailableError) {
               // Nothing was sent; the feature or the generation stamp is gone. Retain, do not loop.
-              runLog.warn("publication forge-auth hold unavailable; retaining the work", { run_id: flight.runId, error: errMessage(reportError) });
+              runLog.warn("publication forge-auth hold unavailable; retaining the work", { run_id: flight.runId, error: flight.redactText(errMessage(reportError)) });
               return await finishAuthHold("unconfirmed");
             }
             if (reportError instanceof RequestError && reportError.status === 409) {
@@ -26720,7 +26714,7 @@ export class RunRunner {
               if (reason) return await publicationRefused(reason);
             }
             runLog.warn("publication forge-auth hold: the park send did not complete; reconciling through ownership", {
-              run_id: flight.runId, error: errMessage(reportError),
+              run_id: flight.runId, error: flight.redactText(errMessage(reportError)),
             });
             return await finishAuthHold(await this.reconcilePublicationAuthHold(flight, captureSignal));
           }
