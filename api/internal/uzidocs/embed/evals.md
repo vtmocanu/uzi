@@ -48,7 +48,7 @@ The owner API reads policy at `GET /api/evals/publication/{repo-id}` and configu
 
 ### Verify draft cleanup
 
-If an eval publication still needs cleanup, removing its repository or forge connection returns an owner-scoped `409 Conflict` with each blocking publication ID and exact source ref. Keep the forge connection and run the following command for each publication as its owner.
+Disable a repository before removing it. If an eval publication still needs cleanup, removing its repository or forge connection returns an owner-scoped `409 Conflict` with each blocking publication ID and exact source ref. Keep the forge connection and run the following command for each publication as its owner.
 
 ```sh
 uzi eval publication verify-cleanup <publication-id>

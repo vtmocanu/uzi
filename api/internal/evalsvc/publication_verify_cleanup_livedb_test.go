@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -14,6 +15,16 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
+
+func TestVerifyPublicationCleanupRefusesBusyBeforeBeginningTransaction(t *testing.T) {
+	// The service has no DB. Attempting to begin even a single transaction fails this test.
+	service := &Service{}
+	service.cleanupVerification.Lock()
+	defer service.cleanupVerification.Unlock()
+	if err := service.VerifyPublicationCleanup(t.Context(), uuid.New(), uuid.New(), nil); !errors.Is(err, ErrPublicationCleanupBusy) {
+		t.Fatalf("busy verification: %v", err)
+	}
+}
 
 type failingCleanupSettlementDB struct {
 	*pgxpool.Pool
@@ -113,27 +124,42 @@ func TestVerifyPublicationCleanupSettlesDriftAtomicallyLiveDB(t *testing.T) {
 }
 
 func TestVerifyPublicationCleanupRetainsHoldAndInvalidatesDriftLiveDB(t *testing.T) {
-	f := newPublicationCIFixture(t, time.Minute)
-	ctx := t.Context()
-	f.runtime.tickCI(ctx)
-	if check := f.check(t); check.State != "passed" || !check.CheckRunID.Valid {
-		t.Fatalf("initial evidence: %+v", check)
-	}
-	f.exec(t, "UPDATE eval_publications SET stage='manual_cleanup' WHERE id=$1", f.draft.ID)
-	prior := f.currentDraft(t)
-	git := newPublicationGitFixture(t, f.draft, false)
-	f.code.cloneURL = git.url
-	f.code.pr.TargetRef = "refs/heads/other"
-	f.code.pr.BaseSHA = strings.Repeat("c", 40)
-	if err := f.svc.VerifyPublicationCleanup(ctx, f.draft.OwnerUserID, f.draft.ID, f.runtime.credential); !errors.Is(err, ErrPublicationCleanupUnverified) {
-		t.Fatalf("open retargeted draft verification: %v", err)
-	}
-	row, err := f.q.GetEvalPublicationForOwner(ctx, store.GetEvalPublicationForOwnerParams{ID: f.draft.ID, OwnerUserID: f.draft.OwnerUserID})
-	if err != nil || row.Stage != prior.Stage || row.Slot != prior.Slot || row.Generation != prior.Generation+1 ||
-		!row.CiBaseDrift || row.CleanupVerified || row.NextAttemptAt != prior.NextAttemptAt {
-		t.Fatalf("retargeted PR changed custody or lost drift: row=%+v err=%v", row, err)
-	}
-	if check := f.check(t); check.State != "no_evidence" || check.CheckRunID.Valid {
-		t.Fatalf("retargeted PR retained its grade: %+v", check)
+	for _, name := range []string{"open retargeted draft", "closed draft with ref present"} {
+		t.Run(name, func(t *testing.T) {
+			f := newPublicationCIFixture(t, time.Minute)
+			ctx := t.Context()
+			f.runtime.tickCI(ctx)
+			if check := f.check(t); check.State != "passed" || !check.CheckRunID.Valid {
+				t.Fatalf("initial evidence: %+v", check)
+			}
+			f.exec(t, "UPDATE eval_publications SET stage='manual_cleanup' WHERE id=$1", f.draft.ID)
+			prior := f.currentDraft(t)
+			git := newPublicationGitFixture(t, f.draft, false)
+			f.code.cloneURL = git.url
+			if name == "open retargeted draft" {
+				f.code.pr.TargetRef = "refs/heads/other"
+			} else {
+				f.code.pr.State = forge.MRStateClosed
+			}
+			f.code.pr.BaseSHA = strings.Repeat("c", 40)
+			if err := f.svc.VerifyPublicationCleanup(ctx, f.draft.OwnerUserID, f.draft.ID, f.runtime.credential); !errors.Is(err, ErrPublicationCleanupUnverified) {
+				t.Fatalf("verification should preserve custody: %v", err)
+			}
+			row, err := f.q.GetEvalPublicationForOwner(ctx, store.GetEvalPublicationForOwnerParams{
+				ID: f.draft.ID, OwnerUserID: f.draft.OwnerUserID,
+			})
+			if err != nil || row.Stage != prior.Stage || row.Slot != prior.Slot || row.Generation != prior.Generation+1 ||
+				!row.CiBaseDrift || row.CleanupVerified || row.NextAttemptAt != prior.NextAttemptAt {
+				t.Fatalf("observed drift changed custody or was lost: row=%+v err=%v", row, err)
+			}
+			if check := f.check(t); check.State != "no_evidence" || check.CheckRunID.Valid {
+				t.Fatalf("drifted draft retained its stored grade: %+v", check)
+			}
+			report, err := f.svc.Report(ctx, f.draft.OwnerUserID, f.evalID)
+			if err != nil || len(report.Publications) != 1 || report.Publications[0].CIOnLiveTarget == nil ||
+				len(report.Publications[0].CIOnLiveTarget.Checks) != 1 || report.Publications[0].CIOnLiveTarget.Checks[0].Status != "ungraded" {
+				t.Fatalf("drifted draft retained its report grade: %+v err=%v", report.Publications, err)
+			}
+		})
 	}
 }

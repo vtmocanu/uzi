@@ -14,11 +14,20 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-var ErrPublicationCleanupUnverified = errors.New("eval publication cleanup could not be verified")
+var (
+	ErrPublicationCleanupUnverified = errors.New("eval publication cleanup could not be verified")
+	ErrPublicationCleanupBusy       = errors.New("eval publication cleanup verification is busy")
+)
 
 // VerifyPublicationCleanup releases custody after affirmative readback using the
 // frozen owner and repository binding. It does not perform any forge writes.
 func (s *Service) VerifyPublicationCleanup(ctx context.Context, owner, id uuid.UUID, credential PublicationCredential) error {
+	// Refuse excess verifiers before they acquire pool connections or wait on
+	// the owner fence. This gate is local to the service's connection pool.
+	if !s.cleanupVerification.TryLock() {
+		return ErrPublicationCleanupBusy
+	}
+	defer s.cleanupVerification.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	tx, err := s.db.Begin(ctx)

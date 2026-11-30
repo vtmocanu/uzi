@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -62,11 +63,12 @@ type EvalProviderDestinationChecker interface {
 }
 
 type Service struct {
-	maintenance maintenanceState
-	db          DB
-	q           *store.Queries
-	forges      RepoSides
-	harness     VendorCredentialBinder
+	maintenance         maintenanceState
+	cleanupVerification sync.Mutex
+	db                  DB
+	q                   *store.Queries
+	forges              RepoSides
+	harness             VendorCredentialBinder
 }
 
 func New(db DB, forges RepoSides, harness VendorCredentialBinder) *Service {
