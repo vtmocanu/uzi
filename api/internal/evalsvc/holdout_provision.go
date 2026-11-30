@@ -446,7 +446,7 @@ func (s *Service) AcknowledgeHoldoutCleanup(ctx context.Context, attempt uuid.UU
 		}
 		if !p.Stopping || p.Secret == HoldoutCreateOutstanding || p.Pod == HoldoutCreateOutstanding ||
 			p.PodUID != e.PodUID || p.NodeName != e.NodeName || p.SecretUID != e.SecretUID ||
-			(p.PodUID != "" && (p.NodeName == "" || !e.PodTerminated || !e.VolumesRemoved)) ||
+			(p.PodUID != "" && (!p.ProcessStopped || p.NodeName == "" || !e.PodTerminated || !e.VolumesRemoved)) ||
 			(p.SecretUID != "" && !e.JoinRemoved) {
 			return HoldoutProvision{}, ErrStateConflict
 		}

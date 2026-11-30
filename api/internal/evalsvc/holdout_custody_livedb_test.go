@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/vtmocanu/uzi/api/internal/secretbox"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -261,6 +263,133 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 		exec(t, `DELETE FROM eval_holdouts WHERE eval_id=$1 AND version=2`, evalID)
 		exec(t, `UPDATE eval_holdouts SET ciphertext=NULL WHERE eval_id=$1`, evalID)
 		wantReleaseError(t, id, box, ErrAdmissionChanged)
+	})
+
+	t.Run("policy commit orders", func(t *testing.T) {
+		for _, tc := range []struct{ policy, first string }{
+			{"instance", "custody"},
+			{"instance", "policy"},
+			{"image", "custody"},
+			{"image", "policy"},
+		} {
+			t.Run(tc.policy+"/"+tc.first+"_first", func(t *testing.T) {
+				ctx := t.Context()
+				candidate, _, _ := place(t)
+				unfetched, _, _ := place(t)
+				released, _, _ := place(t)
+				candidate.ClaimGeneration = okClaim(t, candidate).ClaimGeneration
+				unfetched.ClaimGeneration = okClaim(t, unfetched).ClaimGeneration
+				released.ClaimGeneration = okClaim(t, released).ClaimGeneration
+				requireBundle := func(db DB, id HoldoutCustodyIdentity) {
+					t.Helper()
+					plain, err := New(db, nil, nil).ReleaseHoldoutBundle(ctx, id, box)
+					if err != nil || !bytes.Equal(plain, []byte(manifest)) {
+						t.Fatalf("release did not return the exact bundle, err=%v", err)
+					}
+				}
+				requireBundle(pool, released)
+				// Leave one released attempt eligible to launch and finish until revocation.
+				policyConn, err := pool.Acquire(ctx)
+				wantError(t, err, nil)
+				defer policyConn.Release()
+				custodyConn, err := pool.Acquire(ctx)
+				wantError(t, err, nil)
+				defer custodyConn.Release()
+
+				change := func(db DB, allow bool) {
+					t.Helper()
+					if tc.policy == "image" {
+						wantError(t, SetHoldoutImage(ctx, db, owner, image, allow), nil)
+						return
+					}
+					tx, err := db.Begin(ctx)
+					wantError(t, err, nil)
+					defer func() { _ = tx.Rollback(ctx) }()
+					_, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", store.SettingsMutationLockKey)
+					wantError(t, err, nil)
+					wantError(t, WriteHoldoutsEnabled(ctx, tx, owner, fmt.Sprint(allow)), nil)
+					wantError(t, tx.Commit(ctx), nil)
+				}
+				// Probe the opposite lock from the independent session while the
+				// real transaction is still open. A try-lock avoids sleeps or polling.
+				checkContended := func(other DB, query string) func(context.Context, pgx.Tx) error {
+					return func(ctx context.Context, tx pgx.Tx) error {
+						probe, err := other.Begin(ctx)
+						wantError(t, err, nil)
+						defer func() { _ = probe.Rollback(ctx) }()
+						var acquired bool
+						wantError(t, probe.QueryRow(ctx, query, store.SettingsMutationLockKey).Scan(&acquired), nil)
+						if acquired {
+							t.Fatal("competing policy/custody lock acquired before commit")
+						}
+						return tx.Commit(ctx)
+					}
+				}
+				if tc.first == "custody" {
+					requireBundle(holdoutCommitDB{DB: custodyConn, commit: checkContended(policyConn,
+						"SELECT pg_try_advisory_xact_lock($1)")}, candidate)
+					change(policyConn, false)
+				} else {
+					change(holdoutCommitDB{DB: policyConn, commit: checkContended(custodyConn,
+						"SELECT pg_try_advisory_xact_lock_shared($1)")}, false)
+					want := ErrStateConflict
+					if tc.policy == "instance" {
+						want = ErrHoldoutDisabled
+					}
+					plain, err := New(custodyConn, nil, nil).ReleaseHoldoutBundle(ctx, candidate, box)
+					wantError(t, err, want)
+					if plain != nil {
+						t.Fatal("policy-first release exposed plaintext")
+					}
+				}
+				change(policyConn, true)
+				for _, id := range []HoldoutCustodyIdentity{candidate, unfetched, released} {
+					wantReleaseError(t, id, box, ErrStateConflict)
+					wantError(t, svc.ReserveHoldoutLaunch(ctx, id), ErrStateConflict)
+					wantError(t, svc.FinishHoldoutVerification(ctx, id, HoldoutVerificationResult{
+						Verdict: "ungradable", Reason: "base_setup_failed", ElapsedMS: 5,
+					}), ErrStateConflict)
+				}
+				work, err := svc.ListHoldoutControllerWork(ctx, HoldoutPlacementProfile, uuid.Nil)
+				wantError(t, err, nil)
+				for _, id := range []HoldoutCustodyIdentity{candidate, unfetched, released} {
+					if !slices.Contains(work, HoldoutControllerWork{AttemptID: id.AttemptID, Stop: true}) {
+						t.Fatalf("revoked attempt %s did not reconcile to stop after policy reversal", id.AttemptID)
+					}
+				}
+				// A fresh attempt verifies that the policy really was restored.
+				fresh, _, _ := place(t)
+				fresh.ClaimGeneration = okClaim(t, fresh).ClaimGeneration
+				requireBundle(custodyConn, fresh)
+			})
+		}
+	})
+
+	t.Run("expiry reconciles while disabled", func(t *testing.T) {
+		ctx := t.Context()
+		id, _, evalID := place(t)
+		id.ClaimGeneration = okClaim(t, id).ClaimGeneration
+		// Isolate expiry from the policy writer's eager revocation.
+		exec(t, `UPDATE app_settings SET value='false' WHERE key=$1`, HoldoutsEnabledKey)
+		t.Cleanup(func() {
+			execHoldoutPlacement(t, context.Background(), pool, `UPDATE app_settings SET value='true' WHERE key=$1`, HoldoutsEnabledKey)
+		})
+		exec(t, `UPDATE eval_holdout_attempts SET deadline_at=clock_timestamp()-interval '1 second' WHERE id=$1`, id.AttemptID)
+		work, err := svc.ListHoldoutControllerWork(ctx, HoldoutPlacementProfile, uuid.Nil)
+		wantError(t, err, nil)
+		if !slices.Contains(work, HoldoutControllerWork{AttemptID: id.AttemptID, Stop: true}) {
+			t.Fatal("expired attempt was not visible as stop work while disabled")
+		}
+		wantError(t, svc.maintainHoldoutCustody(ctx), nil)
+		exec(t, `UPDATE app_settings SET value='true' WHERE key=$1`, HoldoutsEnabledKey)
+		meta, err := svc.GetHoldout(ctx, owner, evalID)
+		wantError(t, err, nil)
+		if meta.Verification != "revoked" {
+			t.Fatalf("verification=%q, want durable revocation", meta.Verification)
+		}
+		wantReleaseError(t, id, box, ErrStateConflict)
+		wantError(t, svc.ReserveHoldoutLaunch(ctx, id), ErrStateConflict)
+		wantError(t, svc.FinishHoldoutVerification(ctx, id, red), ErrStateConflict)
 	})
 
 	t.Run("decryption failure spends release and admits setup failure", func(t *testing.T) {
