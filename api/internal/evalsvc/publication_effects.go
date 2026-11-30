@@ -744,6 +744,19 @@ func (e publicationEffect) cleanup(ctx context.Context, send bool) (result publi
 		return result
 	}
 	reason, pending := strings.CutPrefix(row.Reason.String, deletePending)
+	if !exists {
+		// PR and listing reads may have raced a ref restoration. Confirm
+		// absence again before releasing custody without a CAS delete.
+		tip, exists, err = e.tip(ctx)
+		if retryablePublicationObservation(err) {
+			return publicationCleanupReadRetry(row, send)
+		}
+		foreign := err == nil && exists && tip != row.NeutralSha
+		invalidate = invalidate || foreign
+		if err != nil || foreign {
+			return publicationNext(pubManual, "cleanup_ref_unverified")
+		}
+	}
 	if exists {
 		if !pending {
 			// Commit a one-shot send generation. After a lost transaction or

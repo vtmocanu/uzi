@@ -1482,3 +1482,33 @@ func TestPublicationDraftDriftWithoutCreateBaseline(t *testing.T) {
 		})
 	}
 }
+
+func TestPublicationCleanupRechecksAbsentRefAfterDraftListing(t *testing.T) {
+	for _, tc := range []struct {
+		name, tip, stage       string
+		pending, invalidatesCI bool
+	}{
+		{name: "still absent", stage: pubReleased},
+		{name: "owned ref restored", tip: strings.Repeat("a", 40), stage: pubCleanup, pending: true},
+		{name: "foreign ref restored", tip: strings.Repeat("c", 40), stage: pubManual, invalidatesCI: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			effect, host := newPublicationDraftEffect(t)
+			effect.row.Stage = pubCleanup
+			effect.row.CleanupVerified = true
+			git := newPublicationGitFixture(t, effect.row, false)
+			git.tip.Store("")
+			host.url, effect.remote.CloneURL = git.url, git.url
+			host.pr = forge.DraftMergeRequest{}
+			host.beforeList = func(int) error {
+				git.tip.Store(tc.tip)
+				return nil
+			}
+			got := effect.cleanup(t.Context(), false)
+			if got.stage != tc.stage || got.send != tc.pending || got.invalidateCI != tc.invalidatesCI ||
+				host.lists != 1 || git.deletes.Load() != 0 {
+				t.Fatalf("cleanup after ref readback: %+v, lists=%d deletes=%d", got, host.lists, git.deletes.Load())
+			}
+		})
+	}
+}
