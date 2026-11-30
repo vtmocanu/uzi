@@ -1687,6 +1687,8 @@ func (h *Handler) mountControllerRoutes(r chi.Router) {
 	r.Route("/controller", func(r chi.Router) {
 		r.Use(mw.RequireController(h.cfg.ControllerTokenSHA256))
 		r.Get("/poll", h.ControllerPoll)
+		r.Get("/holdouts", h.controllerHoldoutWork)
+		r.Post("/holdouts/{attemptID}/reserve", h.controllerHoldoutReserve)
 		// Roll-health report (PRD #113 M4). Display-only; see ControllerStatus.
 		r.Post("/status", h.ControllerStatus)
 		// Cordon control-write (PRD #422 M4). Marks a hosted worker draining so it

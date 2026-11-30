@@ -108,7 +108,10 @@ func writeHoldoutError(w http.ResponseWriter, err error) {
 		httpx.ErrorReason(w, http.StatusServiceUnavailable, "holdout verification is unavailable", err.Error())
 	case errors.Is(err, evalsvc.ErrHoldoutImageDenied), errors.Is(err, evalsvc.ErrHoldoutTeardown):
 		httpx.ErrorReason(w, http.StatusConflict, "holdout policy prevents this operation", err.Error())
-	case errors.Is(err, evalsvc.ErrNotFound), errors.Is(err, evalsvc.ErrInvalidRequest), errors.Is(err, evalsvc.ErrStateConflict):
+	case errors.Is(err, evalsvc.ErrHoldoutIntakePaused):
+		httpx.ErrorReason(w, http.StatusConflict, "instance intake is paused", err.Error())
+	case errors.Is(err, evalsvc.ErrNotFound), errors.Is(err, evalsvc.ErrInvalidRequest),
+		errors.Is(err, evalsvc.ErrStateConflict), errors.Is(err, evalsvc.ErrAdmissionChanged):
 		writeEvalError(w, err)
 	default:
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
