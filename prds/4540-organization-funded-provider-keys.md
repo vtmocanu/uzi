@@ -4,7 +4,7 @@
 **Umbrella**: #4319
 **Priority / area**: High / security
 **Status**: v8 (M2 dual architecture review at `d04cf1ae` folded). M2 anchors re-verified at `cba1fb0d7` (2026-11-28); M1 (`fc9553a8`) and #4574 M2 (`529ebaa7`) changed this area since v7. Split by owner decision 2026-11-27 into M1 (custody and admin Test) and M2 (recipients). **M1 delivered (owner acceptance #4770 M1 pending); M2 delivered (owner acceptance #4770 M2 pending).**
-**Entry prerequisites**: met. M2's merge additionally waits for #4770's M1 section (D28). #4324 (PR #4656) and its Codex extension #4633 (PR #4705), #4505 (PR #4551), and #4322 M1a (judge, PR #4678) and M1b (jobs, PR #4742) are all merged. There is no implementation dependency on #4323, #4496 or #50. Each milestone needs the user's dispatch go.
+**Entry prerequisites**: met. M2's merge waited for #4770's M1 section (D28) until the owner waived that gate (D31). #4324 (PR #4656) and its Codex extension #4633 (PR #4705), #4505 (PR #4551), and #4322 M1a (judge, PR #4678) and M1b (jobs, PR #4742) are all merged. There is no implementation dependency on #4323, #4496 or #50. Each milestone needs the user's dispatch go.
 **Disposition**: one milestone per gated run, with no on-deck enrollment. Each PR is `non_closing` (`Refs #4540`). The issue closes when M2's owner acceptance passes in #4770.
 
 ## Problem and outcome
@@ -419,7 +419,7 @@ These are recipient-trust conditions, not a promise of per-user isolation at the
 - **Admin grant API (R6):** route groups (read-only GET, cookie plus CSRF writes); idempotent PUT/DELETE (existing-grant PUT 204 at the cap; absent-grant DELETE 204, also after user deletion; unknown-user PUT 404); paging bound and cursor; 409 `provider_not_operator_key`, `provider_grant_cap_reached`; 404 `user_not_found`; writes allowed on a retired definition; revoke-recipients is one transaction and returns the removed count; the CHECK refuses all-users on a per-user-key row and on a NULL-mode row; contract fixtures and mock cases.
 - **Classifier:** the R5 M2 entries (a)-(e) with exact predicates and pinned callers; the custody `Open` caller set is exactly the two sinks; the grants-table marker rule fires on an unlisted statement; there is a canary for grant-row immutability.
 
-**Landing obligations:** the same as M1, including the CI-time measurement for the contention tests. Merge only after #4770's M1 section passes (D28). Add `test-agent-worker-uid` if `agent/**` is touched, and then **full agent suite: exact-head PR CI**.
+**Landing obligations:** the same as M1, including the CI-time measurement for the contention tests. Merge only after #4770's M1 section passes (D28; waived by the owner, D31). Add `test-agent-worker-uid` if `agent/**` is touched, and then **full agent suite: exact-head PR CI**.
 
 **Owner acceptance:** #4770, M2 section. Use a real gateway with grants for two users, a revoke during a queued run followed by an explicit Resume, a rotation, the incident stop and a product-token job. Run it with no sweep and no deadline. It does not replace the offline proofs. `non_closing`; #4540 closes when it passes.
 
@@ -497,6 +497,10 @@ Full `test:api`, `test:web`, `test:web-browser`, `gate:repo`, `scan:secrets` and
   - **Detail on the wire (D11 as built):** the `not_granted` cause travels inside the typed `provider_source_unusable` refusal. The effective-settings and schedule previews return it as `refusal_detail`; a create or freeze 409 carries the reason code only, like every other create refusal, with the cause named in its message ("the provider is not shared with you").
   - **Schedule preview:** it maps `provider_not_granted` defensively (no current fire path inherits a binding), as a benign skip that consumes a one-time schedule and never holds it; selection-based fires record `provider_source_unusable` (the recorded skip carries the reason only; the preview adds the detail `not_granted`), which holds a one-time schedule like the other `provider_source_unusable` causes.
   - **Not shipped / unproven by this delivery:** hosted owner acceptance (#4770 M2: a real gateway, two users, a revoke during a queued run then Resume, a rotation, the incident stop, a product-token job). The `POST /jobs` 409 text in `api/openapi/v1.yaml` (R10 surfaces) shipped in the m5 code commit of this delivery, and `check:api-v1-compat` reported no breaking change in-run.
+- **D31. M2 merge gate waived (owner decision, 2026-11-30).**
+  - The owner waived D28's merge gate: M2 merges before #4770's M1 section passes. The owner was told that M2 opens the spending path and that the next release candidate deploys it to hosted before M1 is checked there.
+  - #4770's M1 and M2 sections run together on the first release candidate that contains M2. Until M1 passes, no organization-funded definition gets recipient grants on a hosted deployment.
+  - Landing record: delivered manually from run `59439a12` (two commit subjects reworded so the delivery stays non-closing), rebased onto the eval-grade lane, which gained the binding argument M2 added to the finisher's locked re-check.
 - **History.**
   - v1 (re-anchor at `bc0348e1a`): Claude-only mode, the omitted mode CHECK, no endpoint mutation, mode-filtered admin queries, publication scans already shipped, the missing claim-time lock, the threat-model heading, the #4322 wording, the preview anchor.
   - v2 (buddy): D14, D15, D16; the checker-child case handed off.
