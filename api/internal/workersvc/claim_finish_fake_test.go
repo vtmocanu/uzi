@@ -320,6 +320,22 @@ func TestFinishRunClaimRetryHonoursCancel(t *testing.T) {
 	}
 }
 
+// TestFinishRunClaimNonPgxTxFinalizesGateRetainableFalse (issue #4158): the final
+// resume_gate_retainable is recomputed only on the live pgx transaction; any other transaction
+// cannot read the presentation revision under the lock, so a true assembly value ends false.
+func TestFinishRunClaimNonPgxTxFinalizesGateRetainableFalse(t *testing.T) {
+	_, svc, run, id := finishFixture(t)
+	yes := true
+	payload := &ClaimPayload{RunID: run.ID.String(), ResumeGateRetainable: &yes}
+	got, err := svc.finishRunClaim(context.Background(), run, payload, nil, id)
+	if err != nil || got == nil {
+		t.Fatalf("finishRunClaim = (%v, %v), want the payload", got, err)
+	}
+	if got.ResumeGateRetainable == nil || *got.ResumeGateRetainable {
+		t.Fatalf("ResumeGateRetainable = %v, want false through a non-pgx transaction", got.ResumeGateRetainable)
+	}
+}
+
 func (t *fakeClaimFinishTx) RecordCodexCredentialEpoch(context.Context, store.RecordCodexCredentialEpochParams) error {
 	return nil
 }

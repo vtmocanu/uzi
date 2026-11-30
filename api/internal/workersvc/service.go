@@ -4426,11 +4426,15 @@ type StateRequest struct {
 	// RequireRunning fences a question write against a flight that has already parked.
 	RequireRunning bool `json:"require_running,omitempty"`
 	// RequireNoSwitchPending (issue #4158, gate_retainable_v1) fences a `running` report against a
-	// credential switch pending for the reported claim: 409 running_switch_pending, nothing written.
+	// credential switch pending for the reported claim: 409 running_switch_pending, with no run,
+	// gate or receipt write; the independent registration-evidence witness (reconciliation.go) is
+	// recorded before the state transaction.
 	RequireNoSwitchPending bool `json:"require_no_switch_pending,omitempty"`
 	// RequireClaimedSource (issue #4158, gate_retainable_v1) fences a same-gate awaiting_approval
 	// re-present to a locked row still claimed or awaiting_approval, and to a plain retain of the
-	// stored gate: 409 represent_source_not_claimed or represent_not_retainable, nothing written.
+	// stored gate: 409 represent_source_not_claimed or represent_not_retainable, with no run, gate
+	// or receipt write; the independent registration-evidence witness (reconciliation.go) is
+	// recorded before the state transaction.
 	RequireClaimedSource bool `json:"require_claimed_source,omitempty"`
 	// CompletionFinalHead is the durably delivered final SHA, negotiated separately from permits.
 	CompletionFinalHead *string `json:"completion_final_head,omitempty"`
@@ -5666,6 +5670,7 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 			semanticPresentation, err = semanticGateReport(ctx, txq, owned, req)
 			if err != nil {
 				if req.RequireClaimedSource {
+					slog.Warn("workersvc: represent semantic gate report failed", "run_id", owned.ID, "error", err)
 					return owned, false, ErrRepresentNotRetainable
 				}
 				return owned, false, err
@@ -5696,6 +5701,7 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 			decision, err = classifyGateReport(ctx, q, owned, req, gateReportFieldsFromApproval(approvalParams, req, semanticPresentation, witnessWorker))
 			if err != nil {
 				if req.RequireClaimedSource {
+					slog.Warn("workersvc: represent gate classification failed", "run_id", owned.ID, "error", err)
 					return owned, false, ErrRepresentNotRetainable
 				}
 				return store.Run{}, false, err

@@ -1,6 +1,7 @@
 package workersvc
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
@@ -22,8 +24,17 @@ import (
 // rowImage is the whole-row image of the run and every gate-related row, for before/after equality.
 func (f *gateFix) rowImage(run uuid.UUID) string {
 	f.t.Helper()
+	return f.rowImageOn(f.pool, run)
+}
+
+// rowImageOn takes the same image through any querier, so a test can read it inside an open
+// transaction (which sees that transaction's own uncommitted writes).
+func (f *gateFix) rowImageOn(q interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}, run uuid.UUID) string {
+	f.t.Helper()
 	var img string
-	err := f.pool.QueryRow(f.ctx, `SELECT
+	err := q.QueryRow(f.ctx, `SELECT
 	      (SELECT to_jsonb(r)::text FROM runs r WHERE r.id = $1) ||
 	      COALESCE((SELECT jsonb_agg(to_jsonb(p) ORDER BY p.presentation_id)::text FROM run_gate_presentations p WHERE p.run_id = $1), '[]') ||
 	      COALESCE((SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id)::text FROM run_user_inputs i WHERE i.run_id = $1), '[]')`, run).Scan(&img)
@@ -67,6 +78,10 @@ func TestRunningSwitchFenceLiveDB(t *testing.T) {
 		if n := f.stampSwitch(store.New(tx), run, 1); n != 1 {
 			t.Fatalf("stamp rows = %d, want 1", n)
 		}
+		var stampPID int
+		if err := tx.QueryRow(f.ctx, `SELECT pg_backend_pid()`).Scan(&stampPID); err != nil {
+			t.Fatal(err)
+		}
 		type result struct {
 			run     store.Run
 			applied bool
@@ -83,8 +98,7 @@ func TestRunningSwitchFenceLiveDB(t *testing.T) {
 		for {
 			var waiting int
 			if err := f.pool.QueryRow(f.ctx, `SELECT count(*) FROM pg_stat_activity
-			      WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()
-			        AND query LIKE '%GetRunOwnedByWorkerForUpdate%'`).Scan(&waiting); err != nil {
+			      WHERE datname = current_database() AND pid <> $1 AND pg_blocking_pids(pid) @> ARRAY[$1::int]`, stampPID).Scan(&waiting); err != nil {
 				t.Fatal(err)
 			}
 			if waiting > 0 {
@@ -95,10 +109,12 @@ func TestRunningSwitchFenceLiveDB(t *testing.T) {
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
+		// The before-image is taken inside the stamp transaction, so it is fixed before the
+		// blocked report can run and the no-write comparison below is not vacuous.
+		before := f.rowImageOn(tx, run)
 		if err := tx.Commit(f.ctx); err != nil {
 			t.Fatal(err)
 		}
-		before := f.rowImage(run)
 		res := <-done
 		if !errors.Is(res.err, ErrRunningSwitchPending) || res.applied {
 			t.Fatalf("fenced running after the stamp = (applied %v, err %v), want ErrRunningSwitchPending", res.applied, res.err)
