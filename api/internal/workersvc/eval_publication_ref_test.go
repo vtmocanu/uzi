@@ -15,10 +15,10 @@ func TestEvalPublicationRefsRefusedAtAutomationEntryPoints(t *testing.T) {
 			owner, repo, run := uuid.New(), uuid.New(), uuid.New()
 			// No database or forge is available. Rejection must precede either.
 			svc := &Service{}
-			if _, err := svc.CreateCIFixRun(ctx, owner, repo, ref, "", "", FailureSnapshot{}, nil); !errors.Is(err, ErrBranchInUse) {
+			if _, err := svc.CreateCIFixRun(ctx, owner, repo, ref, "", "", FailureSnapshot{}, nil); !errors.Is(err, ErrCIFixReservedEvalRef) {
 				t.Fatalf("manual CI fix: %v", err)
 			}
-			if _, err := svc.CreateAutoCIFixRun(ctx, owner, repo, ref, "", "", FailureSnapshot{}, nil); !errors.Is(err, ErrBranchInUse) {
+			if _, err := svc.CreateAutoCIFixRun(ctx, owner, repo, ref, "", "", FailureSnapshot{}, nil); !errors.Is(err, ErrCIFixReservedEvalRef) {
 				t.Fatalf("automatic CI fix: %v", err)
 			}
 			if _, err := svc.CreateAutoMRReworkRun(ctx, owner, repo, ref, 1, run, "", "", nil); !errors.Is(err, ErrBranchInUse) {
