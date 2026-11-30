@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -41,7 +42,7 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest := fmt.Sprintf(`{"version":1,"files":[{"path":"tests/hidden.txt","content":"fixture"}],"build_argv":["build"],"test_argv":["test"],"image_digest":%q,"assertion":"suite.case"}`, image)
+	manifest := fmt.Sprintf(`{"version":1,"files":[{"path":"tests/hidden.txt","content":"fixture"}],"build_argv":["build"],"test_argv":["test","{UZI_JUNIT_PATH}"],"image_digest":%q,"assertion":"suite.case"}`, image)
 	var originalSetting string
 	if err := pool.QueryRow(ctx, `SELECT value FROM app_settings WHERE key=$1`, HoldoutsEnabledKey).Scan(&originalSetting); err != nil {
 		t.Fatal(err)
@@ -76,11 +77,11 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 	}
 
 	svc := New(pool, nil, nil)
-	place := func(t *testing.T) (HoldoutCustodyIdentity, HoldoutMetadata, uuid.UUID) {
+	placeAt := func(t *testing.T, sourceRepo uuid.UUID) (HoldoutCustodyIdentity, HoldoutMetadata, uuid.UUID) {
 		t.Helper()
 		ctx := t.Context()
 		row, err := store.New(pool).CreateEval(ctx, store.CreateEvalParams{
-			OwnerUserID: owner, RepoID: repo, IdempotencyKey: uuid.NewString(), IssueIid: 9,
+			OwnerUserID: owner, RepoID: sourceRepo, IdempotencyKey: uuid.NewString(), IssueIid: 9,
 			IssueDigest: fixedIssueDigest, BaseSha: base, MaxTrials: 1,
 			TrialWallSeconds: 7200, AdmissionSummary: []byte("{}"),
 		})
@@ -112,6 +113,10 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 			prepared_image_digest=$4,profile_verified_at=clock_timestamp() WHERE id=$1`,
 			attempt, id.PodUID, id.JoinTokenHash[:], image)
 		return id, meta, row.ID
+	}
+	place := func(t *testing.T) (HoldoutCustodyIdentity, HoldoutMetadata, uuid.UUID) {
+		t.Helper()
+		return placeAt(t, repo)
 	}
 	wantError := func(t *testing.T, err, want error) {
 		t.Helper()
@@ -391,6 +396,132 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 		wantReleaseError(t, id, box, ErrStateConflict)
 		wantError(t, svc.ReserveHoldoutLaunch(ctx, id), ErrStateConflict)
 		wantError(t, svc.FinishHoldoutVerification(ctx, id, red), ErrStateConflict)
+	})
+
+	t.Run("owner polling waits for committed launch and result transitions", func(t *testing.T) {
+		ctx := t.Context()
+		id, _, evalID := place(t)
+		id.ClaimGeneration = okClaim(t, id).ClaimGeneration
+		_, err := svc.ReleaseHoldoutBundle(ctx, id, box)
+		wantError(t, err, nil)
+		checkStatus := func(want string) {
+			t.Helper()
+			receipt, err := svc.GetHoldoutAttempt(ctx, owner, evalID, id.AttemptID)
+			wantError(t, err, nil)
+			if receipt.Verification != want {
+				t.Fatalf("owner saw %q before expected transition to %q", receipt.Verification, want)
+			}
+		}
+		transition := func(run func(*Service) error, after string) {
+			t.Helper()
+			// Model the observed clock crossing the old deadline without a
+			// wall-time wait. A transaction which previously passed the time
+			// check can still have an uncommitted launch or result update.
+			exec(t, `UPDATE eval_holdout_attempts SET deadline_at=clock_timestamp()-interval '1 second' WHERE id=$1`, id.AttemptID)
+			tx, err := pool.Begin(ctx)
+			wantError(t, err, nil)
+			defer func() { _ = tx.Rollback(ctx) }()
+			_, err = tx.Exec(ctx, `UPDATE eval_holdout_attempts SET deadline_at=clock_timestamp()+interval '1 minute' WHERE id=$1`, id.AttemptID)
+			wantError(t, err, nil)
+			wantError(t, run(New(tx, nil, nil)), nil)
+			checkStatus("active")
+			wantError(t, tx.Commit(ctx), nil)
+			checkStatus(after)
+		}
+		transition(func(svc *Service) error { return svc.ReserveHoldoutLaunch(ctx, id) }, "active")
+		transition(func(svc *Service) error { return svc.FinishHoldoutVerification(ctx, id, red) }, "red")
+	})
+
+	for _, cause := range []string{"cancellation", "deadline"} {
+		t.Run(cause+" requests teardown before retry", func(t *testing.T) {
+			ctx := t.Context()
+			id, _, evalID := place(t)
+			id.ClaimGeneration = okClaim(t, id).ClaimGeneration
+			retryErr := ErrStateConflict
+			if cause == "cancellation" {
+				cancelled, err := svc.Cancel(ctx, owner, evalID)
+				wantError(t, err, nil)
+				if cancelled.Status != "cancelled" {
+					t.Fatal("cancel did not terminalize the parent")
+				}
+			} else {
+				exec(t, `UPDATE eval_holdout_attempts SET deadline_at=clock_timestamp()-interval '1 second' WHERE id=$1`, id.AttemptID)
+				retryErr = ErrHoldoutTeardown
+			}
+			wantReleaseError(t, id, box, ErrStateConflict)
+			wantError(t, svc.FinishHoldoutVerification(ctx, id, red), ErrStateConflict)
+			work, err := svc.ListHoldoutControllerWork(ctx, HoldoutPlacementProfile, uuid.Nil)
+			wantError(t, err, nil)
+			if !slices.Contains(work, HoldoutControllerWork{AttemptID: id.AttemptID, Stop: true}) {
+				t.Fatal("controller did not receive teardown work")
+			}
+			_, err = svc.RequestHoldoutVerification(ctx, owner, evalID)
+			wantError(t, err, retryErr)
+		})
+	}
+
+	t.Run("parent deletion waits for the authorized release and then fences custody", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		sourceRepo := uuid.New()
+		exec(t, `INSERT INTO repos (id,connection_id,forge_project_id,path_with_namespace,web_url,default_branch,enabled)
+			VALUES ($1,$2,43,'g/race-custody','https://forge.test/g/race-custody','main',true)`, sourceRepo, conn)
+		t.Cleanup(func() {
+			execHoldoutPlacement(t, context.Background(), pool, `DELETE FROM repos WHERE id=$1`, sourceRepo)
+		})
+		id, _, evalID := placeAt(t, sourceRepo)
+		t.Cleanup(func() {
+			execHoldoutPlacement(t, context.Background(), pool, `DELETE FROM eval_holdout_attempts WHERE id=$1`, id.AttemptID)
+		})
+		id.ClaimGeneration = okClaim(t, id).ClaimGeneration
+		releaseTx, err := pool.Begin(ctx)
+		wantError(t, err, nil)
+		defer func() { _ = releaseTx.Rollback(context.Background()) }()
+		var releasePID int32
+		wantError(t, releaseTx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&releasePID), nil)
+
+		// Release commits a savepoint; this outer transaction keeps the parent
+		// and policy locks while the independent repo cascade reaches them.
+		plain, err := New(releaseTx, nil, nil).ReleaseHoldoutBundle(ctx, id, box)
+		if err != nil || !bytes.Equal(plain, []byte(manifest)) {
+			t.Fatalf("release did not accept the pinned bundle: %v", err)
+		}
+		deletion, err := pool.Acquire(ctx)
+		wantError(t, err, nil)
+		deletePID := deletion.Conn().PgConn().PID()
+		done := make(chan error, 1)
+		go func() {
+			_, err := deletion.Exec(ctx, `DELETE FROM repos WHERE id=$1`, sourceRepo)
+			deletion.Release()
+			done <- err
+		}()
+		for {
+			var blocked bool
+			err := pool.QueryRow(ctx, `SELECT $1::int = ANY(pg_blocking_pids($2::int))`, releasePID, deletePID).Scan(&blocked)
+			if err != nil {
+				cancel()
+				<-done
+				t.Fatalf("waiting for concurrent parent deletion: %v", err)
+			}
+			if blocked {
+				break
+			}
+		}
+		commitErr := releaseTx.Commit(ctx)
+		deleteErr := <-done
+		wantError(t, commitErr, nil)
+		wantError(t, deleteErr, nil)
+
+		_, err = svc.GetHoldoutAttempt(ctx, owner, evalID, id.AttemptID)
+		wantError(t, err, ErrNotFound)
+		wantReleaseError(t, id, box, ErrStateConflict)
+		wantError(t, svc.FinishHoldoutVerification(ctx, id, red), ErrStateConflict)
+		var teardown bool
+		wantError(t, pool.QueryRow(ctx, `SELECT state='revoked' AND delete_requested AND bundle_validated_at IS NOT NULL
+			AND teardown_confirmed_at IS NULL FROM eval_holdout_attempts WHERE id=$1`, id.AttemptID).Scan(&teardown), nil)
+		if !teardown {
+			t.Fatal("parent cascade lost the released attempt's cleanup coordinates")
+		}
 	})
 
 	t.Run("decryption failure spends release and admits setup failure", func(t *testing.T) {

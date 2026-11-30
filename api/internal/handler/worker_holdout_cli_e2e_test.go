@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 )
 
 type holdoutCLIRouteHarness struct {
@@ -118,18 +120,18 @@ func (h *holdoutCLIRouteHarness) runWorker(t *testing.T, attempt, run, worker uu
 	}
 }
 
-func (h *holdoutCLIRouteHarness) wantReceipt(t *testing.T, expected uuid.UUID) {
+func (h *holdoutCLIRouteHarness) wantReceipt(t *testing.T, expected evalsvc.HoldoutMetadata) {
 	t.Helper()
 	select {
 	case done := <-h.done:
-		var got struct {
-			AttemptID    uuid.UUID `json:"attempt_id"`
-			Verification string    `json:"verification"`
-			ElapsedMS    *int32    `json:"elapsed_ms"`
-		}
-		if done.err != nil || json.Unmarshal(done.stdout, &got) != nil ||
-			got.AttemptID != expected || got.Verification != "red" || got.ElapsedMS == nil ||
-			bytes.Contains(done.stdout, []byte("private <fixture>")) || bytes.Contains(done.stdout, []byte("Fixture.Red")) {
+		var got evalsvc.HoldoutMetadata
+		if done.err != nil || json.Unmarshal(done.stdout, &got) != nil || got.AttemptID == nil ||
+			expected.AttemptID == nil || *got.AttemptID != *expected.AttemptID || got.Version != expected.Version ||
+			got.Revision != expected.Revision || got.BaseSHA != expected.BaseSHA ||
+			got.BundleDigest != expected.BundleDigest || got.ImageDigest != expected.ImageDigest ||
+			got.Verification != "red" || got.ElapsedMS == nil || expected.ElapsedMS == nil || *got.ElapsedMS != *expected.ElapsedMS ||
+			bytes.Contains(done.stdout, []byte("private <fixture>")) || bytes.Contains(done.stdout, []byte("Fixture.Red")) ||
+			bytes.Contains(done.stdout, []byte("holdout_test.go")) {
 			t.Fatal("compiled CLI did not return the pinned, sanitized red receipt")
 		}
 		t.Log("compiled CLI queued verification and returned the exact sanitized red receipt through the TLS route and fake-backed worker")

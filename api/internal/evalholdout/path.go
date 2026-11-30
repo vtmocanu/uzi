@@ -59,7 +59,7 @@ func configurationPath(part string) bool {
 		return true
 	}
 	for _, suffix := range []string{
-		".bazel", ".bzl", ".bp", ".mk", ".cmake", ".gradle", ".gradle.kts", ".csproj", ".fsproj",
+		".bazel", ".bzl", ".bp", ".gyp", ".gypi", ".mk", ".cmake", ".gradle", ".gradle.kts", ".csproj", ".fsproj",
 		".vbproj", ".sln", ".slnx", ".props", ".targets", ".dockerfile", ".containerfile",
 	} {
 		if strings.HasSuffix(part, suffix) {

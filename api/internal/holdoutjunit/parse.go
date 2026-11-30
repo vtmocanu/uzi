@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"unicode/utf8"
 )
 
 // MaxReportBytes is the inclusive limit on the report as read.
@@ -40,8 +41,15 @@ func Parse(report io.Reader, declared string) (Evidence, error) {
 	if len(data) > MaxReportBytes {
 		return "", ErrReportTooLarge
 	}
-	if err != nil {
+	if err != nil || !utf8.Valid(data) {
 		return "", ErrInvalidReport
+	}
+	// encoding/xml does not check characters inside comments and some
+	// processing instructions. Check the bounded original input first.
+	for _, r := range string(data) {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0xfffe || r == 0xffff {
+			return "", ErrInvalidReport
+		}
 	}
 
 	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))

@@ -63,6 +63,8 @@ func TestParseRejectsInvalidEvidence(t *testing.T) {
 		{"raw opening bracket in attribute", strings.Replace(report, "<testsuite>", `<testsuite name="<">`, 1)},
 		{"CDATA terminator in text", "<testsuite>" + testcase + "<system-out>]]></system-out></testsuite>"},
 		{"invalid comment", "<!--invalid--comment-->" + report},
+		{"forbidden XML character in comment", "<!--before\x00after-->" + report},
+		{"invalid UTF-8 in comment", "<!--before\xffafter-->" + report},
 		{"nested testcase in output", "<testsuite><system-out>" + testcase + "</system-out></testsuite>"},
 		{"namespaced result marker", `<testsuite><testcase classname="pkg.Suite" name="regression"><x:failure/></testcase></testsuite>`},
 		{"external DTD", `<!DOCTYPE testsuite SYSTEM "file:///private-diagnostic">` + report},

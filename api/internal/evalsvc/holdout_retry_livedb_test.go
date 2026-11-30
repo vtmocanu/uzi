@@ -37,7 +37,7 @@ func TestHoldoutVerificationRetryBudgetLiveDB(t *testing.T) {
 	key := sha256.Sum256(repo[:])
 	box, err := secretbox.New(key[:])
 	must(err)
-	manifest := fmt.Sprintf(`{"version":1,"files":[{"path":"tests/hidden.txt","content":"fixture"}],"build_argv":["build"],"test_argv":["test"],"image_digest":%q,"assertion":"suite.case"}`, image)
+	manifest := fmt.Sprintf(`{"version":1,"files":[{"path":"tests/hidden.txt","content":"fixture"}],"build_argv":["build"],"test_argv":["test","{UZI_JUNIT_PATH}"],"image_digest":%q,"assertion":"suite.case"}`, image)
 	exec := func(sql string, args ...any) {
 		t.Helper()
 		execHoldoutPlacement(t, ctx, pool, sql, args...)

@@ -116,31 +116,32 @@ func (roundTrip holdoutTestTransport) RoundTrip(r *http.Request) (*http.Response
 func TestEvalHoldoutVerifyPollsThroughLaunchDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		env := fakeEnv(nil)
-		client := &http.Client{Transport: holdoutTestTransport(func(r *http.Request) (*http.Response, error) {
-			if r.Method == http.MethodPost {
-				return &http.Response{
-					StatusCode: http.StatusAccepted,
-					Body:       io.NopCloser(strings.NewReader(`{"attempt_id":"` + evalHoldoutAttempt + `","verification":"pending","version":2,"revision":3}`)),
-				}, nil
+		started := time.Now()
+		requests := 0
+		const pending = `{"attempt_id":"` + evalHoldoutAttempt + `","verification":"pending","version":2,"revision":3}`
+		const red = `{"attempt_id":"` + evalHoldoutAttempt + `","verification":"red","version":2,"revision":3}`
+		client := &http.Client{Timeout: 30 * time.Second, Transport: holdoutTestTransport(func(r *http.Request) (*http.Response, error) {
+			if err := r.Context().Err(); err != nil {
+				return nil, err
 			}
+			if r.Method == http.MethodPost {
+				return &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(strings.NewReader(pending))}, nil
+			}
+			requests++
+			body := pending
 			// The server admits launch just before the 300-second preparation
 			// deadline and can accept results for another 185 seconds.
-			select {
-			case <-time.After(483 * time.Second):
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Body:       io.NopCloser(strings.NewReader(`{"attempt_id":"` + evalHoldoutAttempt + `","verification":"red","version":2,"revision":3}`)),
-				}, nil
-			case <-r.Context().Done():
-				return nil, r.Context().Err()
+			if time.Since(started) >= 483*time.Second {
+				body = red
 			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 		})}
 		env.NewClient = func(uzicli.Settings) uzicli.Client {
 			return &uzicli.HTTPClient{BaseURL: "https://api.example.test", Token: "uzc_test", HTTP: client}
 		}
 		out, _, code := runCLI(t, env, "eval", "holdout", "verify", evalTestID, "--json")
-		if code != uzicli.ExitOK || !strings.Contains(out, `"verification": "red"`) {
-			t.Fatalf("late valid settlement did not appear in the receipt, exit=%d", code)
+		if code != uzicli.ExitOK || requests < 2 || !strings.Contains(out, `"verification": "red"`) {
+			t.Fatalf("late valid settlement did not appear after polling, exit=%d", code)
 		}
 	})
 }

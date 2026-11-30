@@ -39,7 +39,7 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	path := "/api/evals/" + id.String() + "/holdout"
 	const images = "/api/admin/holdout-images"
 	digest := "sha256:" + strings.Repeat("a", 64)
-	manifest := fmt.Sprintf(`{"version":1,"files":[{"path":"holdout_probe.go","content":"private sentinel"}],"build_argv":["make"],"test_argv":["test-runner"],"image_digest":%q,"assertion":"Probe.failed"}`, digest)
+	manifest := fmt.Sprintf(`{"version":1,"files":[{"path":"holdout_probe.go","content":"private sentinel"}],"build_argv":["make"],"test_argv":["test-runner","{UZI_JUNIT_PATH}"],"image_digest":%q,"assertion":"Probe.failed"}`, digest)
 	expect := func(rec *httptest.ResponseRecorder, want int, fragment string) {
 		t.Helper()
 		if rec.Code != want || !strings.Contains(rec.Body.String(), fragment) {

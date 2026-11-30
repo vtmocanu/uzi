@@ -151,7 +151,7 @@ func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
 	cliMustExec(t, pool, `INSERT INTO workers (user_id,name,token_hash) VALUES ($1,'compose-registration',$2)`,
 		owner, composeHash)
 	rec = bearerReqBody(router, http.MethodPost, "/api/worker/register", composeToken,
-		`{"version":"test","name":"compose-registration","template":"base"}`)
+		`{"version":"test","name":"compose-registration","template":"base","protocol_capabilities":["eval_holdout_v1"]}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("ordinary Compose registration status %d", rec.Code)
 	}
@@ -234,12 +234,15 @@ func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
 	rec = bearerReq(router, http.MethodGet, ownerPath+"?attempt="+attempt.String(), ownerToken)
 	var receipt evalsvc.HoldoutMetadata
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &receipt) != nil ||
+		receipt.AttemptID == nil || *receipt.AttemptID != attempt || receipt.Version != queued.Version || receipt.Revision != queued.Revision ||
+		receipt.BaseSHA != strings.Repeat("2", 40) || receipt.BaseSHA != queued.BaseSHA || receipt.BundleDigest == "" ||
+		receipt.BundleDigest != queued.BundleDigest || receipt.ImageDigest != digest || receipt.ImageDigest != queued.ImageDigest ||
 		receipt.Verification != "red" || receipt.ElapsedMS == nil || (cli == nil && *receipt.ElapsedMS != 23) ||
 		strings.Contains(rec.Body.String(), "Fixture.Red") || strings.Contains(rec.Body.String(), "private") ||
 		strings.Contains(rec.Body.String(), "holdout_test.go") {
 		t.Fatal("owner verification metadata was incomplete or exposed manifest data")
 	}
 	if cli != nil {
-		cli.wantReceipt(t, attempt)
+		cli.wantReceipt(t, receipt)
 	}
 }

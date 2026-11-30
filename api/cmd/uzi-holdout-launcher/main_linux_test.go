@@ -174,8 +174,8 @@ func TestLauncherInvalidInput(t *testing.T) {
 	for _, raw := range []string{
 		string(valid) + "{}",
 		string(valid) + strings.Repeat(" ", evalholdout.MaxBundleBytes),
-		strings.ReplaceAll(string(valid), reportPlaceholder, ""),
-		strings.ReplaceAll(string(valid), reportPlaceholder, reportPlaceholder+reportPlaceholder),
+		strings.ReplaceAll(string(valid), evalholdout.ReportPathPlaceholder, ""),
+		strings.ReplaceAll(string(valid), evalholdout.ReportPathPlaceholder, evalholdout.ReportPathPlaceholder+evalholdout.ReportPathPlaceholder),
 		strings.ReplaceAll(string(valid), `"fixture"`, `"./fixture"`),
 	} {
 		if got := l.run(strings.NewReader(raw)); got != (outcome{Kind: setupFailed}) {
@@ -214,7 +214,7 @@ func fixtureLauncher(t *testing.T, build, test string) (launcher, evalholdout.Ma
 		ImageDigest: "sha256:" + strings.Repeat("a", 64),
 		Assertion:   "Fixture.declared",
 		BuildArgv:   []string{"fixture", "-test.run=^TestFixture$", "--", build},
-		TestArgv:    []string{"fixture", "-test.run=^TestFixture$", "--", test, "--report=" + reportPlaceholder},
+		TestArgv:    []string{"fixture", "-test.run=^TestFixture$", "--", test, "--report=" + evalholdout.ReportPathPlaceholder},
 	}
 }
 

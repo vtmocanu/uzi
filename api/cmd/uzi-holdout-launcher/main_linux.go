@@ -17,9 +17,8 @@ import (
 )
 
 const (
-	reportPlaceholder = "{UZI_JUNIT_PATH}"
-	reportName        = "junit.xml"
-	executablePath    = "/usr/local/bin:/usr/bin:/bin"
+	reportName     = "junit.xml"
+	executablePath = "/usr/local/bin:/usr/bin:/bin"
 )
 
 type outcomeKind string
@@ -79,7 +78,7 @@ func (l launcher) serve(args []string, input io.Reader, output io.Writer) error 
 func (l launcher) run(input io.Reader) outcome {
 	failure := outcome{Kind: setupFailed}
 	manifest, err := evalholdout.Parse(input)
-	if err != nil || !hasReportPlaceholder(manifest.TestArgv) {
+	if err != nil {
 		return failure
 	}
 
@@ -108,7 +107,7 @@ func (l launcher) run(input io.Reader) outcome {
 
 	reportPath := filepath.Join(dir, reportName)
 	for i, arg := range manifest.TestArgv[1:] {
-		manifest.TestArgv[i+1] = strings.ReplaceAll(arg, reportPlaceholder, reportPath)
+		manifest.TestArgv[i+1] = strings.ReplaceAll(arg, evalholdout.ReportPathPlaceholder, reportPath)
 	}
 	test := l.command(manifest.TestArgv)
 	if test == nil {
@@ -159,17 +158,6 @@ func stopBuildDescendants(namespacePID int,
 		}
 	}
 	return false
-}
-
-func hasReportPlaceholder(argv []string) bool {
-	if strings.Contains(argv[0], reportPlaceholder) {
-		return false
-	}
-	count := 0
-	for _, arg := range argv[1:] {
-		count += strings.Count(arg, reportPlaceholder)
-	}
-	return count == 1
 }
 
 func (l launcher) command(argv []string) *exec.Cmd {

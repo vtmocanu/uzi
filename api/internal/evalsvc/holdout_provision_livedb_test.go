@@ -77,7 +77,7 @@ func TestHoldoutProvisionLiveDB(t *testing.T) {
 	key := sha256.Sum256(repo[:])
 	box, err := secretbox.New(key[:])
 	must(t, err)
-	manifest := fmt.Sprintf(`{"version":1,"files":[{"path":"tests/hidden.txt","content":"fixture"}],"build_argv":["build"],"test_argv":["test"],"image_digest":%q,"assertion":"suite.case"}`, image)
+	manifest := fmt.Sprintf(`{"version":1,"files":[{"path":"tests/hidden.txt","content":"fixture"}],"build_argv":["build"],"test_argv":["test","{UZI_JUNIT_PATH}"],"image_digest":%q,"assertion":"suite.case"}`, image)
 	var originalSetting string
 	must(t, pool.QueryRow(ctx, `SELECT value FROM app_settings WHERE key=$1`, HoldoutsEnabledKey).Scan(&originalSetting))
 	pause, err := store.ReadInstanceIntakePause(ctx, store.New(pool))

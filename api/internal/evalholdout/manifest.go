@@ -14,6 +14,9 @@ import (
 // MaxBundleBytes limits both the encoded JSON and the decoded payload.
 const MaxBundleBytes = 2 * 1024 * 1024
 
+// ReportPathPlaceholder designates where the launcher passes a fresh JUnit path.
+const ReportPathPlaceholder = "{UZI_JUNIT_PATH}"
+
 const (
 	maxFiles     = 64
 	maxFileBytes = 256 * 1024
@@ -113,6 +116,9 @@ func (m manifestInput) validate() (Manifest, error) {
 	if err != nil {
 		return Manifest{}, err
 	}
+	if !hasReportPathPlaceholder(testArgv) {
+		return Manifest{}, ErrArgv
+	}
 	files, fileBytes, err := validateFiles(m.Files)
 	if err != nil {
 		return Manifest{}, err
@@ -124,6 +130,17 @@ func (m manifestInput) validate() (Manifest, error) {
 		Version: m.Version, Files: files, BuildArgv: buildArgv, TestArgv: testArgv,
 		ImageDigest: m.ImageDigest, Assertion: m.Assertion,
 	}, nil
+}
+
+func hasReportPathPlaceholder(argv []string) bool {
+	if strings.Contains(argv[0], ReportPathPlaceholder) {
+		return false
+	}
+	count := 0
+	for _, arg := range argv[1:] {
+		count += strings.Count(arg, ReportPathPlaceholder)
+	}
+	return count == 1
 }
 
 func validateArgv(input []*string) ([]string, int, error) {

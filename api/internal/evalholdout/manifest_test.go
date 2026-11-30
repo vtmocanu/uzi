@@ -33,7 +33,7 @@ func sample() evalholdout.Manifest {
 		ImageDigest: "sha256:" + strings.Repeat("a", 64),
 		Assertion:   "example.Sample.TestExact[unicode-é]",
 		BuildArgv:   []string{"go", "build", "./..."},
-		TestArgv:    []string{"test-runner", "--report", ""},
+		TestArgv:    []string{"test-runner", "--report", evalholdout.ReportPathPlaceholder, ""},
 		Files: []evalholdout.Overlay{
 			{Path: "suite/z_test.go", Content: "package suite\n"},
 			{Path: "suite/é_test.go", Content: ""},
@@ -103,7 +103,7 @@ func TestParseRejectsNonManifestJSON(t *testing.T) {
 	}
 	requireFailure(t, strings.Replace(raw, `"content":""`, `"content":null`, 1), evalholdout.ErrFiles)
 	requireFailure(t, raw[:len(raw)-1], evalholdout.ErrJSON)
-	requireFailure(t, strings.Replace(raw, `"--report",""`, `"--report",null`, 1), evalholdout.ErrArgv)
+	requireFailure(t, strings.Replace(raw, `"--report","`+evalholdout.ReportPathPlaceholder+`"`, `"--report",null`, 1), evalholdout.ErrArgv)
 }
 
 func TestParseSurrogatePairAndLiteralEscape(t *testing.T) {
@@ -131,7 +131,7 @@ func TestParseRejectsUnsafeFields(t *testing.T) {
 		".git/config", "test/.cargo/config.toml", "test/Go.Mod", "package-lock.json",
 		"tasks/BUILD.bazel", "requirements-dev.txt", "nested/Dockerfile.test",
 		"CMakePresets.json", "CMakeUserPresets.json", "next.config.js", "pytest.toml", "requirements.pip",
-		"node_modules/dependency/index.js", "nested/Directory.Build.props",
+		"node_modules/dependency/index.js", "nested/Directory.Build.props", "binding.gyp", "native/includes/addon.gypi",
 	} {
 		m := sample()
 		m.Files[0].Path = path
@@ -165,6 +165,20 @@ func TestParseRejectsUnsafeFields(t *testing.T) {
 	requireFailure(t, encode(t, m), evalholdout.ErrVersion)
 }
 
+func TestParseRequiresOneReportPlaceholder(t *testing.T) {
+	marker := evalholdout.ReportPathPlaceholder
+	for _, argv := range [][]string{{"test"}, {marker, "test"}, {"test", marker, marker}, {"test", marker + marker}} {
+		m := sample()
+		m.TestArgv = argv
+		requireFailure(t, encode(t, m), evalholdout.ErrArgv)
+	}
+	m := sample()
+	m.TestArgv = []string{"test", "--report=" + marker}
+	if _, err := evalholdout.Parse(strings.NewReader(encode(t, m))); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestParseLimits(t *testing.T) {
 	m := sample()
 	m.Files = make([]evalholdout.Overlay, 64)
@@ -175,6 +189,7 @@ func TestParseLimits(t *testing.T) {
 	m.Files[0].Content = strings.Repeat("é", 128*1024)
 	m.BuildArgv = slices.Repeat([]string{strings.Repeat("é", 256)}, 32)
 	m.TestArgv = slices.Clone(m.BuildArgv)
+	m.TestArgv[31] = strings.Repeat("x", 512-len(evalholdout.ReportPathPlaceholder)) + evalholdout.ReportPathPlaceholder
 	raw := encode(t, m)
 	padding := strings.Repeat(" ", evalholdout.MaxBundleBytes-len(raw))
 	if _, err := evalholdout.Parse(strings.NewReader(raw + padding)); err != nil {

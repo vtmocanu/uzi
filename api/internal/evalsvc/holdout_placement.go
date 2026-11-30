@@ -113,6 +113,15 @@ func (s *Service) reserveHoldoutPlacement(ctx context.Context, tx pgx.Tx, attemp
 		return out, err
 	}
 
+	// The run insert also needs a key-share lock for its owner FK. A
+	// concurrent account delete can hold that row before reaching the
+	// already-locked eval in its cascade.
+	var liveOwner uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT id FROM users WHERE id=$1 FOR KEY SHARE NOWAIT`, out.OwnerID).Scan(&liveOwner)
+	if err != nil {
+		return out, holdoutPlacementLockError(mapNotFound(err))
+	}
+
 	var ownedRepo uuid.UUID
 	err = tx.QueryRow(ctx, `SELECT r.id FROM repos r JOIN forge_connections c ON c.id=r.connection_id
 		WHERE r.id=$1 AND c.user_id=$2 FOR SHARE OF r,c NOWAIT`, out.RepoID, out.OwnerID).Scan(&ownedRepo)

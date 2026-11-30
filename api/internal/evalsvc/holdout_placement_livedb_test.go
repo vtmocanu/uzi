@@ -252,6 +252,7 @@ func TestReserveHoldoutPlacementLiveDB(t *testing.T) {
 				t.Fatalf("expected retryable reservation result with a contended row, got %v", err)
 			}
 		}
+		contention(`SELECT id FROM users WHERE id=$1 FOR UPDATE`, owner)
 		contention(`SELECT id FROM repos WHERE id=$1 FOR UPDATE`, repo)
 		placement, err := svc.ReserveHoldoutPlacement(t.Context(), id, HoldoutPlacementProfile)
 		if err != nil {
