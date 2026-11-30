@@ -81,50 +81,66 @@ func (s *Service) VerifyPublicationCleanup(ctx context.Context, owner, id uuid.U
 		row: row, code: code, repo: repo,
 		remote: pushbroker.ListRefsOptions{CloneURL: clone, Username: "x-access-token", PAT: token},
 	}
-	drift, err := effect.verifyCleanupReadback(readCtx)
-	if err != nil {
-		return err
+	proof := effect.verifyCleanupReadback(readCtx)
+	if !proof.cleanupVerified && !proof.baseDrift && !proof.invalidateCI {
+		return ErrPublicationCleanupUnverified
 	}
-	next, err := q.AdvanceEvalPublicationIntent(ctx, store.AdvanceEvalPublicationIntentParams{
-		ID: id, Generation: row.Generation, NextStage: pubReleased, Reason: pgconv.TextOrNull("cleanup_verified"),
-		NextAttemptAt: publicationTime(time.Now()), CleanupVerified: true, BaseDrift: drift,
-	})
+	params := store.AdvanceEvalPublicationIntentParams{
+		ID: id, Generation: row.Generation, NextStage: row.Stage, Reason: row.Reason,
+		NextAttemptAt: row.NextAttemptAt, BaseDrift: proof.baseDrift,
+	}
+	if proof.cleanupVerified {
+		params.NextStage = pubReleased
+		params.Reason = pgconv.TextOrNull("cleanup_verified")
+		params.NextAttemptAt = publicationTime(time.Now())
+		params.CleanupVerified = true
+	}
+	next, err := q.AdvanceEvalPublicationIntent(ctx, params)
 	if err != nil {
 		return err
 	}
 	if err := q.SettleEvalPublicationChecks(ctx, store.SettleEvalPublicationChecksParams{
-		PublicationID: id, Invalidate: next.CiBaseDrift,
+		PublicationID: id, Invalidate: next.CiBaseDrift || proof.invalidateCI,
 	}); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if !proof.cleanupVerified {
+		return ErrPublicationCleanupUnverified
+	}
+	return nil
 }
 
-func (e publicationEffect) verifyCleanupReadback(ctx context.Context) (bool, error) {
+func (e publicationEffect) verifyCleanupReadback(ctx context.Context) (proof publicationResult) {
 	row := e.row
-	var drift bool
 	if row.PrNumber.Valid || row.PrID.Valid || row.PrNodeID.Valid {
 		if !row.PrNumber.Valid || !row.PrID.Valid || !row.PrNodeID.Valid {
-			return false, ErrPublicationCleanupUnverified
+			return proof
 		}
 		pr, err := e.getDraft(ctx, row.PrNumber.Int64)
-		if err != nil || !matchesStoredPublicationPR(row, pr) || !e.matchesPR(pr) || pr.State != forge.MRStateClosed {
-			return false, ErrPublicationCleanupUnverified
+		if err != nil || ctx.Err() != nil {
+			return proof
 		}
-		drift = publicationCIBaseDrift(row, pr)
+		exact := e.matchesPR(pr)
+		proof.baseDrift = publicationCIBaseDrift(row, pr)
+		proof.invalidateCI = publicationCIStableIdentity(row, pr) && !exact
+		if !matchesStoredPublicationPR(row, pr) || !exact || pr.State != forge.MRStateClosed {
+			return proof
+		}
 	} else {
-		// An empty listing cannot settle a create that may still arrive.
 		prs, err := e.listDrafts(ctx)
 		if err != nil || len(prs) != 0 {
-			return false, ErrPublicationCleanupUnverified
+			return proof
 		}
 	}
-	_, exists, err := e.tip(ctx)
-	if err != nil || exists || ctx.Err() != nil {
-		return false, ErrPublicationCleanupUnverified
+	tip, exists, err := e.tip(ctx)
+	if err != nil || ctx.Err() != nil {
+		return proof
 	}
-	if !row.PrNumber.Valid && !row.CleanupVerified {
-		return false, ErrPublicationCleanupUnverified
-	}
-	return drift, nil
+	proof.invalidateCI = proof.invalidateCI || exists && tip != row.NeutralSha
+	// An empty listing cannot settle a create that may still arrive.
+	proof.cleanupVerified = !exists && (row.PrNumber.Valid || row.CleanupVerified)
+	return proof
 }

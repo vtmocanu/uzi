@@ -111,3 +111,29 @@ func TestVerifyPublicationCleanupSettlesDriftAtomicallyLiveDB(t *testing.T) {
 		t.Fatalf("released drifted draft retained a grade: %+v", report.Publications)
 	}
 }
+
+func TestVerifyPublicationCleanupRetainsHoldAndInvalidatesDriftLiveDB(t *testing.T) {
+	f := newPublicationCIFixture(t, time.Minute)
+	ctx := t.Context()
+	f.runtime.tickCI(ctx)
+	if check := f.check(t); check.State != "passed" || !check.CheckRunID.Valid {
+		t.Fatalf("initial evidence: %+v", check)
+	}
+	f.exec(t, "UPDATE eval_publications SET stage='manual_cleanup' WHERE id=$1", f.draft.ID)
+	prior := f.currentDraft(t)
+	git := newPublicationGitFixture(t, f.draft, false)
+	f.code.cloneURL = git.url
+	f.code.pr.TargetRef = "refs/heads/other"
+	f.code.pr.BaseSHA = strings.Repeat("c", 40)
+	if err := f.svc.VerifyPublicationCleanup(ctx, f.draft.OwnerUserID, f.draft.ID, f.runtime.credential); !errors.Is(err, ErrPublicationCleanupUnverified) {
+		t.Fatalf("open retargeted draft verification: %v", err)
+	}
+	row, err := f.q.GetEvalPublicationForOwner(ctx, store.GetEvalPublicationForOwnerParams{ID: f.draft.ID, OwnerUserID: f.draft.OwnerUserID})
+	if err != nil || row.Stage != prior.Stage || row.Slot != prior.Slot || row.Generation != prior.Generation+1 ||
+		!row.CiBaseDrift || row.CleanupVerified || row.NextAttemptAt != prior.NextAttemptAt {
+		t.Fatalf("retargeted PR changed custody or lost drift: row=%+v err=%v", row, err)
+	}
+	if check := f.check(t); check.State != "no_evidence" || check.CheckRunID.Valid {
+		t.Fatalf("retargeted PR retained its grade: %+v", check)
+	}
+}
