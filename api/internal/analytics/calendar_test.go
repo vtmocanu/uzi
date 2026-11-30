@@ -404,6 +404,58 @@ func TestLocalDayStartsEmptyAllWindowIsNonNilEmpty(t *testing.T) {
 	}
 }
 
+// TestLocalDayStartsWeeklyAllWindowHasEveryLocalDay: the weekly all-window grid is exactly the start
+// of every local date from DateOf(From) through Today, minus a wholly skipped date (Pacific/Apia
+// skipped 2011-12-30), walked here date by date with DayStart rather than taken from the bounds.
+func TestLocalDayStartsWeeklyAllWindowHasEveryLocalDay(t *testing.T) {
+	now := utc(2026, 11, 20, 12, 0)
+	cases := []struct {
+		zone     string
+		earliest time.Time
+		skipped  int // wholly skipped local dates between From and Today
+	}{
+		{"UTC", utc(2024, 3, 6, 9, 0), 0},
+		{"America/New_York", utc(2024, 3, 6, 9, 0), 0},
+		{"Pacific/Apia", utc(2011, 12, 27, 9, 0), 1},
+	}
+	for _, c := range cases {
+		loc := zone(t, c.zone)
+		earliest := c.earliest
+		b, err := ComputeBounds(now, loc, WindowAll, &earliest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b.WidthWeeks == 0 {
+			t.Fatalf("%s: calibration: want a weekly all-window", c.zone)
+		}
+		got, err := LocalDayStarts(b, loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := DateOf(b.From, loc)
+		var want []time.Time
+		for d := first; !b.Today.Before(d); d = d.AddDays(1) {
+			s := mustDayStart(t, d, loc)
+			if d != b.Today && s.Equal(mustDayStart(t, d.AddDays(1), loc)) {
+				continue
+			}
+			want = append(want, s)
+		}
+		if n := first.DaysUntil(b.Today) + 1 - c.skipped; len(want) != n {
+			t.Fatalf("%s: calibration: walk found %d day starts, want %d", c.zone, len(want), n)
+		}
+		if len(got) != len(want) {
+			t.Errorf("%s: %d day starts, want %d", c.zone, len(got), len(want))
+		}
+		for i := 0; i < len(got) && i < len(want); i++ {
+			if !got[i].Equal(want[i]) {
+				t.Errorf("%s: day start %d = %s, want %s (first mismatch)", c.zone, i, got[i], want[i])
+				break
+			}
+		}
+	}
+}
+
 func TestLocalDayStartsWeeklyAllWindowIsDailyGridFromFrom(t *testing.T) {
 	now := utc(2026, 11, 20, 12, 0)
 	earliest := utc(2024, 3, 6, 9, 0) // a Wednesday: the history starts on the Monday before

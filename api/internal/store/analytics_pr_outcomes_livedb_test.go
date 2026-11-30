@@ -240,6 +240,22 @@ func TestAnalyticsPROutcomesReaderLiveDB(t *testing.T) {
 	deliver(a.User, rA2, 201, "", "")
 	proSeed(ctx, t, f.pool, rA2, 201, spendDay(11, 8), "merged",
 		proEvent{From: "opened", To: "merged", Provider: spendDay(12, 8), Observed: spendDay(12, 8).Add(time.Minute), FirstMerge: true})
+	// 110-112: first merges and a close whose event time is at or after the last bucket end (the
+	// buckets tile [From, Now)). No bucket may count them and they add no merge day. Each head's
+	// watermark is its newest event observation, so the writer's invariant holds.
+	lastEnd := bounds.BucketEnds[len(bounds.BucketEnds)-1]
+	if !lastEnd.Equal(spendNow) {
+		t.Fatalf("calibration: last bucket end %s, want Now %s", lastEnd, spendNow)
+	}
+	deliver(a.User, rA, 110, "", "")
+	proSeed(ctx, t, f.pool, rA, 110, spendDay(29, 8), "merged",
+		proEvent{From: "opened", To: "merged", Provider: lastEnd, Observed: lastEnd.Add(time.Minute), FirstMerge: true})
+	deliver(a.User, rA, 111, "", "")
+	proSeed(ctx, t, f.pool, rA, 111, spendDay(29, 9), "closed",
+		proEvent{From: "opened", To: "closed", Provider: lastEnd.Add(time.Hour), Observed: lastEnd.Add(2 * time.Hour)})
+	deliver(a.User, rA, 112, "", "")
+	proSeed(ctx, t, f.pool, rA, 112, spendDay(29, 10), "merged",
+		proEvent{From: "opened", To: "merged", Observed: lastEnd.Add(26 * time.Hour), FirstMerge: true})
 	// User B's run references PR 101 on A's connection: B must see no timing for it.
 	deliver(b.User, rA, 101, "", "")
 	proAssertNoEventAfterHead(ctx, t, f.pool, rA, rA2)
