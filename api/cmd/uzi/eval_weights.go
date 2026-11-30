@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"net/http"
 
 	"github.com/spf13/cobra"
@@ -22,7 +21,7 @@ func newEvalWeightsCmd(env Env, gf *globalFlags) *cobra.Command {
 				return uzicli.Exitf(uzicli.ExitUsage, "provide all three eval comparison weights")
 			}
 			req := evalsvc.WeightRequest{
-				Quality: json.Number(quality), Cost: json.Number(cost), ActiveTime: json.Number(activeTime),
+				Quality: evalsvc.WeightNumber(quality), Cost: evalsvc.WeightNumber(cost), ActiveTime: evalsvc.WeightNumber(activeTime),
 			}
 			_, err := evalRequest(cmd.Context(), env, gf, http.MethodPut, evalPath+"/weights", req, false)
 			if err != nil {

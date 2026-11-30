@@ -171,6 +171,7 @@ func testEvalWeightsRoute(t *testing.T, router http.Handler, pool *pgxpool.Pool,
 		`{"quality":0,"cost":0,"active_time":0}`,
 		`{"quality":0.001,"cost":1,"active_time":1}`,
 		`{"quality":101,"cost":1,"active_time":1}`,
+		`{"quality":"1","cost":1,"active_time":1}`,
 		`{"quality":1,"cost":1}`,
 	} {
 		assertCode(put(token, body), http.StatusBadRequest)

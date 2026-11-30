@@ -78,16 +78,15 @@ func Describe(issues [][2]IssueValues, labels [2]string, units WeightUnits, sour
 			unknownCost[side] = unknownCost[side] || v.UnknownCost
 		}
 	}
-	var unknownCost [2]bool
-	for _, issue := range issues {
-		for side, v := range issue {
-			unknownCost[side] = unknownCost[side] || v.UnknownCost
-		}
-	}
 	values := terms{
-		estimateTerm(issues, func(v IssueValues) *big.Rat { return v.Quality }, [2]bool{}),
-		estimateTerm(issues, func(v IssueValues) *big.Rat { return v.CostUSD }, unknownCost),
-		estimateTerm(issues, func(v IssueValues) *big.Rat { return v.ActiveMS }, [2]bool{}),
+		estimateTerm(issues, func(_ int, v IssueValues) *big.Rat { return v.Quality }),
+		estimateTerm(issues, func(side int, v IssueValues) *big.Rat {
+			if unknownCost[side] {
+				return nil
+			}
+			return v.CostUSD
+		}),
+		estimateTerm(issues, func(_ int, v IssueValues) *big.Rat { return v.ActiveMS }),
 	}
 	var estimates [2]Estimates
 	for side := range estimates {
