@@ -6,6 +6,10 @@ import { it } from "node:test";
 import assert from "node:assert/strict";
 import { PassThrough, Writable } from "node:stream";
 import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { rootCertificates } from "node:tls";
 import { CodexCrossCheck, CrossCheckMalformedError, PLAN_VERDICT_SCHEMA, validateVerdict, validateCodeFindings, OWNER_GUIDANCE_LABEL, REPO_INSTRUCTIONS_DIFF_NOTE, codeCrossCheckBrief, crossCheckBrief, crossCheckPrompt, type CrossCheckModelDeps } from "../src/codex/cross-check.js";
 import type { CodexRootHandle, CodexLaunchSpec, CodexEffectLaunchSpec } from "../src/codex/launcher.js";
 import { wireFileopHelper, type FileopHelperHandle } from "../src/codex/fileop-client.js";
@@ -17,6 +21,7 @@ import { recordingLogger } from "./helpers.js";
 import { readBytesReply } from "./codex-search-fakes.js";
 import { CheckActivityRecorder } from "../src/cross-check-activity.js";
 import { CrossCheckCheckerUnavailableError } from "../src/codex/model-rejection.js";
+import { captureExtraCa } from "../src/codex/extra-ca.js";
 
 const verdict = JSON.stringify({ verdict: "approve", summary: "Anchors checked", items: [] });
 
@@ -59,7 +64,7 @@ const claim = (subscription = false): ClaimResponse => ({
   required_tools: [], size_class: "small", base_commit: "a".repeat(40), planning_diff: "diff" },
 } as ClaimResponse);
 
-type Frame = { id?: number | string; method?: string; params?: Record<string, any>; result?: any };
+type Frame = { id?: number | string; method?: string; params?: Record<string, any>; result?: any; error?: { message?: string } };
 type Emit = (frame: unknown) => void;
 
 // Both injected roots speak the real NDJSON contracts. The fileop stand-in exposes
@@ -208,7 +213,7 @@ function rig(options: {
   launchProvider: async (spec) => { specs.push(spec); return provider; },
  };
  let releases = 0;
- const client: Pick<WorkerClient, "releaseCodex" | "refreshCodex"> & Partial<Pick<WorkerClient, "codexAdmissionReporter" | "hasFeature" | "codexOperationNegotiation" | "checkCodexOperationAdmission" | "retainCodexOperationFlight">> = {
+ const client: Pick<WorkerClient, "releaseCodex" | "refreshCodex"> & Partial<Pick<WorkerClient, "releaseEvalGradeCodex" | "codexAdmissionReporter" | "hasFeature" | "codexOperationNegotiation" | "checkCodexOperationAdmission" | "retainCodexOperationFlight">> = {
   codexAdmissionReporter: () => options.admissionReporter,
   hasFeature: () => !!options.operationRead,
   codexOperationNegotiation: options.operationRead ? 1 : 0,
@@ -217,6 +222,13 @@ function rig(options: {
   releaseCodex: async () => { releases++; return options.subscription
    ? { auth_mode: "subscription", access_token: "released-token", generation: 7, chatgpt_account_id: "account", chatgpt_plan_type: null }
    : { auth_mode: "api_key", access_token: "released-token" }; },
+  releaseEvalGradeCodex: async (_id, capability, authMode) => {
+   assert.equal(capability, "grade-release-cap");
+   assert.equal(authMode, "subscription");
+   releases++;
+   return { auth_mode: "subscription", access_token: "released-token", generation: 7,
+    chatgpt_account_id: "account", chatgpt_plan_type: null };
+  },
   refreshCodex: async (_run, request, expected) => {
    if (!options.refresh) throw new Error("unused");
    refreshes.push({ request, expected });
@@ -227,7 +239,7 @@ function rig(options: {
  const recorded = recordingLogger();
  const log = { ...recorded.logger, addSecret: (s: string) => secrets.add(s), removeSecret: (s: string) => secrets.delete(s) } as unknown as Logger;
  const checker = new CodexCrossCheck(client, log, deps);
- return { logs: recorded.lines, get releases() { return releases; }, requests, ops, specs, disposed, secrets, usage, refreshes, terminal, fail: () => failProvider(new Error("root failed")),
+ return { checker, logs: recorded.lines, get releases() { return releases; }, requests, ops, specs, disposed, secrets, usage, refreshes, terminal, fail: () => failProvider(new Error("root failed")),
   run: (signal = new AbortController().signal, cleanupConfirmed?: () => void) => {
    const c = options.claim ?? claim(options.subscription);
    if (options.round !== undefined) c.cross_check!.round = options.round;
@@ -1907,4 +1919,146 @@ it("a failing checkpoint post never changes the outcome and the result is last",
  assert.equal(checkpoints(r.usage).length, 1);
  assert.equal(r.usage.at(-1)!.event, "result");
  assert.equal(r.usage.at(-1)!.is_error, false);
+});
+
+it("native Codex grade sends the exact frozen prompt and refuses a subscription refresh", async () => {
+ const result = {
+  rubric_version: 1, verdict: "pass", findings: [],
+  criteria: Object.fromEntries(["solves_issue", "acceptance_criteria", "correctness", "tests", "scope_discipline",
+   "maintainability"].map(name => [name, { score: null, evidence: "No evidence in the diff" }])),
+ };
+ const resultText = JSON.stringify(result);
+ const r = rig({ subscription: true, refresh: true,
+  notes: emit => emit({ id: 91, method: "account/chatgptAuthTokens/refresh",
+   params: { reason: "unauthorized", previousAccountId: "untrusted-hint" } }),
+  onToolReply: (frame, emit) => {
+   assert.equal(frame.id, 91);
+   assert.equal(frame.error?.message, "codex authentication refresh unavailable");
+   assert.equal(frame.result, undefined);
+   r.terminal(emit, resultText);
+  },
+ });
+ let clean = false;
+ const prompt = "Frozen issue and proposed change";
+ const text = await r.checker.runGrade({
+  ...claim(true), kind: "eval_grade", secrets: { forge_pat: "" },
+  eval_grade: { mode: "single", harness: "codex", wall_deadline_at: new Date(Date.now() + 10_000).toISOString(),
+   codex_capability: "grade-release-cap", codex_auth_mode: "subscription" },
+ }, prompt, "/checkout", "/owned",
+  new AbortController().signal, async () => {}, () => { clean = true; });
+ assert.equal(text, resultText);
+ assert.equal(r.releases, 1);
+ assert.equal(r.refreshes.length, 0);
+ assert.equal(clean, true);
+ const turn = r.requests.find(frame => frame.method === "turn/start")!.params!;
+ assert.deepEqual(turn.input, [{ type: "text", text: prompt }]);
+ assert.deepEqual(turn.outputSchema.required, ["rubric_version", "criteria", "verdict", "findings"]);
+});
+
+it("provider Codex grade uses the frozen gateway and startup CA without a vendor release", async t => {
+ const root = mkdtempSync(path.join(os.tmpdir(), "eval-grade-ca-"));
+ t.after(() => rmSync(root, { recursive: true, force: true }));
+ const caFile = path.join(root, "extra-ca.pem");
+ writeFileSync(caFile, rootCertificates[0]!);
+ const codexExtraCa = captureExtraCa(caFile);
+ assert.ok(codexExtraCa);
+ const text = JSON.stringify({ rubric_version: 1, verdict: "pass", findings: [],
+  criteria: Object.fromEntries(["solves_issue", "acceptance_criteria", "correctness", "tests", "scope_discipline",
+   "maintainability"].map(name => [name, { score: null, evidence: "No evidence in the diff" }])),
+ });
+ const calls = [
+  { tool: "uzi_read", arguments: { path: "anchor.ts" } },
+  { tool: "uzi_read", arguments: { path: ".git/marker" } },
+  { tool: "uzi_read", arguments: { path: "../sibling/marker" } },
+  { tool: "Write", arguments: { path: "anchor.ts", content: "changed" } },
+ ];
+ const replies = new Map<number | string | undefined, Frame>();
+ const r = rig({
+  deps: { codexExtraCa },
+  notes: emit => calls.forEach((call, index) => emit({
+   id: 100 + index, method: "item/tool/call",
+   params: { threadId: "thread", turnId: "turn", callId: String(index), ...call },
+  })),
+  onToolReply: (frame, emit) => {
+   replies.set(frame.id, frame);
+   if (replies.size === calls.length) r.terminal(emit, text);
+  },
+ });
+ const grade = {
+  ...claim(), kind: "eval_grade", config: { default_model: "default" },
+  eval_grade: { mode: "single", harness: "codex", wall_deadline_at: new Date(Date.now() + 10_000).toISOString() },
+  secrets: { forge_pat: "", provider: { provider_id: "gateway-fixture", revision: 2, engine: "codex",
+   protocol: "openai_responses", base_url: "https://gateway.example.test/v1", auth_style: "bearer",
+   credential: "fixture-gateway-credential", model_map: { default: { model: "gateway/reviewer" } },
+  } },
+ } as const;
+ const signal = new AbortController().signal;
+ assert.equal(await r.checker.runGrade(grade, "Frozen proposal", "/checkout", "/owned", signal,
+  async () => {}, () => {}), text);
+ assert.equal(r.releases, 0);
+ assert.deepEqual(r.refreshes, []);
+ const launch = r.specs.find(spec => "providerBinding" in spec);
+ assert.ok(launch && "providerBinding" in launch);
+ assert.equal(launch.providerBinding?.base_url, grade.secrets.provider.base_url);
+ assert.equal(launch.codexExtraCa, codexExtraCa);
+ // The boot entry is side-effecting. Pin the constructor on the actual grade lane,
+ // so a bundle passed only by this fixture cannot make the wiring test pass.
+ const boot = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+ assert.ok(/^\s*const gradeCodex = new CodexCrossCheck\(client, log, \{\s*codexExtraCa:\s*config\.codexExtraCa\s*\}\);/m.test(boot),
+  "the worker boot must pass its startup CA to the single-grade checker");
+ const turn = r.requests.find(frame => frame.method === "turn/start")!.params!;
+ assert.equal(turn.model, "gateway/reviewer");
+ const thread = r.requests.find(frame => frame.method === "thread/start")!.params!;
+ assert.deepEqual(thread.dynamicTools.map((tool: { name: string }) => tool.name).sort(), ["uzi_read", "uzi_search"]);
+ assert.equal(thread.config.shell_tool, false);
+ assert.deepEqual(thread.environments, []);
+ assert.equal(launch.crossCheckReadOnly, true);
+ assert.ok((r.specs[0] as CodexEffectLaunchSpec).args.includes("--cross-check"));
+ assert.deepEqual(r.ops, ["stat", "read"], "only the allowed callback reaches fileop");
+ assert.deepEqual(calls.map((_, index) => replies.get(100 + index)?.result?.success), [true, false, false, false]);
+ assert.match(replies.get(100)!.result.contentItems[0].text, /export const anchor = true/);
+ assert.match(replies.get(101)!.result.contentItems[0].text, /\.git directory/);
+ assert.match(replies.get(102)!.result.contentItems[0].text, /outside/);
+ assert.match(replies.get(103)!.result.contentItems[0].text, /not granted/);
+ const refused = rig();
+ let cleaned = false;
+ await assert.rejects(refused.checker.runGrade({
+  ...grade, eval_grade: { ...grade.eval_grade, codex_capability: "contradictory" },
+ }, "Frozen proposal", "/checkout", "/owned", signal, async () => {}, () => { cleaned = true; }));
+ assert.equal(cleaned, true);
+ assert.deepEqual(refused.specs, []);
+ assert.equal(refused.releases, 0);
+ cleaned = false;
+ await assert.rejects(refused.checker.runGrade({
+  ...grade, config: { default_model: "missing-slot" },
+ }, "Frozen proposal", "/checkout", "/owned", signal, async () => {}, () => { cleaned = true; }));
+ assert.equal(cleaned, true);
+ assert.deepEqual(refused.specs, []);
+ assert.equal(refused.releases, 0);
+});
+
+it("classifies a streamed grade larger than the result budget as malformed", async () => {
+ const r = rig({ subscription: true, notes: emit => {
+  emit(diagnosticDelta({ delta: "é".repeat(32768) }));
+  emit(diagnosticDelta({ delta: "x" }));
+ } });
+ await assert.rejects(r.checker.runGrade({
+  ...claim(true), kind: "eval_grade", secrets: { forge_pat: "" },
+  eval_grade: { mode: "single", harness: "codex", wall_deadline_at: new Date(Date.now() + 10_000).toISOString(),
+   codex_capability: "grade-release-cap", codex_auth_mode: "subscription" },
+ }, "Frozen proposal", "/checkout", "/owned",
+  new AbortController().signal, async () => {}, () => {}), { message: "malformed eval grade result" });
+});
+
+it("classifies disagreeing streamed and completed grade text as malformed", async () => {
+ const r = rig({ subscription: true, notes: emit => {
+  emit(diagnosticDelta({ delta: "partial" }));
+  emit(diagnosticCompletion({ text: "{}" }));
+ } });
+ await assert.rejects(r.checker.runGrade({
+  ...claim(true), kind: "eval_grade", secrets: { forge_pat: "" },
+  eval_grade: { mode: "single", harness: "codex", wall_deadline_at: new Date(Date.now() + 10_000).toISOString(),
+   codex_capability: "grade-release-cap", codex_auth_mode: "subscription" },
+ }, "Frozen proposal", "/checkout", "/owned",
+  new AbortController().signal, async () => {}, () => {}), { message: "malformed eval grade result" });
 });

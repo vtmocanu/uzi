@@ -721,6 +721,7 @@ func New(pool *pgxpool.Pool, q *store.Queries, cfg config.Config, box *secretbox
 	}
 	if pool != nil && svc != nil && wsvc != nil {
 		hd.evalSvc = evalsvc.New(pool, svc, wsvc)
+		hd.evalSvc.SetGradeAdmission(cfg.EvalGradingEnabled)
 		wsvc.SetEvalTrialSettler(hd.evalSvc.SettleWorkerTrial)
 		wsvc.SetEvalMaintenance(hd.evalSvc.Maintain)
 		hd.evalArtifact = &evalArtifactRoute{db: pool, ingest: hd.evalSvc.IngestArtifact}
@@ -1344,6 +1345,7 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		// research runner needs (laneWorkerAllowlist); every other route here, a new one
 		// included, answers it 403. Ordinary workers pass through untouched.
 		r.Use(laneWorkerRouteGuard)
+		r.Use(h.workerEvalGradeRouteGuard)
 		r.Post("/register", h.WorkerRegister)
 		r.Post("/heartbeat", h.WorkerHeartbeat)
 		// PRD #4208 M1: the volume inventory a preparing worker takes before scale-down, and its
@@ -1567,6 +1569,8 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		// lane worker, still fenced to job runs by the handler.
 		r.Post("/runs/{id}/job-result", h.WorkerJobResult)
 		r.Post("/runs/{id}/eval-artifact", h.evalArtifact.serveHTTP)
+		r.Get("/runs/{id}/eval-grade-input", h.workerEvalGradeInput)
+		r.Post("/runs/{id}/eval-grade-result", h.workerEvalGradeResult)
 
 		// Job input download (PRD #1909 D8): the worker pulls each attached input file named in
 		// its claim. Fenced on the worker holding the run, the claim generation (query param) and

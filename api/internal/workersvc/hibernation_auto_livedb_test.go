@@ -154,7 +154,7 @@ func (a *autoFx) runOf(kind, status string, worker *uuid.UUID) uuid.UUID {
 		add("pipeline_ref", "main")
 	case runkind.Prompt:
 		repo()
-	case runkind.EvalTrial:
+	case runkind.EvalTrial, runkind.EvalGrade:
 		repo()
 		add("report_only", true)
 	case runkind.Task:

@@ -782,7 +782,7 @@ export interface AdviceModelUsage {
 export type AdviceUsageSnapshot = Readonly<Record<string, AdviceModelUsage>>;
 
 export interface AdviceRequest {
-  label: "judge" | "review" | "summary" | "now" | "coverage";
+  label: "judge" | "review" | "summary" | "now" | "coverage" | "eval_grade";
   systemPrompt: string;
   prompt: string;
   model?: string;

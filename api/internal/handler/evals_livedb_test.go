@@ -53,7 +53,7 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 	evalPath := "/api/evals/" + evalID.String()
 	confirmPath := evalPath + "/confirm"
 	patchPath := evalPath + "/trials/" + trialID.String() + "/patch"
-	createBody := fmt.Sprintf(`{"repo_id":%q,"issue_iid":42,"idempotency_key":"create","candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":1},{"label":"b","harness":"claude","model":"sonnet","trials":1}]}`, repo.String())
+	createBody := fmt.Sprintf(`{"repo_id":%q,"issue_iid":42,"idempotency_key":"create","candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":1},{"label":"b","harness":"claude","model":"sonnet","trials":1}],"lead_reviewer":{"harness":"claude","model":"opus"}}`, repo.String())
 	confirmBody := `{"revision":2}`
 	assertStatus := func(t *testing.T, rec *httptest.ResponseRecorder, want int) {
 		t.Helper()
@@ -99,6 +99,10 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 	}
 	assertStatus(t, bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, `{"revision":1}`), http.StatusConflict)
 	assertStatus(t, bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, `{"revision":2} {}`), http.StatusBadRequest)
+	cliMustExec(t, pool, `UPDATE evals SET grade_config = '{}' WHERE id = $1`, evalID)
+	assertStatus(t, bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, confirmBody), http.StatusBadRequest)
+	assertStatus(t, bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, `{"revision":1,"confirm_grading":true}`), http.StatusConflict)
+	assertStatus(t, bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, `{"revision":2,"confirm_grading":true}`), http.StatusOK)
 
 	rec := bearerReq(router, http.MethodGet, patchPath, ownerToken)
 	assertStatus(t, rec, http.StatusOK)

@@ -15,6 +15,8 @@ import type { CodexOperationIdentity } from "./protocol.js";
  *   required; optional summaries never label the root. plan-contract-review.ts has
  *   a bounded-test-only model-pass caller; live coverage currently makes zero calls.
  * cross-check.ts run: independent plan/code CrossCheckRunner claims.
+ * eval-grade.ts pairwise: fenced grade credential release with refresh denied,
+ * no ordinary worker operation admission or worker tools.
  * Caller-key pr-description evaluator and offline code-cross-check replay are excluded:
  * they have no worker claim/account authority and do not use the production factory.
  * Native provider retries, compaction and tool continuations within an already sent

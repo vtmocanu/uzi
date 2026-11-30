@@ -490,6 +490,7 @@ type Eval struct {
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 	ConfirmedAt       pgtype.Timestamptz `json:"confirmed_at"`
 	FinishedAt        pgtype.Timestamptz `json:"finished_at"`
+	GradeConfig       []byte             `json:"grade_config"`
 }
 
 type EvalCandidate struct {
@@ -508,6 +509,42 @@ type EvalCandidate struct {
 	VendorSecretID      pgtype.UUID `json:"vendor_secret_id"`
 	VendorAuthMode      pgtype.Text `json:"vendor_auth_mode"`
 	VendorEnablementRev pgtype.Int8 `json:"vendor_enablement_rev"`
+}
+
+type EvalExpectedPreference struct {
+	EvalID          uuid.UUID   `json:"eval_id"`
+	Ordinal         interface{} `json:"ordinal"`
+	Reviewer        string      `json:"reviewer"`
+	ComparisonOrder int32       `json:"comparison_order"`
+	XTrialID        interface{} `json:"x_trial_id"`
+	YTrialID        interface{} `json:"y_trial_id"`
+}
+
+type EvalGrading struct {
+	EvalID                    uuid.UUID          `json:"eval_id"`
+	TrialID                   uuid.UUID          `json:"trial_id"`
+	Reviewer                  string             `json:"reviewer"`
+	RunID                     pgtype.UUID        `json:"run_id"`
+	DeadlineAt                pgtype.Timestamptz `json:"deadline_at"`
+	ClaimingRegistrationNonce pgtype.Text        `json:"claiming_registration_nonce"`
+	Result                    []byte             `json:"result"`
+	FinishedAt                pgtype.Timestamptz `json:"finished_at"`
+	CostUsd                   pgtype.Numeric     `json:"cost_usd"`
+	UsageSnapshot             []byte             `json:"usage_snapshot"`
+	ResolvedModel             pgtype.Text        `json:"resolved_model"`
+	Mode                      string             `json:"mode"`
+	ComparisonOrder           int32              `json:"comparison_order"`
+}
+
+type EvalPreference struct {
+	EvalID          uuid.UUID   `json:"eval_id"`
+	Ordinal         int32       `json:"ordinal"`
+	Reviewer        string      `json:"reviewer"`
+	ComparisonOrder int32       `json:"comparison_order"`
+	XTrialID        pgtype.UUID `json:"x_trial_id"`
+	YTrialID        pgtype.UUID `json:"y_trial_id"`
+	RunID           pgtype.UUID `json:"run_id"`
+	SkipReason      pgtype.Text `json:"skip_reason"`
 }
 
 type EvalTrial struct {

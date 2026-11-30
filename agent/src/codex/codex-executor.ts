@@ -764,6 +764,7 @@ export class CodexAdviceCredentialBridge {
     runId: string,
     client: Pick<WorkerClient, "releaseCodex" | "refreshCodex">,
     binding: CodexExecutionAuthority,
+    private readonly releasedEvalGrade = false,
   ) {
     this.runId = runId;
     this.client = client;
@@ -789,6 +790,10 @@ export class CodexAdviceCredentialBridge {
     if (this.binding.authMode === "provider") {
       signal?.throwIfAborted();
       return this.binding.providerBinding.credential;
+    }
+    if (this.releasedEvalGrade) {
+      signal?.throwIfAborted();
+      return this.binding.accessToken;
     }
     const expected = this.binding.authMode === "subscription"
       ? {
@@ -817,6 +822,7 @@ export class CodexAdviceCredentialBridge {
    *  SUBSCRIPTION ONLY — an api_key credential fails CLOSED. The operation id is minted
    *  lazily on the first call and RETAINED across retries. */
   async refresh(signal?: AbortSignal): Promise<string> {
+    if (this.releasedEvalGrade) throw new Error("eval grade Codex refresh disabled");
     if (this.binding.authMode !== "subscription") {
       throw new Error(`codex advice refresh is not permitted for an ${this.binding.authMode} credential`);
     }
@@ -1569,6 +1575,8 @@ export interface CodexAdviceHarnessBuildParams {
   /** PRD #2603: "deny" makes the call's app-server refresh bridge fail instead of calling
    *  refreshCodex, for callers sharing the run's credential (Now, intent and plan summaries). */
   readonly refresh?: "deny";
+  /** The grade release was fenced immediately before this one tool-free call. */
+  readonly releasedEvalGrade?: true;
   /** Issue #3248 M3: called when the deny bridge refuses a refresh the app-server requested
    *  during this call (only with `refresh: "deny"`). The model pass reads it as a typed flag. */
   readonly onRefreshDenied?: () => void;
@@ -1598,22 +1606,25 @@ export function makeProductionCodexAdviceHarnessFactory(
     adviceRootTestSeams?: ProductionAdviceRootTestSeams } = {},
 ): CodexAdviceHarnessFactory {
   return async (params: CodexAdviceHarnessBuildParams): Promise<CodexAdviceHarness> => {
-    const { runId, binding, signal, refresh, onRefreshDenied } = params;
+    const { runId, binding, signal, refresh, releasedEvalGrade, onRefreshDenied } = params;
+    if (releasedEvalGrade && (refresh !== "deny" || binding.authMode === "provider")) {
+      throw new Error("invalid native eval grade advice authority");
+    }
     const log = params.log ?? baseLog;
     const ownership = summaryOwnership.get(params);
     ownership?.guard();
     // Retain the owner's scope before credential release can yield. A delayed advice
     // launch must still observe root closure, rather than create a fresh unbound scope.
-    const scope = binding.authMode === "subscription"
+    const scope = binding.authMode === "subscription" && !releasedEvalGrade
       ? acquireCodexOperationScope(client, runId, params.claimGeneration ?? 0, {}, undefined, undefined, log, codexOperationAuthorityIdentity(binding.capability)) : undefined;
     const close = (): void => { signal?.removeEventListener("abort", close); scope?.close(); };
     signal?.addEventListener("abort", close, { once: true });
     if (signal?.aborted) close();
     try {
-      const bridge = new CodexAdviceCredentialBridge(runId, client, binding);
+      const bridge = new CodexAdviceCredentialBridge(runId, client, binding, releasedEvalGrade);
       const launchRoot = deps.launchRoot ?? makeProductionLaunchAdviceRoot(homeRoot, binding.authMode, log, ownership, deps.adviceRootTestSeams);
       return await makeCodexAdviceHarness(bridge, CODEX_PRODUCTION_PROVIDER, launchRoot, log, signal, refresh, ownership,
-        binding.authMode === "subscription" ? client.codexAdmissionReporter?.(runId, params.claimGeneration) : undefined,
+        binding.authMode === "subscription" && !releasedEvalGrade ? client.codexAdmissionReporter?.(runId, params.claimGeneration) : undefined,
         scope ? () => ({ prepare: (signal, check) => scope.prepare("advice", signal, () => { ownership?.guard(); check(); }), close }) : undefined,
         onRefreshDenied, binding.authMode === "provider" ? binding.providerBinding : undefined, deps.codexExtraCa);
     } catch (error) { close(); throw error; }

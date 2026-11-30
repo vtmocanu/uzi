@@ -25,6 +25,7 @@ import (
 // structured templates (PRD #3 provides several subagents that map to
 // programmatic SDK AgentDefinitions), not a single `template`.
 type ClaimPayload struct {
+	EvalGrade *ClaimEvalGrade `json:"eval_grade,omitempty"`
 	EvalTrial *ClaimEvalTrial `json:"eval_trial,omitempty"`
 	// PublicationResume (issue #1324) is the active write-ahead publication intent, sent only to
 	// a publication_resume_v1 worker while an enrollment is active. Claim assembly is otherwise

@@ -80,10 +80,10 @@ func evalTrialForRoute(q evalRouteQueries, r *http.Request, worker store.Worker,
 	if scope == evalWorkerRun || (scope == evalHeldPublication &&
 		!slices.Contains(worker.ProtocolCapabilities, capability.RecoveryHeldPublicationV2)) {
 		run, err := q.GetRunOwnedByWorker(ctx, store.GetRunOwnedByWorkerParams{ID: id, WorkerID: pgconv.UUID(worker.ID)})
-		return run.Kind == runkind.EvalTrial, err
+		return run.Kind == runkind.EvalTrial || run.Kind == runkind.EvalGrade, err
 	}
 	run, err := q.GetRunByIDForUser(ctx, store.GetRunByIDForUserParams{ID: id, UserID: worker.UserID})
-	if err != nil || run.Kind != runkind.EvalTrial {
+	if err != nil || (run.Kind != runkind.EvalTrial && run.Kind != runkind.EvalGrade) {
 		return false, err
 	}
 	switch scope {
@@ -150,7 +150,7 @@ func evalTrialArchiveRelease(q evalRouteQueries, ctx context.Context, worker sto
 		return false, nil
 	}
 	run, err := q.GetRunByIDForUser(ctx, store.GetRunByIDForUserParams{ID: id, UserID: worker.UserID})
-	if err != nil || run.Kind != runkind.EvalTrial {
+	if err != nil || (run.Kind != runkind.EvalTrial && run.Kind != runkind.EvalGrade) {
 		return false, err
 	}
 	if final.Kind == recovery.FinalKindHeldPublication {

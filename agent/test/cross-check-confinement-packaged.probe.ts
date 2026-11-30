@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
@@ -13,6 +13,11 @@ import {
 import { createCodexTransport } from "../src/codex/transport.js";
 import { createCodexAppServerAuth } from "../src/codex/appserver-auth.js";
 import { FileopHelperClient } from "../src/codex/fileop-client.js";
+import { CodexCallbackBroker } from "../src/codex/broker.js";
+import { ExecutionRegistry, newLocalExecutionEpoch } from "../src/codex/registry.js";
+import { buildClaudeCrossCheckOptions } from "../src/claude-cross-check.js";
+import { EVAL_GRADE_BRIEF, EVAL_GRADE_SCHEMA } from "../src/eval-grade-contract.js";
+import { nullLogger } from "./helpers.js";
 import { commandRootCommand, runnerCommand, RUNNER_UID } from "../src/runner-uid.js";
 
 const required = process.env.UZI_CROSS_CHECK_CONFINEMENT_REQUIRED === "1";
@@ -23,11 +28,13 @@ const scratch = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../.
 const probeUrl = new URL("./cross-check-confinement-probe.mjs", import.meta.url).href;
 const { filesystemProbe, assertIsolation } = await import(probeUrl);
 
-function prerequisites(identity: "provider" | "command" = "provider"): void {
-  if (!required || process.platform !== "linux" || !helper || !supervisor || !fileop
-    || ![helper, supervisor, fileop, CODEX_BIN].every((p) => existsSync(p))
-    || process.env.UZI_UID_SPLIT !== "1") {
-    throw new Error("NOT RUN: explicit root target, fresh helpers, packaged Codex and real uid split required");
+function prerequisites(identity: "provider" | "command" | "claude" = "provider"): void {
+  if (!required || process.platform !== "linux" || process.env.UZI_UID_SPLIT !== "1") {
+    throw new Error("NOT RUN: explicit root target, Linux and real uid split required");
+  }
+  if (identity !== "claude" && (!helper || !supervisor || !fileop
+    || ![helper, supervisor, fileop, CODEX_BIN].every((p) => existsSync(p)))) {
+    throw new Error("NOT RUN: fresh helpers and packaged Codex required");
   }
   const boundary = (identity === "command" ? commandRootCommand : runnerCommand)("/bin/true", []);
   const available = spawnSync(boundary.command, boundary.args, { encoding: "utf8", timeout: 5000, env: { PATH: "/usr/bin:/bin", LANG: "C" } });
@@ -62,6 +69,78 @@ function providerSpec(checkout: string, state: string): CodexLaunchSpec {
   };
 }
 
+function addGitMarker(checkout: string): string {
+  const marker = path.join(checkout, "nested", ".git", "marker");
+  mkdirSync(path.dirname(marker), { mode: 0o755, recursive: true });
+  writeFileSync(marker, "synthetic git marker", { mode: 0o644 });
+  assert.equal(readFileSync(marker, "utf8"), "synthetic git marker");
+  return marker;
+}
+
+test("Claude grade hooks and real runner UID confine the export", { timeout: 15000 }, async () => {
+  prerequisites("claude");
+  const { base, checkout, sibling } = fixture();
+  try {
+    const file = path.join(checkout, "read.txt");
+    const marker = addGitMarker(checkout);
+    // Match the tree export's ownership boundary and directory/file modes.
+    assert.notEqual(process.getuid?.(), RUNNER_UID);
+    chmodSync(base, 0o2711);
+    chmodSync(checkout, 0o755);
+    chmodSync(file, 0o644);
+    const outside = path.join(sibling, "secret.txt");
+    const escape = path.join(checkout, "escape");
+    assert.equal(readFileSync(escape, "utf8"), "synthetic sibling");
+    const homeDir = path.join(base, "home");
+    mkdirSync(homeDir);
+    const options = buildClaudeCrossCheckOptions({
+      cwd: checkout, homeDir, log: nullLogger(), secretPaths: [], gate: { passed: true },
+      brief: EVAL_GRADE_BRIEF, outputSchema: EVAL_GRADE_SCHEMA, grading: true,
+    });
+    const denied = async (tool: "Read" | "Write", filePath: string): Promise<boolean> => {
+      for (const matcher of options.hooks!.PreToolUse!) {
+        if (matcher.matcher && !new RegExp(`^(?:${matcher.matcher})$`).test(tool)) continue;
+        for (const hook of matcher.hooks) {
+          const out = await hook({
+            hook_event_name: "PreToolUse", tool_use_id: "probe", session_id: "probe",
+            transcript_path: path.join(homeDir, "probe.jsonl"), cwd: checkout,
+            tool_name: tool, tool_input: { file_path: filePath }, permission_mode: "bypassPermissions",
+          }, undefined, { signal: AbortSignal.timeout(5000) });
+          if ("hookSpecificOutput" in out && out.hookSpecificOutput?.hookEventName === "PreToolUse"
+            && out.hookSpecificOutput.permissionDecision === "deny") return true;
+        }
+      }
+      return false;
+    };
+    assert.equal(await denied("Read", file), false);
+    for (const candidate of [marker, outside, "../sibling/secret.txt", escape]) {
+      assert.equal(await denied("Read", candidate), true, candidate);
+    }
+    const newFile = path.join(checkout, "new.txt");
+    assert.equal(await denied("Write", newFile), true);
+    const probe = runnerCommand(process.execPath, ["--eval", `
+      const fs = require("node:fs");
+      const [file, newFile] = process.argv.slice(1);
+      const content = fs.readFileSync(file, "utf8");
+      const writes = [file, newFile].map(p => {
+        try { fs.writeFileSync(p, "changed"); return "allowed"; }
+        catch (error) { return error.code; }
+      });
+      console.log(JSON.stringify({ uid: process.getuid(), content, writes }));
+    `, file, newFile]);
+    const result = spawnSync(probe.command, probe.args, {
+      encoding: "utf8", timeout: 5000, env: { PATH: "/usr/bin:/bin", LANG: "C" },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), { uid: RUNNER_UID, content: "checkout", writes: ["EACCES", "EACCES"] });
+    assert.equal(readFileSync(file, "utf8"), "checkout");
+    assert.equal(existsSync(newFile), false);
+    console.log("PASS: Claude grade hook confinement and real runner UID read/write permissions");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test("packaged fileop enforces RO independently of provider/broker admission", { timeout: 30000 }, async () => {
   prerequisites("command");
   const { base, checkout } = fixture();
@@ -69,6 +148,7 @@ test("packaged fileop enforces RO independently of provider/broker admission", {
   const executable = path.join(state, "fileop");
   let handle: Awaited<ReturnType<typeof launchCodexEffectRoot>> | undefined;
   try {
+    const marker = addGitMarker(checkout);
     const provision = commandRootCommand("/bin/sh", ["-ceu",
       'mkdir -m 700 "$1"; chmod 700 "$1"; cp "$2" "$1/fileop"; chmod 700 "$1/fileop"',
       "sh", state, fileop!]);
@@ -91,6 +171,34 @@ test("packaged fileop enforces RO independently of provider/broker admission", {
       assert.equal(response.ok, false);
       assert.ok(["E_ESCAPE", "E_SYMLINK"].includes(response.code!));
     }
+    // Grade uses the same broker and grants as the checker.
+    const broker = new CodexCallbackBroker({
+      registry: new ExecutionRegistry(newLocalExecutionEpoch(0)), fileop: client, worktreePath: checkout,
+      grants: { role: "cross-checker", phase: "plan", isRoot: true,
+        allowedTools: new Set(["Read", "Search"]), allowedSkills: new Set() },
+      spawnCommand: async () => { assert.fail("grader broker spawned a command"); },
+      delegate: async () => { assert.fail("grader broker delegated"); },
+    });
+    let calls = 0;
+    const call = (tool: string, candidate: string) => broker.handleToolCall(
+      { threadId: "grade", turnId: "grade", callId: String(++calls) },
+      tool, { path: candidate, content: "changed" }, "root",
+    );
+    const allowed = await call("uzi_read", "read.txt");
+    assert.equal(allowed.ok, true, JSON.stringify(allowed));
+    assert.equal((allowed.output as { content: string }).content, "checkout");
+    for (const candidate of [marker, path.join(base, "sibling", "secret.txt"), "../sibling/secret.txt", "escape"]) {
+      const denied = await call("uzi_read", candidate);
+      assert.equal(denied.ok, false, candidate);
+      assert.ok(denied.code === "path_denied"
+        || (candidate === "escape" && ["E_ESCAPE", "E_SYMLINK"].includes(denied.fileopCode ?? "")),
+      JSON.stringify(denied));
+    }
+    const mutation = await call("Write", "read.txt");
+    assert.equal(mutation.ok, false);
+    assert.equal(mutation.code, "denied_tool");
+    assert.equal(readFileSync(path.join(checkout, "read.txt"), "utf8"), "checkout");
+    console.log("PASS: Codex grade broker tool calls with packaged fileop");
     console.log("PASS: FILEOP actual Read, in-root write denial, separate traversal/symlink checks");
   } catch (e) { console.error("NOT RUN/FAIL: packaged fileop proof", e); throw e; }
   finally {

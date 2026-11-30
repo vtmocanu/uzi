@@ -6,7 +6,7 @@
 // The census fails when a source file (any depth under src/) holds a token-reading line that is not an
 // exact, counted, reviewed line below. The run flight's files and the type/redaction files are pinned to the
 // exact trimmed text of each line and how many times it may occur; the claim-scoped runners (chat, judge,
-// review, cross-check, isolated, job: none of them can switch in place, they never outlive their own claim)
+// review, cross-check, eval grading, isolated, job: none can switch in place or outlive its claim)
 // are pinned to a per-file count of reading lines. A new read anywhere, or a stray copy of an allowed line,
 // therefore reddens this test and must be routed through the holder before it is added here.
 import { describe, it } from "node:test";
@@ -21,9 +21,11 @@ const TOKEN_READ = /anthropic_oauth_token|\boauthToken\b/;
 /** Claim-scoped runners: each owns its own claim and credential for its whole life. The number is the exact
  *  count of token-reading code lines the file may hold. */
 const CLAIM_SCOPED_BUDGET: Record<string, number> = {
-  "chat-executor.ts": 4, "chat-runner.ts": 5, "claude-cross-check.ts": 4, "cross-check-runner.ts": 2,
+  "chat-executor.ts": 4, "chat-runner.ts": 5, "claude-cross-check.ts": 3, "cross-check-runner.ts": 2,
   "code-cross-check-replay.ts": 1, "isolated-executor.ts": 2, "isolated-runner.ts": 3, "job-runner.ts": 1,
   "judge-runner.ts": 1, "review-runner.ts": 1,
+  // Codex rejects mixed reviewer credentials. Eval grades use the frozen binding for one claim.
+  "codex/cross-check.ts": 1, "eval-grade.ts": 4,
 };
 
 interface Site { label: string; line: string; count: number }
@@ -162,6 +164,8 @@ describe("issue #4201 m2d: no consumer reads the run token outside the credentia
       "a read in a subdirectory is caught");
     assert.equal(censusOffenders(new Map(sources).set("model-pass.ts", "const t = opts.oauthToken;\n")).length, 1,
       "a read in a file that used to be allowlisted but holds none is caught");
+    assert.equal(censusOffenders(new Map(sources).set("eval-grade.ts", `${sources.get("eval-grade.ts")!}\nconst t = claim.secrets.anthropic_oauth_token;\n`)).length, 1,
+      "an extra read in the claim-scoped eval grade lane is caught");
   });
 
   it("readSources recurses into subdirectories", () => {

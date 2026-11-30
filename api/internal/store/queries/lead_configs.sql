@@ -15,7 +15,8 @@ WITH r AS (
        AND claim_generation = @claim_generation::bigint
        AND claim_released_at IS NULL
        AND status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
-       AND kind IN ('issue', 'ci_fix', 'prompt', 'self_improve', 'mr_rework', 'task')
+       AND (kind IN ('issue', 'ci_fix', 'prompt', 'self_improve', 'mr_rework', 'task')
+            OR (kind = 'eval_trial' AND @phase::text = 'implement'))
        AND review_target_run_id IS NULL
        AND egress_profile_id IS NULL
        FOR NO KEY UPDATE

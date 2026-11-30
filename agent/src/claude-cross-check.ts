@@ -20,12 +20,15 @@
 
 import { claudeSdkSettings } from "./sdk-plugin-policy.js";
 import path from "node:path";
+import { EVAL_GRADE_BRIEF, EVAL_GRADE_RESULT_LIMIT, InvalidEvalGradeResult, validateEvalGradeResult } from "./eval-grade-contract.js";
+import { extractToolPaths } from "./guardrails.js";
 import { CODE_COVERAGE_LIMITS } from "./code-cross-check-coverage.js";
 import type { ActivitySettle, CheckActivityRecorder } from "./cross-check-activity.js";
 import type { EffortLevel, HookInput, HookJSONOutput, Options as SdkOptions, SpawnOptions, SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 
 import type { ClaimResponse } from "./protocol.js";
-import { PROVIDER_LANE_UNSUPPORTED } from "./provider-binding.js";
+import { PROVIDER_LANE_UNSUPPORTED, resolveProviderModel, sdkCredentialFromBinding, stripProviderCost } from "./provider-binding.js";
+import { makeTextRedactor, providerKeyForms, redactStrings } from "./redact.js";
 import type { Logger } from "./log.js";
 import type { SdkQueryFn } from "./sdk-executor.js";
 import { CODE_VERDICT_SCHEMA, PLAN_VERDICT_SCHEMA, codeCrossCheckBrief, codeCrossCheckBriefWithGuidance, codeGuidanceOf, crossCheckBrief, crossCheckPrompt, CrossCheckMalformedError, validateCodeFindings, validateVerdict } from "./codex/cross-check.js";
@@ -40,7 +43,7 @@ import {
   type InitGate,
   type IsolationSurface,
 } from "./isolated-executor.js";
-import { buildSdkEnv } from "./sdk-env.js";
+import { buildSdkEnv, type SdkCredential } from "./sdk-env.js";
 import { crossCheckExecutionError } from "./cross-check-diagnostic.js";
 import { defaultQueryFn, isErrorResult, isResult, mapSdkMessage, promptStream } from "./sdk-messages.js";
 import { killProcessGroup, killProcessGroupOnly, processGroupPresent, spawnDetached } from "./sdk-spawn.js";
@@ -125,13 +128,16 @@ const escapesCheckout = (pattern: string): boolean => {
  *  file_path/path/notebook_path, so a Glob `pattern` or Grep `glob` is screened here. A pattern
  *  that walks an in-checkout symlink is not caught; the real boundary is the runner uid and the
  *  path guard on `path`. */
-function buildCheckerPatternGuard(log: Logger): (input: HookInput) => Promise<HookJSONOutput> {
+function buildCheckerPatternGuard(log: Logger, grading?: boolean): (input: HookInput) => Promise<HookJSONOutput> {
   return async (input: HookInput): Promise<HookJSONOutput> => {
     if (input.hook_event_name !== "PreToolUse") return {};
     const toolInput = input.tool_input && typeof input.tool_input === "object" ? input.tool_input as Record<string, unknown> : {};
     const field = input.tool_name === "Glob" ? toolInput["pattern"] : input.tool_name === "Grep" ? toolInput["glob"] : undefined;
+    const dotGit = (candidate: string) => /(?:^|[/\s{,])\.git(?:$|[/\s},])/i.test(candidate);
+    const gradeDenied = grading && (extractToolPaths(toolInput).some(dotGit) ||
+      (typeof field === "string" && dotGit(field)));
     // The CLI splits a Grep glob on whitespace after this hook runs, so each token is screened too.
-    if (typeof field !== "string" || !(escapesCheckout(field) || field.split(/\s+/).some(t => t !== "" && escapesCheckout(t)))) return {};
+    if (!gradeDenied && (typeof field !== "string" || !(escapesCheckout(field) || field.split(/\s+/).some(t => t !== "" && escapesCheckout(t))))) return {};
     log.warn("cross-check pattern guard denied a pattern", { tool: input.tool_name });
     return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: REASON_PATTERN } };
   };
@@ -146,7 +152,8 @@ function buildCheckerPatternGuard(log: Logger): (input: HookInput) => Promise<Ho
 export function buildClaudeCrossCheckOptions(input: {
   cwd: string;
   homeDir: string;
-  oauthToken: string;
+  oauthToken?: string;
+  credential?: SdkCredential;
   log: Logger;
   secretPaths: readonly string[];
   gate: InitGate;
@@ -159,12 +166,13 @@ export function buildClaudeCrossCheckOptions(input: {
   toolBudgetHook?: (input: HookInput) => Promise<HookJSONOutput>;
   /** JSON Schema of the final verdict; when set the session ends through the SDK's StructuredOutput carrier. */
   outputSchema?: Record<string, unknown>;
+  grading?: boolean;
 }): SdkOptions {
   const surface = checkerSurface(input.outputSchema !== undefined);
   const options: SdkOptions = {
     cwd: input.cwd,
     // A full replacement: only these keys reach the SDK child (sdk-env.ts).
-    env: isolateSdkEnv(buildSdkEnv({ kind: "oauth", token: input.oauthToken }, input.homeDir)) as unknown as Record<string, string | undefined>,
+    env: isolateSdkEnv(buildSdkEnv(input.credential ?? { kind: "oauth", token: input.oauthToken ?? "" }, input.homeDir)) as unknown as Record<string, string | undefined>,
     // Guardrail invariant #6 (semgrep/settings-sources-isolation.yml): nothing from disk, so a
     // cloned repo's .claude/ can grant the checker nothing. Keep this a LITERAL.
     settingSources: [],
@@ -190,7 +198,7 @@ export function buildClaudeCrossCheckOptions(input: {
           surface, gate: input.gate, cwd: input.cwd, log: input.log,
           secretPaths: input.secretPaths, sdkHomeDir: input.homeDir,
         }),
-        { matcher: "Glob|Grep", hooks: [buildCheckerPatternGuard(input.log)] },
+        { matcher: input.grading ? "Read|Glob|Grep" : "Glob|Grep", hooks: [buildCheckerPatternGuard(input.log, input.grading)] },
         ...(input.toolBudgetHook ? [{ hooks: [input.toolBudgetHook] }] : []),
       ],
     },
@@ -437,21 +445,56 @@ export class ClaudeCrossCheck {
     postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
     /** Activity recorder (PRD #3166): fed paths, line ranges and counts from SDK frames, never queries or content. */
     activity?: CheckActivityRecorder): Promise<string> {
-    if (claim.kind !== "cross_check") throw new Error("cross-check requires a cross_check claim");
-    if (claim.secrets.codex) throw new Error("cross-check Claude path refuses a Codex credential");
-    if (claim.secrets.provider) throw new Error(PROVIDER_LANE_UNSUPPORTED);
+    return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, activity);
+  }
+
+  async runGrade(claim: ClaimResponse, prompt: string, checkout: string, home: string, signal: AbortSignal,
+    postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup: () => void,
+    observeModel?: (model: string) => void): Promise<string> {
+    return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, undefined, prompt, observeModel);
+  }
+
+  private async runChecker(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
+    postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
+    activity?: CheckActivityRecorder, gradePrompt?: string, observeModel?: (model: string) => void): Promise<string> {
+    const grading = gradePrompt !== undefined;
+    if (claim.kind !== (grading ? "eval_grade" : "cross_check")) throw new Error("cross-check requires a cross_check claim");
+    if (claim.secrets.codex) {
+      if (grading) confirmNativeCleanup?.();
+      throw new Error("cross-check Claude path refuses a Codex credential");
+    }
+    const provider = claim.secrets.provider;
     const token = claim.secrets.anthropic_oauth_token?.trim();
-    if (!token) throw new CrossCheckCheckerUnavailableError();
-    const prompt = crossCheckPrompt(claim);
-    const code = claim.cross_check?.stage === "code";
+    if (provider && (!grading || provider.engine !== "claude" || token)) {
+      if (grading) confirmNativeCleanup?.();
+      throw new Error(PROVIDER_LANE_UNSUPPORTED);
+    }
+    if (!provider && !token) {
+      if (grading) confirmNativeCleanup?.();
+      throw new CrossCheckCheckerUnavailableError();
+    }
+    const prompt = gradePrompt ?? crossCheckPrompt(claim);
+    const code = !grading && claim.cross_check?.stage === "code";
     const effort = claim.config?.default_effort;
-    if (claim.cross_check?.effort_source === "pin" && !EFFORTS.includes(effort ?? "")) {
+    if (!grading && claim.cross_check?.effort_source === "pin" && !EFFORTS.includes(effort ?? "")) {
       throw new CrossCheckCheckerUnavailableError();
     }
     const model = claim.config?.default_model?.trim();
-    const modelPinned = claim.cross_check?.model_source === "pin";
+    const modelPinned = grading || claim.cross_check?.model_source === "pin";
 
-    this.log.addSecret(token);
+    let credential: SdkCredential;
+    let resolvedModel = model;
+    try {
+      credential = provider ? sdkCredentialFromBinding(provider) : { kind: "oauth", token: token! };
+      if (provider) resolvedModel = resolveProviderModel(model, provider.model_map);
+    } catch {
+      confirmNativeCleanup?.();
+      throw new CrossCheckCheckerUnavailableError();
+    }
+    const protectedValues = provider ? providerKeyForms(provider.credential) : [token!];
+    for (const value of protectedValues) this.log.addSecret(value);
+    const scrub = grading ? makeTextRedactor(protectedValues) : undefined;
+    const gradeUsage = (payload: Record<string, unknown>) => postUsage(scrub ? redactStrings(payload, scrub) : payload);
     const gate: InitGate = { passed: false };
     const abort = new AbortController();
     const onCancel = (): void => abort.abort(signal.reason);
@@ -462,9 +505,11 @@ export class ClaudeCrossCheck {
     let iterator: AsyncIterator<unknown> | undefined;
     let readersStopped = false;
     let queryStarted = false;
-    const schema = code ? CODE_VERDICT_SCHEMA : PLAN_VERDICT_SCHEMA;
-    const surface = checkerSurface(true);
-    const budget = code ? new CodeToolBudget(abort, STRUCTURED_OUTPUT_CARRIER) : undefined;
+    // Grading needs the original JSON tokens. The SDK's structured output
+    // has already decoded numbers and discarded duplicate members.
+    const schema = grading ? undefined : code ? CODE_VERDICT_SCHEMA : PLAN_VERDICT_SCHEMA;
+    const surface = checkerSurface(!grading);
+    const budget = grading || code ? new CodeToolBudget(abort, grading ? undefined : STRUCTURED_OUTPUT_CARRIER) : undefined;
     const mapper = activity ? new ActivityMapper(activity, checkout, budget) : undefined;
     let usageInit = false;
     let resultPosted = false;
@@ -474,11 +519,11 @@ export class ClaudeCrossCheck {
     let nativeClean = false;
     try {
       const options = buildClaudeCrossCheckOptions({
-        cwd: checkout, homeDir: home, oauthToken: token, log: this.log, secretPaths: this.opts.secretPaths, gate,
-        brief: code ? codeCrossCheckBriefWithGuidance("Read, Grep and Glob", codeGuidanceOf(claim)) : crossCheckBrief("Read, Grep and Glob"), maxTurns: this.opts.maxTurns,
+        cwd: checkout, homeDir: home, credential, log: this.log, secretPaths: this.opts.secretPaths, gate,
+        grading, brief: grading ? EVAL_GRADE_BRIEF : code ? codeCrossCheckBriefWithGuidance("Read, Grep and Glob", codeGuidanceOf(claim)) : crossCheckBrief("Read, Grep and Glob"), maxTurns: this.opts.maxTurns,
         outputSchema: schema,
         ...(budget ? { toolBudgetHook: budget.hook } : {}),
-        ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+        ...(resolvedModel ? { model: resolvedModel } : {}), ...(effort ? { effort } : {}),
         spawn: (spawnOpts) => {
           const proc = this.spawn(spawnOpts);
           if (Number.isSafeInteger(proc.pid) && proc.pid! > 0) pids.add(proc.pid!);
@@ -508,9 +553,13 @@ export class ClaudeCrossCheck {
         budget?.observe(frame);
         if (frame?.["type"] === "system" && frame["subtype"] === "init") {
           // The validated init frame is the first evidence that the model session started.
+          const observedModel = frame["model"];
+          if (grading && typeof observedModel === "string" && !protectedValues.some(value => observedModel.includes(value))) {
+            observeModel?.(observedModel);
+          }
           try { activity?.modelStarted(); } catch { /* telemetry only */ }
           for (const em of mapSdkMessage(msg)) {
-            if (em.payload["event"] === "init") { await postUsage({ ...em.payload, harness: "claude" }); usageInit = true; }
+            if (em.payload["event"] === "init") { await gradeUsage({ ...em.payload, harness: "claude" }); usageInit = true; }
           }
           continue;
         }
@@ -532,11 +581,16 @@ export class ClaudeCrossCheck {
       if (!gate.passed) throw new CrossCheckConfinementError("no_init");
       if (!resultFrame) throw crossCheckExecutionError("transport_ended");
       for (const em of mapSdkMessage(resultFrame)) {
-        if (em.payload["event"] === "result") { resultPosted = true; await postUsage({ ...em.payload, is_error: isErrorResult(resultFrame) }); }
+        if (em.payload["event"] === "result") {
+          resultPosted = true;
+          const usage = provider ? stripProviderCost(em) : em;
+          await gradeUsage({ ...usage.payload, is_error: isErrorResult(resultFrame) });
+        }
       }
       if (resultFrame["subtype"] === "error_max_structured_output_retries" && typeof resultFrame["is_error"] === "boolean") {
         // The thrown error carries a fixed message and only the fixed subreason; the SDK's errors[]
         // text (schema-validation messages) is not copied into the error or the malformed diagnostic.
+        if (grading) throw new InvalidEvalGradeResult();
         throw new CrossCheckMalformedError("cross-check structured output retries exhausted", "structured_output_retries");
       }
       if (isErrorResult(resultFrame)) {
@@ -545,14 +599,20 @@ export class ClaudeCrossCheck {
         throw new Error("cross-check model error");
       }
       const structured = resultFrame["structured_output"];
-      const text = structured !== undefined ? JSON.stringify(structured) : resultFrame["result"];
-      if (typeof text !== "string" || Buffer.byteLength(text) > (code ? CODE_COVERAGE_LIMITS.verdictBytes : MAX_VERDICT_BYTES)) {
+      const text = !grading && structured !== undefined ? JSON.stringify(structured) : resultFrame["result"];
+      if (typeof text !== "string" || Buffer.byteLength(text) > (grading ? EVAL_GRADE_RESULT_LIMIT : code ? CODE_COVERAGE_LIMITS.verdictBytes : MAX_VERDICT_BYTES)) {
+        if (grading) throw new InvalidEvalGradeResult();
         throw new CrossCheckMalformedError("cross-check requires one bounded complete verdict", "result_cap");
       }
-      if (code) validateCodeFindings(text);
-      else validateVerdict(text);
+      if (grading) {
+        if (protectedValues.some(value => text.includes(value))) throw new InvalidEvalGradeResult();
+        completedText = validateEvalGradeResult(text, scrub);
+      } else {
+        if (code) validateCodeFindings(text);
+        else validateVerdict(text);
+        completedText = text;
+      }
       failed = false;
-      completedText = text;
     } catch (err) {
       failure = { error: err };
     } finally {
@@ -595,7 +655,7 @@ export class ClaudeCrossCheck {
       } catch (error) {
         failure ??= { error };
       } finally {
-        this.log.removeSecret(token);
+        for (const value of protectedValues) this.log.removeSecret(value);
       }
     }
     if ((code || confirmNativeCleanup) && !nativeClean) throw new CrossCheckConfinementError("cleanup_unconfirmed", failure ? priorCrossCheckFailure(failure.error) : undefined);

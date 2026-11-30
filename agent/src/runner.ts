@@ -2837,6 +2837,7 @@ type SourceGenesis = Readonly<{
 type ClaimCheckpointEvidence = Readonly<{ tip?: string; attestedSource?: string; writeUnresolved?: boolean }>;
 
 interface RunFlight {
+  evalLeadConfig?: LeadConfigReporter;
   /** Per-writer attribution behind preserveRecoveryClone, preserveSession and keepGuardedInventoryOpen. */
   readonly retention: FlightRetention;
   registrationToken?: symbol;
@@ -11178,6 +11179,10 @@ export class RunRunner {
           throw new EvalTrialError(remaining() === 0 ? "wall_exceeded" : "eval_usage_unacknowledged");
         }
         if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
+        await flight.evalLeadConfig?.awaitPending(AbortSignal.any([
+          boundSignal, AbortSignal.timeout(Math.min(remaining(), 5_000)),
+        ]));
+        if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
         await this.client.uploadEvalArtifact(flight.runId, flight.claimGeneration, artifact, boundSignal);
       });
     } catch (error) {
@@ -17872,6 +17877,14 @@ export class RunRunner {
       let open = true;
       return { release: () => { if (!open) return; open = false; steering.endCredentialSwitchDefer(); } };
     };
+    const leadConfig = new LeadConfigReporter({
+      client: this.client,
+      runId,
+      claimGeneration: claim.claim_generation ?? 0,
+      active: leadConfigActive(claim.config),
+      logger: runLog,
+    });
+    if (claim.kind === "eval_trial") flight.evalLeadConfig = leadConfig;
     const ctx: RunContext = {
       semanticPlanning,
       managedGoWorkDir: flight.managedGoWorkDir,
@@ -17898,13 +17911,7 @@ export class RunRunner {
       claimGeneration: claim.claim_generation,
       // PRD #3244: the one lead-config reporter of this claim. Executors, harnesses and epochs only
       // call it; inactive unless the claim carries default_effort_source.
-      leadConfig: new LeadConfigReporter({
-        client: this.client,
-        runId,
-        claimGeneration: claim.claim_generation ?? 0,
-        active: leadConfigActive(claim.config),
-        logger: runLog,
-      }),
+      leadConfig,
       ...(codexCatalogReportActive(claim.config?.codex_catalog_context, claim.claim_generation)
         ? {
           // Issue #3251: one catalog-default reporter, only for a well-formed context.

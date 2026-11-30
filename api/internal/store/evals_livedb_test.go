@@ -268,7 +268,15 @@ func TestEvalsMigrationCatalogAndDownLiveDB(t *testing.T) {
 		VALUES ($1, $2, 'gitlab', 'https://forge.example.test', 'bot', 1, $3)`, connID, fx.userID, []byte{1})
 	mustExec(ctx, t, pool, `INSERT INTO repos (id, connection_id, forge_project_id, path_with_namespace, web_url, default_branch)
 		VALUES ($1, $2, 1, 'g/r', 'https://forge.example.test/g/r', 'main')`, fx.repoID, connID)
+	// The fixture uses current generated queries. Return to the original
+	// migration before probing its constraints and rollback guard.
+	if err := store.Migrate(ctx, dsn); err != nil {
+		t.Fatal(err)
+	}
 	trial := createAdmittedEvalTrial(t, fx)
+	if err := store.MigrateDownTo(ctx, dsn, evalsMigration); err != nil {
+		t.Fatal(err)
+	}
 	assertEvalSchemaChecks(t, ctx, pool, trial.EvalID)
 	if _, err := pool.Exec(ctx, `UPDATE runs SET issue_iid = 42 WHERE id = $1`, trial.RunID); !isCheckViolation(err) {
 		t.Fatalf("eval trial with live issue reference: %v", err)
@@ -298,18 +306,14 @@ func TestEvalsMigrationCatalogAndDownLiveDB(t *testing.T) {
 		t.Fatalf("Down with preserved run history: %v", err)
 	}
 	mustExec(ctx, t, pool, `DELETE FROM runs WHERE id = $1`, trial.RunID)
-	draft, err := fx.q.CreateEval(ctx, store.CreateEvalParams{
-		OwnerUserID: fx.userID, RepoID: fx.repoID, IdempotencyKey: "down-draft",
-		IssueIid: 42, IssueDigest: strings.Repeat("a", 64), BaseSha: strings.Repeat("b", 40),
-		MaxTrials: 1, TrialWallSeconds: 7200, AdmissionSummary: []byte("{}"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	draftID := uuid.New()
+	mustExec(ctx, t, pool, `INSERT INTO evals (id,owner_user_id,repo_id,idempotency_key,issue_iid,issue_title,issue_body,
+		issue_digest,base_sha,max_trials,admission_summary)
+		VALUES ($1,$2,$3,'down-draft',42,'Fixture','',repeat('a',64),repeat('b',40),1,'{}')`, draftID, fx.userID, fx.repoID)
 	if err := store.MigrateDownTo(ctx, dsn, evalsMigration-1); err == nil || !strings.Contains(err.Error(), "eval records still exist") {
 		t.Fatalf("Down with draft-only data: %v", err)
 	}
-	mustExec(ctx, t, pool, `DELETE FROM evals WHERE id = $1`, draft.ID)
+	mustExec(ctx, t, pool, `DELETE FROM evals WHERE id = $1`, draftID)
 	if err := store.MigrateDownTo(ctx, dsn, evalsMigration-1); err != nil {
 		t.Fatalf("Down after explicit deletion: %v", err)
 	}

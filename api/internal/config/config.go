@@ -61,6 +61,9 @@ func resolveDBMaxConns(raw, dsn string) (int32, string) {
 
 // Config holds all runtime settings derived from the environment.
 type Config struct {
+	// EvalGradingEnabled opens admission after every API and maintenance process is upgraded.
+	EvalGradingEnabled bool
+
 	// Addr is the TCP address the API listens on (e.g. ":8080").
 	Addr string
 	// TLSAddr, TLSCertFile and TLSKeyFile configure the OPTIONAL SECOND listener
@@ -1058,6 +1061,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.RegistrationEnabled = regEnabled
+	cfg.EvalGradingEnabled, err = parseBool("UZI_EVAL_GRADING_ENABLED", false)
+	if err != nil {
+		return Config{}, err
+	}
 	cfg.AllowedEmailDomains = parseEmailDomains(os.Getenv("UZI_ALLOWED_EMAIL_DOMAINS"))
 
 	// Boot guard for the at-rest encryption key, same stance as JWT_SECRET: a

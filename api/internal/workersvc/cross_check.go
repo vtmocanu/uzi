@@ -66,10 +66,10 @@ func (c PlanCrossCheckCandidate) Digest() ([]byte, error) {
 	return sum[:], nil
 }
 
-// oppositeHarness is the family a lead's plan checker must run on: claude for a codex
+// OppositeHarness is the family a lead's plan checker must run on: claude for a codex
 // lead, codex for a claude lead (PRD #2460). The second result is false for any other
 // harness, so an unknown lead can never be cross-checked.
-func oppositeHarness(lead string) (Harness, bool) {
+func OppositeHarness(lead string) (Harness, bool) {
 	switch lead {
 	case string(HarnessClaude):
 		return HarnessCodex, true
@@ -98,7 +98,7 @@ func planCrossCheckLoopEnrolled(lead store.Run) bool {
 }
 
 func isCrossCheckLeadHarness(lead string) bool {
-	_, ok := oppositeHarness(lead)
+	_, ok := OppositeHarness(lead)
 	return ok
 }
 
@@ -188,7 +188,7 @@ func (s *Service) SubmitPlanCrossCheck(ctx context.Context, worker store.Worker,
 	if lead.UserID != worker.UserID || lead.ClaimGeneration != generation || lead.ClaimReleasedAt.Valid {
 		return store.CrossCheck{}, ErrCrossCheckRefused
 	}
-	childHarness, leadKnown := oppositeHarness(lead.Harness)
+	childHarness, leadKnown := OppositeHarness(lead.Harness)
 	if !leadKnown || !planCrossCheckLoopEnrolled(lead) ||
 		(lead.Status != "claimed" && lead.Status != "running") {
 		return store.CrossCheck{}, ErrCrossCheckRefused
