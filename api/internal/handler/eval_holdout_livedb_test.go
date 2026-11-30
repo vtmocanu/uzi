@@ -132,6 +132,7 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	for range 2 {
 		before := attemptGenerations()
 		expect(cookieReq(t, router, http.MethodDelete, images+"/"+digest, adminJWT, ""), http.StatusNoContent, "")
+		expect(cookieReq(t, router, http.MethodDelete, images+"/"+digest, adminJWT, ""), http.StatusNoContent, "")
 		expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"verification":"revoked"`)
 		expect(bearerReq(router, http.MethodPost, path+"/verify", ownerToken), http.StatusConflict, "holdout_image_not_allowed")
 		expect(cookieReq(t, router, http.MethodPut, images+"/"+digest, adminJWT, ""), http.StatusNoContent, "")
