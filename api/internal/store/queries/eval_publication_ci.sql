@@ -23,7 +23,7 @@ RETURNING *;
 SELECT p.* FROM eval_publications p
 WHERE p.stage = 'published' AND (
     p.ci_next_poll_at <= @due_at OR (
-        p.ci_deadline_at IS NULL AND p.review_expires_at IS NOT NULL AND EXISTS (
+        p.ci_next_poll_at IS NULL AND p.ci_deadline_at IS NULL AND p.review_expires_at IS NOT NULL AND EXISTS (
             SELECT 1 FROM eval_publication_settings s
             WHERE s.eval_id = p.eval_id AND s.eval_revision = p.eval_revision
               AND jsonb_array_length(s.expected_checks) > 0
@@ -32,6 +32,14 @@ WHERE p.stage = 'published' AND (
 )
 ORDER BY p.ci_next_poll_at NULLS FIRST, p.id
 LIMIT sqlc.arg(batch_limit)::int;
+
+-- name: DeferEvalPublicationCI :exec
+UPDATE eval_publications
+SET ci_next_poll_at = sqlc.arg(deferred_until)::timestamptz
+WHERE id = @id AND stage = 'published' AND generation = @generation
+  AND ci_deadline_at IS NOT DISTINCT FROM sqlc.narg(prior_deadline)::timestamptz
+  AND ci_next_poll_at IS NOT DISTINCT FROM sqlc.narg(prior_next_poll)::timestamptz
+  AND ci_poll_count = @prior_poll_count;
 
 -- name: ListEvalPublicationChecks :many
 SELECT * FROM eval_trial_checks

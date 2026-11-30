@@ -51,7 +51,7 @@ func TestPublicationReportLiveDB(t *testing.T) {
 	if err := ambiguous.runtime.pollCI(ctx, ambiguous.draft); err != nil {
 		t.Fatal(err)
 	}
-	if check := get(ambiguous).Checks[0]; check.Status != "ungraded" || check.CheckRunID != 0 {
+	if check := get(ambiguous).Checks[0]; check.Status != "ungraded" || check.CheckRunID != 0 || check.ObservedAt == nil {
 		t.Fatalf("ambiguous result: %+v", check)
 	}
 

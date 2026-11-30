@@ -22,11 +22,22 @@ type publicationCIForge struct {
 	lists, reads     int
 	listErr, readErr error
 	beforeRead       func(context.Context)
+	beforeList       func(context.Context)
+	expectedSHA      string
 	cloneURL         string
 }
 
-func (f *publicationCIForge) ListDraftCheckRuns(_ context.Context, _ forge.DraftRepository, _ string) ([]forge.DraftCheckRun, error) {
+func (f *publicationCIForge) ListDraftCheckRuns(ctx context.Context, _ forge.DraftRepository, sha string) ([]forge.DraftCheckRun, error) {
 	f.lists++
+	if f.expectedSHA != "" && sha != f.expectedSHA {
+		return nil, errors.New("poll did not request the neutral SHA")
+	}
+	if f.beforeList != nil {
+		f.beforeList(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return f.runs, f.listErr
 }
 
@@ -78,7 +89,7 @@ func newPublicationCIFixture(t *testing.T, draftAge time.Duration) publicationCI
 	)
 	SELECT $2, e.id, $3, e.owner_user_id, e.repo_id, s.connection_id, e.revision, 0,
 		s.forge_origin, s.forge_project_id, gen_random_uuid(), repeat('d', 64), e.base_sha,
-		$4, $4, $4, 'refs/heads/uzi/eval/' || e.id || '/' || repeat('a', 32),
+		repeat('e', 40), $4, $4, 'refs/heads/uzi/eval/' || e.id || '/' || repeat('a', 32),
 		s.target_ref, 604800, 1, 'draft_pending', 'private'
 	FROM evals e JOIN eval_publication_settings s ON s.eval_id=e.id WHERE e.id=$1`, f.evalID, id, f.trialID, head)
 
@@ -107,7 +118,7 @@ func newPublicationCIFixture(t *testing.T, draftAge time.Duration) publicationCI
 			t.Error(err)
 		}
 	})
-	code := &publicationCIForge{pr: forge.DraftMergeRequest{
+	code := &publicationCIForge{expectedSHA: head, pr: forge.DraftMergeRequest{
 		ID: 100, IID: 4, NodeID: "node", PublicationID: id, Draft: true, State: forge.MRStateOpened,
 		SourceRepositoryID: projectID, TargetRepositoryID: projectID, SourceRef: draft.SourceRef,
 		TargetRef: draft.TargetRef, HeadSHA: head, BaseSHA: base, CreatedAt: prCreated,
@@ -482,5 +493,185 @@ func TestPublicationCICleanupMovedTipLiveDB(t *testing.T) {
 	}
 	if got := f.check(t); got.State != "no_evidence" || got.CheckRunID.Valid || got.ObservedAt != before.ObservedAt {
 		t.Fatalf("cleanup left old evidence: %+v", got)
+	}
+}
+
+func TestPublicationCITimelyDriftAfterListTimeoutLiveDB(t *testing.T) {
+	f := newPublicationCIFixture(t, time.Minute)
+	ctx := t.Context()
+	f.runtime.tickCI(ctx)
+	if got := f.check(t); got.State != "passed" {
+		t.Fatalf("initial evidence: %+v", got)
+	}
+
+	original := f.code.pr
+	f.code.pr.BaseSHA = strings.Repeat("c", 40)
+	f.code.pr.PublicationID = uuid.Nil
+	f.exec(t, "UPDATE eval_publications SET ci_next_poll_at=now() WHERE id=$1", f.draft.ID)
+	observed := f.currentDraft(t)
+	itemCtx, cancel := context.WithTimeout(ctx, publicationCIPersistReserve+400*time.Millisecond)
+	defer cancel()
+	var listDeadline time.Time
+	f.code.beforeList = func(ctx context.Context) {
+		listDeadline, _ = ctx.Deadline()
+		<-ctx.Done()
+	}
+	var readCompleted bool
+	f.code.beforeRead = func(ctx context.Context) {
+		deadline, _ := ctx.Deadline()
+		itemDeadline, _ := itemCtx.Deadline()
+		if listDeadline.IsZero() || !deadline.After(listDeadline) ||
+			deadline.After(itemDeadline.Add(-publicationCIPersistReserve)) || ctx.Err() != nil {
+			t.Fatalf("list deadline=%v read deadline=%v parent deadline=%v read err=%v", listDeadline, deadline, itemDeadline, ctx.Err())
+		}
+		readCompleted = true
+	}
+	clock := observed.CiDeadlineAt.Time.Add(-time.Second)
+	f.runtime.ciClock = func() time.Time {
+		now := clock
+		if readCompleted {
+			clock = observed.CiDeadlineAt.Time
+		}
+		return now
+	}
+	if err := f.runtime.pollCI(itemCtx, observed); err != nil {
+		t.Fatal(err)
+	}
+	row := f.currentDraft(t)
+	if got := f.check(t); !readCompleted || !row.CiBaseDrift || row.CiNextPollAt.Valid ||
+		got.State != "no_evidence" || got.CheckRunID.Valid || got.ObservedBaseSha.String != f.code.pr.BaseSHA {
+		t.Fatalf("lost timely drift: row=%+v check=%+v", row, got)
+	}
+	f.code.pr = original
+	f.code.beforeList, f.code.beforeRead, f.runtime.ciClock = nil, nil, nil
+	f.exec(t, "UPDATE eval_publications SET ci_next_poll_at=now() WHERE id=$1", f.draft.ID)
+	f.runtime.tickCI(ctx)
+	if got := f.check(t); got.State != "no_evidence" || got.CheckRunID.Valid || f.code.reads != 2 {
+		t.Fatalf("restored marker and base revived evidence: %+v (reads=%d)", got, f.code.reads)
+	}
+}
+
+func TestPublicationCIBusyOwnerDefersWholeBatchLiveDB(t *testing.T) {
+	blocked := newPublicationCIFixture(t, time.Minute)
+	free := newPublicationCIFixture(t, time.Minute)
+	ctx := t.Context()
+	blocked.exec(t, `UPDATE eval_publications SET ci_next_poll_at=NULL, ci_deadline_at=NULL WHERE id=$1`, blocked.draft.ID)
+	blocked.exec(t, `INSERT INTO eval_publications (
+		eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision,
+		forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha,
+		tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, stage,
+		repository_visibility, review_expires_at, ci_deadline_at, ci_next_poll_at
+	)
+	SELECT p.eval_id, gen_random_uuid(), p.owner_user_id, p.repo_id, p.connection_id, p.eval_revision, p.policy_revision,
+		p.forge_origin, p.forge_project_id, p.artifact_receipt_id, p.artifact_digest, p.base_sha, p.original_head_sha,
+		p.tree_sha, p.neutral_sha, left(p.source_ref, -1) || n, p.target_ref, p.review_lifetime_seconds, n, 'published',
+		p.repository_visibility, p.review_expires_at, clock_timestamp() + interval '1 hour', '2000-01-01T00:00:00Z'
+	FROM eval_publications p CROSS JOIN generate_series(2, 6) n WHERE p.id=$1`, blocked.draft.ID)
+	t.Cleanup(func() {
+		_, err := blocked.pool.Exec(context.Background(),
+			`DELETE FROM eval_publications WHERE eval_id=$1 AND id<>$2`, blocked.evalID, blocked.draft.ID)
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	free.exec(t, `UPDATE eval_publications SET ci_deadline_at=clock_timestamp() + interval '4 seconds' WHERE id=$1`, free.draft.ID)
+	runtime := free.runtime
+	lock, err := blocked.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Rollback(ctx) }()
+	if err := blocked.q.WithTx(lock).LockEvalOwner(ctx, blocked.worker.UserID); err != nil {
+		t.Fatal(err)
+	}
+	runtime.tickCI(ctx)
+	if free.code.reads != 0 {
+		t.Fatal("free publication did not start behind the six blocked publications")
+	}
+	legacy := blocked.currentDraft(t)
+	if legacy.CiDeadlineAt.Valid || !legacy.CiNextPollAt.Valid || legacy.CiPollCount != blocked.draft.CiPollCount ||
+		legacy.Generation != blocked.draft.Generation {
+		t.Fatalf("legacy deferral changed evidence or lost the schedule: %+v", legacy)
+	}
+	var deferred int
+	if err := blocked.pool.QueryRow(ctx, `SELECT count(*) FROM eval_publications
+	WHERE eval_id=$1 AND ci_next_poll_at>now() + interval '5 seconds' AND ci_poll_count=0
+	AND generation=CASE WHEN id=$2 THEN $3 ELSE 1 END`, blocked.evalID, blocked.draft.ID, blocked.draft.Generation).Scan(&deferred); err != nil || deferred != 6 {
+		t.Fatalf("deferred publications=%d, want 6: %v", deferred, err)
+	}
+	runtime.tickCI(ctx)
+	if got := free.check(t); free.code.reads != 1 || got.State != "passed" || !got.ObservedAt.Valid {
+		t.Fatalf("independent owner did not receive timely evidence: %+v, reads=%d", got, free.code.reads)
+	}
+}
+
+func TestPublicationCIStaleDeferralLosesToReplicaLiveDB(t *testing.T) {
+	f := newPublicationCIFixture(t, time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	writer, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Rollback(ctx) }()
+	q := f.q.WithTx(writer)
+	if err := q.LockEvalOwner(ctx, f.draft.OwnerUserID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.LockEvalPublicationIntent(ctx, store.LockEvalPublicationIntentParams{
+		ID: f.draft.ID, Generation: f.draft.Generation,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	next := publicationTime(time.Now().Truncate(time.Microsecond).Add(time.Minute))
+	if err := savePublicationCIPoll(ctx, q, f.draft, publicationCISnapshot{
+		pr: f.code.pr, runs: f.code.runs, prRead: true, complete: true,
+	}, next.Time.Add(-time.Minute), true); err != nil {
+		t.Fatal(err)
+	}
+	other, err := f.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Release()
+	pid := other.Conn().PgConn().PID()
+	result := make(chan error, 1)
+	go func() {
+		result <- store.New(other).DeferEvalPublicationCI(ctx, store.DeferEvalPublicationCIParams{
+			ID: f.draft.ID, Generation: f.draft.Generation, PriorDeadline: f.draft.CiDeadlineAt,
+			PriorNextPoll: f.draft.CiNextPollAt, PriorPollCount: f.draft.CiPollCount, DeferredUntil: next,
+		})
+	}()
+	defer func() {
+		cancel()
+		<-result
+	}()
+	for {
+		var waiting bool
+		if err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE pid=$1 AND wait_event_type='Lock' AND query LIKE '%UPDATE eval_publications%')`, pid).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err := writer.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	err = <-result
+	result <- err
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := f.currentDraft(t)
+	if row.Generation != f.draft.Generation || row.CiPollCount != f.draft.CiPollCount+1 ||
+		!row.CiNextPollAt.Valid || row.CiNextPollAt.Time.Equal(next.Time) || f.check(t).State != "passed" {
+		t.Fatalf("stale deferral overrode the successful poll: %+v", row)
 	}
 }

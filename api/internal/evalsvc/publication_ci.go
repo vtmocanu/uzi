@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/forge"
@@ -18,11 +19,15 @@ import (
 )
 
 const (
-	publicationCIWindow        = time.Hour
-	publicationCIReadLimit     = 3 * time.Second
-	publicationCIPollLimit     = 5 * time.Second
-	publicationCICheckRunLimit = 300
+	publicationCIWindow         = time.Hour
+	publicationCIReadLimit      = 3 * time.Second
+	publicationCIPollLimit      = 5 * time.Second
+	publicationCICheckRunLimit  = 300
+	publicationCIPersistReserve = 500 * time.Millisecond
+	publicationCILockWait       = 150 * time.Millisecond
 )
+
+var errPublicationCIOwnerBusy = errors.New("publication CI owner lock busy")
 
 func publicationCIDelay(attempt int32, jitter float64) time.Duration {
 	// Jitter across the upper quarter of the capped exponential interval.
@@ -67,6 +72,15 @@ func (r publicationRuntime) tickCI(ctx context.Context) {
 		itemCtx, cancel := context.WithTimeout(ctx, publicationCIPollLimit)
 		err := r.pollCI(itemCtx, row)
 		cancel()
+		if errors.Is(err, errPublicationCIOwnerBusy) {
+			scheduleCtx, cancel := context.WithTimeout(ctx, publicationCIPersistReserve)
+			err = r.q.DeferEvalPublicationCI(scheduleCtx, store.DeferEvalPublicationCIParams{
+				ID: row.ID, Generation: row.Generation, PriorDeadline: row.CiDeadlineAt,
+				PriorNextPoll: row.CiNextPollAt, PriorPollCount: row.CiPollCount,
+				DeferredUntil: publicationTime(time.Now().Add(2 * publicationPoll)),
+			})
+			cancel()
+		}
 		if err != nil {
 			slog.Warn("poll eval publication CI", "publication_id", row.ID, "error", err)
 		}
@@ -85,9 +99,23 @@ func (r publicationRuntime) pollCI(ctx context.Context, observed store.EvalPubli
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer func() {
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), publicationCIPersistReserve)
+		defer cancel()
+		_ = tx.Rollback(rollbackCtx)
+	}()
 	q := r.q.WithTx(tx)
+	if _, err := tx.Exec(ctx, "SELECT set_config('lock_timeout', $1, true)", publicationCILockWait.String()); err != nil {
+		return err
+	}
 	if err := q.LockEvalOwner(ctx, observed.OwnerUserID); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+			return errPublicationCIOwnerBusy
+		}
+		return err
+	}
+	if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout = DEFAULT"); err != nil {
 		return err
 	}
 	scope, err := q.GetEvalPublicationScope(ctx, store.GetEvalPublicationScopeParams{
@@ -146,12 +174,12 @@ func (r publicationRuntime) pollCI(ctx context.Context, observed store.EvalPubli
 		if err == nil {
 			code, _, err := r.credential(conn)
 			if err == nil && code != nil {
-				snapshot = readPublicationCI(ctx, row, code)
+				snapshot = r.readPublicationCI(ctx, row, code)
 			}
 		}
 	}
 	now = r.ciNow()
-	if err := savePublicationCIPoll(ctx, q, row, snapshot, now, active && now.Before(row.CiDeadlineAt.Time)); err != nil {
+	if err := savePublicationCIPoll(ctx, q, row, snapshot, now, active && (snapshot.prRead || now.Before(row.CiDeadlineAt.Time))); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -164,18 +192,28 @@ type publicationCISnapshot struct {
 	complete bool
 }
 
-func readPublicationCI(ctx context.Context, row store.EvalPublication, code forge.CodeHost) publicationCISnapshot {
-	deadline := time.Now().Add(publicationCIReadLimit)
-	// Share one budget across listing and independent PR readback.
-	ctx, cancel := context.WithDeadline(ctx, minTime(deadline, row.CiDeadlineAt.Time))
-	defer cancel()
-	repo := forge.DraftRepository{ID: row.ForgeProjectID, Visibility: forge.RepositoryVisibility(row.RepositoryVisibility.String)}
-	runs, listErr := code.ListDraftCheckRuns(ctx, repo, row.NeutralSha)
-	pr, readErr := code.GetDraftMergeRequest(ctx, repo, row.PrNumber.Int64)
-	if ctx.Err() != nil || readErr != nil {
+func (r publicationRuntime) readPublicationCI(ctx context.Context, row store.EvalPublication, code forge.CodeHost) publicationCISnapshot {
+	now := time.Now()
+	deadline := minTime(now.Add(publicationCIReadLimit), row.CiDeadlineAt.Time)
+	if parentDeadline, ok := ctx.Deadline(); ok {
+		deadline = minTime(deadline, parentDeadline.Add(-publicationCIPersistReserve))
+	}
+	if !now.Before(deadline) {
 		return publicationCISnapshot{}
 	}
-	return publicationCISnapshot{pr: pr, runs: runs, prRead: true, complete: listErr == nil && len(runs) <= publicationCICheckRunLimit}
+	readCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	listDeadline := now.Add(deadline.Sub(now) / 2)
+	listCtx, cancelList := context.WithDeadline(readCtx, listDeadline)
+	repo := forge.DraftRepository{ID: row.ForgeProjectID, Visibility: forge.RepositoryVisibility(row.RepositoryVisibility.String)}
+	runs, listErr := code.ListDraftCheckRuns(listCtx, repo, row.NeutralSha)
+	complete := listErr == nil && time.Now().Before(listDeadline) && len(runs) <= publicationCICheckRunLimit
+	cancelList()
+	pr, readErr := code.GetDraftMergeRequest(readCtx, repo, row.PrNumber.Int64)
+	if readErr != nil || readCtx.Err() != nil || !time.Now().Before(deadline) || !r.ciNow().Before(row.CiDeadlineAt.Time) {
+		return publicationCISnapshot{}
+	}
+	return publicationCISnapshot{pr: pr, runs: runs, prRead: true, complete: complete}
 }
 
 func minTime(a, b time.Time) time.Time {
@@ -185,15 +223,19 @@ func minTime(a, b time.Time) time.Time {
 	return b
 }
 
-func publicationCIIdentity(row store.EvalPublication, pr forge.DraftMergeRequest) bool {
+func publicationCIStableIdentity(row store.EvalPublication, pr forge.DraftMergeRequest) bool {
 	return row.ForgeProjectID > 0 && row.SourceRef != "" && row.TargetRef != "" &&
 		row.NeutralSha != "" && row.PrNodeID.String != "" && pr.ID > 0 && pr.IID > 0 &&
-		matchesStoredPublicationPR(row, pr) && pr.PublicationID == row.ID &&
+		matchesStoredPublicationPR(row, pr) &&
 		pr.SourceRepositoryID == row.ForgeProjectID && pr.TargetRepositoryID == row.ForgeProjectID
 }
 
+func publicationCIIdentity(row store.EvalPublication, pr forge.DraftMergeRequest) bool {
+	return publicationCIStableIdentity(row, pr) && pr.PublicationID == row.ID
+}
+
 func publicationCIBaseDrift(row store.EvalPublication, pr forge.DraftMergeRequest) bool {
-	return publicationCIIdentity(row, pr) &&
+	return publicationCIStableIdentity(row, pr) &&
 		(publicationBaseChanged(row.PublishedBaseSha.String, pr.BaseSHA) ||
 			(pr.TargetRef != "" && pr.TargetRef != row.TargetRef))
 }

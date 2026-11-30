@@ -12,11 +12,41 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const deferEvalPublicationCI = `-- name: DeferEvalPublicationCI :exec
+UPDATE eval_publications
+SET ci_next_poll_at = $1::timestamptz
+WHERE id = $2 AND stage = 'published' AND generation = $3
+  AND ci_deadline_at IS NOT DISTINCT FROM $4::timestamptz
+  AND ci_next_poll_at IS NOT DISTINCT FROM $5::timestamptz
+  AND ci_poll_count = $6
+`
+
+type DeferEvalPublicationCIParams struct {
+	DeferredUntil  pgtype.Timestamptz `json:"deferred_until"`
+	ID             uuid.UUID          `json:"id"`
+	Generation     int64              `json:"generation"`
+	PriorDeadline  pgtype.Timestamptz `json:"prior_deadline"`
+	PriorNextPoll  pgtype.Timestamptz `json:"prior_next_poll"`
+	PriorPollCount int32              `json:"prior_poll_count"`
+}
+
+func (q *Queries) DeferEvalPublicationCI(ctx context.Context, arg DeferEvalPublicationCIParams) error {
+	_, err := q.db.Exec(ctx, deferEvalPublicationCI,
+		arg.DeferredUntil,
+		arg.ID,
+		arg.Generation,
+		arg.PriorDeadline,
+		arg.PriorNextPoll,
+		arg.PriorPollCount,
+	)
+	return err
+}
+
 const listDueEvalPublicationCI = `-- name: ListDueEvalPublicationCI :many
 SELECT p.id, p.eval_id, p.trial_id, p.owner_user_id, p.repo_id, p.connection_id, p.eval_revision, p.policy_revision, p.forge_origin, p.forge_project_id, p.artifact_receipt_id, p.artifact_digest, p.base_sha, p.original_head_sha, p.tree_sha, p.neutral_sha, p.source_ref, p.target_ref, p.review_lifetime_seconds, p.slot, p.generation, p.stage, p.authority_revoked_at, p.next_attempt_at, p.created_at, p.review_expires_at, p.pr_number, p.pr_url, p.guarded_target_sha, p.published_base_sha, p.reason, p.repository_visibility, p.pr_id, p.pr_node_id, p.cleanup_verified, p.ci_deadline_at, p.ci_next_poll_at, p.ci_last_polled_at, p.ci_poll_count, p.ci_base_drift FROM eval_publications p
 WHERE p.stage = 'published' AND (
     p.ci_next_poll_at <= $1 OR (
-        p.ci_deadline_at IS NULL AND p.review_expires_at IS NOT NULL AND EXISTS (
+        p.ci_next_poll_at IS NULL AND p.ci_deadline_at IS NULL AND p.review_expires_at IS NOT NULL AND EXISTS (
             SELECT 1 FROM eval_publication_settings s
             WHERE s.eval_id = p.eval_id AND s.eval_revision = p.eval_revision
               AND jsonb_array_length(s.expected_checks) > 0
