@@ -60,7 +60,7 @@ WITH cut AS (
     FROM run_user_inputs u
     WHERE u.run_id = $1
 ), sel AS (
-    SELECT i.id, i.run_id, i.kind, i.body, i.consumed_at, i.created_at, i.question_id, i.disposition, i.consumed_claim_generation, i.consumed_worker_id, i.applied_at, i.gate_binding, i.gate_revision, i.included_at, i.inclusion_reported
+    SELECT i.id, i.run_id, i.kind, i.body, i.consumed_at, i.created_at, i.question_id, i.disposition, i.consumed_claim_generation, i.consumed_worker_id, i.applied_at, i.gate_binding, i.gate_revision, i.included_at, i.inclusion_reported, i.client_ref
     FROM run_user_inputs i, cut
     WHERE i.run_id = $1
       AND i.id <= cut.cutoff
@@ -71,7 +71,7 @@ WITH cut AS (
 ), tot AS (
     SELECT count(*)::bigint AS total FROM sel
 ), kept AS (
-    SELECT id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported FROM sel ORDER BY id DESC LIMIT $2::int
+    SELECT id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref FROM sel ORDER BY id DESC LIMIT $2::int
 ), ans AS MATERIALIZED (
     SELECT k.id,
            CASE

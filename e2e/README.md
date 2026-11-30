@@ -241,14 +241,14 @@ a plain `go test ./...` when `UZI_TEST_DATABASE_URL` is unset. The full PRD #24 
 is `./e2e/run-e2e.sh` **and** `./e2e/run-store-it.sh`.
 
 The script has since grown past that one query: it sweeps **every `*LiveDB` test in
-the eleven packages that carry one**, `store`, `handler`, `forgesvc`, `schedsvc`,
-`workersvc`, `recovery`, `poller`, `hostedsvc`, `issuetrackersvc`, `runlifecycle` and `weeklywarn`, serially (`-p 1`, one shared database). CI splits that one sweep across two jobs with
+the thirteen packages that carry one**, `store`, `handler`, `forgesvc`, `evalsvc`, `schedsvc`,
+`workersvc`, `recovery`, `poller`, `hostedsvc`, `issuetrackersvc`, `runlifecycle`, `weeklywarn` and `analyticsprecompute`, serially (`-p 1`, one shared database). CI splits that one sweep across two jobs with
 `UZI_STORE_IT_GROUP`: `test-livedb-workersvc` (`workersvc`) and
 `test-codex-refresh-lostreply-e2e` (`rest`, every other package, then the combined
 proofs). `test-api-store-it` is a thin context that requires both to have succeeded.
 Unset, the script sweeps every package; any other value, empty included, refuses. A
 `*LiveDB` test in a package the script's list does not name runs nowhere and still
-prints `ok`, so a new live-DB test in an eleventh package must add that package to
+prints `ok`, so a new live-DB test in any other package must add that package to
 `ALL_PKGS` in the script (it joins the `rest` group).
 
 The script runs each package in a separate Go invocation against the same DSN,
@@ -390,8 +390,32 @@ headers, not the rows.
 | 75 | codex-rate-limit-meters | gitlab | no | PRD #1209: per-account Codex rate-limit meters (seeded snapshot row -> /me) |
 | 76 | compose-web-dns | any | no | Compose web re-resolves API DNS for REST and WebSocket |
 | 77 | run-env-vars | gitlab | no | PRD #4416 M2: repo run variables reach a run on both harnesses; the secret value never leaves the vault path (stub) |
+| 78 | eval-zero-forge-writes | gitlab | no | Evals core (#4809): a two-candidate eval completes with patches and performs zero forge writes (stub) |
 
 <!-- registry:end -->
+
+Phase 78 (`eval-zero-forge-writes`) checks that one two-candidate stub eval (one trial per
+candidate) makes no forge write that the fake forge, the fakeremote bares or the forge-fake log
+can observe during a bounded window. It requires both trials to complete with a patch, and compares
+five legs across a window bracketed by two `GET /_e2e-window-*` markers: (a) the fake forge's
+recorded state plus its `receivePackPosts` counter, (b) every ref in every fakeremote bare,
+(c) a ref-update journal, (d) the forge-fake log between the markers scanned with
+`fake_write_lines` (`lib.sh`), and (e) the forge-fake container identity. Leg (b) compares
+all refs, not just `agent/issue-N` branches, because checkpoint, held, terminal and salvage
+refs are forge writes too.
+
+The journal is a `hooks/reference-transaction` hook plus `e2e-ref-updates.log` installed on
+each bare by phase 78 alone and removed by its cleanup trap (a pre-existing hook is backed up
+and restored). Its guarantee is narrow: while the hook, journal and writing process are
+available, every ref update through Git's ref-transaction machinery leaves a journal line
+before it commits; there is no crash-recovery or durability guarantee, and a write that
+bypasses Git is seen only by leg (b) if it persists. The window guarantee is equally narrow:
+it covers forge writes completed inside the window, with the final reads taken after claim
+release. A push refused by `pre-receive` commits no ref, so under smart-HTTP it still fails
+leg (a) through the receive-pack counter, and under the local transport it leaves no trace.
+The phase ends with live negative controls (transient, persistent and symbolic refs, a
+journal that fails closed, a label-catalog POST and an issue close); the MR and note write
+patterns are covered by the hermetic `fake_write_lines` cases in `e2e/lib.test.sh`.
 
 ## How the fakes are wired (no real GitLab, no live session)
 

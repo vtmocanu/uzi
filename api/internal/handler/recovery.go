@@ -163,6 +163,9 @@ func (h *Handler) WorkerRecoveryUpload(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "invalid recovery manifest header")
 		return
 	}
+	if len(manifest.PrerequisiteShas) != 0 && h.refuseEvalTrial(w, r, wkr, runID, evalArchiveCapture) {
+		return
+	}
 	// Cap the ACTUAL streamed bytes: MaxBytesReader errors past the ceiling (io.LimitReader
 	// would truncate). The service also verifies actual length == manifest size + checksum.
 	body := http.MaxBytesReader(w, r.Body, h.cfg.RecoveryMaxBundleBytes)
@@ -339,6 +342,10 @@ func (h *Handler) WorkerRecoveryRelease(w http.ResponseWriter, r *http.Request) 
 	var req apitypes.RecoveryReleaseRequest
 	if err := httpx.DecodeJSONStrict(r, &req); err != nil && !errors.Is(err, io.EOF) {
 		httpx.Error(w, http.StatusBadRequest, "invalid release request")
+		return
+	}
+	isEval, err := evalTrialArchiveRelease(h.q, r.Context(), wkr, runID, req)
+	if writeEvalRefusal(w, isEval, err) {
 		return
 	}
 	res, err := h.recovery().Release(r.Context(), wkr, runID, req)

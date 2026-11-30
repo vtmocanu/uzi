@@ -25,16 +25,17 @@ func TestClaimLimitsFixtureMatchesStoreLimits(t *testing.T) {
 	if err := json.Unmarshal(raw, &fx); err != nil {
 		t.Fatal(err)
 	}
-	// run_env is repo scope only in M2. run_env_redact also carries disabled and pending-deletion
+	// run_env carries the repo scope and the user scope (MaxClaimVars, MaxClaimValueBytes).
+	// run_env_redact also carries disabled and pending-deletion
 	// versions (counted against the per-scope limits, for the repo and the user scope) on top of
 	// the retired-version budget.
 	for _, c := range []struct {
 		name      string
 		got, want int
 	}{
-		{"max_run_env_entries", fx.MaxRunEnvEntries, MaxVarsPerScope},
+		{"max_run_env_entries", fx.MaxRunEnvEntries, MaxClaimVars},
 		{"max_value_bytes", fx.MaxValueBytes, MaxValueBytes},
-		{"max_run_env_total_bytes", fx.MaxRunEnvTotalBytes, MaxScopeValueBytes},
+		{"max_run_env_total_bytes", fx.MaxRunEnvTotalBytes, MaxClaimValueBytes},
 		{"max_redact_entries", fx.MaxRedactEntries, MaxRetiredVersions + 2*MaxVarsPerScope},
 		{"max_redact_total_bytes", fx.MaxRedactTotalBytes, MaxRetiredValueBytes + 2*MaxScopeValueBytes},
 		{"min_secret_len", fx.MinSecretLen, MinSecretLen},

@@ -1,8 +1,13 @@
 // RUN_KINDS is the web mirror of runs.kind, in DB runs_kind_check order. The
 // authoritative set is the DB CHECK / api/internal/runkind; this list is pinned to
 // the shared fixtures/run-kinds/registry.json by runKindContract.test.ts.
-export const RUN_KINDS = ["issue", "ci_fix", "chat", "judge", "self_improve", "prompt", "task", "mr_rework", "job", "cross_check"] as const;
+export const RUN_KINDS = ["issue", "ci_fix", "chat", "judge", "self_improve", "prompt", "task", "mr_rework", "job", "cross_check", "eval_trial"] as const;
 export type RunKind = (typeof RUN_KINDS)[number];
+
+// isListedRunKind mirrors the server’s general Runs list and in-progress count.
+export function isListedRunKind(kind: RunKind): boolean {
+  return kind !== "chat" && kind !== "judge" && kind !== "cross_check" && kind !== "eval_trial";
+}
 
 // runKindLabel maps an issue-less run's kind to a short human label for the chip
 // (PRD #411). The issue-less kinds that reach the runs list are task, ci_fix,

@@ -9,6 +9,7 @@ import {
   type SchedulePauseDTO,
   type SchedulePreviewInput,
 } from "../../lib/api";
+import { isListedRunKind } from "../../lib/runKind";
 import { isTerminalRun } from "../../lib/runStatus";
 import { ApiError } from "../../lib/apiError";
 import { mockOtherRunOwners, mockRepos, mockSecrets } from "../data";
@@ -1154,7 +1155,7 @@ export const schedulesApi = {
     // Use the mock store's owner attribution, across repos and all run origins.
     const inFlight = [...state.runs.values()].filter((r) =>
       !isTerminalRun(r.status) &&
-      r.kind !== "chat" && r.kind !== "judge" && !(r.id in mockOtherRunOwners)).length;
+      isListedRunKind(r.kind) && !(r.id in mockOtherRunOwners)).length;
     const capacity = s.capacity_limit != null && s.capacity_room_needed != null
       ? { in_flight: inFlight, limit: s.capacity_limit, room_needed: s.capacity_room_needed,
           room: Math.max(0, s.capacity_limit - inFlight),

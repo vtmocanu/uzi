@@ -642,6 +642,14 @@ func (s *Service) applyUsageStamps(ctx context.Context, runID uuid.UUID, stamps 
 	if err := q.LockRunUsage(ctx, runID); err != nil {
 		return err
 	}
+	if err := applyUsageStampsLocked(ctx, q, runID, stamps); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// applyUsageStampsLocked writes coverage under the caller's usage lock.
+func applyUsageStampsLocked(ctx context.Context, q *store.Queries, runID uuid.UUID, stamps []usageStamp) error {
 	seen := map[uuid.UUID]bool{}
 	var ids []uuid.UUID
 	for _, st := range stamps {
@@ -699,5 +707,5 @@ func (s *Service) applyUsageStamps(ctx context.Context, runID uuid.UUID, stamps 
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+	return nil
 }

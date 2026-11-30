@@ -611,6 +611,18 @@ describe("renderCodexRun — prompts", () => {
     }
   });
 
+  it("cold Go module cache: every Codex subagent prompt carries the module fetch rule", () => {
+    const rule =
+      "During implementation or validation, give a required Go build, test, vet or lint command enough time for a cold module cache and a possible toolchain download, within the harness limits and remaining turn budget. Run no Go command just to warm the cache, and report a fetch failure or timeout without skipping, weakening or claiming success for a required check. If you need dependency source during that work, locate it with `go list -m -f '{{.Dir}}' <module>` and read that directory through the permitted shell; an empty or failed lookup does not establish that the source is missing.";
+    const rendered = renderCodexRun(runRequest({ agents: { a: agent(), b: agent({ prompt: "BODY" }) } }));
+    assert.equal(rendered.perRolePrompts.size, 2);
+    for (const prompt of rendered.perRolePrompts.values()) {
+      const flatPrompt = prompt.replace(/\s+/g, " ");
+      assert.ok(flatPrompt.includes(rule), "carries the module fetch rule");
+      assert.ok(!flatPrompt.includes("go mod download"), "no prefetch step");
+    }
+  });
+
   it("threads the lead system + user prompt verbatim", () => {
     const run = renderCodexRun(runRequest({ systemPrompt: "SYS", prompt: "USR" }));
     const lead: RenderedCodexPrompts = run.leadPrompt;

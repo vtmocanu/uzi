@@ -6,7 +6,7 @@ Shared names, invariants and decisions for the child PRDs indexed by umbrella #4
 
 | # | PRD | Outcome | Blocked by |
 |---|---|---|---|
-| A (#4809) | prds/4809-evals-core.md | Owner runs an eval from the CLI/API: one frozen open issue, one base SHA, 2 candidates x 1-3 trials, forge-silent `eval_trial` runs, frozen verifiable diff per trial, report of time/cost/failure | none |
+| A (#4809) | prds/done/4809-evals-core.md | Owner runs an eval from the CLI/API: one frozen open issue, one base SHA, 2 candidates x 1-3 trials, forge-silent `eval_trial` runs, frozen verifiable diff per trial, report of time/cost/failure | none |
 | B (#4810) | prds/4810-evals-grading.md | Each frozen trial is graded by a lead reviewer + optional opposite-family cross reviewer, blind, same rubric; pairwise order-swapped preference | A |
 | D (#4811) | prds/4811-evals-draft-prs.md | Default-on (per-repo opt-out) draft-PR publication of frozen trials + CI evidence on the live target, shown beside grades and never changing the pass classification (CLI/API) | A |
 | E (#4812) | prds/4812-evals-hidden-tests.md | Owner-curated hidden test bundle per eval, verified red on base, run after freeze in a credential-free sandbox; results join the pass rule (CLI/API) | A, B |

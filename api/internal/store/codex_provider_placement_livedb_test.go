@@ -170,10 +170,30 @@ func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	const definition = `SELECT pg_get_functiondef('fn_placement_admitting_workers(runs,text,timestamptz,timestamptz,interval,boolean,text[])'::regprocedure)`
-	// head is the live definition, read before any Down is applied.
+	// liveHead is the live definition, read before any Down is applied. It is the 00561 definition
+	// (the run_env_v2 clause over fn_run_env_capability_ok); the user-scope Down lands on the
+	// checker migration's definition, which is the head the rest of the chain steps back from.
+	var liveHead string
+	if err := tx.QueryRow(ctx, definition).Scan(&liveHead); err != nil {
+		t.Fatal(err)
+	}
+	userScopeMigration := migrationFileBySuffix(t, "_run_env_user_scope.sql")
+	for _, stmt := range migrationDownStatements(t, userScopeMigration) {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var head string
 	if err := tx.QueryRow(ctx, definition).Scan(&head); err != nil {
 		t.Fatal(err)
+	}
+	if head == liveHead || !strings.Contains(head, "'run_env_v1' = ANY(w.protocol_capabilities)") || strings.Contains(head, "fn_run_env_capability_ok") {
+		t.Fatal("user-scope Down did not restore the run_env_v1 claim clause")
+	}
+	// The helpers the 00561 Up created are gone after its Down, and a retried Up recreates them.
+	var helpers int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM pg_proc WHERE proname IN ('fn_run_env_capability_ok', 'fn_run_env_effective_versions')`).Scan(&helpers); err != nil || helpers != 0 {
+		t.Fatalf("helper functions left after the user-scope Down: %d (%v)", helpers, err)
 	}
 	// judgeHead is the 00545 definition: the head minus the Codex checker clause (looked up by name, so
 	// a renumber on landing does not break the test).
@@ -347,7 +367,18 @@ func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	if restored != head {
-		t.Fatal("checker Up did not restore the exact live head definition")
+		t.Fatal("checker Up did not restore the exact checker-migration definition")
+	}
+	for _, stmt := range migrationUpStatements(t, userScopeMigration) {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.QueryRow(ctx, definition).Scan(&restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored != liveHead {
+		t.Fatal("user-scope Up did not restore the exact live head definition")
 	}
 }
 

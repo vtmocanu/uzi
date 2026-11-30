@@ -1,0 +1,186 @@
+package handler
+
+import (
+	"errors"
+	"log/slog"
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/vtmocanu/uzi/api/internal/evalsvc"
+	"github.com/vtmocanu/uzi/api/internal/httpx"
+	mw "github.com/vtmocanu/uzi/api/internal/middleware"
+	"github.com/vtmocanu/uzi/api/internal/store"
+)
+
+func (h *Handler) mountEvalRoutes(r chi.Router) {
+	r.Group(func(r chi.Router) {
+		r.Use(h.requireUser())
+		r.Use(h.requireEvalService)
+		r.Post("/evals", h.createEval)
+		r.Get("/evals", h.listEvals)
+		r.Get("/evals/{id}/report", h.reportEval)
+		r.Post("/evals/{id}/cancel", h.cancelEval)
+		r.Delete("/evals/{id}", h.deleteEval)
+		r.Get("/evals/{id}", h.getEval)
+		r.Post("/evals/{id}/confirm", h.confirmEval)
+		r.Get("/evals/{id}/trials/{trial}/patch", h.getEvalPatch)
+	})
+}
+
+func (h *Handler) requireEvalService(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if h.evalSvc == nil {
+			httpx.Error(w, http.StatusServiceUnavailable, "eval service unavailable")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (h *Handler) createEval(w http.ResponseWriter, r *http.Request) {
+	var req evalsvc.CreateRequest
+	if err := httpx.DecodeJSONStrict(r, &req); err != nil {
+		httpx.RespondDecodeError(w, err, "invalid eval request body")
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	view, err := h.evalSvc.Create(r.Context(), user.ID, req)
+	writeEvalView(w, http.StatusCreated, view, err)
+}
+
+func (h *Handler) getEval(w http.ResponseWriter, r *http.Request) {
+	id, ok := httpx.PathUUID(w, r, "id", "eval")
+	if !ok {
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	view, err := h.evalSvc.Get(r.Context(), user.ID, id)
+	writeEvalView(w, http.StatusOK, view, err)
+}
+
+func (h *Handler) confirmEval(w http.ResponseWriter, r *http.Request) {
+	id, ok := httpx.PathUUID(w, r, "id", "eval")
+	if !ok {
+		return
+	}
+	var req struct {
+		Revision int32 `json:"revision"`
+	}
+	if err := httpx.DecodeJSONStrict(r, &req); err != nil {
+		httpx.RespondDecodeError(w, err, "invalid eval confirmation body")
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	view, err := h.evalSvc.Confirm(r.Context(), user.ID, id, req.Revision)
+	writeEvalView(w, http.StatusOK, view, err)
+}
+
+func (h *Handler) getEvalPatch(w http.ResponseWriter, r *http.Request) {
+	id, ok := httpx.PathUUID(w, r, "id", "eval")
+	if !ok {
+		return
+	}
+	trialID, ok := httpx.PathUUID(w, r, "trial", "trial")
+	if !ok {
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	patch, err := h.evalSvc.Patch(r.Context(), user.ID, id, trialID)
+	if err != nil {
+		writeEvalError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="trial.patch"`)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(patch)
+}
+
+func (h *Handler) listEvals(w http.ResponseWriter, r *http.Request) {
+	user, _ := mw.UserFromContext(r.Context())
+	page, err := h.evalSvc.List(r.Context(), user.ID, r.URL.Query().Get("cursor"))
+	if err != nil {
+		writeEvalError(w, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, page)
+}
+
+func (h *Handler) reportEval(w http.ResponseWriter, r *http.Request) {
+	id, ok := httpx.PathUUID(w, r, "id", "eval")
+	if !ok {
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	report, err := h.evalSvc.Report(r.Context(), user.ID, id)
+	if err != nil {
+		writeEvalError(w, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, report)
+}
+
+func (h *Handler) cancelEval(w http.ResponseWriter, r *http.Request) {
+	id, ok := httpx.PathUUID(w, r, "id", "eval")
+	if !ok {
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	view, err := h.evalSvc.Cancel(r.Context(), user.ID, id)
+	writeEvalView(w, http.StatusOK, view, err)
+}
+
+func (h *Handler) deleteEval(w http.ResponseWriter, r *http.Request) {
+	id, ok := httpx.PathUUID(w, r, "id", "eval")
+	if !ok {
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	if err := h.evalSvc.Delete(r.Context(), user.ID, id); err != nil {
+		writeEvalError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func writeEvalView(w http.ResponseWriter, status int, view evalsvc.View, err error) {
+	if err != nil {
+		writeEvalError(w, err)
+		return
+	}
+	httpx.JSON(w, status, view)
+}
+
+func writeEvalError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, evalsvc.ErrNotFound):
+		httpx.ErrorReason(w, http.StatusNotFound, "eval resource not found", evalsvc.ErrNotFound.Error())
+	case errors.Is(err, evalsvc.ErrInvalidRequest):
+		httpx.ErrorReason(w, http.StatusBadRequest, err.Error(), evalsvc.ErrInvalidRequest.Error())
+	case errors.Is(err, evalsvc.ErrIssueTooLarge):
+		httpx.ErrorReason(w, http.StatusBadRequest, "issue is too large to freeze", evalsvc.ErrIssueTooLarge.Error())
+	case errors.Is(err, evalsvc.ErrIssueNotOpen):
+		httpx.ErrorReason(w, http.StatusConflict, "issue is not open", evalsvc.ErrIssueNotOpen.Error())
+	case errors.Is(err, evalsvc.ErrIdempotencyConflict):
+		httpx.ErrorReason(w, http.StatusConflict, "idempotency key was already used for a different request", evalsvc.ErrIdempotencyConflict.Error())
+	case errors.Is(err, evalsvc.ErrStateConflict):
+		httpx.ErrorReason(w, http.StatusConflict, "eval operation conflicts with its current state", "eval_state_conflict")
+	case errors.Is(err, evalsvc.ErrRevisionConflict):
+		httpx.ErrorReason(w, http.StatusConflict, "eval revision no longer matches", evalsvc.ErrRevisionConflict.Error())
+	case errors.Is(err, evalsvc.ErrAdmissionChanged):
+		httpx.ErrorReason(w, http.StatusConflict, "eval admission has changed", evalsvc.ErrAdmissionChanged.Error())
+	case errors.Is(store.MapNeverEnabled(err), store.ErrRepoNeverEnabled):
+		writeNeverEnabled(w, err)
+	case errors.Is(err, evalsvc.ErrCredentialUnavailable):
+		httpx.ErrorReason(w, http.StatusUnprocessableEntity, "no usable credential for the selected harness", evalsvc.ErrCredentialUnavailable.Error())
+	case errors.Is(err, evalsvc.ErrCredentialBinding):
+		httpx.ErrorReason(w, http.StatusUnprocessableEntity, "eval credential binding unavailable", evalsvc.ErrCredentialBinding.Error())
+	case errors.Is(err, evalsvc.ErrBaseLookupUnavailable):
+		httpx.ErrorReason(w, http.StatusBadGateway, "could not verify the eval base commit", evalsvc.ErrBaseLookupUnavailable.Error())
+	default:
+		slog.Error("eval request failed", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal error")
+	}
+}

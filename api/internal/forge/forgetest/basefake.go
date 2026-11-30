@@ -251,6 +251,11 @@ func (*BaseFake) BranchHead(context.Context, int64, string) (string, error) {
 	return "", notStubbed("BranchHead")
 }
 
+// LookupCommit implements the optional forge.CommitLookup capability.
+func (*BaseFake) LookupCommit(context.Context, int64, string) (string, error) {
+	return "", notStubbed("LookupCommit")
+}
+
 // RefHead implements forge.Forge.
 func (*BaseFake) RefHead(context.Context, int64, string) (string, error) {
 	return "", notStubbed("RefHead")

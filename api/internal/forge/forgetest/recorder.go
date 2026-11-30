@@ -26,10 +26,8 @@ import (
 //
 // Safe for concurrent use. Calls() and Moves() keep call order.
 //
-// Recorder implements only forge.Forge. It hides any optional interface the
-// wrapped value also implements (for example ProjectBoardSyncer), so code that
-// type-asserts for one sees the Recorder as lacking it; a path that does so
-// cannot be recorded through this wrapper.
+// Recorder implements forge.Forge and forge.CommitLookup. It hides other
+// optional interfaces the wrapped value implements (for example ProjectBoardSyncer).
 type Recorder struct {
 	inner forge.Forge
 
@@ -388,6 +386,16 @@ func (r *Recorder) ProjectCIConfigPath(ctx context.Context, a0 int64) (string, e
 func (r *Recorder) BranchHead(ctx context.Context, a0 int64, a1 string) (string, error) {
 	r.record("BranchHead", a0, a1)
 	return r.inner.BranchHead(ctx, a0, a1)
+}
+
+// LookupCommit records the call and delegates when the wrapped Forge supports it.
+func (r *Recorder) LookupCommit(ctx context.Context, projectID int64, sha string) (string, error) {
+	r.record("LookupCommit", projectID, sha)
+	lookup, ok := r.inner.(forge.CommitLookup)
+	if !ok {
+		return "", notStubbed("LookupCommit")
+	}
+	return lookup.LookupCommit(ctx, projectID, sha)
 }
 
 // RefHead records the call and delegates to the wrapped Forge.

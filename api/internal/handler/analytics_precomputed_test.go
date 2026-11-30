@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -77,27 +78,46 @@ func TestAnalyticsAllTimePrecedence(t *testing.T) {
 	}
 }
 
-func TestAnalyticsAllTimeOnlyAdminAllUsersSpend(t *testing.T) {
-	for _, section := range []string{analytics.SectionReliability, analytics.SectionCapacity, analytics.SectionQuality, analytics.SectionFlow} {
-		for _, q := range []string{"window=all", "window=all&user=all"} {
-			if _, msg := parseAllTime(q, true, section, true); msg != msgAnalyticsWindowAllAllUsers {
-				t.Fatalf("%s %q with the setting on: %q, want %q", section, q, msg, msgAnalyticsWindowAllAllUsers)
+// allTimeSections are the five sections an admin all-users window=all request is served for.
+var allTimeSections = []string{analytics.SectionSpend, analytics.SectionReliability, analytics.SectionCapacity, analytics.SectionQuality, analytics.SectionFlow}
+
+func TestAnalyticsAllTimeAdminAllUsersAllFiveSections(t *testing.T) {
+	repo := uuid.New().String()
+	for _, section := range allTimeSections {
+		for _, q := range []string{"window=all", "window=all&user=all", "window=all&tz=UTC"} {
+			req, msg := parseAllTime(q, true, section, true)
+			if msg != "" || !req.precomputed {
+				t.Fatalf("%s %q with the setting on: msg=%q precomputed=%v, want precomputed", section, q, msg, req.precomputed)
+			}
+			// Setting off: the old refusal.
+			if _, msg := parseAllTime(q, true, section, false); msg != msgAnalyticsWindowAllAllUsers {
+				t.Fatalf("%s %q with the setting off: %q, want %q", section, q, msg, msgAnalyticsWindowAllAllUsers)
 			}
 		}
-	}
-	// A single user's all-time view and the owner route stay live.
-	for _, tc := range []struct {
-		query string
-		admin bool
-	}{{"window=all&user=" + uuid.New().String(), true}, {"window=all", false}, {"window=all&harness=claude", false}} {
-		req, msg := parseAllTime(tc.query, tc.admin, analytics.SectionSpend, true)
-		if msg != "" || req.precomputed {
-			t.Fatalf("%q admin=%v: msg=%q precomputed=%v, want live", tc.query, tc.admin, msg, req.precomputed)
+		for _, q := range []string{"window=all&repo=" + repo, "window=all&harness=codex", "window=all&kind=delivery", "window=all&kind=chat", "window=all&tz=Europe/Paris"} {
+			if _, msg := parseAllTime(q, true, section, true); msg != msgAnalyticsAllTimeUnfilteredUTC {
+				t.Fatalf("%s %q with the setting on: %q, want %q", section, q, msg, msgAnalyticsAllTimeUnfilteredUTC)
+			}
+			if _, msg := parseAllTime(q, true, section, false); msg != msgAnalyticsWindowAllAllUsers {
+				t.Fatalf("%s %q with the setting off: %q, want %q", section, q, msg, msgAnalyticsWindowAllAllUsers)
+			}
 		}
-	}
-	// Other windows never use the stored path.
-	if req, msg := parseAllTime("window=30d", true, analytics.SectionSpend, true); msg != "" || req.precomputed {
-		t.Fatalf("window=30d: msg=%q precomputed=%v", msg, req.precomputed)
+		// A single user's all-time view and the owner route stay live, on or off.
+		for _, tc := range []struct {
+			query string
+			admin bool
+		}{{"window=all&user=" + uuid.New().String(), true}, {"window=all", false}, {"window=all&harness=claude", false}} {
+			for _, on := range []bool{true, false} {
+				req, msg := parseAllTime(tc.query, tc.admin, section, on)
+				if msg != "" || req.precomputed {
+					t.Fatalf("%s %q admin=%v on=%v: msg=%q precomputed=%v, want live", section, tc.query, tc.admin, on, msg, req.precomputed)
+				}
+			}
+		}
+		// Other windows never use the stored path.
+		if req, msg := parseAllTime("window=30d", true, section, true); msg != "" || req.precomputed {
+			t.Fatalf("%s window=30d: msg=%q precomputed=%v", section, msg, req.precomputed)
+		}
 	}
 }
 
@@ -316,5 +336,222 @@ func TestAnalyticsAllTimeFilteredNeverReadsStored(t *testing.T) {
 	rec := serveAdminSpend(h, "window=all&harness=claude")
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), msgAnalyticsAllTimeUnfilteredUTC) || docs.reads != 0 {
 		t.Fatalf("status %d body %s reads %d", rec.Code, rec.Body.String(), docs.reads)
+	}
+}
+
+func TestAllTimeSectionsRegistry(t *testing.T) {
+	secs := AllTimeSections()
+	wantNames := []string{"spend", "reliability", "capacity", "quality", "flow"}
+	wantCounts := []int{25, 5, 1, 1, 1}
+	if len(secs) != len(wantNames) {
+		t.Fatalf("%d sections, want %d", len(secs), len(wantNames))
+	}
+	total := 0
+	for i, sec := range secs {
+		if sec.Name != wantNames[i] || len(sec.Keys) != wantCounts[i] || sec.Build == nil {
+			t.Fatalf("section %d = %q with %d keys (build nil: %v), want %q with %d", i, sec.Name, len(sec.Keys), sec.Build == nil, wantNames[i], wantCounts[i])
+		}
+		total += len(sec.Keys)
+	}
+	if total != 33 {
+		t.Fatalf("%d keys in all, want 33", total)
+	}
+	if secs[0].Name != AllTimeSpendSection || !slices.Equal(secs[0].Keys, AllTimeSpendKeys()) {
+		t.Fatal("the spend section does not carry AllTimeSpendKeys")
+	}
+	want := []string{"breakdown=primary_model", "breakdown=harness", "breakdown=repo", "breakdown=kind", "breakdown=user"}
+	if !slices.Equal(secs[1].Keys, want) {
+		t.Fatalf("reliability keys %v, want %v", secs[1].Keys, want)
+	}
+	for _, i := range []int{2, 3, 4} {
+		if !slices.Equal(secs[i].Keys, []string{"default"}) {
+			t.Fatalf("%s keys %v, want [default]", secs[i].Name, secs[i].Keys)
+		}
+	}
+}
+
+// Every stored variant key is the key the request of that variant reads, and the keys are distinct.
+func TestAllTimeVariantKeysMatchRequestKeys(t *testing.T) {
+	for _, section := range allTimeSections {
+		seen := map[string]bool{}
+		for _, v := range allTimeVariants(section) {
+			req, msg := parseAnalyticsRequest(v.query, true, section, uuid.Nil, true)
+			if msg != "" || !req.precomputed || storedKey(req) != v.key || seen[v.key] {
+				t.Fatalf("%s %q: msg=%q precomputed=%v read key %q (duplicate %v)", section, v.key, msg, req.precomputed, storedKey(req), seen[v.key])
+			}
+			seen[v.key] = true
+		}
+	}
+}
+
+// The stored Capacity document drops only the final gauges member: gauges is the last member of the
+// marshalled DTO, and the bytes before it are kept exactly.
+func TestCapacityGaugesIsTheLastMember(t *testing.T) {
+	typ := reflect.TypeOf(apitypes.AnalyticsCapacityDTO{})
+	last := typ.Field(typ.NumField() - 1)
+	if tag := last.Tag.Get("json"); tag != "gauges" {
+		t.Fatalf("last field of AnalyticsCapacityDTO is %s with json tag %q, want gauges", last.Name, tag)
+	}
+	var dto apitypes.AnalyticsCapacityDTO
+	dto.SelectedUser = "all"
+	dto.Filters.Kinds = []string{"issue"}
+	dto.Gauges.Anthropic.Identities = []apitypes.AnalyticsCapacityAnthropicIdentityDTO{{Label: "x<y"}}
+	full, err := json.Marshal(dto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := bytes.LastIndex(full, []byte(`,"gauges":`))
+	if i < 0 {
+		t.Fatalf("no gauges member in %.200s", full)
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(full, &members); err != nil || members["gauges"] == nil {
+		t.Fatalf("decode: %v", err)
+	}
+	got, err := encodeCapacityWithoutGauges(dto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := append(append([]byte{}, full[:i]...), '}'); !bytes.Equal(got, want) {
+		t.Fatalf("document = %.300s\nwant     %.300s", got, want)
+	}
+	var kept map[string]json.RawMessage
+	if err := json.Unmarshal(got, &kept); err != nil || len(kept) != len(members)-1 || kept["gauges"] != nil {
+		t.Fatalf("kept members %d (%v), want %d without gauges", len(kept), err, len(members)-1)
+	}
+}
+
+func serveAdminSection(h *Handler, user store.User, section, query string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	h.serveAnalytics(rec, analyticsGet(user, "/api/admin/analytics/"+section+"?"+query), true, section)
+	return rec
+}
+
+const pcGenLiteral = "2031-03-04T05:06:07.123456Z"
+
+func pcGen() time.Time { return time.Date(2031, 3, 4, 5, 6, 7, 123456000, time.UTC) }
+
+// The stored-serving table over the four sections that take no live read: the stored bytes plus the
+// snapshot member, the headers, the pending 503, the refusal with the setting off or a filter, and
+// no snapshot transaction or admission slot.
+func TestAnalyticsAllTimeServeTable(t *testing.T) {
+	admin := store.User{ID: uuid.New(), IsAdmin: true}
+	cases := []struct {
+		section string
+		query   string
+		key     string
+	}{
+		{analytics.SectionSpend, "window=all&split=repo&breakdown=kind", "spend|split=repo&breakdown=kind"},
+		{analytics.SectionReliability, "window=all&breakdown=harness", "reliability|breakdown=harness"},
+		{analytics.SectionReliability, "window=all", "reliability|breakdown=primary_model"},
+		{analytics.SectionQuality, "window=all", "quality|default"},
+		{analytics.SectionFlow, "window=all", "flow|default"},
+	}
+	stored := []byte(`{"selected_user":"all"}`)
+	for _, tc := range cases {
+		t.Run(tc.section+"/"+tc.query, func(t *testing.T) {
+			for _, tt := range []struct {
+				name  string
+				now   time.Time
+				stale string
+			}{{"fresh", pcGen().Add(time.Hour), "false"}, {"exactly twice", pcGen().Add(8 * time.Hour), "false"}, {"past twice", pcGen().Add(8*time.Hour + time.Microsecond), "true"}} {
+				docs := &fakeDocs{doc: stored, at: pcGen()}
+				h, begin := newPrecomputedHandler(t, docs, tt.now)
+				rec := serveAdminSection(h, admin, tc.section, tc.query)
+				want := `{"selected_user":"all","snapshot":{"generated_at":"` + pcGenLiteral + `","stale":` + tt.stale + `}}` + "\n"
+				if rec.Code != http.StatusOK || rec.Body.String() != want {
+					t.Fatalf("%s: status %d body %q, want %q", tt.name, rec.Code, rec.Body.String(), want)
+				}
+				if rec.Result().Header.Get("Cache-Control") != "private, no-store" || rec.Result().Header.Get("Content-Type") != "application/json" {
+					t.Fatalf("%s: headers %v", tt.name, rec.Result().Header)
+				}
+				if !slices.Equal(docs.keys, []string{tc.key}) || begin.calls.Load() != 0 {
+					t.Fatalf("%s: read keys %v, begins %d", tt.name, docs.keys, begin.calls.Load())
+				}
+			}
+			// Pending.
+			h, begin := newPrecomputedHandler(t, &fakeDocs{err: pgx.ErrNoRows}, time.Now())
+			rec := serveAdminSection(h, admin, tc.section, tc.query)
+			if rec.Code != http.StatusServiceUnavailable || rec.Result().Header.Get("Retry-After") != "60" ||
+				rec.Result().Header.Get("Cache-Control") != "private, no-store" || !strings.Contains(rec.Body.String(), "analytics snapshot pending, retry later") || begin.calls.Load() != 0 {
+				t.Fatalf("pending: status %d headers %v body %s begins %d", rec.Code, rec.Result().Header, rec.Body.String(), begin.calls.Load())
+			}
+			// Non-object document.
+			h, _ = newPrecomputedHandler(t, &fakeDocs{doc: []byte("{}"), at: pcGen()}, time.Now())
+			if rec := serveAdminSection(h, admin, tc.section, tc.query); rec.Code != http.StatusInternalServerError {
+				t.Fatalf("empty object: status %d", rec.Code)
+			}
+		})
+	}
+}
+
+// Reliability selects its stored document by breakdown, and an omitted user reads what user=all reads.
+func TestAnalyticsAllTimeServeReliabilityKeyAndUserAll(t *testing.T) {
+	admin := store.User{ID: uuid.New(), IsAdmin: true}
+	for _, section := range []string{analytics.SectionReliability, analytics.SectionQuality, analytics.SectionFlow, analytics.SectionSpend} {
+		docs := &fakeDocs{doc: []byte(`{"selected_user":"all"}`), at: pcGen()}
+		h, _ := newPrecomputedHandler(t, docs, pcGen().Add(time.Hour))
+		a := serveAdminSection(h, admin, section, "window=all")
+		b := serveAdminSection(h, admin, section, "window=all&user=all")
+		if a.Code != http.StatusOK || a.Body.String() != b.Body.String() || len(docs.keys) != 2 || docs.keys[0] != docs.keys[1] {
+			t.Fatalf("%s: omitted %d vs user=all %d, keys %v", section, a.Code, b.Code, docs.keys)
+		}
+	}
+	docs := &fakeDocs{doc: []byte(`{"a":1}`), at: pcGen()}
+	h, _ := newPrecomputedHandler(t, docs, pcGen())
+	for _, b := range []string{"primary_model", "harness", "repo", "kind", "user"} {
+		serveAdminSection(h, admin, analytics.SectionReliability, "window=all&breakdown="+b)
+	}
+	want := []string{"reliability|breakdown=primary_model", "reliability|breakdown=harness", "reliability|breakdown=repo", "reliability|breakdown=kind", "reliability|breakdown=user"}
+	if !slices.Equal(docs.keys, want) {
+		t.Fatalf("keys %v, want %v", docs.keys, want)
+	}
+}
+
+// With the setting off, or a filter or a non-UTC zone, none of the five sections reads a stored
+// document or begins a transaction.
+func TestAnalyticsAllTimeRefusalsNeverReadStored(t *testing.T) {
+	admin := store.User{ID: uuid.New(), IsAdmin: true}
+	for _, section := range allTimeSections {
+		docs := &fakeDocs{doc: []byte(`{"a":1}`), at: time.Now()}
+		h, begin := newPrecomputedHandler(t, docs, time.Now())
+		rec := serveAdminSection(h, admin, section, "window=all&tz=Europe/Paris")
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "all-time view across all users is only available unfiltered in UTC") {
+			t.Fatalf("%s filtered: %d %s", section, rec.Code, rec.Body.String())
+		}
+		h.cfg.AnalyticsSnapshotInterval = 0
+		rec = serveAdminSection(h, admin, section, "window=all")
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "window all not available for all users") {
+			t.Fatalf("%s off: %d %s", section, rec.Code, rec.Body.String())
+		}
+		if docs.reads != 0 || begin.calls.Load() != 0 {
+			t.Fatalf("%s: reads %d begins %d, want none", section, docs.reads, begin.calls.Load())
+		}
+	}
+}
+
+// Capacity reads the stored document before admission: a pending snapshot is 503 with Retry-After 60
+// even while the caller's capacity slot is taken, and a present one then meets the busy 503.
+func TestAnalyticsAllTimeCapacityPendingBeforeAdmission(t *testing.T) {
+	admin := store.User{ID: uuid.New(), IsAdmin: true}
+	docs := &fakeDocs{err: pgx.ErrNoRows}
+	h, begin := newPrecomputedHandler(t, docs, time.Now())
+	release, err := h.analyticsDeps.admission.Acquire(admin.ID.String(), analytics.SectionCapacity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	rec := serveAdminSection(h, admin, analytics.SectionCapacity, "window=all")
+	if rec.Code != http.StatusServiceUnavailable || rec.Result().Header.Get("Retry-After") != "60" || begin.calls.Load() != 0 {
+		t.Fatalf("pending: %d Retry-After %q begins %d", rec.Code, rec.Result().Header.Get("Retry-After"), begin.calls.Load())
+	}
+	docs.err, docs.doc, docs.at = nil, []byte(`{"selected_user":"all"}`), pcGen()
+	rec = serveAdminSection(h, admin, analytics.SectionCapacity, "window=all")
+	if rec.Code != http.StatusServiceUnavailable || rec.Result().Header.Get("Retry-After") != "1" ||
+		!strings.Contains(rec.Body.String(), "analytics busy, retry shortly") || begin.calls.Load() != 0 {
+		t.Fatalf("busy: %d Retry-After %q %s begins %d", rec.Code, rec.Result().Header.Get("Retry-After"), rec.Body.String(), begin.calls.Load())
+	}
+	if !slices.Equal(docs.keys, []string{"capacity|default", "capacity|default"}) {
+		t.Fatalf("keys %v", docs.keys)
 	}
 }

@@ -1,0 +1,87 @@
+{
+  "type": "modal",
+  "title": {
+    "type": "plain_text",
+    "text": "Request changes",
+    "emoji": false
+  },
+  "blocks": [
+    {
+      "type": "input",
+      "block_id": "feedback",
+      "label": {
+        "type": "plain_text",
+        "text": "What should change?",
+        "emoji": false
+      },
+      "element": {
+        "type": "plain_text_input",
+        "action_id": "feedback_input",
+        "multiline": true,
+        "max_length": 3000
+      },
+      "hint": {
+        "type": "plain_text",
+        "text": "The plan is revised with this and posted again for approval. Max 3000 characters.",
+        "emoji": false
+      }
+    },
+    {
+      "type": "input",
+      "block_id": "milestone",
+      "label": {
+        "type": "plain_text",
+        "text": "Milestone (optional)",
+        "emoji": false
+      },
+      "element": {
+        "type": "static_select",
+        "placeholder": {
+          "type": "plain_text",
+          "text": "Pick a milestone",
+          "emoji": false
+        },
+        "action_id": "milestone_select",
+        "options": [
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "M1 · Schema and store",
+              "emoji": false
+            },
+            "value": "0"
+          },
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "M2 · Handlers",
+              "emoji": false
+            },
+            "value": "1"
+          },
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "M3 · Docs",
+              "emoji": false
+            },
+            "value": "2"
+          }
+        ]
+      },
+      "optional": true
+    }
+  ],
+  "close": {
+    "type": "plain_text",
+    "text": "Cancel",
+    "emoji": false
+  },
+  "submit": {
+    "type": "plain_text",
+    "text": "Send feedback",
+    "emoji": false
+  },
+  "private_metadata": "{\"v\":1,\"kind\":\"gate\"}",
+  "callback_id": "uzi_revise"
+}

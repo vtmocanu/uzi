@@ -65,7 +65,7 @@ SELECT r.id, r.path_with_namespace, r.enabled,
   (SELECT max(ru.created_at) FROM runs ru WHERE ru.repo_id = r.id)::timestamptz AS last_run_at
 FROM repos r
 WHERE r.enabled OR EXISTS (SELECT 1 FROM runs a WHERE a.repo_id = r.id
-  AND a.status NOT IN ('completed','failed','cancelled') AND a.kind NOT IN ('chat','judge','cross_check'))
+  AND a.status NOT IN ('completed','failed','cancelled') AND a.kind NOT IN ('chat','judge','cross_check','eval_trial'))
 ORDER BY r.path_with_namespace, r.id
 `
 
@@ -79,7 +79,7 @@ type AdminListEnabledRepoActivityRow struct {
 // Issue #4334: the admin cross-user repo-activity list. UNSCOPED (admin-only,
 // gated by RequireAdminRO on the route, precedent AdminListReposWithPrivilege). Returns every repo
 // that is enabled OR has a listed-active run, i.e. a non-terminal run whose kind is
-// not chat/judge/cross_check. That predicate mirrors the listed-active filter of
+// not chat/judge/cross_check/eval_trial. That predicate mirrors the listed-active filter of
 // ListActiveRunsAll in runtime.sql, minus its LIMIT 500, so the count is exact.
 // last_run_at is the newest runs.created_at of any kind (NULL when the repo never
 // ran).

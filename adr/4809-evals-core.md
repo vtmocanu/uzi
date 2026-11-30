@@ -1,0 +1,202 @@
+# ADR-4809: Eval trials pin their inputs and freeze artifacts without forge writes
+
+**Status**: Accepted and implemented. Landing verification and deployment activation are pending.
+
+**Date**: 2026-11-28
+
+**PRD**: [#4809, Evals core](../prds/done/4809-evals-core.md)
+**Umbrella**: [#4808, Evals shared contract](../prds/4808-evals.md)
+
+## Decision (summary)
+
+> Use a repo-scoped, issue-less, report-only `eval_trial` run kind on the
+> ordinary worker lane. Gate claims on `eval_trial_v1`, keep delivery credentials
+> out of trial claims, and freeze the first accepted artifact on the API.
+> Admit trials sequentially against one frozen input and consent revision.
+
+## Context
+
+Ordinary issue runs share forge state and may start at different commits.
+A separate kind avoids the issue-run uniqueness constraint, branch naming,
+lifecycle notifications, and delivery reactors. `evals.issue_iid` records the
+source issue and `runs.issue_iid` is null. The worker will use a run-ID-derived
+local branch at the pinned commit. The core covers open issues, local artifacts,
+and owner-scoped CLI and API access. Grading, draft publication, holdouts,
+statistics, and the web tab belong to later umbrella PRDs.
+
+## Decisions
+
+### I1 — Structural forge silence
+
+A trial claim will leave `secrets.forge_pat` empty. A separate fetch credential
+will be scoped to the worker's clone and fetch seam through per-process Git
+configuration. It stays out of repository config, the agent environment, and
+the workspace. The worker will take the artifact delivery path and bypass pushes,
+checkpoint refs, held and terminal publication, and salvage, including on
+shutdown and recovery. Direct delivery paths that require `forge_pat` fail
+closed. Independently, the API will refuse trials on worker routes for
+publication and preservation, MR threads and descriptions, live issue reads,
+cross-run memory, and decisions memos. API-local archives remain allowed.
+
+The fetch credential can still write at the forge. The worker/agent UID split
+protects the worker's private process state and files within the existing
+hardening boundary. On a same-UID worker, agent code can potentially read them
+and recover the credential. Structural forge silence covers uzi's supported
+execution paths. Same-UID deployments retain the credential exposure described
+in [process hardening](../docs/proc-hardening.md).
+
+Future [#4811](../prds/4811-evals-draft-prs.md) publication will be an authorized
+API operation after every trial is terminal. Its exception is limited to
+creating an absent eval branch at the neutral commit, opening and labeling the
+draft PR, and custody-checked cleanup with an exact-old-tip branch delete.
+The cleanup will re-read draft and merge state before closing. A concurrent
+forge change between that read and close remains a risk for #4811 to record.
+Remote checkpoints stay disabled in both modes.
+
+### I2–I3 — Frozen inputs, sequential admission, and artifact settlement
+
+Create will freeze the issue text and digest, exact base commit, and candidate
+configuration, including any custom provider revision and key binding. Trials
+share the prompt, tools, budgets, and plan auto-approval. In-run cross-check
+and cross-trial memory are disabled. The next trial can be admitted after the
+previous run is terminal and its final usage fold is recorded. Questions or
+blocked approvals end the trial as needing a human. Usage-limit waits count
+against the trial wall. Wall expiry fails the trial and worker loss before
+settlement records `infra_failure: worker_lost`. Trials have no resume or requeue
+path. Grading and holdouts will consume frozen output after settlement without
+altering, resuming, or gating the trial.
+
+The worker will snapshot the final tracked changes and eligible untracked
+files, excluding ignored untracked files and worker scratch. The local capture
+commit identifies `head_sha` and its tree identifies `tree_sha`. The binary
+patch must reconstruct `tree_sha` from `base_sha`. The thin pack will carry one
+neutral commit with that tree, `base_sha` as its sole parent, and fixed author,
+committer, date, and message. Only that neutral commit is in scope for future
+publication. Its ID may equal `head_sha` when the local capture has the same
+parent and metadata. Candidate history is outside the publication contract.
+
+The API ingest will cap the patch and thin pack at 2 MiB each and accept a
+size-only outcome for `diff_too_large`. The API validator checks bounded pack
+framing and binds the canonical neutral commit to the declared parent and tree.
+It treats the patch as opaque and leaves thin-pack deltas unresolved. The worker
+checks patch reconstruction before upload, and consumers must recheck it before use.
+
+The first accepted upload will freeze the artifact and settle the trial and
+run atomically. The receipt is scoped to the trial's run, authenticated worker,
+claim generation, and server-computed digest of the accepted payload. A matching
+retry returns the original receipt after a lost response. A stale or foreign
+claim or a conflicting digest cannot replace the result. The receipt attests to
+acceptance for that claim and payload. Forge authorization, reconstruction, and
+grading have separate boundaries. Retention will purge bytes 30 days after eval
+end, subject to earlier eviction under the 200 MiB owner cap for patch and pack
+bytes together, while preserving summary fields.
+
+### I4–I7 — Downstream input boundaries, consent, and reporting
+
+- **I4, blinding.** A future grader gets the frozen task, rubric, and anonymous
+  diff. Harness, model, provider, branch, commit metadata, PR URL, and cost
+  stay outside that input. Eval-generated commits omit co-author trailers.
+- **I5, holdout secrecy.** [#4812](../prds/4812-evals-hidden-tests.md) will keep
+  the hidden bundle out of trial workspaces, traces, prompts, PRs, and grader
+  inputs. Any aggregate pass/fail counts belong to that later decision.
+- **I6, ownership and consent.** Owner-scoped `/api/evals` will serve cookie
+  sessions with CSRF on writes and CLI bearer tokens. Idempotent create returns
+  a draft and admission summary covering the planned trial count, expected spend
+  or missing estimate, and ordinary worker slot usage. The design caps admission
+  at six trials per eval and two non-terminal evals per owner. Confirm binds
+  consent to the draft revision.
+  An edit invalidates prior consent. Repo access and candidate credentials or
+  providers are owner-scoped. Future reviewer runs and diff disclosure to
+  reviewer endpoints require consent in that summary. The spend threshold is
+  an admission check against folded prior usage. Estimates and missing usage
+  preclude a hard cost ceiling.
+- **I7, interpretation.** Results compare harness-plus-model configurations.
+  Reports carry queue, elapsed and active time, usage-limit wait count, and
+  cost provenance. Active time includes usage-limit waits. Custom-provider
+  duration reflects the endpoint. Missing cost stays unknown. Until grading,
+  pass means completion with a non-empty diff. Infrastructure failures are
+  reported separately and excluded from pass denominators.
+
+### Eval settings and failure state
+
+`evals.trial_settings` accepts a JSON object with numeric version 1. SQL NULL
+is reserved for legacy evals with `max_trials = 1`.
+`evals.failure_reason` is optional and can be set only when the eval is failed.
+
+## Rollout and rollback
+
+The published eval branch initially used migration 00560. Default-branch 00560
+belongs to module user data. Before upgrading any persistent database that
+applied the branch's eval migration as 00560, require a tested reconciliation
+reviewed by a DBA.
+
+The [core migration](../api/internal/store/migrations/00562_evals_core.sql)
+widens both `runs_kind_check` and `runs_kind_shape` in one transactional
+`ALTER TABLE`. PostgreSQL `NOT VALID` skips the scan of existing rows while
+enforcing the replacement checks on new inserts and updates. The previous
+validated domain is contained in the new one. The catalog still records the
+new checks as unvalidated. An explicit later `VALIDATE CONSTRAINT` would scan
+historical rows. The change still takes an `ACCESS EXCLUSIVE` lock on `runs`.
+
+`SET LOCAL lock_timeout = '5s'` limits each lock wait. On timeout the
+transaction rolls back and API startup surfaces the migration error. Retry
+startup with the same eval-aware binary after contention clears. The migration
+runner retries the initial connection and propagates DDL errors.
+
+Down takes exclusive locks on `runs` and the eval tables before checking for
+any `runs.kind = 'eval_trial'` row. It refuses before dropping tables or
+narrowing the checks if a trial run remains. Deleting an eval cascades through
+its candidates, trials, and artifacts while preserving the run history, so it
+does not clear the run-history guard. A separate guard refuses Down while any
+eval row remains, including a draft with no runs. Reserve Down for pre-use
+schema reversal.
+
+Deploy the eval-aware API before trial admission. The protocol gate applies at
+claim, placement, health, hibernation wake, and
+ephemeral provisioning. Old workers can coexist behind that gate. Before
+admitting trials, confirm the configured ephemeral worker image advertises
+`eval_trial_v1` on registration. The reaper replaces a registered
+incompatible worker bound to a never-claimed trial. An old image pin can
+keep producing incompatible replacements at the existing provision and reap rates. Before trial
+rows can exist, bring every API replica to a version that enforces both the
+claim and route boundaries and the repeated-trial settings snapshot. Keep
+eval ingress closed during the API rollout. An older
+binary can run older claim and lifecycle queries against the widened schema.
+After activation, recover by rolling forward with an eval-aware API, even if
+admission has stopped and eval records have been deleted.
+
+## Owner decision on cold Git disk use
+
+Trial count, wall time, upload limits, and retention bound different parts of
+the workload. They supply no byte ceiling for a cold clone or fetch, Git pack
+ingestion and temporary files, checkout expansion, or capture-time Git objects
+while the operation is running. A pinned SHA fixes content identity and leaves
+the bytes required to obtain or materialize it unbounded by the eval. Pressure
+checks, admission headroom, timeouts, and cleanup mitigate growth. An in-flight
+operation can fill shared storage before those controls respond.
+
+Hosted workers have provisioned volumes and pressure mitigation. The hosted
+`ephemeral-storage` request is scheduling capacity and the worker data PVC
+is shared by worker activity. Compose mounts a worker data volume and relies
+on Docker host storage. Neither deployment supplies a per-trial in-flight Git
+disk bound or protects sibling work from a trial exhausting shared storage.
+See the [worker disk architecture](../ARCHITECTURE.md#worker-disk-observed-on-the-heartbeat-self-healed-by-the-controller-prd-837).
+
+The owner accepted this residual risk for core evals using plain Git fetch.
+A cache hit can reuse the pinned commit. On a miss, the worker requests that
+commit without fetching tags, recursing into submodules, or refreshing the
+usual remote-tracking refs. A single requested commit can still require a large
+pack and checkout. Core evals have no hard per-trial disk quota or aggregate
+eval-specific disk budget. Trials run sequentially within one eval and use
+ordinary worker slots. Concurrent evals across owners, and ordinary runs on
+the same storage, can add up to more than the available capacity.
+
+Keep the pinned-fetch and forge-silence regression coverage. A regression that
+exercises a dedicated disk guard applies if that guard is added. The accepted
+plain-fetch path has no dedicated disk guard to exercise, and its tests provide
+no proof of a disk ceiling. This decision resolves the storage-risk question.
+The PostgreSQL 18 integration tests cover creation, one-at-a-time claims,
+frozen artifact download and a spend stop after two metered trials. A
+registered legacy ephemeral worker cannot claim. Reaping it releases the
+bound-worker slot and a capable replacement can claim. The deployment
+image and strict packaged Codex run require exact-head verification.

@@ -20,10 +20,9 @@ import (
 
 func envRunDB(t *testing.T) (*pgxpool.Pool, *Queries) {
 	t.Helper()
-	pool, dsn := codexJudgeMigrationDB(t, migrationVersionByName(t, "run_env_receipts"))
-	// The queries under test are generated against the head schema (sqlc expands runs.* into every
-	// column), so finish the migration: a later runs column otherwise fails them with "column does
-	// not exist" even though this test never touches it.
+	// Claim reads use fn_run_env_effective_versions from the user-scope migration.
+	pool, dsn := codexJudgeMigrationDB(t, migrationVersionByName(t, "run_env_user_scope"))
+	// Generated queries may select columns added by later migrations.
 	if err := Migrate(context.Background(), dsn); err != nil {
 		t.Fatalf("Migrate to head: %v", err)
 	}
@@ -254,15 +253,22 @@ func TestRunEnvClaimReadsLiveDB(t *testing.T) {
 	names := map[string]int32{}
 	for _, e := range eff {
 		names[e.Name] = e.Rev
-		if e.UserID != user || !e.RepoID.Valid || e.RepoID.Bytes != s.repo || len(e.Ciphertext) == 0 || e.AadVersion != 1 {
+		// The owner's user-scope row (no repo) is delivered with the repo rows (PRD #4416 M4).
+		wantUserScope := e.Name == "USER_SCOPE"
+		repoOK := e.RepoID.Valid && e.RepoID.Bytes == s.repo
+		if wantUserScope {
+			repoOK = !e.RepoID.Valid
+		}
+		if e.UserID != user || !repoOK || len(e.Ciphertext) == 0 || e.AadVersion != 1 {
 			t.Errorf("effective row %+v carries the wrong owner, repo, ciphertext or aad_version", e)
 		}
 	}
-	if len(names) != 2 || names["LIVE_ONE"] != 1 || names["CHANGED_ONE"] != 2 {
-		t.Fatalf("effective set = %v; want LIVE_ONE#1 and CHANGED_ONE#2 only (no disabled, retired, other repo, user scope, foreign)", names)
+	if len(names) != 3 || names["LIVE_ONE"] != 1 || names["CHANGED_ONE"] != 2 || names["USER_SCOPE"] != 1 {
+		t.Fatalf("effective set = %v; want LIVE_ONE#1, CHANGED_ONE#2 and USER_SCOPE#1 only (no disabled, retired, other repo, foreign)", names)
 	}
 	keys, err := q.ListRunEnvEffectiveKeysForRun(ctx, run)
-	if err != nil || len(keys) != 2 || keys[0].Name != "CHANGED_ONE" || keys[1].Name != "LIVE_ONE" {
+	if err != nil || len(keys) != 3 || keys[0].Name != "CHANGED_ONE" || keys[1].Name != "LIVE_ONE" || keys[2].Name != "USER_SCOPE" ||
+		keys[0].UserScope || keys[1].UserScope || !keys[2].UserScope {
 		t.Fatalf("effective keys = %+v, %v", keys, err)
 	}
 

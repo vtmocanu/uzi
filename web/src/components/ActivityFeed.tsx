@@ -1,5 +1,5 @@
 import { accountCooldownText } from "../lib/runBadge";
-import { isAccountingStatus, isProgressNote, isSummaryUsage } from "../lib/accountingStatus";
+import { isAccountingStatus, isProgressNote, isSummaryUsage, isUsageCheckpoint } from "../lib/accountingStatus";
 import { planCheckEventText } from "./PlanCrossCheck";
 import type { PlanCrossCheckSummary } from "../lib/apiTypes";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -603,7 +603,7 @@ export function ActivityFeed({
     prefs.set(VIEW_KEY, next);
   };
 
-  const presentationMessages = useMemo(() => messages.filter((m) => !isAccountingStatus(m) && !isProgressNote(m) && !isSummaryUsage(m)), [messages]);
+  const presentationMessages = useMemo(() => messages.filter((m) => !isAccountingStatus(m) && !isProgressNote(m) && !isSummaryUsage(m) && !isUsageCheckpoint(m)), [messages]);
   const toolIndex = useMemo(() => buildToolIndex(presentationMessages), [presentationMessages]);
 
   const capped = presentationMessages.length > CAP_TRIGGER && !showAll;

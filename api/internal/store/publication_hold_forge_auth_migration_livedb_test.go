@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -12,14 +13,23 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// Issue #4838: migration 00561 adds runs.publication_auth_hold_generation and widens the
+// Issue #4838: the forge-auth-hold migration adds runs.publication_auth_hold_generation and widens the
 // run_publication_resume hold_reason CHECK with 'publication_forge_auth_rejected'. Its Down refuses
 // while any side row (in any state) carries the reason or any non-terminal run is fenced, and
 // otherwise restores the five-value CHECK and drops the column. Skipped unless
 // UZI_TEST_DATABASE_URL points at a throwaway Postgres.
 func TestPublicationHoldForgeAuthMigrationLiveDB(t *testing.T) {
 	ctx, dsn := standIsolatedDB(t, "pub_hold_forge_auth_migration_")
-	if err := store.MigrateTo(ctx, dsn, 560); err != nil {
+	paths, err := filepath.Glob("migrations/*_publication_hold_forge_auth.sql")
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("find forge-auth-hold migration: paths=%v err=%v", paths, err)
+	}
+	prefix, _, _ := strings.Cut(filepath.Base(paths[0]), "_")
+	version, err := strconv.ParseInt(prefix, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateTo(ctx, dsn, version-1); err != nil {
 		t.Fatal(err)
 	}
 	pool, err := store.OpenPool(ctx, dsn)
@@ -73,17 +83,17 @@ func TestPublicationHoldForgeAuthMigrationLiveDB(t *testing.T) {
 		}
 	}
 
-	// Before 00561: no column, and the reason is rejected.
+	// Before the migration: no column, and the reason is rejected.
 	if columnCount() != 0 {
-		t.Fatal("the fence column exists before 00561")
+		t.Fatal("the fence column exists before the migration")
 	}
 	wantCheckViolation(insertSide(fenced, "publication_forge_auth_rejected"))
 
-	if err := store.MigrateTo(ctx, dsn, 561); err != nil {
+	if err := store.MigrateTo(ctx, dsn, version); err != nil {
 		t.Fatal(err)
 	}
 	if columnCount() != 1 {
-		t.Fatal("00561 did not add the fence column")
+		t.Fatal("the migration did not add the fence column")
 	}
 	var nullable string
 	if err := pool.QueryRow(ctx, `SELECT is_nullable FROM information_schema.columns
@@ -92,16 +102,16 @@ func TestPublicationHoldForgeAuthMigrationLiveDB(t *testing.T) {
 	}
 	wantCheckViolation(insertSide(other, "not_a_reason"))
 	if err := insertSide(fenced, "publication_forge_auth_rejected"); err != nil {
-		t.Fatalf("the new reason after 00561: %v", err)
+		t.Fatalf("the new reason after the migration: %v", err)
 	}
 
-	b, err := os.ReadFile(filepath.Join("migrations", "00561_publication_hold_forge_auth.sql"))
+	b, err := os.ReadFile(paths[0])
 	if err != nil {
 		t.Fatal(err)
 	}
 	i := strings.Index(string(b), "-- +goose Down")
 	if i < 0 {
-		t.Fatal("00561 has no Down block")
+		t.Fatal("the migration has no Down block")
 	}
 	down := string(b)[i+len("-- +goose Down"):]
 	runDown := func() error {
@@ -117,7 +127,7 @@ func TestPublicationHoldForgeAuthMigrationLiveDB(t *testing.T) {
 	}
 
 	// (i) a side row carrying the reason, in any state, refuses the Down.
-	if err := runDown(); err == nil || !strings.Contains(err.Error(), "refusing to roll back 00561") {
+	if err := runDown(); err == nil || !strings.Contains(err.Error(), "refusing to roll back "+prefix+"") {
 		t.Fatalf("Down with an active reason row: %v, want refusal", err)
 	}
 	// Retire it: history keeps the reason, so the Down still refuses.
@@ -134,7 +144,7 @@ func TestPublicationHoldForgeAuthMigrationLiveDB(t *testing.T) {
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := runDown(); err == nil || !strings.Contains(err.Error(), "refusing to roll back 00561") {
+	if err := runDown(); err == nil || !strings.Contains(err.Error(), "refusing to roll back "+prefix+"") {
 		t.Fatalf("Down with a retired reason row: %v, want refusal", err)
 	}
 
@@ -153,7 +163,7 @@ func TestPublicationHoldForgeAuthMigrationLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustExec(ctx, t, pool, `UPDATE runs SET publication_auth_hold_generation = claim_generation WHERE id=$1`, fenced)
-	if err := runDown(); err == nil || !strings.Contains(err.Error(), "refusing to roll back 00561") {
+	if err := runDown(); err == nil || !strings.Contains(err.Error(), "refusing to roll back "+prefix+"") {
 		t.Fatalf("Down with a live fenced run: %v, want refusal", err)
 	}
 	// A fence below the current generation is lifted, not live, and does not refuse.

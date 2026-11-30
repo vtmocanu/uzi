@@ -41,7 +41,7 @@ WITH clock AS MATERIALIZED (
                        (r.cross_check_lane AND r.kind = 'cross_check')
                        OR (NOT r.cross_check_lane AND r.kind IN (
                            'issue', 'ci_fix', 'chat', 'judge', 'self_improve',
-                           'prompt', 'task', 'mr_rework', 'job', 'cross_check')))), false) AS unproven
+                           'prompt', 'task', 'mr_rework', 'job', 'cross_check', 'eval_trial')))), false) AS unproven
         FROM runs r
         WHERE r.worker_id = p.id
           AND r.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
@@ -111,7 +111,7 @@ type SampleWorkerCapacityBatchRow struct {
 // aggregate (runs_worker_nonterminal_idx, 00459).
 //
 // Fail-closed attribution: 'owner' only when EVERY slot-holding run on the worker has the
-// worker's owner AND a proven lane shape, i.e. a kind in the audited allowlist (all ten
+// worker's owner AND a proven lane shape, i.e. a kind in the audited allowlist (all
 // runkind kinds; TestWorkerCapacitySampleKindAllowlistMatchesRunkind keeps it in sync, so a new
 // kind fails the build instead of silently recording unavailable) with the cross-check lane
 // only on a cross_check run. The audit of every writer that can put a run in a slot status

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ func apSchedPublications(t *testing.T, pool *pgxpool.Pool) int64 {
 func apSchedResetState(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	cliMustExec(t, pool, `DELETE FROM analytics_precomputed_docs`)
+	cliMustExec(t, pool, `DELETE FROM analytics_precomputed_section_state`)
 	cliMustExec(t, pool, `UPDATE analytics_precomputed_state SET failure_count = 0, last_failure_at = NULL WHERE id`)
 }
 
@@ -224,13 +226,23 @@ func TestAnalyticsSchedulerVariantFailureKeepsSetLiveDB(t *testing.T) {
 	// Due again, with the build failing at variant 13.
 	clock = f.now.Add(5 * time.Hour)
 	boom := errors.New("injected variant failure")
+	logs := captureSlog(t)
+	var fired atomic.Bool
 	apSetHooks(t, func(i int, _ string) error {
 		if i == 13 {
+			fired.Store(true)
 			return boom
 		}
 		return nil
 	}, nil)
 	pass()
+	// The failure must come from the injected hook, not from some other build error.
+	if !fired.Load() {
+		t.Fatal("the variant-13 failure hook never fired, so the build did not fail where intended")
+	}
+	if got := logs.String(); !strings.Contains(got, "injected variant failure") {
+		t.Fatalf("scheduler logs do not carry the injected variant failure:\n%s", got)
+	}
 
 	after, err := store.New(f.pool).ListAnalyticsPrecomputedDocs(ctx, AllTimeSpendSection)
 	if err != nil || len(after) != len(known) {

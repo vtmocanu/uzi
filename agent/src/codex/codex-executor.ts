@@ -6967,6 +6967,11 @@ export class CodexExecutor implements Executor {
           if (ctx.cancelRequested?.()) throw new Error(REASON_CANCEL);
           const reason = this.pendingInterruption(ctx, pauseNow, wall);
           if (reason !== undefined) err = new CodexTurnTripError(reason, pauseNow.capture());
+          else if (ctx.waitForEvalLimit && !idleOperation) {
+            await ctx.waitForEvalLimit(caught);
+            resumeId = harness.rootThreadId ?? resumeId;
+            continue turnLoop;
+          }
         }
         // Issue #2099: a transient PROVIDER failure (closed classification, never message text) is
         // retried in the same thread, a bounded number of times, then escalates as

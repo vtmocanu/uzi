@@ -42,3 +42,35 @@ func TestListRepoEnvNotFound(t *testing.T) {
 		t.Fatal("want error on 404")
 	}
 }
+
+func TestListMyEnvDecodes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.EscapedPath() != "/api/me/env" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.EscapedPath())
+		}
+		_, _ = w.Write([]byte(`{"variables":[
+			{"name":"A","secret":false,"description":"d","value":"v","value_withheld":false,"state":"enabled","rev":2,"disabled_at":null,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z"}],
+			"counts":{"total":1,"disabled":0,"pending_deletion":0,"limit":50},"vault_locked":true}`))
+	}))
+	defer srv.Close()
+	got, err := newTestClient(srv).ListMyEnv(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Variables) != 1 || !got.VaultLocked || got.Counts.Limit != 50 {
+		t.Fatalf("decoded = %+v", got)
+	}
+	if v := got.Variables[0]; v.Value == nil || *v.Value != "v" || v.Rev != 2 {
+		t.Errorf("plain var = %+v", v)
+	}
+}
+
+func TestListMyEnvUnauthorized(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"error":"authentication required"}`, http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	if _, err := newTestClient(srv).ListMyEnv(context.Background()); err == nil {
+		t.Fatal("want error on 401")
+	}
+}

@@ -71,8 +71,8 @@ func TestNotifierAwaitingInputPostsQuestionInThread(t *testing.T) {
 		!strings.Contains(fp.blocks[0].sectionText, "Storage backend") {
 		t.Fatalf("question text and header must reach the thread: %q", fp.blocks[0].sectionText)
 	}
-	if len(fp.blocks[0].actionIDs) != 0 {
-		t.Fatalf("the question card carries no buttons (D5 — the status is the routing signal): %+v", fp.blocks[0].actionIDs)
+	if got := strings.Join(fp.blocks[0].actionIDs, ","); got != "slack_q_answer" {
+		t.Fatalf("a question with no options carries only the Answer… button: %q", got)
 	}
 	if len(fs.questionSet) != 1 || fs.questionSet[0].QuestionID.String != "q-1" || fs.questionSet[0].RunID != rc.ID {
 		t.Fatalf("the posted question's identity must be recorded on the anchor: %+v", fs.questionSet)

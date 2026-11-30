@@ -66,6 +66,24 @@ func (q *Queries) CountCodexInFlightByAccount(ctx context.Context, userID uuid.U
 	return items, nil
 }
 
+const evalCodexPoolWithinBudget = `-- name: EvalCodexPoolWithinBudget :one
+SELECT NOT EXISTS (
+    SELECT 1 FROM user_secrets us
+    WHERE us.user_id = $1
+    OFFSET 1024 LIMIT 1
+)::boolean
+`
+
+// Scoring reads linked subscription aliases, and weekly reserve also
+// reads vendor API-key aliases and Claude tokens. Bound the full owner
+// inventory under the shared secret-mutation lock before those reads.
+func (q *Queries) EvalCodexPoolWithinBudget(ctx context.Context, userID uuid.UUID) (pgtype.Bool, error) {
+	row := q.db.QueryRow(ctx, evalCodexPoolWithinBudget, userID)
+	var column_1 pgtype.Bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const getCodexDefaultSelectionCandidate = `-- name: GetCodexDefaultSelectionCandidate :one
 SELECT
     us.id                               AS alias_id,

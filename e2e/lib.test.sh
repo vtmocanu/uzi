@@ -3794,6 +3794,104 @@ dw_case "hold census helpers: baseline, run attribution and open-hold gates" cen
 dw_case "predecessor shape: attempt-shaped vs exactly {runId, clonePath}" p-shape
 dw_case "canonical refusal: one successor claim, no seed, frozen log and feed, recovery_wait/adoption-failed" refusal
 
+# Run the real phase until its first hook backup. Send TERM after the rename and
+# before control returns to the installer. The EXIT trap must restore the hook.
+EZ_FIXTURE="$SEQ_DIR/eval-hook-restore"
+EZ_FIXTURE_HOOK="$EZ_FIXTURE/fakeremote/repo.git/hooks/reference-transaction"
+mkdir -p "$(dirname "$EZ_FIXTURE_HOOK")"
+printf '#!/bin/sh\nexit 0\n' > "$EZ_FIXTURE/original-hook"
+cp "$EZ_FIXTURE/original-hook" "$EZ_FIXTURE_HOOK"
+EZ_FIXTURE_RC=0
+bash -s -- "$ROOT/e2e/phases/78-eval-zero-forge-writes.sh" "$EZ_FIXTURE" > "$EZ_FIXTURE/output" 2>&1 <<'HOOK_HARNESS' || EZ_FIXTURE_RC=$?
+set -euo pipefail
+RUNROOT="$2"
+EXECUTOR=stub
+E2E_REPOSITORIES=(repo)
+COMPOSE=(fake_compose)
+say() { :; }
+fake_compose() { [ "$*" = 'exec -T agent rm -rf /tmp/e2e78-src' ]; }
+seed_git() { [ "$3" = for-each-ref ]; }
+mv() {
+  command mv "$@" || return
+  if [[ "$2" == */reference-transaction.e2e78-backup ]]; then
+    printf 'interrupting after hook backup\n'
+    kill -TERM "$BASHPID"
+  fi
+}
+source "$1"
+HOOK_HARNESS
+cases=$((cases + 1))
+if [ "$EZ_FIXTURE_RC" -eq 143 ] \
+  && grep -qxF 'interrupting after hook backup' "$EZ_FIXTURE/output" \
+  && cmp -s "$EZ_FIXTURE/original-hook" "$EZ_FIXTURE_HOOK" \
+  && [ ! -e "$EZ_FIXTURE_HOOK.e2e78-backup" ] && [ ! -L "$EZ_FIXTURE_HOOK.e2e78-backup" ] \
+  && ! grep -qF 'cleanup error:' "$EZ_FIXTURE/output"; then
+  passed=$((passed + 1)); echo 'PASS: eval phase restores the hook when interrupted after backup'
+else
+  echo "FAIL: eval phase did not restore the hook cleanly after backup interruption (exit $EZ_FIXTURE_RC)"
+  ls -la "$(dirname "$EZ_FIXTURE_HOOK")"
+  cat "$EZ_FIXTURE/output"
+fi
+
+# fake_write_lines (eval zero-forge-writes phase). The REAL helper is extracted from lib.sh; the
+# fixture lines are the forge-fake log() output shapes (ISO timestamp, "[forge-fake]", args joined
+# by a space), with the compose log prefix on some so both shapes are covered. One line per handled
+# write pattern must print; reads, window markers and non-write chatter must not.
+eval "$(awk '/^fake_write_lines\(\) \{/,/^\}/' "$LIB")"
+FWL_TS="2026-01-02T03:04:05.678Z [forge-fake]"
+FWL_DC="forge-fake-1  | $FWL_TS"
+fwl_expect() { # NAME LINE EXPECT(match|nomatch)
+  cases=$((cases + 1))
+  local got want="$3"
+  got="$(printf '%s\n' "$2" | fake_write_lines)"
+  if { [ "$want" = match ] && [ "$got" = "$2" ]; } || { [ "$want" = nomatch ] && [ -z "$got" ]; }; then
+    passed=$((passed + 1)); echo "PASS: fake_write_lines $1"
+  else echo "FAIL: fake_write_lines $1: want $want, got [$got]"; fi
+}
+fwl_expect "issue labels write"            "$FWL_TS issue 7 labels -> [\"uzi\"]" match
+fwl_expect "issue note write"              "$FWL_DC note on issue 7 \"hello\"" match
+fwl_expect "issue created"                 "$FWL_TS issue created 8 \"title\" in group/repo" match
+fwl_expect "issue state change"            "$FWL_TS issue 7 state -> closed" match
+fwl_expect "MR updated"                    "$FWL_TS MR updated 3" match
+fwl_expect "MR created"                    "$FWL_DC MR created 3 agent/issue-7 -> main in group/repo" match
+fwl_expect "MR state change"               "$FWL_TS MR 3 state -> merged" match
+fwl_expect "MR discussion note"            "$FWL_TS MR discussion note 3 id 9 author 2 \"please fix\"" match
+fwl_expect "e2e issue created"             "$FWL_TS _e2e issue created 9 \"t\" labels []" match
+fwl_expect "e2e comment on issue"          "$FWL_TS _e2e comment on issue 9 by reviewer" match
+fwl_expect "e2e label event"               "$FWL_TS _e2e label event 9 add autopilot by bob id 4" match
+fwl_expect "pipeline set"                  "$FWL_TS pipeline set agent/issue-7 -> success #12" match
+fwl_expect "label created"                 "$FWL_DC label created \"uzi\"" match
+fwl_expect "fj issue created"              "$FWL_TS fj issue created 8 \"title\"" match
+fwl_expect "fj issue labels"               "$FWL_TS fj issue 7 labels -> []" match
+fwl_expect "gh note on issue"              "$FWL_TS gh note on issue 7 \"x\"" match
+fwl_expect "unhandled POST"                "$FWL_TS unhandled POST /api/v4/projects/1/anything" match
+fwl_expect "unhandled PUT"                 "$FWL_DC unhandled PUT /api/v4/projects/1/anything" match
+fwl_expect "unhandled PATCH"               "$FWL_TS unhandled PATCH /x" match
+fwl_expect "unhandled DELETE"              "$FWL_TS unhandled DELETE /x" match
+fwl_expect "unhandled OPTIONS (any non-GET)"  "$FWL_TS unhandled OPTIONS /x" match
+fwl_expect "unhandled HEAD (any non-GET)"     "$FWL_TS unhandled HEAD /x" match
+fwl_expect "unhandled /api/v3 PATCH"         "$FWL_TS unhandled /api/v3 PATCH /api/v3/repos/o/r" match
+fwl_expect "unhandled GETX is not GET"       "$FWL_TS unhandled GETX /x" match
+fwl_expect "unhandled /api/v3 POST"        "$FWL_TS unhandled /api/v3 POST /api/v3/repos/o/r/issues" match
+fwl_expect "unhandled GET is a read"       "$FWL_TS unhandled GET /api/v4/projects/1/other" nomatch
+fwl_expect "window start marker (GET)"     "$FWL_TS unhandled GET /_e2e-window-start-abc123" nomatch
+fwl_expect "window end marker (GET)"       "$FWL_DC unhandled GET /_e2e-window-end-abc123" nomatch
+fwl_expect "unhandled /api/v3 GET is a read" "$FWL_TS unhandled /api/v3 GET /api/v3/repos/o/r" nomatch
+fwl_expect "fault armed is not a forge write" "$FWL_TS _e2e fault armed create-mr 500 x 1" nomatch
+fwl_expect "listening chatter"             "$FWL_TS listening on 443" nomatch
+# Drift guard: the hand-written fixtures above only prove the matcher; these prove forge-fake still
+# EMITS each GitLab write line the eval zero-forge-writes phase relies on (a renamed log() call
+# would otherwise blind leg (d) while every fixture case stays green).
+FWL_FAKE="$ROOT/e2e/forge-fake/forge-fake.mjs"
+for fwl_src in 'log("issue", issue.iid, "labels ->"' 'log("issue", issue.iid, "state ->"' 'log("note on issue",' \
+  'log("issue created",' 'log("MR updated",' 'log("MR created",' 'log("MR", mr.iid, "state ->"' \
+  'log("MR discussion note",' 'log("_e2e issue created",' 'log("_e2e comment on issue",' \
+  'log("_e2e label event",' 'log("pipeline set",' 'log("label created",' 'log("unhandled", method, path'; do
+  cases=$((cases + 1))
+  if grep -qF -- "$fwl_src" "$FWL_FAKE"; then passed=$((passed + 1)); echo "PASS: forge-fake still emits $fwl_src"
+  else echo "FAIL: forge-fake no longer emits $fwl_src (fake_write_lines and phase 78 leg (d) depend on it)"; fi
+done
+
 bash "$ROOT/e2e/restore-fixtures.test.sh"
 node --test "$ROOT/e2e/settlement-diagnostic.test.mjs"
 node --test "$ROOT/e2e/recovery-record-projection.test.mjs"

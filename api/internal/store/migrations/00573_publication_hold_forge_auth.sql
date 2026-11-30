@@ -40,7 +40,7 @@ SET LOCAL lock_timeout = '5s';
 -- READ COMMITTED snapshot after both locks are held.
 LOCK TABLE runs IN ACCESS EXCLUSIVE MODE;
 LOCK TABLE run_publication_resume IN ACCESS EXCLUSIVE MODE;
--- A live auth hold, or the history of one, has no pre-00561 equivalent: relabelling it would
+-- A live auth hold, or the history of one, has no pre-00573 equivalent: relabelling it would
 -- fabricate a classification, and dropping the fence would let a late report end a live hold.
 -- Refuse while any side row (in any state) carries the reason, or any non-terminal run is fenced.
 -- +goose StatementBegin
@@ -58,7 +58,7 @@ BEGIN
     WHERE status NOT IN ('completed', 'failed', 'cancelled')
       AND publication_auth_hold_generation = claim_generation;
     IF n > 0 OR m > 0 THEN
-        RAISE EXCEPTION 'refusing to roll back 00561: % publication row(s) carry publication_forge_auth_rejected and % live run(s) are fenced; Resume, Cancel or finish those runs first', n, m;
+        RAISE EXCEPTION 'refusing to roll back 00573: % publication row(s) carry publication_forge_auth_rejected and % live run(s) are fenced; Resume, Cancel or finish those runs first', n, m;
     END IF;
 END
 $$;

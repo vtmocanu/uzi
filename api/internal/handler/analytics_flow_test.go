@@ -89,11 +89,13 @@ func TestAnalyticsFlowAcceptedQueriesReachTheSnapshot(t *testing.T) {
 	}
 }
 
-// Options keeps accepting window=all for admin all-users; only spend and flow refuse it.
-func TestAnalyticsWindowAllRefusalCoversSpendAndFlowOnly(t *testing.T) {
+// Options keeps accepting window=all for admin all-users; with the stored all-time setting off
+// every other section refuses it (the setting-on shape is pinned in analytics_precomputed_test.go).
+func TestAnalyticsWindowAllRefusalCoversEverySectionButOptionsWithSettingOff(t *testing.T) {
 	caller := uuid.New()
 	for section, wantRefused := range map[string]bool{
-		analytics.SectionSpend: true, analytics.SectionFlow: true, analytics.SectionOptions: false,
+		analytics.SectionSpend: true, analytics.SectionReliability: true, analytics.SectionCapacity: true,
+		analytics.SectionQuality: true, analytics.SectionFlow: true, analytics.SectionOptions: false,
 	} {
 		_, msg := parseAnalyticsRequest(url.Values{"window": {"all"}}, true, section, caller, false)
 		if (msg == msgAnalyticsWindowAllAllUsers) != wantRefused {

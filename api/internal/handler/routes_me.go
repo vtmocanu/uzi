@@ -14,8 +14,8 @@ import (
 
 // mountMeRoutes registers the current-user route groups: /me/secrets, /me/cli-tokens,
 // /me/product-tokens, /me/memory, /me/workers, /me/runs, /me/schedules, the consent
-// PUTs, /me/rate-limits and /me/settings. authLimiter is mounted per user on the
-// product-token mint only.
+// PUTs, /me/rate-limits, /me/settings and /me/env. authLimiter is mounted per user on the
+// product-token mint and on the four /me/env writes (PUT, DELETE, disable, enable).
 func (h *Handler) mountMeRoutes(r chi.Router, authLimiter *mw.Limiter) {
 	// Current-user secrets (per-user, encrypted at rest). No admin read
 	// path to other users' secret values by design.
@@ -178,6 +178,23 @@ func (h *Handler) mountMeRoutes(r chi.Router, authLimiter *mw.Limiter) {
 		r.Use(h.requireUser())
 		r.Get("/", h.ListMyMemory)
 		r.Delete("/{id}", h.DeleteMyMemory)
+	})
+
+	// User-level run environment variables (PRD #4416 M4): the set every repo of the caller
+	// inherits. The list is RequireUser so the CLI's Bearer token reads it (`uzi env list`:
+	// names, kinds, descriptions and PLAIN values only; a secret's value is in no response). The
+	// writes are cookie and CSRF only, like every secret write and the repo env writes, behind
+	// authLimiter (the per-user secret-write budget), which runs AFTER the auth that populates
+	// the user key. Owner scope is the authenticated user; there is no repo to check.
+	r.Route("/me/env", func(r chi.Router) {
+		r.With(h.requireUser()).Get("/", h.ListMyEnvVars)
+		r.Group(func(r chi.Router) {
+			r.Use(h.requireAuth())
+			r.With(authLimiter.PerUserMiddleware).Put("/{name}", h.PutMyEnvVar)
+			r.With(authLimiter.PerUserMiddleware).Post("/{name}/disable", h.DisableMyEnvVar)
+			r.With(authLimiter.PerUserMiddleware).Post("/{name}/enable", h.EnableMyEnvVar)
+			r.With(authLimiter.PerUserMiddleware).Delete("/{name}", h.DeleteMyEnvVar)
+		})
 	})
 
 	// Fleet upgrade summary for the Workers nav badge (PRD #113 M6). Its own

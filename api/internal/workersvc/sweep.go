@@ -60,6 +60,18 @@ func (s *Service) Sweep(ctx context.Context) (SweepResult, error) {
 	var res SweepResult
 	var err error
 
+	if s.settleEvalTrial != nil {
+		if _, err := s.sweepEvalTrials(ctx, graceActive); err != nil {
+			slog.Warn("sweeper: eval trial settlement failed", "error", err)
+		}
+	}
+
+	if s.maintainEvals != nil {
+		if err := s.maintainEvals(ctx); err != nil {
+			slog.Warn("sweeper: eval maintenance failed", "error", err)
+		}
+	}
+
 	if !graceActive {
 		if res.WorkersOffline, err = s.q.MarkStaleWorkersOffline(ctx, staleCutoff); err != nil {
 			return res, fmt.Errorf("mark stale workers offline: %w", err)

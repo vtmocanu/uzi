@@ -28,7 +28,7 @@ import { IssueTrackerStatesPanel } from "../components/IssueTrackerStatesPanel";
 export function Repos() {
   // The guardrail override write is admin-only (PRD #66 D8): a member sees the block
   // and a pointer to ask an admin, never an Allow/Revoke control.
-  const { user } = useAuth();
+  const { user, vaultUnlocked } = useAuth();
   const isAdmin = user?.is_admin ?? false;
   const demo = useDemoMode();
   const [connections, setConnections] = useState<ForgeConnection[]>([]);
@@ -2002,6 +2002,7 @@ export function Repos() {
                 repoId={envRepo.id}
                 repoLabel={maskRepoPath(envRepo.path_with_namespace, demo)}
                 onLiveCount={setEnvLiveCount}
+                vaultUnlocked={vaultUnlocked}
               />
             )}
 

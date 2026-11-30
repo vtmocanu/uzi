@@ -1,0 +1,412 @@
+package workersvc
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/vtmocanu/uzi/api/internal/capability"
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
+	"github.com/vtmocanu/uzi/api/internal/store"
+)
+
+const (
+	evalWallExceeded    = "wall_exceeded"
+	evalWorkerLost      = "worker_lost"
+	evalQuestion        = "needs_human: question"
+	evalApprovalBlocked = "needs_human: approval_blocked"
+)
+
+// EvalTrialSettler writes the terminal run and trial, closes the claim and
+// snapshots usage in tx. The caller owns commit and holds the worker, owner,
+// eval, usage and run locks in that order.
+type EvalTrialSettler func(ctx context.Context, tx pgx.Tx, worker store.Worker, eval store.Eval, trial store.EvalTrial, run store.Run, status, reason string) error
+
+// SetEvalTrialSettler installs the shared eval settlement writer before serving.
+func (s *Service) SetEvalTrialSettler(settle EvalTrialSettler) {
+	s.settleEvalTrial = settle
+}
+
+func (s *Service) SetEvalMaintenance(maintain func(context.Context) error) {
+	s.maintainEvals = maintain
+}
+
+type lockedEvalTrial struct {
+	worker store.Worker
+	eval   store.Eval
+	trial  store.EvalTrial
+	run    store.Run
+}
+
+func lockEvalTrial(ctx context.Context, q *store.Queries, worker store.Worker, id uuid.UUID) (lockedEvalTrial, error) {
+	observed, err := q.GetEvalTrialByRun(ctx, pgconv.UUID(id))
+	if err != nil {
+		return lockedEvalTrial{}, err
+	}
+	if err := q.LockEvalOwner(ctx, worker.UserID); err != nil {
+		return lockedEvalTrial{}, err
+	}
+	eval, err := q.LockEvalForOwner(ctx, store.LockEvalForOwnerParams{ID: observed.EvalID, OwnerUserID: worker.UserID})
+	if err != nil {
+		return lockedEvalTrial{}, err
+	}
+	if err := q.LockRunUsage(ctx, id); err != nil {
+		return lockedEvalTrial{}, err
+	}
+	run, err := q.GetRunByIDForUpdate(ctx, id)
+	if err != nil {
+		return lockedEvalTrial{}, err
+	}
+	trial, err := q.LockEvalTrialByRun(ctx, pgconv.UUID(id))
+	if err != nil {
+		return lockedEvalTrial{}, err
+	}
+	if run.Kind != runkind.EvalTrial || run.UserID != worker.UserID || run.WorkerID != pgconv.UUID(worker.ID) ||
+		run.RepoID != pgconv.UUID(eval.RepoID) || !run.ReportOnly || run.IssueIid.Valid ||
+		run.EgressProfileID.Valid != worker.IsolatedLane || (worker.Ephemeral && worker.EphemeralRunID != pgconv.UUID(id)) ||
+		trial.EvalID != eval.ID || trial.BaseSha != eval.BaseSha {
+		return lockedEvalTrial{}, ErrRunNotOwned
+	}
+	return lockedEvalTrial{worker: worker, eval: eval, trial: trial, run: run}, nil
+}
+
+func (l lockedEvalTrial) active() bool {
+	return l.eval.Status == "running" && l.trial.Status == "running" && l.run.ClaimGeneration == 1 &&
+		!l.run.ClaimReleasedAt.Valid && !l.run.StopKind.Valid &&
+		(l.run.Status == "claimed" || l.run.Status == "running" || l.run.Status == "limit_wait")
+}
+
+func (s *Service) finishEvalTrial(ctx context.Context, tx pgx.Tx, l lockedEvalTrial, status, reason string) (store.Run, error) {
+	if s.settleEvalTrial == nil {
+		return l.run, errors.New("eval trial settlement is unavailable")
+	}
+	if err := s.settleEvalTrial(ctx, tx, l.worker, l.eval, l.trial, l.run, status, reason); err != nil {
+		return l.run, err
+	}
+	return store.New(tx).GetRunByID(ctx, l.run.ID)
+}
+
+func (s *Service) invalidateEvalClaim(ctx context.Context, tx pgxClaimFinishTx, l lockedEvalTrial, reason, origin string) (*ClaimPayload, string, error) {
+	if err := tx.StopEvalAdmission(ctx, store.StopEvalAdmissionParams{
+		EvalID: l.eval.ID, Status: "failed",
+		EvalReason: pgconv.Text(EvalConfigurationInvalidated), TrialReason: pgconv.Text(EvalConfigurationInvalidated),
+	}); err != nil {
+		return nil, "", err
+	}
+	return s.finishEvalClaimRefusal(ctx, tx, l, reason, origin)
+}
+
+func (s *Service) finishEvalClaimRefusal(ctx context.Context, tx pgxClaimFinishTx, l lockedEvalTrial, reason, origin string) (*ClaimPayload, string, error) {
+	if _, err := s.finishEvalTrial(ctx, tx.tx, l, "failed", reason); err != nil {
+		return nil, "", err
+	}
+	if origin != "" && origin != "agent_failure" {
+		if _, err := tx.tx.Exec(ctx, "UPDATE runs SET fail_origin = $2 WHERE id = $1", l.run.ID, origin); err != nil {
+			return nil, "", err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, "", err
+	}
+	return nil, "failed", nil
+}
+
+func (s *Service) setEvalTrialState(ctx context.Context, wkr store.Worker, observed store.Run, req StateRequest) (store.Run, bool, error) {
+	switch req.State {
+	case "running", "failed", "awaiting_input", "awaiting_approval":
+	default:
+		return observed, false, fmt.Errorf("%w: unsupported eval trial report %q", ErrInvalidState, req.State)
+	}
+	if req.ClaimGeneration == nil || *req.ClaimGeneration <= 0 {
+		return observed, false, ErrClaimGenerationRequired
+	}
+	if s.txBeginner == nil {
+		return observed, false, errors.New("eval trial state transaction is unavailable")
+	}
+	tx, err := s.beginReadCommitted(ctx)
+	if err != nil {
+		return observed, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := store.New(tx)
+	worker, err := q.GetWorkerForUpdate(ctx, wkr.ID)
+	if err != nil {
+		return observed, false, err
+	}
+	if worker.UserID != wkr.UserID || worker.SnapshotRegisterNonce != wkr.SnapshotRegisterNonce ||
+		(req.RegisterNonce != "" && req.RegisterNonce != worker.SnapshotRegisterNonce.String) ||
+		!bytes.Equal(worker.TokenHash, wkr.TokenHash) {
+		return observed, false, ErrStaleClaim
+	}
+	l, err := lockEvalTrial(ctx, q, worker, observed.ID)
+	if err != nil {
+		return observed, false, err
+	}
+	if !l.active() || l.run.ClaimGeneration != *req.ClaimGeneration {
+		return l.run, false, ErrStaleClaim
+	}
+
+	expired, err := evalTrialExpired(ctx, tx, l.trial)
+	if err != nil {
+		return l.run, false, err
+	}
+	if !l.trial.WallDeadlineAt.Valid {
+		return l.run, false, ErrStaleClaim
+	}
+	status, reason := evalReportOutcome(l.run, req, expired)
+	run := l.run
+	applied := true
+	if status != "" {
+		if err := s.terminalMessageFence(ctx, q, run.ID, run, req); err != nil {
+			return run, false, err
+		}
+		run, err = s.finishEvalTrial(ctx, tx, l, status, reason)
+	} else {
+		run, applied, err = s.recordEvalRunning(ctx, q, run, worker, req)
+	}
+	if err != nil || !applied {
+		return l.run, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return l.run, false, err
+	}
+	s.publishRunState(run)
+	return run, true, nil
+}
+
+func evalReportOutcome(run store.Run, req StateRequest, expired bool) (status, reason string) {
+	switch {
+	case expired:
+		return "failed", evalWallExceeded
+	case req.State == "awaiting_input":
+		return "failed", evalQuestion
+	case req.State == "awaiting_approval":
+		return "failed", evalApprovalBlocked
+	case req.State == "running":
+		if !run.AutoApprove || len(run.AutoApproveBlockedReasons) != 0 {
+			return "failed", evalApprovalBlocked
+		}
+		return "", ""
+	}
+	if req.FailureReason != nil {
+		switch *req.FailureReason {
+		case evalQuestion, evalApprovalBlocked, "artifact_capture", "unsupported_base", "eval_usage_unacknowledged", evalWallExceeded:
+			return "failed", *req.FailureReason
+		case "infra_failure: worker_lost":
+			return "infra_failure", evalWorkerLost
+		}
+	}
+	return "failed", "eval_trial_failed"
+}
+
+func (s *Service) recordEvalRunning(ctx context.Context, q *store.Queries, run store.Run, worker store.Worker, req StateRequest) (store.Run, bool, error) {
+	if run.Status != "claimed" && run.Status != "running" {
+		return run, false, ErrStaleClaim
+	}
+	if req.PlanMd != nil {
+		plan, _ := stripNUL(*req.PlanMd)
+		if strings.TrimSpace(plan) == "" {
+			return run, false, ErrInvalidState
+		}
+		rows, err := q.SetRunAutopilotPlan(ctx, store.SetRunAutopilotPlanParams{
+			ID: run.ID, WorkerID: pgconv.UUID(worker.ID), PlanMd: pgconv.Text(plan),
+		})
+		if err != nil || rows == 0 {
+			return run, false, err
+		}
+	}
+	params, err := s.boundClaimControlService(q).runningStateParams(ctx, run, req)
+	if err != nil {
+		return run, false, err
+	}
+	params.ID = run.ID
+	params.WorkerID = pgconv.UUID(worker.ID)
+	params.FreshConfirmGeneration = pgconv.Int8Ptr(req.ClaimGeneration)
+	params.IterationCount = req.IterationCount
+	params.SessionID = stripNULParam(req.SessionID)
+	params.RunMaxIterations = int32(s.p.RunMaxIterations) //nolint:gosec // RunMaxIterations is bounded by configuration.
+	params.RunTimeoutSeconds = int32(s.p.RunTimeout.Seconds())
+	params.MilestoneBudgetCap = milestoneBudgetCap
+	params.SizeBudgetFactorL = sizeBudgetFactorL
+	params.BudgetWallCeilingSeconds = budgetDurationSeconds(s.p.RunWallCeiling)
+	params.InferredCapabilities, params.InferredTools, params.SizeClass = inferredRequirementParams(req)
+	params.CapabilityInferenceEvidence = capabilityEvidenceParam(req)
+	rows, err := q.SetRunRunning(ctx, params)
+	if err != nil || rows == 0 {
+		return run, false, err
+	}
+	current, err := q.GetRunByID(ctx, run.ID)
+	return current, err == nil, err
+}
+
+func evalTrialExpired(ctx context.Context, tx pgx.Tx, trial store.EvalTrial) (bool, error) {
+	var expired bool
+	err := tx.QueryRow(ctx, "SELECT COALESCE(clock_timestamp() >= $1::timestamptz, false)", trial.WallDeadlineAt).Scan(&expired)
+	return expired, err
+}
+
+// Registration proves the old process is gone even when its last heartbeat
+// is fresh. Settle with its nonce before rotation, while holding the worker
+// row and before generic recovery takes any run locks. The eval owner lock
+// serializes all the owner's evals if the worker held more than one.
+func (s *Service) settleEvalTrialsOnRegister(ctx context.Context, tx pgx.Tx, prior store.Worker) ([]store.Run, error) {
+	if !slices.Contains(prior.ProtocolCapabilities, capability.EvalTrialV1) {
+		return nil, nil
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT id FROM runs WHERE worker_id = $1 AND kind = 'eval_trial'
+		AND claim_generation = 1 AND claim_released_at IS NULL AND stop_kind IS NULL
+		AND status IN ('claimed', 'running', 'limit_wait') ORDER BY id`, prior.ID)
+	if err != nil {
+		return nil, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	if err != nil {
+		return nil, err
+	}
+	q := store.New(tx)
+	var settled []store.Run
+	for _, id := range ids {
+		l, err := lockEvalTrial(ctx, q, prior, id)
+		if err != nil {
+			return nil, err
+		}
+		if !l.active() {
+			continue
+		}
+		status, reason := "infra_failure", evalWorkerLost
+		expired, err := evalTrialExpired(ctx, tx, l.trial)
+		if err != nil {
+			return nil, err
+		}
+		if expired {
+			status, reason = "failed", evalWallExceeded
+		}
+		run, err := s.finishEvalTrial(ctx, tx, l, status, reason)
+		if err != nil {
+			return nil, err
+		}
+		settled = append(settled, run)
+	}
+	return settled, nil
+}
+
+type evalSweepCandidate struct {
+	runID    uuid.UUID
+	workerID uuid.UUID
+}
+
+// sweepEvalTrials settles expired walls and stale workers. Each pass reads at
+// most 64 candidates, has a ten-second budget, and gives each candidate at
+// most one second under lock. A failed candidate leaves its siblings eligible.
+func (s *Service) sweepEvalTrials(ctx context.Context, graceActive bool) (int64, error) {
+	if s.txBeginner == nil || s.settleEvalTrial == nil {
+		return 0, errors.New("eval trial sweep is unavailable")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	staleAfter := pgtype.Interval{Microseconds: s.p.WorkerHeartbeatStale.Microseconds(), Valid: !graceActive}
+	candidates, err := s.evalSweepCandidates(ctx, staleAfter)
+	if err != nil {
+		return 0, err
+	}
+	var count int64
+	var sweepErr error
+	for _, candidate := range candidates {
+		if err := ctx.Err(); err != nil {
+			return count, errors.Join(sweepErr, err)
+		}
+		itemCtx, cancelItem := context.WithTimeout(ctx, time.Second)
+		run, applied, err := s.sweepEvalTrial(itemCtx, candidate, staleAfter)
+		cancelItem()
+		if err != nil {
+			sweepErr = errors.Join(sweepErr, fmt.Errorf("eval trial %s: %w", candidate.runID, err))
+		}
+		if applied {
+			count++
+			s.publishRunState(run)
+		}
+	}
+	return count, sweepErr
+}
+
+func (s *Service) evalSweepCandidates(ctx context.Context, staleAfter pgtype.Interval) ([]evalSweepCandidate, error) {
+	tx, err := s.beginReadCommitted(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx, `
+		SELECT r.id, w.id
+		FROM eval_trials t
+		JOIN evals e ON e.id = t.eval_id AND e.status = 'running'
+		JOIN runs r ON r.id = t.run_id
+		JOIN workers w ON w.id = r.worker_id
+		WHERE t.status = 'running' AND r.kind = 'eval_trial' AND r.claim_generation = 1
+		  AND r.claim_released_at IS NULL AND r.stop_kind IS NULL
+		  AND r.status IN ('claimed', 'running', 'limit_wait')
+		  AND (t.wall_deadline_at <= statement_timestamp()
+		       OR ($1::interval IS NOT NULL AND (w.last_heartbeat_at IS NULL OR w.last_heartbeat_at < statement_timestamp() - $1::interval)))
+		ORDER BY t.wall_deadline_at NULLS LAST, r.id LIMIT 64`, staleAfter)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (evalSweepCandidate, error) {
+		var c evalSweepCandidate
+		err := row.Scan(&c.runID, &c.workerID)
+		return c, err
+	})
+}
+
+func (s *Service) sweepEvalTrial(ctx context.Context, c evalSweepCandidate, staleAfter pgtype.Interval) (store.Run, bool, error) {
+	tx, err := s.beginReadCommitted(ctx)
+	if err != nil {
+		return store.Run{}, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := store.New(tx)
+	worker, err := q.GetWorkerForUpdate(ctx, c.workerID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.Run{}, false, nil
+	}
+	if err != nil {
+		return store.Run{}, false, err
+	}
+	l, err := lockEvalTrial(ctx, q, worker, c.runID)
+	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, ErrRunNotOwned) {
+		return store.Run{}, false, nil
+	}
+	if err != nil || !l.active() {
+		return l.run, false, err
+	}
+	var dbNow time.Time
+	if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&dbNow); err != nil {
+		return l.run, false, err
+	}
+	expired := l.trial.WallDeadlineAt.Valid && !dbNow.Before(l.trial.WallDeadlineAt.Time)
+	status, reason := "failed", evalWallExceeded
+	if !expired {
+		cutoff := dbNow.Add(-time.Duration(staleAfter.Microseconds) * time.Microsecond)
+		if !staleAfter.Valid || (worker.LastHeartbeatAt.Valid && !worker.LastHeartbeatAt.Time.Before(cutoff)) {
+			return l.run, false, nil
+		}
+		status, reason = "infra_failure", evalWorkerLost
+	}
+	run, err := s.finishEvalTrial(ctx, tx, l, status, reason)
+	if err != nil {
+		return l.run, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return l.run, false, err
+	}
+	return run, true, nil
+}

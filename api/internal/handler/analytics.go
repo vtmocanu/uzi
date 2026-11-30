@@ -155,17 +155,18 @@ type analyticsRequest struct {
 	allUsers  bool
 	scopeUser uuid.UUID
 
-	// snapshotOn is whether the stored all-time Spend feature is on (issue #4771); it only
+	// snapshotOn is whether the stored all-time feature is on (issues #4771, #4837); it only
 	// widens what an admin all-users request may ask for.
 	snapshotOn bool
 	// precomputed is true for the one request shape served from a stored document: admin
-	// all-users Spend, window=all, unfiltered, UTC, with the feature on.
+	// all-users window=all on Spend, Reliability, Capacity, Quality or Flow, unfiltered, UTC,
+	// with the feature on.
 	precomputed bool
 }
 
 // parseAnalyticsRequest validates the query without touching the database. The returned
 // message is the 400 text and names the offending parameter; it never echoes the value.
-// snapshotOn says whether the stored all-time Spend documents are enabled.
+// snapshotOn says whether the stored all-time documents are enabled.
 func parseAnalyticsRequest(q url.Values, admin bool, section string, caller uuid.UUID, snapshotOn bool) (analyticsRequest, string) {
 	req := analyticsRequest{admin: admin, section: section, scopeUser: caller, snapshotOn: snapshotOn}
 
@@ -257,12 +258,13 @@ func parseAnalyticsRequest(q url.Values, admin bool, section string, caller uuid
 		}
 	}
 
-	// Owner decision: admin all-users all-time is served only for Spend, from a stored document
-	// (issue #4771), and only unfiltered and in UTC; Reliability, Capacity (issue #4731), Quality
-	// (#4730) and Flow (#4729) refuse it. Options still accepts and ignores window, so the check
-	// is skipped for it. This runs after value validation and before split/breakdown validation.
+	// Owner decision (issues #4771, #4837): with the stored all-time feature on, an admin all-users
+	// window=all request for Spend, Reliability, Capacity, Quality or Flow is served from a stored
+	// document, and only unfiltered and in UTC; with it off all five refuse it. Options still accepts
+	// and ignores window, so the check is skipped for it. This runs after value validation and
+	// before split/breakdown validation.
 	if section != analytics.SectionOptions && req.allUsers && req.window == analytics.WindowAll {
-		if section != analytics.SectionSpend || !snapshotOn {
+		if !snapshotOn {
 			return req, msgAnalyticsWindowAllAllUsers
 		}
 		if req.repo != uuid.Nil || req.harness != "" || req.kindName != "" || req.tzName != "UTC" {
@@ -302,7 +304,7 @@ func parseCanonicalUUID(v string) (uuid.UUID, bool) {
 }
 
 // optionWindows are the windows the options response lists: the all-time window is offered to
-// an admin response spanning every user only while the stored all-time Spend is on.
+// an admin response spanning every user only while the stored all-time snapshot (all five sections) is on.
 func (r analyticsRequest) optionWindows() []string {
 	w := slices.Clone(analyticsWindows)
 	if r.allUsers && !r.snapshotOn {
@@ -421,7 +423,7 @@ func (h *Handler) serveAnalytics(w http.ResponseWriter, r *http.Request, admin b
 		return
 	}
 	if req.precomputed {
-		h.serveAllTimeSpend(w, r, req)
+		h.serveStored(w, r, user.ID, req, now)
 		return
 	}
 

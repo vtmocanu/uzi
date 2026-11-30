@@ -16,6 +16,7 @@ import {
   subagentCanWrite,
   subagentWriteCapabilities,
 } from "../src/agents.js";
+import { shapeGuardedGrants } from "../src/claude-command/grants.js";
 import { reportIncidentalIssueToolName, FINDINGS_SERVER_NAME } from "../src/findings-tools.js";
 import { FORGE_SERVER_NAME } from "../src/forge-tools.js";
 import { MEMORY_SERVER_NAME } from "../src/memory-tools.js";
@@ -140,6 +141,22 @@ describe("assembleAgents", () => {
     }
   });
 
+  it("cold Go module cache: every composed subagent prompt carries the module fetch rule, also after the guard swap", () => {
+    const rule =
+      "During implementation or validation, give a required Go build, test, vet or lint command enough time for a cold module cache and a possible toolchain download, within the harness limits and remaining turn budget. Run no Go command just to warm the cache, and report a fetch failure or timeout without skipping, weakening or claiming success for a required check. If you need dependency source during that work, locate it with `go list -m -f '{{.Dir}}' <module>` and read that directory through the permitted shell; an empty or failed lookup does not establish that the source is missing.";
+    assert.ok(!reviewer.prompt_body.includes("go list -m"), "precondition: the raw reviewer body lacks the rule");
+    const emptyBodied: AgentTemplate = { ...reviewer, name: "blank", prompt_body: "" };
+    const { subagents } = assembleAgents([reviewer, emptyBodied]);
+    const guarded = shapeGuardedGrants(subagents).agents;
+    for (const [label, defs] of [["plain", subagents], ["guarded", guarded]] as const) {
+      for (const name of ["reviewer", "blank"]) {
+        const flatPrompt = defs[name]?.prompt?.replace(/\s+/g, " ") ?? "";
+        assert.ok(flatPrompt.includes(rule), `${label} ${name}: carries the module fetch rule`);
+        assert.ok(!flatPrompt.includes("go mod download"), `${label} ${name}: no prefetch step`);
+      }
+    }
+  });
+
   it("blocks nested Agent spawning, the workflow-signal MCP server, and the memory MCP server on every subagent", () => {
     // PRD #43 M2 + PRD #90: disallowedTools denies nested Agent spawning, the run's
     // signal server (mcp__uzi → submit_plan/signal_done), AND the memory server
@@ -241,6 +258,20 @@ describe("subagentsFromTemplates (PRD #37 repo source)", () => {
     // repo-sourced (custom) subagents: no nested Agent, no uzi signal server, no memory server.
     for (const name of ["lead", "auditor"]) {
       assert.deepStrictEqual(subagents[name]!.disallowedTools, ["Agent", "mcp__uzi", "mcp__memory"]);
+    }
+  });
+
+  it("cold Go module cache: repo-sourced subagent prompts carry the module fetch rule", () => {
+    const rule =
+      "During implementation or validation, give a required Go build, test, vet or lint command enough time for a cold module cache and a possible toolchain download, within the harness limits and remaining turn budget. Run no Go command just to warm the cache, and report a fetch failure or timeout without skipping, weakening or claiming success for a required check. If you need dependency source during that work, locate it with `go list -m -f '{{.Dir}}' <module>` and read that directory through the permitted shell; an empty or failed lookup does not establish that the source is missing.";
+    const subagents = subagentsFromTemplates([repoLead, repoAuditor], new Set());
+    const guarded = shapeGuardedGrants(subagents).agents;
+    for (const [label, defs] of [["plain", subagents], ["guarded", guarded]] as const) {
+      for (const name of ["lead", "auditor"]) {
+        const flatPrompt = defs[name]?.prompt?.replace(/\s+/g, " ") ?? "";
+        assert.ok(flatPrompt.includes(rule), `${label} repo ${name}: carries the module fetch rule`);
+        assert.ok(!flatPrompt.includes("go mod download"), `${label} repo ${name}: no prefetch step`);
+      }
     }
   });
 

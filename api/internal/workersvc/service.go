@@ -2255,7 +2255,9 @@ type Service struct {
 	// Nil is FAIL-CLOSED — an interlocked completion errors rather than completing
 	// non-atomically, so a deployment that never wired it can never complete an interlocked
 	// run without the permit transaction. A LEGACY completion never touches it.
-	txBeginner TxBeginner
+	txBeginner      TxBeginner
+	settleEvalTrial EvalTrialSettler
+	maintainEvals   func(context.Context) error
 	// terminalStopFault is a test seam (nil in production): the publication-context terminal stop
 	// (issue #4616) calls it at the named phase of each attempt, and a non-nil error is treated
 	// exactly like the corresponding store failure. See terminalStopFaultPhase.
@@ -2873,6 +2875,10 @@ func (s *Service) RegisterWithCrossCheckSlots(ctx context.Context, wkr store.Wor
 		return store.Worker{}, "", err
 	}
 	failParams.ReleasedWorkerNonceOverride = &prior.SnapshotRegisterNonce
+	lostEvalTrials, err := s.settleEvalTrialsOnRegister(ctx, tx, prior)
+	if err != nil {
+		return store.Worker{}, "", err
+	}
 	// (b) Rotate the nonce + reset the epoch (folded into RegisterWorker's update).
 	row, err := qtx.RegisterWorker(ctx, regParams)
 	if err != nil {
@@ -2976,6 +2982,9 @@ func (s *Service) RegisterWithCrossCheckSlots(ctx context.Context, wkr store.Wor
 		slog.Info("worker register orphan recovery committed",
 			"worker_id", wkr.ID.String(), "snapshot_offered", false,
 			"orphan_failed", recoveryDispositionCount(orphanFailed, "failed"), "orphan_parked", recoveryDispositionCount(orphanFailed, "recovery_wait"), "orphan_requeued", len(requeued))
+	}
+	for _, run := range lostEvalTrials {
+		s.publishRunState(run)
 	}
 	s.publishRegisterOutcome(ctx, finalizeFailed, orphanFailed, finalizeRequeued, requeued)
 	return store.Worker(row), nonce, nil
@@ -4075,10 +4084,11 @@ var errCustomModelCapabilityMissing = errors.New("worker lacks codex_custom_mode
 var errPhaseModelsCapabilityMissing = errors.New("worker lacks the harness phase-models capability for a planning phase")
 
 // errRunEnvCapabilityMissing marks a claim that would deliver run environment variables
-// (PRD #4416 M2) to a worker that does not advertise run_env_v1. Like
+// (PRD #4416 M2/M4) to a worker that does not advertise run_env_v1, or a user-scope variable to one
+// that does not advertise run_env_v2. Like
 // errCustomModelCapabilityMissing it is transient: the run returns to queued for a capable
 // worker and nothing is delivered. Its message carries no secret bytes.
-var errRunEnvCapabilityMissing = errors.New("worker lacks run_env_v1 for a run with environment variables")
+var errRunEnvCapabilityMissing = errors.New("worker lacks the run_env capability for a run with environment variables")
 
 // errRunEnvStale marks a claim whose run environment lists changed between assembly and the
 // finish transaction (a create, rotation, delete, disable or enable). Transient: the run
@@ -4939,6 +4949,10 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	owned, err := s.runOwnedByWorker(ctx, runID, wkr)
 	if err != nil {
 		return store.Run{}, false, err
+	}
+
+	if owned.Kind == runkind.EvalTrial {
+		return s.setEvalTrialState(ctx, wkr, owned, req)
 	}
 
 	if (req.RecoveryDetail == nil || *req.RecoveryDetail != RecoveryDetailSourceEndDeclined) && ownerHoldRefusesReport(owned, req) {
@@ -8193,14 +8207,38 @@ func (s *Service) DeleteWorker(ctx context.Context, userID, workerID uuid.UUID) 
 // deleteWorkerGuarded is one guarded delete attempt for DeleteWorker: the active-runs and
 // custody refusals, then the owner-scoped DELETE. It returns the deleted row count.
 func (s *Service) deleteWorkerGuarded(ctx context.Context, userID, workerID uuid.UUID) (int64, error) {
-	active, err := s.q.CountWorkerNonTerminalRuns(ctx, store.CountWorkerNonTerminalRunsParams{
+	q := s.q
+	var tx pgx.Tx
+	if s.txBeginner != nil {
+		var err error
+		tx, err = s.beginReadCommitted(ctx)
+		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		// Claim locks the worker before assigning a run. Check for active runs
+		// in a separate statement after acquiring that same lock.
+		queries := store.New(tx)
+		q = queries
+		_, err = queries.GetWorkerForOwnerForUpdate(ctx, store.GetWorkerForOwnerForUpdateParams{
+			WorkerID: workerID,
+			OwnerID:  userID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, ErrWorkerNotFound
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+	active, err := q.CountWorkerNonTerminalRuns(ctx, store.CountWorkerNonTerminalRunsParams{
 		WorkerID: pgconv.UUID(workerID), UserID: userID,
 	})
 	if err != nil {
 		return 0, err
 	}
 	if active > 0 {
-		rows, err := s.q.ListWorkerNonTerminalRuns(ctx, store.ListWorkerNonTerminalRunsParams{
+		rows, err := q.ListWorkerNonTerminalRuns(ctx, store.ListWorkerNonTerminalRunsParams{
 			WorkerID: pgconv.UUID(workerID), UserID: userID,
 		})
 		if err != nil {
@@ -8212,7 +8250,7 @@ func (s *Service) deleteWorkerGuarded(ctx context.Context, userID, workerID uuid
 	// returns 0 here and falls through to the owner-scoped DeleteWorkerForUser → 404, instead
 	// of leaking the worker's existence + hold count as a 409. Every other sibling check in
 	// this method is owner-scoped for the same reason.
-	holds, err := s.q.CountOpenCustodyHoldsForWorker(ctx, store.CountOpenCustodyHoldsForWorkerParams{
+	holds, err := q.CountOpenCustodyHoldsForWorker(ctx, store.CountOpenCustodyHoldsForWorkerParams{
 		WorkerID: workerID,
 		UserID:   userID,
 	})
@@ -8222,7 +8260,7 @@ func (s *Service) deleteWorkerGuarded(ctx context.Context, userID, workerID uuid
 	if holds > 0 {
 		// #3921: name the blocking holds (same predicate as the count, capped). A listing
 		// failure is returned as-is (500), mirroring the active-runs listing above.
-		list, err := s.q.ListOpenCustodyHoldsForWorker(ctx, store.ListOpenCustodyHoldsForWorkerParams{
+		list, err := q.ListOpenCustodyHoldsForWorker(ctx, store.ListOpenCustodyHoldsForWorkerParams{
 			WorkerID: workerID,
 			UserID:   userID,
 		})
@@ -8233,7 +8271,11 @@ func (s *Service) deleteWorkerGuarded(ctx context.Context, userID, workerID uuid
 	}
 	// PRD #4206: an unsettled hibernation cache prune keeps its claim fence until settled, and the
 	// delete query repeats the predicate so a concurrent attempt cannot slip past this read.
-	return s.q.DeleteWorkerForUser(ctx, store.DeleteWorkerForUserParams{ID: workerID, UserID: userID})
+	n, err := q.DeleteWorkerForUser(ctx, store.DeleteWorkerForUserParams{ID: workerID, UserID: userID})
+	if err == nil && n > 0 && tx != nil {
+		err = tx.Commit(ctx)
+	}
+	return n, err
 }
 
 // CreateRun queues a manually-started run from a board card. The issue must be a
@@ -9243,6 +9285,10 @@ func (s *Service) AdminRunOutcomesPerUser(ctx context.Context) ([]store.AdminRun
 
 // SubmitInputResult reports how a steering input was handled.
 type SubmitInputResult struct {
+	// AlreadyLanded is true when a Slack gate claim's verdict (SubmitInputOptions.ClientRef) had
+	// already been committed by an earlier attempt: the write hit the client_ref unique index and
+	// ID/CreatedAt name the existing input. It is a success; nothing new was written.
+	AlreadyLanded bool
 	// ServerSide is true when a cancel/reject was applied directly because no
 	// live poller would ever consume it.
 	ServerSide bool

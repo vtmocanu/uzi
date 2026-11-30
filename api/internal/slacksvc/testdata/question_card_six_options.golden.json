@@ -1,0 +1,43 @@
+[
+  {
+    "type": "section",
+    "text": {
+      "type": "mrkdwn",
+      "text": "*The run needs your answer.* Press Answer…, or reply in this thread."
+    }
+  },
+  {
+    "type": "section",
+    "text": {
+      "type": "mrkdwn",
+      "text": "Pick one\nSuggested answers (or your own words):\n• Option 0: About 0\n• Option 1: About 1\n• Option 2: About 2\n• Option 3: About 3\n• Option 4: About 4\n• Option 5: About 5"
+    }
+  },
+  {
+    "type": "actions",
+    "block_id": "slack_question_actions",
+    "elements": [
+      {
+        "type": "button",
+        "text": {
+          "type": "plain_text",
+          "text": "Answer…",
+          "emoji": false
+        },
+        "action_id": "slack_q_answer",
+        "value": "{\"run_id\":\"11111111-2222-4333-8444-555555555555\",\"question_id\":\"q-1\",\"d\":\"963886b273421099\"}",
+        "style": "primary"
+      }
+    ]
+  },
+  {
+    "type": "context",
+    "block_id": "slack_question_link",
+    "elements": [
+      {
+        "type": "mrkdwn",
+        "text": "\u003chttps://uzi.example/runs/11111111-2222-4333-8444-555555555555|Answer in uzi instead\u003e"
+      }
+    ]
+  }
+]

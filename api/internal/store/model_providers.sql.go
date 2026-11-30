@@ -1692,6 +1692,10 @@ WHERE rev.provider_id = $1
         SELECT 1 FROM runs r
          WHERE r.model_provider_id = rev.provider_id
            AND r.model_provider_revision = rev.revision)
+  AND NOT EXISTS (
+        SELECT 1 FROM eval_candidates c
+         WHERE c.provider_id = rev.provider_id
+           AND c.provider_revision = rev.revision)
 `
 
 type PruneModelProviderRevisionsParams struct {
@@ -1699,9 +1703,9 @@ type PruneModelProviderRevisionsParams struct {
 	OwnerUserID uuid.UUID `json:"owner_user_id"`
 }
 
-// Deletes the provider's non-current revisions that NO run row references (any status). Its own
-// statement after the edit commit, never inside the edit transaction: a run-create that froze the
-// previous revision before the edit committed is visible to this statement by then.
+// Deletes non-current revisions without a run or eval candidate reference (any status).
+// Run this after the edit commits so a run or draft that froze the previous revision
+// under LockModelProviderForShare is visible to this statement.
 func (q *Queries) PruneModelProviderRevisions(ctx context.Context, arg PruneModelProviderRevisionsParams) (int64, error) {
 	result, err := q.db.Exec(ctx, pruneModelProviderRevisions, arg.ProviderID, arg.OwnerUserID)
 	if err != nil {
@@ -1721,10 +1725,14 @@ WHERE rev.provider_id = $1
         SELECT 1 FROM runs r
          WHERE r.model_provider_id = rev.provider_id
            AND r.model_provider_revision = rev.revision)
+  AND NOT EXISTS (
+        SELECT 1 FROM eval_candidates c
+         WHERE c.provider_id = rev.provider_id
+           AND c.provider_revision = rev.revision)
 `
 
-// Deletes a shared definition's non-current revisions that NO run row references, as
-// PruneModelProviderRevisions does for a personal one: its own statement after the edit commit.
+// Applies the same run and eval candidate retention as PruneModelProviderRevisions.
+// Run this after the edit commits.
 // Authorized caller: admin edit.
 func (q *Queries) PruneSharedModelProviderRevisions(ctx context.Context, id uuid.UUID) (int64, error) {
 	result, err := q.db.Exec(ctx, pruneSharedModelProviderRevisions, id)

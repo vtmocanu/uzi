@@ -63,6 +63,14 @@ func (f *FakeClient) ListRepoEnv(_ context.Context, repoID string) (apitypes.Run
 	return f.RepoEnvResult, nil
 }
 
+func (f *FakeClient) ListMyEnv(_ context.Context) (apitypes.RunEnvListDTO, error) {
+	f.ListMyEnvCalls++
+	if f.Err != nil {
+		return apitypes.RunEnvListDTO{}, f.Err
+	}
+	return f.MyEnvResult, nil
+}
+
 func (f *FakeClient) GetProjectSyncStatus(_ context.Context, repoID string) (ProjectSyncStatus, error) {
 	f.LastProjectSyncStatusRepoID = repoID
 	if f.GetProjectSyncStatusErr != nil {

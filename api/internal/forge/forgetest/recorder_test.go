@@ -31,6 +31,25 @@ func TestRecorderFormatsArgumentsDeterministically(t *testing.T) {
 	}
 }
 
+type commitLookupStub struct{ BaseFake }
+
+func (*commitLookupStub) LookupCommit(_ context.Context, _ int64, sha string) (string, error) {
+	return sha, nil
+}
+
+func TestRecorderLookupCommit(t *testing.T) {
+	const sha = "1111111111111111111111111111111111111111"
+	rec := NewRecorder(&commitLookupStub{})
+	got, err := rec.LookupCommit(context.Background(), 42, sha)
+	if err != nil || got != sha {
+		t.Fatalf("LookupCommit = (%q, %v), want %q", got, err, sha)
+	}
+	want := []string{`LookupCommit(42, "1111111111111111111111111111111111111111")`}
+	if calls := rec.Calls(); !slices.Equal(calls, want) {
+		t.Fatalf("calls = %q, want %q", calls, want)
+	}
+}
+
 func TestRecorderFormatMapAndUnformattable(t *testing.T) {
 	type hidden struct{ n int }
 	if got, want := formatArg(reflectValue(hidden{3})), "{n:<unformattable int>}"; got != want {

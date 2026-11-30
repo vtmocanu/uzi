@@ -1494,6 +1494,10 @@ describe("m2 accounting-only status", () => {
     const r = render(<RunEventRow msg={msg({ seq: 1, kind: "summary_usage", payload: { pass: "plan", model_usage: {} } })} live />);
     expect(r.container.firstChild).toBeNull();
   });
+  it("renders no row for a codex_usage_checkpoint status", () => {
+    const r = render(<RunEventRow msg={msg({ seq: 1, kind: "status", agent: "cross-checker", payload: { event: "codex_usage_checkpoint", subtype: "cross_check", modelUsage: {} } })} live />);
+    expect(r.container.firstChild).toBeNull();
+  });
   it("keeps text carrying the same event name", () => {
     const r = render(<RunEventRow msg={msg({ seq: 1, kind: "text", payload: { event: "codex_response_usage", text: "visible prose" } })} live />);
     expect(r.getByText("visible prose")).toBeTruthy();

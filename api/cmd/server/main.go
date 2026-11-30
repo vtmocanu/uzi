@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,12 +13,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -490,6 +491,10 @@ func run() error {
 	// during an open gate, or a coalesced ephemeral otherwise. Same ownership-checked
 	// submitter as the gatekeeper.
 	slackReplier := slacksvc.NewReplier(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
+	// ONE per-Slack-user flood window shared by thread replies and the interactive path
+	// (question actions, modal opens, view submissions; PRD #4847).
+	slackLimiter := slacksvc.NewLimiter()
+	slackReplier.SetLimiter(slackLimiter)
 
 	// Per-user chat budget (PRD #39): a spend guard on chat create + message posts.
 	// Created here (ahead of the other route limiters) because the Slack chat opener
@@ -530,9 +535,24 @@ func run() error {
 	// Inbound Block Kit actions fan out through an InboundMux to the linker (Confirm
 	// / Not-me) and the gatekeeper (gate buttons); message.im thread replies go to
 	// the replier.
+	// Question card buttons and the Answer modal (PRD #4847 module 2): a fourth InboundMux
+	// member for the slack_q_* actions and the uzi_answer view handler. The modal opener is
+	// the Interactive that routes to it, so it is wired after that is built.
+	slackGateModals := slacksvc.NewGateModals(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
+	slackQuestions := slacksvc.NewQuestionActions(q, gateSubmitter{wsvc, q}, slackPoster,
+		settingsCache.PublicBaseURL, slackLimiter, slog.Default())
+	slackInteractive := newSlackInbound(
+		slacksvc.InboundMux{slackLinker, slackGate, slackChatActions, slackQuestions},
+		slackLimiter, slackViewRouter(slackQuestions, slackGateModals), slackPoster)
+	slackQuestions.SetModalOpener(slackInteractive)
+	// Request changes and Reject open modals instead of entering a pending reply state (PRD
+	// #4847 module 3); the gatekeeper draws on the shared flood window and opens them through
+	// the Interactive that routes their submissions.
+	slackGate.SetLimiter(slackLimiter)
+	slackGate.SetModalOpener(slackInteractive)
 	slackManager := slacksvc.NewManager(settingsCache, slacksvc.Config{
 		HTTPTimeout: cfg.SlackHTTPTimeout,
-		Inbound:     slacksvc.InboundMux{slackLinker, slackGate, slackChatActions},
+		Inbound:     slackInteractive,
 		Messages:    slackReplier,
 		OnConnected: slackLinker.AutoMatch,
 	})
@@ -740,6 +760,11 @@ func run() error {
 		// reason and the fix command, computed by the same weeklylimit function the run DTO uses.
 		slacksvc.WithWeeklyLimit(weeklyLimits.ForRunID),
 	)
+	// An accepted threaded answer asks the notifier to refresh the question card (PRD #4847).
+	slackReplier.SetQuestionCardPublisher(slackNotifier)
+	slackQuestions.SetQuestionCardPublisher(slackNotifier)
+	// A re-card or close reconciles a stuck Slack gate claim first (PRD #4847 module 3).
+	slackNotifier.SetGateClaimer(gateSubmitter{wsvc, q})
 	// Notifications write seam (PRD #46 M2): the one place that creates notification
 	// rows. It persists the row first, then delivers best-effort through slackNotifier
 	// (reusing its per-user opt-in gating + drain goroutine via a separate queue). The
@@ -1926,11 +1951,10 @@ func (g gateSubmitter) GetRun(ctx context.Context, userID, runID uuid.UUID) (sto
 	return g.svc.GetRun(ctx, userID, runID)
 }
 
-// SubmitInput adapts the Slack gate's reject/revise paths (and the replier's follow_up) to the
-// run service. Approve goes through SubmitApproval (which carries the agent source); this
-// carries no selection (reject_plan / revise_plan / follow_up — never approve_plan from the
-// gate). expectedGateRevision is the revision of the Slack card the verdict came from (PRD
-// #1795 M5); nil (a legacy card, a follow_up) keeps the unbound pre-#1795 behaviour.
+// SubmitInput adapts the replier's non-verdict inputs (follow_up) to the run service.
+// No Slack gate verdict uses it: approve, reject and revise go through the claim
+// (SubmitClaimedGate, PRD #4847). It carries no selection. expectedGateRevision binds an input
+// to a card's revision (PRD #1795 M5); nil (a follow_up) keeps the unbound behaviour.
 func (g gateSubmitter) SubmitInput(ctx context.Context, userID, runID uuid.UUID, kind, body string, expectedGateRevision *int64) error {
 	_, err := g.svc.SubmitInputWithOptions(ctx, userID, runID, kind, body, nil,
 		workersvc.SubmitInputOptions{ExpectedGateRevision: expectedGateRevision})
@@ -1983,47 +2007,220 @@ func translateGateSubmitErr(err error) error {
 	return err
 }
 
-// SubmitAnswer adapts the Slack clarification reply (PRD #88 M3): the replier passes
-// the question id it derived from the thread plus the reply text, and the JSON body is
-// built HERE from workersvc.AnswerBody — the same type the web and CLI paths marshal.
-//
-// That is the point of routing it through main rather than letting slacksvc marshal
-// its own struct: the wire shape is declared exactly once, so Slack cannot drift into
-// a second contract for the same input kind. It is the same trade SubmitApproval makes
-// above, for the same reason — keeping the translation here keeps slacksvc free of a
-// workersvc import.
-//
-// The two sentinels are translated for the same reason ErrInvalidSelection is: the run
-// can leave the question between the replier reading its status and this call landing,
-// and a silent drop would leave the user with neither a ✅ nor an explanation.
-func (g gateSubmitter) SubmitAnswer(ctx context.Context, userID, runID uuid.UUID, questionID, text string) error {
-	body, err := answerInputBody(questionID, text)
-	if err != nil {
-		return err
+// slackViewRouter registers the modal submission handlers by callback_id: the Answer modal on
+// the question handler, and the Request-changes and Reject modals on the gate-modal handler
+// (PRD #4847).
+func slackViewRouter(questions, gates slacksvc.ViewHandler) slacksvc.ViewRouter {
+	return slacksvc.ViewRouter{
+		slacksvc.CallbackAnswer: questions,
+		slacksvc.CallbackRevise: gates,
+		slacksvc.CallbackReject: gates,
 	}
-	_, err = g.svc.SubmitInput(ctx, userID, runID, "answer", string(body), nil)
-	switch {
-	case errors.Is(err, workersvc.ErrStaleAnswer):
-		return slacksvc.ErrAnswerStale
-	case errors.Is(err, workersvc.ErrRunNotAwaitingInput):
-		return slacksvc.ErrNotAwaitingInput
+}
+
+// Slack plan-gate claim adapter (PRD #4847 m4): slacksvc.GateClaimer over the store and workersvc.
+var _ slacksvc.GateClaimer = gateSubmitter{}
+
+// ClaimGate is the atomic anchor claim (store.ClaimSlackRunGate); no row means it was lost.
+func (g gateSubmitter) ClaimGate(ctx context.Context, req slacksvc.GateClaimRequest) (store.SlackRunMessage, bool, error) {
+	msg, err := g.q.ClaimSlackRunGate(ctx, store.ClaimSlackRunGateParams{
+		Kind: req.Kind, ClaimID: req.ClaimID, RunID: req.RunID, GateTs: req.GateTS,
+		GateRevision: req.GateRevision, Allowed: req.Allowed,
+	})
+	return msg, wroteRow(err), claimWriteErr(err)
+}
+
+// SubmitClaimedGate writes the claimed verdict through the service's transactional gate path,
+// fenced by SlackGatePrecondition and correlated by the claim id as the input's client_ref.
+func (g gateSubmitter) SubmitClaimedGate(ctx context.Context, req slacksvc.GateSubmitRequest) error {
+	return submitClaimedGate(ctx, req, g.svc.SubmitInputWithOptions)
+}
+
+// claimedGateSubmitFunc is workersvc.Service.SubmitInputWithOptions, the seam a test fakes.
+type claimedGateSubmitFunc func(ctx context.Context, userID, runID uuid.UUID, kind, body string, sel *workersvc.AgentSelection, opts workersvc.SubmitInputOptions) (workersvc.SubmitInputResult, error)
+
+// submitClaimedGate builds the claimed write's options (Precondition bound to the anchor
+// coordinates and claim, ClientRef == claim id) and submits through submit.
+func submitClaimedGate(ctx context.Context, req slacksvc.GateSubmitRequest, submit claimedGateSubmitFunc) error {
+	opts := workersvc.SubmitInputOptions{
+		ExpectedGateRevision: req.ExpectedGateRevision,
+		Precondition:         workersvc.SlackGatePrecondition(req.ChannelID, req.RootTS, req.GateTS, req.GateRevision, req.ClaimID),
+		ClientRef:            req.ClaimID,
+	}
+	var (
+		kind string
+		sel  *workersvc.AgentSelection
+	)
+	switch req.Kind {
+	case slacksvc.GateClaimApprove:
+		kind, sel = "approve_plan", &workersvc.AgentSelection{Source: req.Source, Exclusions: []string{}}
+	case slacksvc.GateClaimRevise:
+		kind = "revise_plan"
+	case slacksvc.GateClaimReject:
+		kind = "reject_plan"
+	default:
+		return fmt.Errorf("unknown gate claim kind %q", req.Kind)
+	}
+	body := req.Body
+	if kind == "approve_plan" {
+		body = ""
+	}
+	_, err := submit(ctx, req.UserID, req.RunID, kind, body, sel, opts)
+	return translateClaimedGateErr(err)
+}
+
+func (g gateSubmitter) SettleGateClaim(ctx context.Context, runID, claimID uuid.UUID) (store.SlackRunMessage, bool, error) {
+	msg, err := g.q.SettleSlackRunGateClaim(ctx, store.SettleSlackRunGateClaimParams{RunID: runID, ClaimID: claimID})
+	return msg, wroteRow(err), claimWriteErr(err)
+}
+
+func (g gateSubmitter) RestoreGateClaim(ctx context.Context, runID, claimID uuid.UUID) (store.SlackRunMessage, bool, error) {
+	msg, err := g.q.RestoreSlackRunGateClaim(ctx, store.RestoreSlackRunGateClaimParams{RunID: runID, ClaimID: claimID})
+	return msg, wroteRow(err), claimWriteErr(err)
+}
+
+func (g gateSubmitter) ClearGateClaim(ctx context.Context, runID, claimID uuid.UUID) (store.SlackRunMessage, bool, error) {
+	msg, err := g.q.ClearSlackRunGateClaim(ctx, store.ClearSlackRunGateClaimParams{RunID: runID, ClaimID: claimID})
+	return msg, wroteRow(err), claimWriteErr(err)
+}
+
+// wroteRow and claimWriteErr split a fenced :one write's error: pgx.ErrNoRows is "the fence
+// refused, nothing written", not a failure.
+func wroteRow(err error) bool { return err == nil }
+
+func claimWriteErr(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
 	}
 	return err
 }
 
-// answerInputBody encodes a Slack reply as the `answer` steering-input body. Split out
-// of SubmitAnswer so the two claims it makes are testable without a run service:
+// ReconcileGateClaim runs workersvc.ReconcileSlackGateClaim and maps its outcome.
+func (g gateSubmitter) ReconcileGateClaim(ctx context.Context, runID, claimID uuid.UUID) (slacksvc.GateReconcileResult, error) {
+	r, err := g.svc.ReconcileSlackGateClaim(ctx, runID, claimID)
+	if err != nil {
+		return slacksvc.GateReconcileResult{}, translateClaimedGateErr(err)
+	}
+	out := map[workersvc.GateReconcileOutcome]slacksvc.GateReconcileOutcome{
+		workersvc.GateReconcileNoClaim:  slacksvc.GateReconcileNoClaim,
+		workersvc.GateReconcileSettled:  slacksvc.GateReconcileSettled,
+		workersvc.GateReconcileRestored: slacksvc.GateReconcileRestored,
+		workersvc.GateReconcileCleared:  slacksvc.GateReconcileCleared,
+		workersvc.GateReconcilePending:  slacksvc.GateReconcilePending,
+	}[r.Outcome]
+	return slacksvc.GateReconcileResult{Outcome: out, Row: r.Row, ClaimKind: r.ClaimKind, InputKind: r.InputKind}, nil
+}
+
+// translateClaimedGateErr classifies a claimed-gate write for the Slack handlers:
 //
-//   - the reply lands as EXACTLY ONE answer, at index 0. The worker aligns answers with
-//     the question payload's `questions` array, so a card carrying several questions
-//     shows the rest as unanswered to the lead. That is deliberate — repeating one
-//     message's prose under every question would assert it answers each of them, and a
-//     lead that re-asks is a visible failure where a wrong assumption is a silent one.
-//   - the question id passes through UNMODIFIED. It is compared for equality against
-//     runs.open_question_id and never parsed for meaning, so anything that trimmed,
-//     normalised or defaulted it here would break the identity guard silently.
-func answerInputBody(questionID, text string) ([]byte, error) {
-	return json.Marshal(workersvc.AnswerBody{QuestionID: questionID, Answers: []string{text}})
+//   - nil: the verdict landed (an earlier attempt's commit included).
+//   - slacksvc.ErrGateCommitUncertain: COMMIT returned an error (any error). Checked first, so a
+//     pgx or pg cause can never be read as a definite failure.
+//   - slacksvc.ErrGateNotWritten (also matching the specific slacksvc sentinel when one exists):
+//     a typed failure raised before COMMIT was issued, including statement-raised lock_timeout
+//     and statement_timeout. Nothing was written.
+//   - anything else (a context deadline, a transport error) passes through unclassified and must
+//     be treated as uncertain by the caller.
+func translateClaimedGateErr(err error) error {
+	var mismatch *workersvc.GateRevisionMismatchError
+	notWritten := func(specific error) error {
+		if specific == nil {
+			return fmt.Errorf("%w: %w", slacksvc.ErrGateNotWritten, err)
+		}
+		return errors.Join(slacksvc.ErrGateNotWritten, specific, err)
+	}
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, workersvc.ErrCommitUncertain):
+		return fmt.Errorf("%w: %w", slacksvc.ErrGateCommitUncertain, err)
+	case errors.As(err, &mismatch):
+		return notWritten(slacksvc.ErrGateRevisionMismatch)
+	case errors.Is(err, workersvc.ErrGateClaimLost):
+		return notWritten(slacksvc.ErrGateClaimLost)
+	case errors.Is(err, workersvc.ErrPlanRevisionPending):
+		return notWritten(slacksvc.ErrPlanRevisionPending)
+	case errors.Is(err, workersvc.ErrReviseCapReached):
+		return notWritten(slacksvc.ErrReviseCapReached)
+	case errors.Is(err, workersvc.ErrInvalidSelection):
+		return notWritten(slacksvc.ErrSelectionRejected)
+	case errors.Is(err, workersvc.ErrRunTerminal), errors.Is(err, workersvc.ErrRunNotFound),
+		// Transaction setup (BEGIN, SET LOCAL, the initial run lock) failed before any write.
+		errors.Is(err, workersvc.ErrGateTxNotStarted),
+		errors.Is(err, workersvc.ErrCapabilityUnmet), errors.Is(err, workersvc.ErrReconciliationRequired),
+		errors.Is(err, workersvc.ErrSemanticGateMismatch), errors.Is(err, workersvc.ErrGateClaimNotApplicable),
+		// The plan's milestones moved under the approve: refused before COMMIT while the run can
+		// still be at the claimed revision, so the claim is restored (PRD #4847 D15), not kept as
+		// a superseded gate.
+		errors.Is(err, workersvc.ErrApprovalMilestonesMoved),
+		isStatementTimeout(err):
+		return notWritten(nil)
+	}
+	return err
+}
+
+// isStatementTimeout reports a lock_timeout (55P03) or statement_timeout (57014 "statement
+// timeout") raised by a statement. Both fire before COMMIT is issued, so the transaction never
+// committed. A 57014 from a client-side cancel is not matched: that stays unclassified.
+func isStatementTimeout(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	return pgErr.Code == "55P03" || (pgErr.Code == "57014" && strings.Contains(pgErr.Message, "statement timeout"))
+}
+
+// SubmitAnswers adapts the Slack clarification answer (PRD #88 M3, PRD #4847 module 2) to
+// workersvc.SubmitAnswers. The wire body is built inside workersvc from its own AnswerBody,
+// so Slack cannot drift into a second contract for the same input kind, and slacksvc stays
+// free of a workersvc import.
+//
+// The question id and the answers pass through UNMODIFIED: the id is compared for equality
+// against runs.open_question_id and never parsed for meaning, and answers are index-aligned
+// with the question payload (the replier sends exactly one, at index 0, deliberately: repeating
+// one message under every question would assert it answers each).
+//
+// The anchor coordinates become a workersvc Precondition that runs under the run lock: it
+// locks the run's slack_run_messages row and refuses unless channel, root, question ts and
+// question id still match, so an answer written against a card a re-card replaced is refused.
+//
+// The run can leave the question between the replier reading its status and this call
+// landing, so the sentinels are translated rather than letting a silent drop leave the user
+// with neither a check nor an explanation.
+func (g gateSubmitter) SubmitAnswers(ctx context.Context, userID, runID uuid.UUID, questionID string, answers []string, opts slacksvc.AnswerOptions) error {
+	mode := workersvc.AnswerRequired
+	if opts.Mode == slacksvc.AnswerRecordOnly {
+		mode = workersvc.AnswerRecordOnly
+	}
+	_, err := g.svc.SubmitAnswers(ctx, userID, runID, questionID, answers, workersvc.AnswerOptions{
+		Precondition: workersvc.SlackAnswerAnchorPrecondition(opts.ChannelID, opts.RootTS, opts.QuestionTS, opts.QuestionID, opts.QuestionDigest),
+		Mode:         mode,
+		Label:        opts.Label,
+	})
+	return translateAnswerErr(err)
+}
+
+// translateAnswerErr maps workersvc's answer sentinels onto slacksvc's. ErrCommitUncertain is
+// checked first: it wraps the underlying commit error, which must never be read as any other
+// outcome.
+func translateAnswerErr(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, workersvc.ErrCommitUncertain):
+		return slacksvc.ErrAnswerUncertain
+	case errors.Is(err, workersvc.ErrAnswerAlreadySubmitted):
+		return slacksvc.ErrAnswerAlreadySubmitted
+	case errors.Is(err, workersvc.ErrAnswerCardReplaced):
+		return slacksvc.ErrAnswerCardReplaced
+	case errors.Is(err, workersvc.ErrStaleAnswer):
+		return slacksvc.ErrAnswerStale
+	case errors.Is(err, workersvc.ErrRunNotAwaitingInput):
+		return slacksvc.ErrNotAwaitingInput
+	case errors.Is(err, workersvc.ErrInvalidAnswer):
+		return slacksvc.ErrAnswerInvalid
+	}
+	return err
 }
 
 // LiveChatForUser adapts the Slack chat opener's Decision 3 refusal to the run
@@ -2086,7 +2283,7 @@ func (g gateSubmitter) ContinueChat(ctx context.Context, userID, runID uuid.UUID
 // (PRD #191 Decision 5): it rides SubmitChatMessage (turn cap + terminal 409 enforced
 // at the boundary), drops the result the replier does not use, and translates the two
 // user-facing sentinels into the slacksvc ones so the replier can say which happened —
-// the same translate-in-main pattern SubmitInput/SubmitApproval/SubmitAnswer use to
+// the same translate-in-main pattern SubmitInput/SubmitApproval/SubmitAnswers use to
 // keep slacksvc free of a workersvc import.
 func (g gateSubmitter) SubmitChatMessage(ctx context.Context, userID, runID uuid.UUID, message string) error {
 	_, err := g.svc.SubmitChatMessage(ctx, userID, runID, message)
