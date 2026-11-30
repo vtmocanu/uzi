@@ -2,6 +2,7 @@ package stats_test
 
 import (
 	"math"
+	"math/big"
 	"reflect"
 	"testing"
 
@@ -32,23 +33,27 @@ func TestBootstrapPaired(t *testing.T) {
 	seed := [32]byte{42}
 	for _, tc := range []struct {
 		name        string
-		differences []float64
+		differences []int64
 		mean        float64
-		separated   bool
+		direction   int
 	}{
-		{"two issues", []float64{2, 4}, 3, false},
-		{"positive", []float64{1, 2, 3}, 2, true},
-		{"negative", []float64{-1, -2, -3}, -2, true},
-		{"touches zero", []float64{0, 1, 2}, 1, false},
-		{"straddles zero", []float64{-1, 0, 1}, 0, false},
+		{"two issues", []int64{2, 4}, 3, 0},
+		{"positive", []int64{1, 2, 3}, 2, 1},
+		{"negative", []int64{-1, -2, -3}, -2, -1},
+		{"touches zero", []int64{0, 1, 2}, 1, 0},
+		{"straddles zero", []int64{-1, 0, 1}, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := stats.Bootstrap(tc.differences, seed)
-			if got.N != len(tc.differences) || got.Mean == nil || *got.Mean != tc.mean ||
-				got.Separated() != tc.separated || (got.Interval != nil) != (got.N >= 3) {
+			differences := make([]*big.Rat, 0, len(tc.differences))
+			for _, difference := range tc.differences {
+				differences = append(differences, big.NewRat(difference, 1))
+			}
+			got := stats.Bootstrap(differences, seed)
+			if got.N != len(differences) || got.Mean == nil || *got.Mean != tc.mean ||
+				got.Direction() != tc.direction || (got.Interval != nil) != (got.N >= 3) {
 				t.Fatalf("unexpected result: %+v", got)
 			}
-			if !reflect.DeepEqual(got, stats.Bootstrap(tc.differences, seed)) {
+			if !reflect.DeepEqual(got, stats.Bootstrap(differences, seed)) {
 				t.Fatal("fixed seed did not reproduce the interval")
 			}
 		})

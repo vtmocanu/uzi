@@ -81,7 +81,7 @@ func compareIssues(result Comparison, evals map[uuid.UUID]*comparisonEval, ids [
 			return 0
 		}
 	})
-	var quality, cost, active []float64
+	var quality, cost, active []*big.Rat
 	var issueValues [][2]stats.IssueValues
 	passPairs := 0
 	for _, issue := range issues {
@@ -268,21 +268,20 @@ func (m *comparisonMean) mean() *big.Rat {
 	return new(big.Rat).Quo(&m.sum, big.NewRat(int64(m.n), 1))
 }
 
-func appendPairedDifference(differences []float64, a, b comparisonMean) []float64 {
+func appendPairedDifference(differences []*big.Rat, a, b comparisonMean) []*big.Rat {
 	if a.n == 0 || b.n == 0 {
 		return differences
 	}
 	aMean, bMean := a.mean(), b.mean()
-	difference, _ := aMean.Sub(aMean, bMean).Float64()
-	return append(differences, difference)
+	return append(differences, aMean.Sub(aMean, bMean))
 }
 
-func (c *Comparison) metric(differences []float64, seed [32]byte, higherIsBetter bool) ComparisonMetric {
+func (c *Comparison) metric(differences []*big.Rat, seed [32]byte, higherIsBetter bool) ComparisonMetric {
 	metric := ComparisonMetric{Paired: stats.Bootstrap(differences, seed), Status: "insufficient data"}
-	if metric.Separated() {
+	if direction := metric.Direction(); direction != 0 {
 		metric.Status = "separated"
 		better := 1
-		if (*metric.Mean > 0) == higherIsBetter {
+		if (direction > 0) == higherIsBetter {
 			better = 0
 		}
 		metric.BetterCandidate = c.Candidates[better].Label

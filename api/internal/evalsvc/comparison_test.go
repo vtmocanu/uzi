@@ -3,6 +3,7 @@ package evalsvc
 import (
 	"context"
 	"errors"
+	"math/big"
 	"reflect"
 	"strings"
 	"testing"
@@ -362,12 +363,28 @@ func TestCompareEqualDecimalCosts(t *testing.T) {
 			}
 		}
 	}
-	var differences []float64
+	var differences []*big.Rat
 	for range 3 {
 		differences = appendPairedDifference(differences, left.cost, right.cost)
 	}
 	metric := (&Comparison{}).metric(differences, [32]byte{}, false)
 	if metric.Mean == nil || *metric.Mean != 0 || metric.Status != "insufficient data" || metric.BetterCandidate != "" {
 		t.Fatalf("equal decimal means should tie: %+v", metric)
+	}
+}
+
+func TestCompareBootstrapExactZeroEndpoint(t *testing.T) {
+	var ids []uuid.UUID
+	var differences []*big.Rat
+	for i, cents := range []int64{-30, 40, 90, 90} {
+		ids = append(ids, uuid.UUID{15: byte(i + 1)})
+		var left, right comparisonMean
+		left.add(big.NewRat(100+cents, 100))
+		right.add(big.NewRat(1, 1))
+		differences = appendPairedDifference(differences, left, right)
+	}
+	got := (&Comparison{Candidates: [2]ComparisonCandidate{{Label: "a"}, {Label: "b"}}}).metric(differences, comparisonSeed(ids), false)
+	if got.Interval == nil || got.Interval.Lower != 0 || got.Status != "insufficient data" || got.BetterCandidate != "" {
+		t.Fatalf("expected an interval touching zero with no better candidate, got %+v (interval %+v)", got, got.Interval)
 	}
 }
