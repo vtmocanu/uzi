@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readdirSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { deflateSync } from "node:zlib";
 
 import { createHoldoutStager } from "../src/eval-holdout-stage.js";
 
@@ -51,7 +53,9 @@ async function fixture(t: TestContext, format = "sha1") {
     return git(["hash-object", "-t", "commit", "-w", "--literally", "--stdin"],
       `tree ${oid}\nauthor Test <test@example.org> 1 +0000\ncommitter Test <test@example.org> 1 +0000\n\nraw\n`);
   };
-  return { root, repo, stagePath, gitDir, git, write, commit, stager, rawCommit };
+  const objects = path.join(gitDir, "objects");
+  const loosePath = (oid: string) => path.join(objects, oid.slice(0, 2), oid.slice(2));
+  return { root, repo, stagePath, gitDir, git, write, commit, stager, rawCommit, objects, loosePath };
 }
 
 test("stages the exact pinned objects and overlays files without exporting history", async t => {
@@ -205,20 +209,128 @@ test("checks the original blob's identity even when an overlay replaces it", asy
   const commit = f.commit();
   const original = f.git(["rev-parse", "HEAD:base"]);
   const different = f.git(["hash-object", "-w", "--stdin"], "modified");
-  const loosePath = (oid: string) => path.join(f.gitDir, "objects", oid.slice(0, 2), oid.slice(2));
-  await chmod(loosePath(original), 0o644);
-  await writeFile(loosePath(original), await readFile(loosePath(different)));
+  await chmod(f.loosePath(original), 0o644);
+  await writeFile(f.loosePath(original), await readFile(f.loosePath(different)));
   await assert.rejects(f.stager()({ commit, files: [{ path: "base", content: "owner" }] }), baseError);
   assert.deepEqual(await readdir(f.stagePath), []);
 });
 
-test("stages a SHA-256 commit from a packed object database and excludes overlapping invocations", async t => {
+test("stages a SHA-256 commit from loose objects and excludes overlapping invocations", async t => {
   const f = await fixture(t, "sha256");
   await f.write("packed", "data");
   const commit = f.commit();
-  f.git(["gc", "--prune=now"]);
   const staging = f.stager()({ commit, files: [] });
   await assert.rejects(f.stager()({ commit, files: [] }), precondition);
   await staging;
   assert.equal(await readFile(path.join(f.stagePath, "packed"), "utf8"), "data");
+});
+
+test("requires complete commit headers and accepts multiline extension headers", async t => {
+  const f = await fixture(t);
+  await f.write("base", "pinned");
+  f.commit();
+  const tree = `tree ${f.git(["rev-parse", "HEAD^{tree}"])}\n`;
+  const author = "author Test <test@example.org> 1 +0000\n";
+  const committer = "committer Test <test@example.org> 2 -0500\n";
+  const raw = (body: string) => f.git(["hash-object", "-t", "commit", "-w", "--literally", "--stdin"], body);
+  for (const body of [
+    tree,
+    tree + author + "\n",
+    tree + author + committer,
+    tree + "parent abc\n" + author + committer + "\n",
+    tree + "author Test test@example.org 1 +0000\n" + committer + "\n",
+    tree + author + "committer Test <test@example.org> x +0000\n\n",
+    tree + author + "committer Test <test@example.org> 2 +00\n\n",
+    tree + author + committer + " orphan continuation\n\n",
+    tree + author + committer + author + "\n",
+  ]) {
+    await assert.rejects(f.stager()({ commit: raw(body), files: [] }), baseError);
+    assert.deepEqual(await readdir(f.stagePath), []);
+  }
+  const commit = raw(tree + `parent ${"1".repeat(40)}\n` + author + committer +
+    "gpgsig -----BEGIN PGP SIGNATURE-----\n signature\n -----END PGP SIGNATURE-----\n\nmessage\n");
+  await f.stager()({ commit, files: [] });
+  assert.equal(await readFile(path.join(f.stagePath, "base"), "utf8"), "pinned");
+});
+
+test("refuses a packed-only base even when Git can resolve it", async t => {
+  const f = await fixture(t);
+  await f.write("base", "packed content");
+  const commit = f.commit();
+  f.git(["gc", "--prune=now"]);
+  await assert.rejects(stat(f.loosePath(commit)), { code: "ENOENT" });
+  assert.equal(f.git(["cat-file", "-t", commit]), "commit");
+  await assert.rejects(f.stager()({ commit, files: [] }), baseError);
+  assert.deepEqual(await readdir(f.stagePath), []);
+});
+
+test("refuses alternate storage and symlinks in loose-object paths", async t => {
+  const f = await fixture(t);
+  await f.write("base", "external content");
+  const commit = f.commit();
+  const oid = f.git(["rev-parse", "HEAD:base"]);
+  const destination = f.loosePath(oid);
+  const alternate = path.join(f.root, "alternate-objects");
+  const bucket = oid.slice(0, 2);
+  await mkdir(path.join(alternate, bucket), { recursive: true });
+  const outside = path.join(alternate, bucket, oid.slice(2));
+  await writeFile(outside, await readFile(destination));
+  await rm(destination);
+  await writeFile(path.join(f.objects, "info", "alternates"), alternate + "\n");
+  assert.equal(f.git(["cat-file", "-p", oid]), "external content");
+  const input = { commit, files: [] };
+  await assert.rejects(f.stager()(input), baseError);
+  await symlink(outside, destination);
+  await assert.rejects(f.stager()(input), baseError);
+  await rm(destination);
+  const localBucket = path.dirname(destination);
+  // Preserve any other objects that happen to share this fanout directory.
+  const movedBucket = path.join(f.root, "moved-bucket");
+  await rename(localBucket, movedBucket);
+  await writeFile(path.join(movedBucket, oid.slice(2)), await readFile(outside));
+  await symlink(movedBucket, localBucket);
+  await assert.rejects(f.stager()(input), baseError);
+  await rm(localBucket);
+  await rename(movedBucket, localBucket);
+  const movedObjects = path.join(f.root, "moved-objects");
+  await rename(f.objects, movedObjects);
+  await symlink(movedObjects, f.objects);
+  await assert.rejects(f.stager()(input), baseError);
+  assert.deepEqual(await readdir(f.stagePath), []);
+});
+
+test("validates the loose header and zlib framing and bounds compressed files", async t => {
+  const f = await fixture(t);
+  await f.write("base", "abc");
+  const commit = f.commit();
+  const blob = f.loosePath(f.git(["rev-parse", "HEAD:base"]));
+  const valid = await readFile(blob);
+  const input = { commit, files: [] };
+  await chmod(blob, 0o644);
+  for (const raw of ["blob 03\0abc", "blob 4\0abc", "tree 3\0abc"]) {
+    // Match the filename to the actual digest so header validation is tested
+    // independently of the OID check.
+    const oid = createHash("sha1").update(raw).digest("hex");
+    const loose = f.loosePath(oid);
+    await mkdir(path.dirname(loose), { recursive: true });
+    await writeFile(loose, deflateSync(raw));
+    const tree = Buffer.concat([Buffer.from("100644 base\0"), Buffer.from(oid, "hex")]);
+    await assert.rejects(f.stager()({ commit: f.rawCommit(tree), files: [] }), baseError);
+    assert.deepEqual(await readdir(f.stagePath), []);
+  }
+  for (const bad of [valid.subarray(0, -1), Buffer.concat([valid, Buffer.from("trailing bytes")])]) {
+    await writeFile(blob, bad);
+    await assert.rejects(f.stager()(input), baseError);
+    assert.deepEqual(await readdir(f.stagePath), []);
+  }
+  await writeFile(blob, Buffer.concat([valid, Buffer.alloc(1024)]));
+  await assert.rejects(f.stager({ readBytes: 512 })(input), budgetError);
+  assert.deepEqual(await readdir(f.stagePath), []);
+  await rm(blob);
+  await mkdir(blob);
+  await assert.rejects(f.stager()(input), baseError);
+  await rm(blob, { recursive: true });
+  await writeFile(blob, valid);
+  await f.stager()(input);
+  assert.equal(await readFile(path.join(f.stagePath, "base"), "utf8"), "abc");
 });

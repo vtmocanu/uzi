@@ -1,27 +1,19 @@
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { chmod, lstat, mkdir, open, opendir, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { toUSVString } from "node:util";
+import { promisify, toUSVString } from "node:util";
+import { inflate } from "node:zlib";
 
 const stagePath = "/var/lib/uzi-holdout/stage";
 const MiB = 1024 * 1024;
 const limits = { entries: 20_000, readBytes: 272 * MiB, stageBytes: 256 * MiB, timeoutMs: 180_000 };
 const activeStages = new Set<string>();
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const gitEnv = {
-  PATH: "/usr/bin:/bin",
-  LC_ALL: "C",
-  GIT_CONFIG_NOSYSTEM: "1",
-  GIT_CONFIG_GLOBAL: "/dev/null",
-  GIT_TERMINAL_PROMPT: "0",
-  GIT_NO_REPLACE_OBJECTS: "1",
-  GIT_NO_LAZY_FETCH: "1",
-  GIT_ALLOW_PROTOCOL: "none",
-  GIT_OPTIONAL_LOCKS: "0",
-};
+const inflateObject = promisify(inflate);
+// Longest supported kind, space, up to nine decimal digits, and NUL.
+const maxLooseHeader = 6 + 1 + 9 + 1;
 
 type Failure = "holdout_stage_precondition" | "holdout_stage_invalid_base" |
   "holdout_stage_invalid_overlay" | "holdout_stage_budget" | "holdout_stage_io";
@@ -89,11 +81,90 @@ async function privateDirectory(directory: string): Promise<void> {
   throw new StageError("holdout_stage_precondition");
 }
 
+function commitTree(data: Buffer, oidLength: number): string {
+  const invalid = new StageError("holdout_stage_invalid_base");
+  const oid = new RegExp(`^[a-f0-9]{${oidLength}}$`);
+  let offset = 0;
+  const nextLine = () => {
+    const end = data.indexOf(10, offset);
+    if (end === -1) throw invalid;
+    const line = data.toString("latin1", offset, end);
+    if (line.includes("\0") || line.includes("\r")) throw invalid;
+    offset = end + 1;
+    return line;
+  };
+  const tree = nextLine();
+  if (!tree.startsWith("tree ") || !oid.test(tree.slice(5))) throw invalid;
+
+  let line = nextLine();
+  while (line.startsWith("parent ")) {
+    // Parents are syntax-checked only. Acquisition need not retain history.
+    if (!oid.test(line.slice(7))) throw invalid;
+    line = nextLine();
+  }
+  const identity = /^[^<>]* <[^<>]*> (0|[1-9][0-9]{0,19}) [+-][0-9]{4}$/;
+  for (const header of ["author ", "committer "]) {
+    const match = identity.exec(line.slice(header.length));
+    if (!line.startsWith(header) || !match || BigInt(match[1]!) > 0xffff_ffff_ffff_ffffn) throw invalid;
+    line = nextLine();
+  }
+  while (line !== "") {
+    const key = /^[!-~]+(?= )/.exec(line)?.[0];
+    if (!key || ["tree", "parent", "author", "committer"].includes(key)) throw invalid;
+    do {
+      line = nextLine();
+    } while (line.startsWith(" "));
+  }
+  return tree.slice(5);
+}
+
+async function readLooseFile(
+  objects: string,
+  oid: string,
+  maxBytes: number,
+  checkTime: () => void,
+): Promise<Buffer> {
+  const invalid = new StageError("holdout_stage_invalid_base");
+  const bucket = path.join(objects, oid.slice(0, 2));
+  try {
+    // The acquisition directory stays private and stable for this attempt.
+    // Check both intermediate directories before opening the loose object.
+    if (!(await lstat(objects)).isDirectory() || !(await lstat(bucket)).isDirectory()) throw invalid;
+    const file = await open(path.join(bucket, oid.slice(2)), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile()) throw invalid;
+      const { size } = stat;
+      if (size === 0) throw invalid;
+      // Reserve one byte within the budget to check EOF even if the file grew
+      // since stat. Read at most this fixed allocation in bounded chunks.
+      if (size >= maxBytes) throw new StageError("holdout_stage_budget");
+      const compressed = Buffer.allocUnsafe(size + 1);
+      let offset = 0;
+      while (offset < compressed.length) {
+        checkTime();
+        const { bytesRead } = await file.read(compressed, offset, Math.min(64 * 1024, compressed.length - offset), offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      if (offset > size) throw new StageError("holdout_stage_budget");
+      if (offset !== size) throw invalid;
+      return compressed.subarray(0, size);
+    } finally {
+      await file.close();
+    }
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) throw invalid;
+    throw error;
+  }
+}
+
 /**
- * Bind a worker-provisioned Git directory to the private attempt mount. The Git
- * directory and all object storage it references must remain under trusted
- * acquisition custody until staging returns. Neither path comes from a claim,
- * manifest, checkout, or ambient Git environment.
+ * Bind a worker-provisioned Git directory to the private attempt mount. Trusted
+ * acquisition validates the pack and unpacks it under quota and memory/time
+ * limits before staging. The Git directory and its regular loose objects must
+ * remain private and stable until staging returns. Neither path comes from a
+ * claim, manifest, checkout, or ambient Git environment.
  *
  * The mount must be empty, exclusive to this worker and readable by the
  * sandbox's daemon. Call the launcher only after the stager succeeds.
@@ -131,74 +202,52 @@ export function createHoldoutStager(
       }
 
       const deadline = performance.now() + budget.timeoutMs;
-      const remainingTime = () => {
-        const remaining = Math.floor(deadline - performance.now());
-        if (remaining < 1) throw new StageError("holdout_stage_budget");
-        return remaining;
+      const checkTime = () => {
+        if (performance.now() >= deadline) throw new StageError("holdout_stage_budget");
       };
-      const git = (args: string[], maxBytes: number) => {
-        const timeout = remainingTime();
-        return new Promise<Buffer>((resolve, reject) => {
-          const child = spawn("/usr/bin/git", ["--git-dir", gitDir, "cat-file", ...args], {
-            cwd: root, env: gitEnv, stdio: ["ignore", "pipe", "ignore"],
-          });
-          const chunks: Buffer[] = [];
-          let received = 0;
-          let failure: Failure | undefined;
-          const stop = (reason: Failure) => {
-            if (failure) return;
-            failure = reason;
-            child.kill("SIGKILL");
-          };
-          const timer = setTimeout(() => stop("holdout_stage_budget"), timeout);
-          child.stdout.on("data", (chunk: Buffer) => {
-            if (failure) return;
-            if (chunk.length > maxBytes - received) {
-              stop("holdout_stage_budget");
-              return;
-            }
-            chunks.push(chunk);
-            received += chunk.length;
-          });
-          child.stdout.on("error", () => stop("holdout_stage_io"));
-          child.on("error", () => { failure ??= "holdout_stage_io"; });
-          child.on("close", code => {
-            clearTimeout(timer);
-            if (failure || code !== 0) reject(new StageError(failure ?? "holdout_stage_invalid_base"));
-            else resolve(Buffer.concat(chunks, received));
-          });
-        });
-      };
+      let compressedBytes = 0;
       let readBytes = 0;
       let stageBytes = 0;
+      const objects = path.join(gitDir, "objects");
       const oidSize = commit.length / 2;
       // Each raw tree record has at most six mode bytes, a space, a filename,
-      // NUL, and the binary OID. Reject oversized listings before reading them.
+      // NUL, and the binary OID.
       const maxTreeObject = budget.entries * (6 + 1 + 255 + 1 + oidSize);
       const readObject = async (kind: "commit" | "tree" | "blob", oid: string, emitBase = false) => {
-        const sizeText = (await git(["-s", oid], 32)).toString("ascii");
-        if (!/^\d+\n$/.test(sizeText)) throw new StageError("holdout_stage_invalid_base");
-        const size = Number(sizeText);
-        if (size > budget.readBytes - readBytes || (kind === "tree" && size > maxTreeObject) ||
-            (kind === "commit" && size > MiB) || (emitBase && size > budget.stageBytes - stageBytes)) {
-          throw new StageError("holdout_stage_budget");
+        checkTime();
+        const remainingRead = budget.readBytes - readBytes;
+        const bodyLimit = Math.min(remainingRead, kind === "commit" ? MiB : kind === "tree" ? maxTreeObject : Infinity,
+          emitBase ? budget.stageBytes - stageBytes : Infinity);
+        if (remainingRead === 0) throw new StageError("holdout_stage_budget");
+        const maxOutputLength = Math.min(remainingRead, bodyLimit + maxLooseHeader);
+        // Allow for zlib overhead on incompressible objects from acquisition,
+        // while limiting both individual files and total compressed reads.
+        const maxCompressed = Math.min(budget.readBytes - compressedBytes,
+          maxOutputLength + Math.ceil(maxOutputLength / 1024) + 64);
+        const compressed = await readLooseFile(objects, oid, maxCompressed, checkTime);
+        compressedBytes += compressed.length;
+        checkTime();
+        let raw: Buffer;
+        try {
+          raw = await inflateObject(compressed, { maxOutputLength, rejectGarbageAfterEnd: true });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE") throw new StageError("holdout_stage_budget");
+          throw new StageError("holdout_stage_invalid_base");
         }
-        readBytes += size;
+        checkTime();
+        readBytes += raw.length;
+        const nul = raw.subarray(0, maxLooseHeader).indexOf(0);
+        const size = raw.length - nul - 1;
+        if (nul === -1 || raw.toString("latin1", 0, nul) !== `${kind} ${size}` ||
+            createHash(oidSize === 20 ? "sha1" : "sha256").update(raw).digest("hex") !== oid) {
+          throw new StageError("holdout_stage_invalid_base");
+        }
+        if (size > bodyLimit) throw new StageError("holdout_stage_budget");
         if (emitBase) stageBytes += size;
-        const data = await git([kind, oid], size);
-        const hash = createHash(oidSize === 20 ? "sha1" : "sha256")
-          .update(`${kind} ${size}\0`).update(data).digest("hex");
-        if (data.length !== size || hash !== oid) throw new StageError("holdout_stage_invalid_base");
-        return data;
+        return raw.subarray(nul + 1);
       };
 
-      const commitData = await readObject("commit", commit);
-      if (commitData.indexOf(10) !== 5 + commit.length) throw new StageError("holdout_stage_invalid_base");
-      const firstLine = commitData.subarray(0, 5 + commit.length).toString("latin1");
-      const treeOid = firstLine.slice(5);
-      if (!firstLine.startsWith("tree ") || treeOid.length !== commit.length || !/^[a-f0-9]+$/.test(treeOid)) {
-        throw new StageError("holdout_stage_invalid_base");
-      }
+      const treeOid = commitTree(await readObject("commit", commit), commit.length);
       const entries = new Map<string, Entry>();
       const add = (name: string, entry: Entry) => {
         if (entries.size === budget.entries || Buffer.byteLength(name) + Buffer.byteLength(root) > 4094 ||
@@ -260,7 +309,7 @@ export function createHoldoutStager(
       // Entries are inserted parent-first. Only directories created here can
       // be traversed, and exclusive creation prevents opening existing files.
       for (const [name, entry] of entries) {
-        remainingTime();
+        checkTime();
         const target = path.join(root, name);
         const topLevel = !name.includes("/");
         if (entry.kind === "tree") {
@@ -281,7 +330,7 @@ export function createHoldoutStager(
           await file.close();
         }
       }
-      remainingTime();
+      checkTime();
       return root;
     } catch (error) {
       // A partially populated attempt is never returned to the launcher.
