@@ -29,7 +29,7 @@ import (
 //   - A committed delete of a users or repos row (migration 00559's triggers) empties every
 //     stored set and moves the invalidation counter in its own transaction; Publish refuses to
 //     publish a build whose counter is stale.
-//   - Failure state is per section (migrations 00565 and 00566): RecordAnalyticsPrecomputeFailure
+//   - Failure state is per section (migrations 00565 and 00568): RecordAnalyticsPrecomputeFailure
 //     counts on the section's own row and never writes the state row. The row lives on after a
 //     publish: Publish upserts its section's row as the LAST statement of its own transaction,
 //     advancing publish_revision by one and returning failure_count to 0, so a reader of the
@@ -55,7 +55,7 @@ import (
 //     so it does back off on a new replica's failures, stale ones included. An old replica's publish
 //     does not advance the revision correctly: a released version (rc.31 or earlier) publishes only
 //     Spend and never touches the section row, and a build with #4860 but without the fence deletes
-//     the section row on publish, which can reset a revision; see migration 00566 for that accepted
+//     the section row on publish, which can reset a revision; see migration 00568 for that accepted
 //     risk.
 
 // Phase names reported to an observer (RunBuildObserved, PublishObserved) at the point of failure.
@@ -527,7 +527,7 @@ type AnalyticsPrecomputeState struct {
 // ReadAnalyticsPrecomputeStatus reads the state of section's keys in one statement on db. The
 // failure fields are the section's own (0 and NULL when it has no row or a count-0 row);
 // PublishRevision is the row's publish_revision: 0 when it has no row or no publish has advanced
-// it yet (a failure-only or pre-00566 row); a publish leaves it at 1 or higher.
+// it yet (a failure-only or pre-00568 row); a publish leaves it at 1 or higher.
 func ReadAnalyticsPrecomputeStatus(ctx context.Context, db DBTX, section string, keys []string) (AnalyticsPrecomputeState, error) {
 	row, err := New(db).AnalyticsPrecomputeStatus(ctx, AnalyticsPrecomputeStatusParams{Section: section, Keys: keys})
 	if errors.Is(err, pgx.ErrNoRows) {

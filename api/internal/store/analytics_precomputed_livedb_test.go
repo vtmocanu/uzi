@@ -2402,7 +2402,7 @@ func TestAnalyticsPrecomputeFailureFenceLiveDB(t *testing.T) {
 	})
 }
 
-// The 00566 migration: Up keeps existing rows at revision 0 and relaxes the constraints; Down (goose's
+// The 00568 migration: Up keeps existing rows at revision 0 and relaxes the constraints; Down (goose's
 // real Down) drops the count-0 rows, restores the constraints and removes the column.
 func TestAnalyticsPrecomputeSectionRevisionMigrationLiveDB(t *testing.T) {
 	v := migrationVersionByName(t, "analytics_precomputed_section_revision")

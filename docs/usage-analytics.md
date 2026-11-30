@@ -932,7 +932,7 @@ Code: `api/internal/handler/analytics_precomputed.go` (serving, builder),
 `api/internal/store/analytics_precomputed.go` and migrations
 `00559_analytics_precomputed_docs.sql` (storage, triggers, lock) and
 `00565_analytics_precomputed_section_failures.sql` (per-section failure state) and
-`00566_analytics_precomputed_section_revision.sql` (publish revision fencing
+`00568_analytics_precomputed_section_revision.sql` (publish revision fencing
 failure writes).
 
 ## Spend performance limit
