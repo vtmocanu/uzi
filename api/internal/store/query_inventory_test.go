@@ -770,10 +770,17 @@ var queryInventory = []queryPin{
 	{"ClaimPendingSlackNotifications", "notifications.sql", "TestNotificationSlackDeliveryLiveDB",
 		"direct call across the 'claim' subtests: a row attempted just now is NOT claimed with a " +
 			"long retry_after_secs and IS claimed (attempts 1 -> 2) with retry_after_secs 0; delivered, " +
-			"at-max-attempts and non-durable rows are never claimed; lim=1 returns exactly one row"},
+			"at-max-attempts and non-durable rows are never claimed; lim=1 returns exactly one row. " +
+			"PRD #4849: the claimed row's Kind is the row's own kind (the owner's Slack preference " +
+			"classifies by it at redelivery)"},
 	{"MarkNotificationSlackDelivered", "notifications.sql", "TestNotificationSlackDeliveryLiveDB",
 		"direct call in the 'delivered row' subtest: a second call does not move slack_delivered_at, " +
 			"and the delivered row is no longer claimable"},
+	{"MarkNotificationSlackSuppressed", "notifications.sql", "TestNotificationSlackDeliveryLiveDB",
+		"direct call in the 'suppressed row' subtest: stores reason 'preference' and sets " +
+			"slack_delivered_at, a second suppress and a later MarkNotificationSlackDelivered move " +
+			"neither the timestamp nor the reason, a delivered row is never relabelled suppressed, " +
+			"and the suppressed row is no longer claimable"},
 
 	// ── agent_memory.sql — pinned end to end, recorded because a table of gaps is not the ──
 	// point. One live test covers all six with discriminating assertions in both directions;

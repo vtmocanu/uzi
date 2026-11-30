@@ -1,0 +1,159 @@
+package store_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
+	"github.com/vtmocanu/uzi/api/internal/store"
+)
+
+// TestSlackNotifyPrefsLiveDB pins the Slack notification preference store (PRD #4849) against a
+// REAL Postgres: the no-row default, the partial upsert that must not reset an omitted class,
+// the per-class CHECK enums and the cascade on user delete. Skipped unless
+// UZI_TEST_DATABASE_URL points at a throwaway Postgres.
+func TestSlackNotifyPrefsLiveDB(t *testing.T) {
+	dsn := os.Getenv("UZI_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("UZI_TEST_DATABASE_URL not set; run via e2e/run-store-it.sh for live-DB coverage")
+	}
+	ctx := context.Background()
+	if err := store.Migrate(ctx, dsn); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	pool, err := store.OpenPool(ctx, dsn)
+	if err != nil {
+		t.Fatalf("open pool: %v", err)
+	}
+	defer pool.Close()
+	q := store.New(pool)
+
+	newUser := func() uuid.UUID {
+		id := uuid.New()
+		mustExec(ctx, t, pool, `INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x')`,
+			id, fmt.Sprintf("slackprefs-%s@e2e", id))
+		return id
+	}
+	txt := func(s string) pgtype.Text { return pgtype.Text{String: s, Valid: true} }
+	asDTO := func(r store.SlackNotifyPref) apitypes.SlackNotifyPrefsDTO {
+		return apitypes.SlackNotifyPrefsDTO{Outcome: r.Outcome, Progress: r.Progress, Health: r.Health, Automation: r.Automation}
+	}
+	wantDTO := func(t *testing.T, got store.SlackNotifyPref, want apitypes.SlackNotifyPrefsDTO) {
+		t.Helper()
+		if g := asDTO(got); g != want {
+			t.Fatalf("prefs = %+v, want %+v", g, want)
+		}
+	}
+
+	t.Run("no row", func(t *testing.T) {
+		u := newUser()
+		if _, err := q.GetSlackNotifyPrefs(ctx, u); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("Get with no row: want pgx.ErrNoRows, got %v", err)
+		}
+	})
+
+	t.Run("upsert with every class omitted yields the defaults", func(t *testing.T) {
+		u := newUser()
+		row, err := q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u})
+		if err != nil {
+			t.Fatalf("upsert: %v", err)
+		}
+		wantDTO(t, row, apitypes.DefaultSlackNotifyPrefs())
+		got, err := q.GetSlackNotifyPrefs(ctx, u)
+		if err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		wantDTO(t, got, apitypes.DefaultSlackNotifyPrefs())
+	})
+
+	t.Run("partial upserts keep the classes they omit", func(t *testing.T) {
+		u := newUser()
+		row, err := q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Progress: txt(apitypes.SlackNotifyCardOnly)})
+		if err != nil {
+			t.Fatalf("first upsert: %v", err)
+		}
+		want := apitypes.DefaultSlackNotifyPrefs()
+		want.Progress = apitypes.SlackNotifyCardOnly
+		wantDTO(t, row, want)
+
+		row, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Automation: txt(apitypes.SlackNotifyOff)})
+		if err != nil {
+			t.Fatalf("second upsert: %v", err)
+		}
+		want.Automation = apitypes.SlackNotifyOff
+		wantDTO(t, row, want)
+
+		// An update that names nothing is a no-op on the values.
+		row, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u})
+		if err != nil {
+			t.Fatalf("empty upsert: %v", err)
+		}
+		wantDTO(t, row, want)
+
+		// A class can be set back to ping.
+		row, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Progress: txt(apitypes.SlackNotifyPing)})
+		if err != nil {
+			t.Fatalf("reset upsert: %v", err)
+		}
+		want.Progress = apitypes.SlackNotifyPing
+		wantDTO(t, row, want)
+	})
+
+	t.Run("CHECK constraints", func(t *testing.T) {
+		u := newUser()
+		checkViolation := func(t *testing.T, what string, err error) {
+			t.Helper()
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "23514" {
+				t.Fatalf("%s: want SQLSTATE 23514, got %v", what, err)
+			}
+		}
+		_, err := q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Outcome: txt(apitypes.SlackNotifyOff)})
+		checkViolation(t, "outcome=off", err)
+		_, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Progress: txt(apitypes.SlackNotifyDigestOnly)})
+		checkViolation(t, "progress=digest_only", err)
+		_, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Health: txt(apitypes.SlackNotifyOff)})
+		checkViolation(t, "health=off", err)
+		_, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Automation: txt(apitypes.SlackNotifyCardOnly)})
+		checkViolation(t, "automation=card_only", err)
+
+		// The same checks hold on the conflict path, where the row already exists.
+		if _, err := q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u}); err != nil {
+			t.Fatalf("seed row: %v", err)
+		}
+		_, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Outcome: txt(apitypes.SlackNotifyOff)})
+		checkViolation(t, "update outcome=off", err)
+
+		// automation admits digest_only at the store: the API refuses it until #4850.
+		row, err := q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Automation: txt(apitypes.SlackNotifyDigestOnly)})
+		if err != nil {
+			t.Fatalf("automation=digest_only must be admitted: %v", err)
+		}
+		if row.Automation != apitypes.SlackNotifyDigestOnly {
+			t.Fatalf("automation = %q, want digest_only", row.Automation)
+		}
+	})
+
+	t.Run("deleting the user cascades the row", func(t *testing.T) {
+		u := newUser()
+		if _, err := q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Health: txt(apitypes.SlackNotifyCardOnly)}); err != nil {
+			t.Fatalf("upsert: %v", err)
+		}
+		mustExec(ctx, t, pool, `DELETE FROM users WHERE id = $1`, u)
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM slack_notify_prefs WHERE user_id = $1`, u).Scan(&n); err != nil {
+			t.Fatalf("count: %v", err)
+		}
+		if n != 0 {
+			t.Fatalf("%d prefs rows survived the user's deletion", n)
+		}
+	})
+}

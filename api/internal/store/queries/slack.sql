@@ -322,6 +322,21 @@ WHERE run_id = @run_id
   AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
 RETURNING *;
 
+-- name: SetSlackRunLimitPauseSuppressed :one
+-- SetSlackRunLimitPause for a park whose timed limit_wait thread reply the owner's Card-only
+-- preference suppressed (PRD #4849): the same UPDATE, the same SET list and the same fence, plus
+-- park_suppressed_at = @at, the park episode whose reply was not posted. One statement on purpose,
+-- so the pause marker and the suppression marker commit atomically: a crash can never leave a
+-- marker that says the reply was suppressed without the pause it belongs to, nor the reverse.
+-- The later resume line compares park_suppressed_at with the pause's episode to stay silent too, and ClearSlackRunLimitPause
+-- consumes the pause as usual. SwapSlackRunAnchor resets only the columns it lists, so this
+-- marker survives an anchor swap along with limit_paused_at and park_kind.
+UPDATE slack_run_messages
+SET limit_paused_at = @at, park_kind = sqlc.narg('park_kind'), park_suppressed_at = @at, updated_at = now()
+WHERE run_id = @run_id
+  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
+RETURNING *;
+
 -- name: ClearSlackRunLimitPause :one
 -- Consume the park marker on the run's next transition (PRD #1116). The `AND limit_paused_at
 -- = @at` guard is the compare-and-swap: no row returned (pgx.ErrNoRows) means the clear was
