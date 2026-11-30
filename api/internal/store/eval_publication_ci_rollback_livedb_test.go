@@ -216,3 +216,40 @@ func TestEvalPublicationCIRollbackWaitsForWriterLiveDB(t *testing.T) {
 		})
 	}
 }
+
+func TestEvalPublicationPolicyChecksLockTimeoutLiveDB(t *testing.T) {
+	for _, step := range []struct {
+		name string
+		from int64
+		run  func(context.Context, string) error
+	}{
+		{"up", 583, func(ctx context.Context, dsn string) error { return store.MigrateTo(ctx, dsn, 584) }},
+		{"down", 584, func(ctx context.Context, dsn string) error { return store.MigrateDownTo(ctx, dsn, 583) }},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			ctx, dsn, pool := evalCIRollbackFixture(t)
+			if err := store.MigrateTo(ctx, dsn, step.from); err != nil {
+				t.Fatal(err)
+			}
+			lock, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = lock.Rollback(ctx) }()
+			mustExecTx(ctx, t, lock, "LOCK TABLE eval_publication_policies IN ACCESS SHARE MODE")
+			bounded, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			err = step.run(bounded, dsn)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+				t.Fatalf("expected PostgreSQL lock timeout before the caller deadline, got %v", err)
+			}
+			if err := lock.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := step.run(ctx, dsn); err != nil {
+				t.Fatalf("uncontended migration retry: %v", err)
+			}
+		})
+	}
+}
