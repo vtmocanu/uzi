@@ -33,8 +33,11 @@ const (
 
 	qualityWindowNotApplied = "not_applied"
 	qualityReasonNotTracked = "not_tracked"
-	qualityRetention        = "retained_runs_only"
-	qualityJudgeSelection   = "retained_target_properties"
+	// qualityReasonNoMergeHistory is the reason of merge_day_activity when no first merge is
+	// counted in the window (issue #4892).
+	qualityReasonNoMergeHistory = "no_merge_history"
+	qualityRetention            = "retained_runs_only"
+	qualityJudgeSelection       = "retained_target_properties"
 )
 
 // qualityJudgeLimitations are the selection limits the judge denominator cannot remove: it is
@@ -108,7 +111,11 @@ func (d *analyticsDeps) quality(ctx context.Context, s *store.AnalyticsSnapshot,
 	if err != nil {
 		return apitypes.AnalyticsQualityDTO{}, err
 	}
-	return mapAnalyticsQuality(req, bounds, doc), nil
+	pr, err := d.prOutcomes(ctx, s, req, bounds, loc, now)
+	if err != nil {
+		return apitypes.AnalyticsQualityDTO{}, err
+	}
+	return mapAnalyticsQuality(req, bounds, doc, pr), nil
 }
 
 // analyticsQualityStatement is the one Quality statement a request runs: owner-shaped (always
@@ -272,13 +279,25 @@ func qualityNotTracked() apitypes.AnalyticsNullableNumberDTO {
 	return apitypes.AnalyticsNullableNumberDTO{Reason: &reason}
 }
 
-// mapAnalyticsQuality builds the response from the calendar and the store document. Every slice
-// is non-nil so it serializes as [] and never null.
-func mapAnalyticsQuality(req analyticsRequest, b analytics.Bounds, doc store.AnalyticsQualityDoc) apitypes.AnalyticsQualityDTO {
+// qualityMergeDayActivity is the counted first merges divided by the local days holding at least
+// one of them, null with reason no_merge_history when no merge is counted (issue #4892).
+func qualityMergeDayActivity(pr prOutcomesResult) apitypes.AnalyticsNullableNumberDTO {
+	if pr.merges <= 0 || pr.mergeDays <= 0 {
+		reason := qualityReasonNoMergeHistory
+		return apitypes.AnalyticsNullableNumberDTO{Reason: &reason}
+	}
+	v := float64(pr.merges) / float64(pr.mergeDays)
+	return apitypes.AnalyticsNullableNumberDTO{Value: &v}
+}
+
+// mapAnalyticsQuality builds the response from the calendar, the store document and the PR
+// outcomes result. Every slice is non-nil so it serializes as [] and never null.
+func mapAnalyticsQuality(req analyticsRequest, b analytics.Bounds, doc store.AnalyticsQualityDoc, pr prOutcomesResult) apitypes.AnalyticsQualityDTO {
 	app := qualityApplicable(req.kinds)
 	out := apitypes.AnalyticsQualityDTO{
 		AnalyticsEnvelopeDTO: qualityEnvelope(req, b),
 		SelectedUser:         req.scope().User,
+		PROutcomes:           pr.dto,
 	}
 
 	rw := doc.Rework
@@ -292,7 +311,7 @@ func mapAnalyticsQuality(req analyticsRequest, b analytics.Bounds, doc store.Ana
 		SharedExternalPRs:          rw.SharedExternalPRs,
 		SharedDetectionUnavailable: rw.SharedDetectionUnavailable,
 		Retention:                  qualityRetention,
-		MergeDayActivity:           qualityNotTracked(),
+		MergeDayActivity:           qualityMergeDayActivity(pr),
 		RunEndToMergeSeconds:       qualityNotTracked(),
 	}
 	for _, bk := range rw.Buckets {

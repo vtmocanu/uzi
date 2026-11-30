@@ -56,6 +56,15 @@ type analyticsDeps struct {
 	begin     store.AnalyticsBeginner
 	tzLoader  func(string) (*time.Location, error)
 
+	// historyRetention is the configured UZI_HISTORY_RETENTION (issue #4695), 0 when off. The PR
+	// outcomes reader derives the close retention horizon from it (issue #4892).
+	historyRetention time.Duration
+	// prOutcomesMemo, when non-nil, caches the PR outcomes result per reader parameter set. Only
+	// buildAllTimeDocs sets it, for the one call, so the Spend variants of a stored build share one
+	// reader run; it is nil on the live path. The cached values are never mutated after they are
+	// stored.
+	prOutcomesMemo map[string]prOutcomesResult
+
 	// afterFirstRead, when non-nil, runs inside the snapshot right after the history-start
 	// read. Tests use it to commit a competing write once the snapshot is fixed.
 	afterFirstRead func(ctx context.Context)
@@ -81,12 +90,14 @@ type analyticsDeps struct {
 	tzSet map[string]struct{}
 }
 
-// newAnalyticsDeps sizes admission from the pool's connection limit.
-func newAnalyticsDeps(pool *pgxpool.Pool) *analyticsDeps {
+// newAnalyticsDeps sizes admission from the pool's connection limit. historyRetention is the
+// configured history retention (0 when off).
+func newAnalyticsDeps(pool *pgxpool.Pool, historyRetention time.Duration) *analyticsDeps {
 	return &analyticsDeps{
-		admission: analytics.NewAdmission(pool.Config().MaxConns),
-		begin:     pool,
-		tzLoader:  time.LoadLocation,
+		admission:        analytics.NewAdmission(pool.Config().MaxConns),
+		begin:            pool,
+		tzLoader:         time.LoadLocation,
+		historyRetention: historyRetention,
 	}
 }
 
@@ -622,7 +633,16 @@ func (d *analyticsDeps) spend(ctx context.Context, s *store.AnalyticsSnapshot, r
 	if err != nil {
 		return apitypes.AnalyticsSpendDTO{}, err
 	}
-	return mapAnalyticsSpend(req, bounds, doc)
+	out, err := mapAnalyticsSpend(req, bounds, doc)
+	if err != nil {
+		return apitypes.AnalyticsSpendDTO{}, err
+	}
+	pr, err := d.prOutcomes(ctx, s, req, bounds, loc, now)
+	if err != nil {
+		return apitypes.AnalyticsSpendDTO{}, err
+	}
+	out.PROutcomes = pr.dto
+	return out, nil
 }
 
 // historyStart reads the scope's earliest matching run creation instant (nil for an empty scope)

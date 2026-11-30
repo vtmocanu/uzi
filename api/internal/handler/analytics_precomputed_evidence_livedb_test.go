@@ -57,7 +57,7 @@ import (
 //
 // The final phase (issue #4837 m4) runs after every other one: it DELETEs analytics_precomputed_docs and
 // analytics_precomputed_section_state, then times ONE production scheduler pass
-// (analyticsprecompute.NewWithClock over AllTimeSections(): spend, reliability, capacity, quality, flow)
+// (analyticsprecompute.NewWithClock over AllTimeSections: spend, reliability, capacity, quality, flow)
 // on an advancing clock that starts at the pinned seed instant, on the production-sized pool. It logs
 // the scheduler's own "published" lines (section, variants, duration), the wall time of Pass+Wait, and
 // every section's stored status; a pass that left a section unpublished is logged as INCOMPLETE
@@ -390,7 +390,7 @@ func TestAnalyticsPrecomputeEvidenceLiveDB(t *testing.T) {
 		t.Fatalf("open production-sized pool: %v", err)
 	}
 	t.Cleanup(prod.Close)
-	h.analyticsDeps = newAnalyticsDeps(prod)
+	h.analyticsDeps = newAnalyticsDeps(prod, 0)
 	h.cfg.AnalyticsSnapshotInterval = 4 * time.Hour
 	now, err := time.Parse(time.RFC3339, pcNowRFC)
 	if err != nil {
@@ -688,7 +688,7 @@ func pcSectionsPhase(t *testing.T, ctx context.Context, prod *pgxpool.Pool, seed
 	if _, err := prod.Exec(ctx, `DELETE FROM analytics_precomputed_section_state`); err != nil {
 		t.Fatalf("empty section state: %v", err)
 	}
-	sections := AllTimeSections()
+	sections := AllTimeSections(0)
 	total := 0
 	for _, sec := range sections {
 		total += len(sec.Keys)

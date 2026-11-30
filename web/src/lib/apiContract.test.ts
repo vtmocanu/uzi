@@ -25,6 +25,7 @@ import type {
   AnalyticsBreakdownRowDTO,
   AnalyticsBreakdownDTO,
   AnalyticsSpendDTO,
+  AnalyticsPROutcomesDTO,
   AnalyticsSnapshotMetaDTO,
   AnalyticsSpendSnapshotDTO,
   AnalyticsReliabilityBlockDTO,
@@ -2550,13 +2551,20 @@ describe("analytics spend contract (issue #4684)", () => {
   const _cache: never = null as unknown as AnalyticsKeyDiff<AnalyticsSpendDTO["cache_read"], Full["cache_read"]>;
   const _topRun: never = null as unknown as AnalyticsKeyDiff<AnalyticsSpendDTO["top_runs"][number], Full["top_runs"][number]>;
   const _breakdown: never = null as unknown as AnalyticsKeyDiff<AnalyticsSpendDTO["breakdown"], Full["breakdown"]>;
+  // Issue #4892: pr_outcomes is optional on the type (absent in a stored document built before the
+  // upgrade) and present in the full fixture, so the key diff runs on the unwrapped member.
+  const _prOutcomes: never = null as unknown as AnalyticsKeyDiff<AnalyticsPROutcomesDTO, Full["pr_outcomes"]>;
+  const _prBucket: never = null as unknown as AnalyticsKeyDiff<AnalyticsPROutcomesDTO["buckets"][number], Full["pr_outcomes"]["buckets"][number]>;
+  const _prCount: never = null as unknown as AnalyticsKeyDiff<AnalyticsPROutcomesDTO["buckets"][number]["merged"], Full["pr_outcomes"]["buckets"][number]["merged"]>;
+  const _prSources: never = null as unknown as AnalyticsKeyDiff<AnalyticsPROutcomesDTO["merged_time_sources"], Full["pr_outcomes"]["merged_time_sources"]>;
+  const _prBootstrap: never = null as unknown as AnalyticsKeyDiff<AnalyticsPROutcomesDTO["bootstrap_without_time"], Full["pr_outcomes"]["bootstrap_without_time"]>;
   const _row: never = null as unknown as AnalyticsKeyDiff<Row, FullRow>;
   const _outcomes: never = null as unknown as AnalyticsKeyDiff<Row["outcomes"], FullRow["outcomes"]>;
   const _nullable: never = null as unknown as AnalyticsKeyDiff<Row["failure_rate"], FullRow["failure_rate"]>;
   void [
     _top, _scope, _bucket, _rolling, _totals, _block, _previous, _disclosure, _coverage, _series, _split, _group,
     _groupTotals, _groupCell, _panel, _ratio, _ratioPrevious, _ratioBucket, _ratioRolling, _mergedPanel, _cache,
-    _topRun, _breakdown, _row, _outcomes, _nullable,
+    _topRun, _breakdown, _row, _outcomes, _nullable, _prOutcomes, _prBucket, _prCount, _prSources, _prBootstrap,
   ];
 
   // Nullability of the exported type itself: what the wire may carry as null...
@@ -2589,6 +2597,21 @@ describe("analytics spend contract (issue #4684)", () => {
   const _previousToOptional: Record<never, never> extends Pick<AnalyticsSpendDTO, "previous_to"> ? true : never = true;
   const _panelPreviousOptional: Record<never, never> extends Pick<Panel, "previous"> ? true : never = true;
   const _panelPreviousNotNull: IsNullable<Panel["previous"]> extends false ? true : never = true;
+  // Issue #4892: pr_outcomes is omitempty (absent, never null); inside it the history instants and a
+  // series value/reason are present-as-null, every list is an array.
+  const _prOutcomesOptional: Record<never, never> extends Pick<AnalyticsSpendDTO, "pr_outcomes"> ? true : never = true;
+  const _prOutcomesNotNull: IsNullable<AnalyticsSpendDTO["pr_outcomes"]> extends false ? true : never = true;
+  const _prHistoryNullable: IsNullable<AnalyticsPROutcomesDTO["history_start"]> extends true ? true : never = true;
+  const _prClosedStartNullable: IsNullable<AnalyticsPROutcomesDTO["closed_start"]> extends true ? true : never = true;
+  const _prValueNullable: IsNullable<AnalyticsPROutcomesDTO["buckets"][number]["merged"]["value"]> extends true ? true : never = true;
+  const _prReasonNullable: IsNullable<AnalyticsPROutcomesDTO["buckets"][number]["closed"]["reason"]> extends true ? true : never = true;
+  const _prBucketsNotNull: IsNullable<AnalyticsPROutcomesDTO["buckets"]> extends false ? true : never = true;
+  const _prLimitationsNotNull: IsNullable<AnalyticsPROutcomesDTO["limitations"]> extends false ? true : never = true;
+  const _prCoverageNotNull: IsNullable<AnalyticsPROutcomesDTO["buckets"][number]["merged"]["coverage"]> extends false ? true : never = true;
+  void [
+    _prOutcomesOptional, _prOutcomesNotNull, _prHistoryNullable, _prClosedStartNullable, _prValueNullable,
+    _prReasonNullable, _prBucketsNotNull, _prLimitationsNotNull, _prCoverageNotNull,
+  ];
   void [
     _historyNullable, _coverageValueNullable, _coverageReasonNullable, _ratioValueNullable, _ratioReasonNullable,
     _cacheValueNullable, _groupKeyNullable, _groupLabelNullable, _groupIdNullable, _rowKeyNullable,
@@ -2625,6 +2648,17 @@ describe("analytics spend contract (issue #4684)", () => {
     expect(full.breakdown.rows[0].outcomes.plan_rejected).toBe(1);
     expect(full.breakdown.rows[0].elapsed_p90_seconds).toEqual({ value: 1.5, reason: "x" });
     expect(full.breakdown.rows[0].merged_prs).toBe(1);
+    expect(full.pr_outcomes?.history_start).toBe("2020-01-02T03:04:05Z");
+    expect(full.pr_outcomes?.closed_start).toBe("2020-01-02T03:04:05Z");
+    expect(full.pr_outcomes?.buckets[0]).toEqual({
+      index: 1,
+      merged: { value: 1, reason: "x", coverage: "x" },
+      closed: { value: 1, reason: "x", coverage: "x" },
+    });
+    expect(full.pr_outcomes?.merged_time_sources).toEqual({ provider: 1, observation_fallback: 1 });
+    expect(full.pr_outcomes?.closed_time_sources).toEqual({ provider: 1, observation_fallback: 1 });
+    expect(full.pr_outcomes?.bootstrap_without_time).toEqual({ merged: 1, closed: 1 });
+    expect(full.pr_outcomes?.limitations).toEqual(["x"]);
   });
 
   it("accepts the zero fixture: omitted keys absent, nulls null", () => {
@@ -2635,6 +2669,8 @@ describe("analytics spend contract (issue #4684)", () => {
     expect("previous" in zero.totals).toBe(false);
     expect("previous" in zero.cost_per_completed_run).toBe(false);
     expect("previous" in zero.cost_per_merged_pr).toBe(false);
+    // pr_outcomes is omitempty: a response without it means "not yet computed", never zero.
+    expect("pr_outcomes" in zero).toBe(false);
     // pointers and slices serialize as null.
     expect(zero.history_start).toBeNull();
     for (const k of ["buckets", "rolling", "series", "top_runs"] as const) expect(zero[k]).toBeNull();
@@ -2671,10 +2707,13 @@ describe("analytics spend snapshot contract (issue #4771)", () => {
     const snap: AnalyticsSnapshotMetaDTO = analyticsSpendSnapshotFull.snapshot;
     expect(snap.generated_at).toBe("2020-01-02T03:04:05Z");
     expect(snap.stale).toBe(true);
+    // The stored document carries the same PR outcomes member as the live body (issue #4892).
+    expect(full.pr_outcomes?.limitations).toEqual(["x"]);
   });
 
   it("carries a zero snapshot member on the zero fixture", () => {
     expect(analyticsSpendSnapshotZero.snapshot).toEqual({ generated_at: "0001-01-01T00:00:00Z", stale: false });
+    expect("pr_outcomes" in analyticsSpendSnapshotZero).toBe(false);
   });
 });
 
@@ -2774,7 +2813,12 @@ describe("analytics quality contract (issue #4730)", () => {
   const _judge: never = null as unknown as AnalyticsKeyDiff<Q["judge"], Full["judge"]>;
   const _judgeEligible: never = null as unknown as AnalyticsKeyDiff<Q["judge"]["eligible"], Full["judge"]["eligible"]>;
   const _judgeBucket: never = null as unknown as AnalyticsKeyDiff<Q["judge"]["buckets"][number], Full["judge"]["buckets"][number]>;
+  // Issue #4892: pr_outcomes is optional on the type and present in the full fixture.
+  const _prOutcomes: never = null as unknown as AnalyticsKeyDiff<AnalyticsPROutcomesDTO, Full["pr_outcomes"]>;
+  const _prBucket: never = null as unknown as AnalyticsKeyDiff<AnalyticsPROutcomesDTO["buckets"][number], Full["pr_outcomes"]["buckets"][number]>;
+  const _prCount: never = null as unknown as AnalyticsKeyDiff<AnalyticsPROutcomesDTO["buckets"][number]["closed"], Full["pr_outcomes"]["buckets"][number]["closed"]>;
   void [
+    _prOutcomes, _prBucket, _prCount,
     _top, _rework, _reworkGroups, _reworkBucket, _ciFix, _ciFixBucket, _cross, _plan, _planBucket, _planUndated,
     _code, _codeBucket, _codeUndated, _pending, _filters, _judge, _judgeEligible, _judgeBucket,
   ];
@@ -2790,7 +2834,10 @@ describe("analytics quality contract (issue #4730)", () => {
   const _limitationsNotNull: IsNullable<Q["judge"]["limitations"]> extends false ? true : never = true;
   const _kindsNotNull: IsNullable<Q["cross_check"]["pending"]["effective_filters"]["kinds"]> extends false ? true : never = true;
   const _previousFromOptional: Record<never, never> extends Pick<Q, "previous_from"> ? true : never = true;
+  const _prOutcomesOptional: Record<never, never> extends Pick<Q, "pr_outcomes"> ? true : never = true;
+  const _prOutcomesNotNull: IsNullable<Q["pr_outcomes"]> extends false ? true : never = true;
   void [
+    _prOutcomesOptional, _prOutcomesNotNull,
     _historyNullable, _reasonNullable, _repoNullable, _harnessNullable, _coverageValueNullable, _notTrackedNullable,
     _bucketsNotNull, _limitationsNotNull, _kindsNotNull, _previousFromOptional,
   ];
@@ -2809,10 +2856,18 @@ describe("analytics quality contract (issue #4730)", () => {
     expect(full.judge.eligible.complete.ideal).toBe(1);
     expect(full.judge.buckets[0].coverage).toEqual({ value: 1.5, reason: "x" });
     expect(full.judge.limitations).toEqual(["x"]);
+    expect(full.pr_outcomes?.history_start).toBe("2020-01-02T03:04:05Z");
+    expect(full.pr_outcomes?.buckets[0].merged).toEqual({ value: 1, reason: "x", coverage: "x" });
+    expect(full.pr_outcomes?.buckets[0].closed).toEqual({ value: 1, reason: "x", coverage: "x" });
+    expect(full.pr_outcomes?.merged_time_sources.observation_fallback).toBe(1);
+    expect(full.pr_outcomes?.bootstrap_without_time).toEqual({ merged: 1, closed: 1 });
+    expect(full.pr_outcomes?.limitations).toEqual(["x"]);
   });
 
   it("accepts the zero fixture: slices null, nullable fields null", () => {
     const zero: NullSlices<AnalyticsQualityDTO> = analyticsQualityZero;
+    // pr_outcomes is omitempty: absent means "not yet computed", never zero (issue #4892).
+    expect("pr_outcomes" in zero).toBe(false);
     expect("previous_from" in zero).toBe(false);
     expect(zero.history_start).toBeNull();
     for (const k of ["buckets", "rolling"] as const) expect(zero[k]).toBeNull();
@@ -2864,6 +2919,11 @@ describe("analytics DTO exact nullability (issue #4684)", () => {
   const _row: never = null as unknown as UnionDiff<NullKeys<AnalyticsBreakdownRowDTO>, "key" | "label" | "id">;
   const _breakdown: never = null as unknown as UnionDiff<NullKeys<AnalyticsBreakdownDTO>, never>;
   const _spend: never = null as unknown as UnionDiff<NullKeys<AnalyticsSpendDTO>, "history_start">;
+  const _prOutcomesDto: never = null as unknown as UnionDiff<NullKeys<AnalyticsPROutcomesDTO>, "history_start" | "closed_start">;
+  const _prBucketDto: never = null as unknown as UnionDiff<NullKeys<AnalyticsPROutcomesDTO["buckets"][number]>, never>;
+  const _prCountDto: never = null as unknown as UnionDiff<NullKeys<AnalyticsPROutcomesDTO["buckets"][number]["merged"]>, "value" | "reason">;
+  const _prSourcesDto: never = null as unknown as UnionDiff<NullKeys<AnalyticsPROutcomesDTO["merged_time_sources"]>, never>;
+  const _prBootstrapDto: never = null as unknown as UnionDiff<NullKeys<AnalyticsPROutcomesDTO["bootstrap_without_time"]>, never>;
   const _capFilters: never = null as unknown as UnionDiff<NullKeys<AnalyticsCapacityFiltersDTO>, "repo" | "harness">;
   const _capPopulation: never = null as unknown as UnionDiff<NullKeys<AnalyticsCapacityPopulationDTO>, never>;
   const _capLimitation: never = null as unknown as UnionDiff<NullKeys<AnalyticsCapacityLimitationDTO>, "runs">;
@@ -2890,6 +2950,7 @@ describe("analytics DTO exact nullability (issue #4684)", () => {
       _scope, _bucket, _rolling, _envelope, _repoOption, _repoOptions, _userOption, _userOptions, _options,
       _disclosure, _coverage, _block, _cell, _totals, _group, _split, _ratio, _ratioCell, _panel, _cache,
       _topRun, _nullableNumber, _outcomes, _row, _breakdown, _spend,
+      _prOutcomesDto, _prBucketDto, _prCountDto, _prSourcesDto, _prBootstrapDto,
     ];
     expect(true).toBe(true);
   });

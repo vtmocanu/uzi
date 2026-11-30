@@ -27,7 +27,7 @@ func passNames(ps []sweeper.Pass) []string {
 }
 
 func TestWireAnalyticsPrecomputeOnPlacesPassBeforeUsageFold(t *testing.T) {
-	got, sched := wireAnalyticsPrecompute(context.Background(), nil, 4*time.Hour, fakePasses())
+	got, sched := wireAnalyticsPrecompute(context.Background(), nil, 4*time.Hour, 0, fakePasses())
 	if sched == nil {
 		t.Fatal("no scheduler with the setting on")
 	}
@@ -42,7 +42,7 @@ func TestWireAnalyticsPrecomputeOnPlacesPassBeforeUsageFold(t *testing.T) {
 }
 
 func TestWireAnalyticsPrecomputeOffRegistersNothing(t *testing.T) {
-	got, sched := wireAnalyticsPrecompute(context.Background(), nil, 0, fakePasses())
+	got, sched := wireAnalyticsPrecompute(context.Background(), nil, 0, 0, fakePasses())
 	if sched != nil {
 		t.Fatal("a scheduler was constructed with the setting off")
 	}
@@ -59,8 +59,8 @@ func TestWireAnalyticsPrecomputeRegistersAllTimeSections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(src), "handler.AllTimeSections()") || strings.Contains(string(src), "BuildAllTimeSpendDocs") {
-		t.Fatal("wireAnalyticsPrecompute must register handler.AllTimeSections() and no single section")
+	if !strings.Contains(string(src), "handler.AllTimeSections(historyRetention)") || strings.Contains(string(src), "BuildAllTimeSpendDocs") {
+		t.Fatal("wireAnalyticsPrecompute must register handler.AllTimeSections(historyRetention) and no single section")
 	}
 }
 
@@ -74,7 +74,7 @@ func TestMainWiresAnalyticsPrecomputeAndWait(t *testing.T) {
 	}
 	text := string(src)
 	for _, want := range []string{
-		"= wireAnalyticsPrecompute(ctx, pool, cfg.AnalyticsSnapshotInterval, sweepPasses)",
+		"= wireAnalyticsPrecompute(ctx, pool, cfg.AnalyticsSnapshotInterval, cfg.HistoryRetention, sweepPasses)",
 		"analyticsPrecompute.Stop()",
 	} {
 		if !strings.Contains(text, want) {

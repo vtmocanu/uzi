@@ -100,7 +100,10 @@ func storedKey(req analyticsRequest) string {
 
 // AllTimeSections is the registry of stored all-time sections in build order: spend, reliability,
 // capacity, quality, flow. The section names are the analytics.Section* constants.
-func AllTimeSections() []analyticsprecompute.Section {
+// historyRetention is the configured UZI_HISTORY_RETENTION (0 when off): the PR outcomes of the
+// stored Spend and Quality documents derive their close retention horizon from it at the build
+// instant (issue #4892).
+func AllTimeSections(historyRetention time.Duration) []analyticsprecompute.Section {
 	names := []string{analytics.SectionSpend, analytics.SectionReliability, analytics.SectionCapacity, analytics.SectionQuality, analytics.SectionFlow}
 	out := make([]analyticsprecompute.Section, 0, len(names))
 	for _, name := range names {
@@ -108,7 +111,7 @@ func AllTimeSections() []analyticsprecompute.Section {
 			Name: name,
 			Keys: allTimeKeys(name),
 			Build: func(ctx context.Context, s *store.AnalyticsSnapshot, now time.Time) ([]store.AnalyticsPrecomputedDoc, error) {
-				return buildAllTimeDocs(ctx, s, now, name)
+				return buildAllTimeDocs(ctx, s, now, name, historyRetention)
 			},
 		})
 	}
@@ -258,16 +261,21 @@ var (
 // BuildAllTimeSpendDocs builds every variant of the admin all-users all-time Spend response from
 // one snapshot s at the instant now, in AllTimeSpendKeys order. Any failure returns an error and no
 // documents, so a partial generation is never handed to a publisher. now is the build's single
-// reference instant (UTC, microsecond precision).
+// reference instant (UTC, microsecond precision). It builds with history retention off, so the
+// PR outcomes carry no retention horizon; production builds go through AllTimeSections, which
+// carries the configured retention. It is a test-only Build value.
 func BuildAllTimeSpendDocs(ctx context.Context, s *store.AnalyticsSnapshot, now time.Time) ([]store.AnalyticsPrecomputedDoc, error) {
-	return buildAllTimeDocs(ctx, s, now, analytics.SectionSpend)
+	return buildAllTimeDocs(ctx, s, now, analytics.SectionSpend, 0)
 }
 
 // buildAllTimeDocs builds every variant of one section from the snapshot s at now, running the live
 // builder of each variant's parsed request. Any failure returns an error and no documents.
-func buildAllTimeDocs(ctx context.Context, s *store.AnalyticsSnapshot, now time.Time, section string) ([]store.AnalyticsPrecomputedDoc, error) {
+// historyRetention is the configured history retention (0 when off). The call shares one PR
+// outcomes reader run across the variants whose reader parameters are equal (the Spend variants
+// differ only in split and breakdown, which the reader does not take).
+func buildAllTimeDocs(ctx context.Context, s *store.AnalyticsSnapshot, now time.Time, section string, historyRetention time.Duration) ([]store.AnalyticsPrecomputedDoc, error) {
 	now = now.UTC().Truncate(time.Microsecond)
-	deps := &analyticsDeps{tzLoader: time.LoadLocation}
+	deps := &analyticsDeps{tzLoader: time.LoadLocation, historyRetention: historyRetention, prOutcomesMemo: map[string]prOutcomesResult{}}
 	variants := allTimeVariants(section)
 	docs := make([]store.AnalyticsPrecomputedDoc, 0, len(variants))
 	for i, v := range variants {

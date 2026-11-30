@@ -246,7 +246,7 @@ func TestAnalyticsQualityStatementScope(t *testing.T) {
 
 func TestMapAnalyticsQualityEmptyDocHasNoNilSlices(t *testing.T) {
 	req := mustParseAnalytics(t, "window=7d", false, analytics.SectionQuality, uuid.New())
-	dto := mapAnalyticsQuality(req, mustQualityBounds(t), store.AnalyticsQualityDoc{})
+	dto := mapAnalyticsQuality(req, mustQualityBounds(t), store.AnalyticsQualityDoc{}, emptyPROutcomes(t, mustQualityBounds(t)))
 	raw, err := json.Marshal(dto)
 	if err != nil {
 		t.Fatal(err)
@@ -265,7 +265,7 @@ func TestMapAnalyticsQualityEmptyDocHasNoNilSlices(t *testing.T) {
 			}
 		case nil:
 			switch {
-			case path == ".history_start", strings.HasSuffix(path, ".reason"), strings.HasSuffix(path, ".value"),
+			case path == ".history_start", path == ".pr_outcomes.history_start", path == ".pr_outcomes.closed_start", strings.HasSuffix(path, ".reason"), strings.HasSuffix(path, ".value"),
 				path == ".cross_check.pending.effective_filters.repo", path == ".cross_check.pending.effective_filters.harness":
 			default:
 				t.Errorf("unexpected null at %s", path)
@@ -278,7 +278,8 @@ func TestMapAnalyticsQualityEmptyDocHasNoNilSlices(t *testing.T) {
 	}
 	if dto.Rework.Buckets == nil || dto.CIFix.Buckets == nil || dto.CrossCheck.Plan.Buckets == nil ||
 		dto.CrossCheck.Code.Buckets == nil || dto.Judge.Buckets == nil || dto.Judge.Limitations == nil ||
-		dto.CrossCheck.Pending.EffectiveFilters.Kinds == nil || dto.Rolling == nil {
+		dto.CrossCheck.Pending.EffectiveFilters.Kinds == nil || dto.Rolling == nil ||
+		dto.PROutcomes == nil || dto.PROutcomes.Buckets == nil || dto.PROutcomes.Limitations == nil {
 		t.Fatal("a slice is nil, which would serialize as JSON null")
 	}
 	if dto.PreviousFrom != nil || dto.PreviousTo != nil {
@@ -294,6 +295,9 @@ func TestMapAnalyticsQualityEmptyDocHasNoNilSlices(t *testing.T) {
 		if n != nil {
 			t.Fatalf("%s must be null", name)
 		}
+	}
+	if r := dto.Rework.MergeDayActivity.Reason; r == nil || *r != "no_merge_history" {
+		t.Fatalf("merge_day_activity reason = %v, want no_merge_history", r)
 	}
 	if r := dto.Rework.RunEndToMergeSeconds.Reason; r == nil || *r != "not_tracked" {
 		t.Fatalf("run_end_to_merge_seconds reason = %v, want not_tracked", r)
@@ -330,7 +334,7 @@ func TestMapAnalyticsQualityApplicabilityFollowsTheKindFilter(t *testing.T) {
 		{"kind=delivery", app{true, true, true, true, true, true}},
 	} {
 		req := mustParseAnalytics(t, tc.query, false, analytics.SectionQuality, uuid.New())
-		dto := mapAnalyticsQuality(req, mustQualityBounds(t), store.AnalyticsQualityDoc{})
+		dto := mapAnalyticsQuality(req, mustQualityBounds(t), store.AnalyticsQualityDoc{}, emptyPROutcomes(t, mustQualityBounds(t)))
 		got := app{
 			dto.Rework.Applicable, dto.CIFix.Applicable, dto.CrossCheck.Plan.Applicable, dto.CrossCheck.Code.Applicable,
 			dto.CrossCheck.Pending.Applicable, dto.Judge.Applicable,
@@ -367,7 +371,7 @@ func TestMapAnalyticsQualityMapsTheDocument(t *testing.T) {
 	doc.Judge.Eligible.Complete.Total = 3
 	doc.Judge.Buckets = []store.AnalyticsQualityJudgeBucket{{Index: 0, Eligible: 4, Complete: 3}, {Index: 1}}
 
-	dto := mapAnalyticsQuality(req, mustQualityBounds(t), doc)
+	dto := mapAnalyticsQuality(req, mustQualityBounds(t), doc, emptyPROutcomes(t, mustQualityBounds(t)))
 	if dto.Rework.Groups.Two != 2 || dto.Rework.Buckets[0].Groups.Zero != 1 || dto.Rework.ApplicablePRs != 3 {
 		t.Fatalf("rework = %+v", dto.Rework)
 	}
