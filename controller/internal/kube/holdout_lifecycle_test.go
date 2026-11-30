@@ -3,6 +3,7 @@ package kube
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,10 +11,10 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	ktesting "k8s.io/client-go/testing"
@@ -66,6 +67,7 @@ func holdoutLifecycleFixture() (HoldoutLifecycle, *fake.Clientset, *holdoutTestS
 		Client: client, Config: cfg, Store: store,
 		Volumes: holdoutTestVolumeFence(func(context.Context, HoldoutPodIdentity) (bool, error) { return true, nil }),
 		createPod: func(ctx context.Context, pod *corev1.Pod) (*corev1.Pod, error) {
+			pod.ResourceVersion = "1"
 			return client.CoreV1().Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 		},
 	}
@@ -103,30 +105,34 @@ func markHoldoutTerminal(pod *corev1.Pod) {
 }
 
 func TestHoldoutPodCreateDoesNotRetry(t *testing.T) {
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/pods") {
-			t.Error("expected a single pod create")
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Retry-After", "1")
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"TooManyRequests","code":429}`))
-	}))
-	t.Cleanup(server.Close)
-	client, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
-	spec, cfg := holdoutRenderInput()
-	pod, err := RenderHoldoutPod(spec, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	l := HoldoutLifecycle{Client: client}
-	if _, err := l.createOnce(t.Context(), pod); err == nil || requests.Load() != 1 {
-		t.Fatalf("ambiguous create request count %d, error %v", requests.Load(), err)
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/pods") {
+					t.Error("expected a single pod create")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Retry-After", "1")
+				w.Header().Set("Location", r.URL.Path)
+				w.WriteHeader(status)
+			}))
+			t.Cleanup(server.Close)
+			creator, err := NewHoldoutPodCreator(&rest.Config{Host: server.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec, cfg := holdoutRenderInput()
+			pod, err := RenderHoldoutPod(spec, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l := HoldoutLifecycle{Creator: creator}
+			if _, err := l.createOnce(t.Context(), pod); err == nil || requests.Load() != 1 {
+				t.Fatalf("ambiguous create request count %d, error %v", requests.Load(), err)
+			}
+		})
 	}
 }
 
@@ -348,26 +354,31 @@ func TestHoldoutLifecycleRequestsStopAndWaitsForVolumeEvidence(t *testing.T) {
 		return true, pod, client.Tracker().Add(pod)
 	})
 	requireHoldoutPending(t, holdoutPass(t, l, store, false))
+	l.Fence = holdoutTestFence(func(context.Context, HoldoutPodIdentity) (bool, error) {
+		return false, errors.New("trusted evidence temporarily unavailable")
+	})
 	requireHoldoutPending(t, holdoutPass(t, l, store, true))
 	requireHoldoutPending(t, holdoutPass(t, l, store, true))
 	requested := false
 	for _, action := range client.Actions() {
 		if action.Matches("delete", "pods") {
 			opts := action.(ktesting.DeleteAction).GetDeleteOptions()
-			requested = opts.Preconditions != nil && opts.Preconditions.UID != nil && *opts.Preconditions.UID == "live-uid"
+			requested = opts.Preconditions != nil && opts.Preconditions.UID != nil && *opts.Preconditions.UID == "live-uid" &&
+				opts.Preconditions.ResourceVersion != nil && *opts.Preconditions.ResourceVersion == "1"
 		}
 	}
 	if !requested || store.intent.Stopped {
 		t.Fatal("expected a UID-scoped stop request without proof")
 	}
-	requireHoldoutPending(t, holdoutPass(t, l, store, true))
-	if store.intent.Stopped {
+	got, err := l.Reconcile(t.Context(), store.intent.Spec.AttemptID, true)
+	requireHoldoutPending(t, got)
+	if err == nil || store.intent.Stopped {
 		t.Fatal("pod object disappearance counted as a node stop")
 	}
 	l.Fence = holdoutTestFence(func(_ context.Context, id HoldoutPodIdentity) (bool, error) {
 		return id.UID == "live-uid" && id.NodeName == "trusted-node", nil
 	})
-	l.Volumes = nil
+	l.Volumes = holdoutTestVolumeFence(func(context.Context, HoldoutPodIdentity) (bool, error) { return false, nil })
 	requireHoldoutPending(t, holdoutPass(t, l, store, true))
 	requireHoldoutPending(t, holdoutPass(t, l, store, true))
 	for _, action := range client.Actions() {
@@ -381,5 +392,44 @@ func TestHoldoutLifecycleRequestsStopAndWaitsForVolumeEvidence(t *testing.T) {
 	requireHoldoutPending(t, holdoutPass(t, l, store, true))
 	if !holdoutPass(t, l, store, true).Cleaned {
 		t.Fatal("complete exact evidence did not permit cleanup")
+	}
+}
+
+func TestHoldoutLifecycleRetainsAssignmentBeforeStop(t *testing.T) {
+	l, client, store := holdoutLifecycleFixture()
+	var pending *corev1.Pod
+	client.PrependReactor("create", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		pending = action.(ktesting.CreateAction).GetObject().(*corev1.Pod).DeepCopy()
+		pending.UID = "pending-uid"
+		return true, pending, client.Tracker().Add(pending)
+	})
+	assigned := false
+	client.PrependReactor("delete", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		opts := action.(ktesting.DeleteAction).GetDeleteOptions()
+		if opts.Preconditions == nil || opts.Preconditions.ResourceVersion == nil {
+			t.Fatal("stop request lacked version precondition")
+		}
+		if !assigned {
+			assigned = true
+			current := pending.DeepCopy()
+			current.Spec.NodeName = "newly-assigned-node"
+			current.ResourceVersion = "2"
+			if err := client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("pods"), current, current.Namespace); err != nil {
+				t.Fatal(err)
+			}
+			return true, nil, apierrors.NewConflict(corev1.Resource("pods"), current.Name, errors.New("pod changed"))
+		}
+		if *opts.Preconditions.ResourceVersion != "2" || store.intent.NodeName != "newly-assigned-node" {
+			t.Fatal("stop retried before the new binding was retained")
+		}
+		return false, nil, nil
+	})
+	requireHoldoutPending(t, holdoutPass(t, l, store, false))
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	if !assigned || store.intent.NodeName != "newly-assigned-node" || store.intent.Stopped {
+		t.Fatal("binding was lost or cleanup was confirmed without stop proof")
 	}
 }

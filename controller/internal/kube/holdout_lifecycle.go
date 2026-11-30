@@ -3,6 +3,7 @@ package kube
 import (
 	"context"
 	"errors"
+	"net/http"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -11,6 +12,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/rest"
 )
 
 const holdoutReconcileTimeout = 10 * time.Second
@@ -62,6 +65,8 @@ type HoldoutPodIdentity struct {
 
 // HoldoutNodeFence returns true only with trusted evidence that the exact pod
 // and all its processes can no longer run, including after node recovery.
+// If the last NodeName was unknown, the source must resolve the exact UID
+// through authoritative placement evidence or keep cleanup pending.
 type HoldoutNodeFence interface {
 	HoldoutPodFenced(context.Context, HoldoutPodIdentity) (bool, error)
 }
@@ -78,6 +83,7 @@ type HoldoutVolumeFence interface {
 // cancellation. A nil Fence leaves ambiguous stop observations pending.
 type HoldoutLifecycle struct {
 	Client    kubernetes.Interface
+	Creator   *HoldoutPodCreator
 	Config    RenderConfig
 	Store     HoldoutIntentStore
 	Fence     HoldoutNodeFence
@@ -148,6 +154,9 @@ func (l HoldoutLifecycle) save(ctx context.Context, intent HoldoutIntent) (bool,
 }
 
 func (l HoldoutLifecycle) create(ctx context.Context, intent HoldoutIntent, pod *corev1.Pod) error {
+	if l.Creator == nil && l.createPod == nil {
+		return errors.New("holdout pod creator is missing")
+	}
 	intent.Create = HoldoutCreateOutstanding
 	saved, err := l.save(ctx, intent)
 	if err != nil || !saved {
@@ -181,18 +190,35 @@ func (l HoldoutLifecycle) create(ctx context.Context, intent HoldoutIntent, pod 
 	return errors.New("holdout create outcome could not be persisted")
 }
 
+// HoldoutPodCreator owns an isolated no-redirect HTTP client. Client-go's
+// retry budget alone does not stop net/http from replaying a 307 or 308 POST.
+type HoldoutPodCreator struct {
+	client rest.Interface
+}
+
+func NewHoldoutPodCreator(config *rest.Config) (*HoldoutPodCreator, error) {
+	httpClient, err := rest.HTTPClientFor(config)
+	if err != nil {
+		return nil, err
+	}
+	noRedirect := *httpClient
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client, err := coreclient.NewForConfigAndClient(config, &noRedirect)
+	if err != nil {
+		return nil, err
+	}
+	return &HoldoutPodCreator{client: client.RESTClient()}, nil
+}
+
 func (l HoldoutLifecycle) createOnce(ctx context.Context, pod *corev1.Pod) (*corev1.Pod, error) {
 	if l.createPod != nil {
 		return l.createPod(ctx, pod)
 	}
-	client := l.Client.CoreV1().RESTClient()
-	if client == nil {
-		return nil, errors.New("holdout pod REST client is missing")
+	if l.Creator == nil {
+		return nil, errors.New("holdout pod creator is missing")
 	}
 	created := &corev1.Pod{}
-	// An ambiguous POST must have no automatic retry. The observed pod at the
-	// reserved name can resolve this single dispatch across controller restarts.
-	err := client.Post().Namespace(pod.Namespace).Resource("pods").MaxRetries(0).
+	err := l.Creator.client.Post().Namespace(pod.Namespace).Resource("pods").MaxRetries(0).
 		Body(pod).Do(ctx).Into(created)
 	if err != nil {
 		return nil, err
@@ -258,17 +284,16 @@ func (l HoldoutLifecycle) observe(ctx context.Context, intent HoldoutIntent, exp
 		Namespace: intent.Namespace, Name: expected.Name, UID: intent.PodUID, NodeName: intent.NodeName,
 	}
 	if intent.PodUID != "" && !intent.Stopped {
-		stopped, err := l.proveStopped(ctx, intent, identity, pod, present)
-		if err != nil || stopped || !present || pod.DeletionTimestamp != nil ||
-			pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
-			return HoldoutProgress{}, err
+		if present && pod.DeletionTimestamp == nil &&
+			pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded {
+			// Request stop before consulting the evidence provider. Its
+			// availability affects proof, not the stop request.
+			return HoldoutProgress{}, l.requestHoldoutPodStop(ctx, identity, pod.ResourceVersion)
 		}
-		// Request graceful stop while retaining the exact identity. This
-		// request, even when successful, confers no teardown evidence.
-		return HoldoutProgress{}, l.requestHoldoutPodStop(ctx, identity)
+		return HoldoutProgress{}, l.proveStopped(ctx, intent, identity, pod, present)
 	}
 	if present {
-		return HoldoutProgress{}, l.requestHoldoutPodStop(ctx, identity)
+		return HoldoutProgress{}, l.requestHoldoutPodStop(ctx, identity, pod.ResourceVersion)
 	}
 	if intent.PodUID != "" {
 		if l.Volumes == nil {
@@ -342,28 +367,33 @@ func holdoutContainersMatch(want, got []corev1.Container) bool {
 	return true
 }
 
-func (l HoldoutLifecycle) requestHoldoutPodStop(ctx context.Context, identity HoldoutPodIdentity) error {
+func (l HoldoutLifecycle) requestHoldoutPodStop(ctx context.Context, identity HoldoutPodIdentity, revision string) error {
+	if revision == "" {
+		return errors.New("holdout pod revision is missing")
+	}
+	// An assignment made after observation changes the resource version.
+	// Re-observe it before deletion, so we retain the node for teardown.
 	err := l.Client.CoreV1().Pods(identity.Namespace).Delete(ctx, identity.Name,
-		metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &identity.UID}})
-	if err != nil && !apierrors.IsNotFound(err) {
+		metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &identity.UID, ResourceVersion: &revision}})
+	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 		return errors.New("request holdout pod stop")
 	}
 	return nil
 }
 
-func (l HoldoutLifecycle) proveStopped(ctx context.Context, intent HoldoutIntent, identity HoldoutPodIdentity, pod *corev1.Pod, present bool) (bool, error) {
+func (l HoldoutLifecycle) proveStopped(ctx context.Context, intent HoldoutIntent, identity HoldoutPodIdentity, pod *corev1.Pod, present bool) error {
 	stopped := present && podStopped(*pod)
-	if !stopped && l.Fence != nil && intent.NodeName != "" {
+	if !stopped && l.Fence != nil {
 		var err error
 		stopped, err = l.Fence.HoldoutPodFenced(ctx, identity)
 		if err != nil {
-			return false, errors.New("check holdout node fence")
+			return errors.New("check holdout node fence")
 		}
 	}
 	if !stopped {
-		return false, nil
+		return nil
 	}
 	intent.Stopped = true
 	_, err := l.save(ctx, intent)
-	return true, err
+	return err
 }
