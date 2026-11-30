@@ -44,6 +44,22 @@ const (
 	// AnalyticsReasonSharedQuotaNotAttributable marks the repo and kind selectors, which cannot
 	// partition a shared provider quota.
 	AnalyticsReasonSharedQuotaNotAttributable = "shared_quota_not_attributable"
+	// AnalyticsReasonNoSamples marks a slots bucket with no worker capacity sample of any kind.
+	AnalyticsReasonNoSamples = "no_samples"
+	// AnalyticsReasonNoCapacitySamples marks a sampled slots bucket with no capacity grid point.
+	AnalyticsReasonNoCapacitySamples = "no_capacity_samples"
+	// AnalyticsReasonNoUseSamples marks a sampled slots bucket with no use grid point.
+	AnalyticsReasonNoUseSamples = "no_use_samples"
+	// AnalyticsReasonZeroDenominator marks a slot-use percentage whose summed cap is zero.
+	AnalyticsReasonZeroDenominator = "zero_denominator"
+	// AnalyticsReasonOutsideRetention marks a slots bucket wholly older than the retention horizon.
+	AnalyticsReasonOutsideRetention = "outside_retention"
+	// AnalyticsReasonBeforeFirstSample marks a slots bucket wholly before the earliest retained
+	// sample in scope.
+	AnalyticsReasonBeforeFirstSample = "before_first_sample"
+	// AnalyticsReasonWorkerSamplesNotAttributable marks the repo, harness and kind selectors,
+	// which cannot partition worker samples.
+	AnalyticsReasonWorkerSamplesNotAttributable = "worker_samples_not_attributable"
 )
 
 // AnalyticsCapacityDoc is the whole historical Capacity document: the run-interval occupancy

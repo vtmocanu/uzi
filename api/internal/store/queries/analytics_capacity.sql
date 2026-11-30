@@ -482,3 +482,186 @@ LEFT JOIN LATERAL (
         AND us.disabled_at IS NULL
 ) al ON true
 ORDER BY a.email ASC, a.user_id ASC, a.id ASC;
+
+-- name: AnalyticsOwnerCapacitySlots :many
+-- Issue #4893: the sampled slot series of the Capacity route, one row per route bucket (one
+-- zero-bucket row when the calendar is empty, so the scope columns still travel). Reads the
+-- five-minute worker_capacity_samples. A grid point g belongs to route bucket b when
+-- b_start <= g < min(b_end, now), and a sample at or after the captured now is never read.
+-- Capacity sample: online with a known cap. Use sample: a capacity sample whose attribution is
+-- owner, so its occupancy counts are known. A grid point with an online unknown-cap sample cannot
+-- establish its capacity (and so not its use); a point with an online unattributed sample cannot
+-- establish its use. The use sums share one FILTER with use_slots so numerator, denominator and
+-- the occupancy mean always cover the same grid points. history_start and the outside count are
+-- separate scalar subqueries: folding min and count into one query disables the index min
+-- optimisation. Every instant comes from the parameters.
+WITH
+bk AS (
+    SELECT t.ord::int AS ord, t.s AS b_start, LEAST(t.e, @now::timestamptz) AS b_end
+    FROM ROWS FROM (unnest(@bucket_starts::timestamptz[]), unnest(@bucket_ends::timestamptz[])) WITH ORDINALITY AS t(s, e, ord)
+),
+pt AS (
+    SELECT s.bucket_start AS g,
+           count(*) AS samples,
+           count(*) FILTER (WHERE s.freshness <> 'online') AS stale_or_offline,
+           count(*) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NULL) AS unknown_cap,
+           count(*) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'unavailable') AS unattributed,
+           count(*) FILTER (WHERE s.ephemeral) AS ephemeral,
+           count(*) FILTER (WHERE s.isolated_lane) AS isolated_lane,
+           COALESCE(sum(s.max_concurrent_runs) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL), 0) AS cap_sum,
+           COALESCE(sum(s.max_concurrent_runs) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS point_use_cap_sum,
+           COALESCE(sum(s.ordinary_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS ordinary_sum,
+           COALESCE(sum(s.cross_check_lane_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS cross_check_sum,
+           COALESCE(sum(s.chat_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS chat_sum
+    FROM worker_capacity_samples s
+    WHERE s.bucket_start >= sqlc.arg('from')::timestamptz AND s.bucket_start < @now::timestamptz
+      AND s.user_id = @user_id::uuid  -- owner-only
+    GROUP BY s.bucket_start
+),
+gp AS (
+    SELECT bk.ord AS ord, pt.samples, pt.stale_or_offline, pt.unknown_cap, pt.unattributed, pt.ephemeral, pt.isolated_lane,
+           pt.cap_sum, pt.point_use_cap_sum, pt.ordinary_sum, pt.cross_check_sum, pt.chat_sum
+    FROM pt
+    INNER JOIN bk ON width_bucket(pt.g, @bucket_starts::timestamptz[]) = bk.ord AND pt.g < bk.b_end
+),
+per AS (
+    SELECT gp.ord,
+           count(*) AS sampled_slots,
+           count(*) FILTER (WHERE gp.unknown_cap = 0) AS capacity_slots,
+           sum(gp.cap_sum) FILTER (WHERE gp.unknown_cap = 0) AS capacity_cap_sum,
+           count(*) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_slots,
+           sum(gp.point_use_cap_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_cap_sum,
+           sum(gp.ordinary_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_ordinary_sum,
+           sum(gp.cross_check_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_cross_check_sum,
+           sum(gp.chat_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_chat_sum,
+           sum(gp.samples) AS samples,
+           sum(gp.stale_or_offline) AS stale_or_offline,
+           sum(gp.unknown_cap) AS unknown_cap,
+           sum(gp.unattributed) AS unattributed,
+           sum(gp.ephemeral) AS ephemeral,
+           sum(gp.isolated_lane) AS isolated_lane
+    FROM gp
+    GROUP BY gp.ord
+),
+scope AS (
+    SELECT (SELECT min(s.bucket_start)
+            FROM worker_capacity_samples s
+            WHERE s.bucket_start < @now::timestamptz
+              AND s.user_id = @user_id::uuid  -- owner-only
+           )::timestamptz AS history_start,
+           (SELECT count(*)
+            FROM worker_capacity_samples s
+            WHERE s.bucket_start < @now::timestamptz AND s.bucket_start < @outside_before::timestamptz
+              AND s.user_id = @user_id::uuid  -- owner-only
+           )::bigint AS outside_calendar_samples
+)
+SELECT COALESCE(bk.ord, 0)::int AS idx,
+       COALESCE(per.sampled_slots, 0)::bigint AS sampled_slots,
+       COALESCE(per.capacity_slots, 0)::bigint AS capacity_slots,
+       COALESCE(per.capacity_cap_sum, 0)::bigint AS capacity_cap_sum,
+       COALESCE(per.use_slots, 0)::bigint AS use_slots,
+       COALESCE(per.use_cap_sum, 0)::bigint AS use_cap_sum,
+       COALESCE(per.use_ordinary_sum, 0)::bigint AS use_ordinary_sum,
+       COALESCE(per.use_cross_check_sum, 0)::bigint AS use_cross_check_sum,
+       COALESCE(per.use_chat_sum, 0)::bigint AS use_chat_sum,
+       COALESCE(per.samples, 0)::bigint AS samples,
+       COALESCE(per.stale_or_offline, 0)::bigint AS stale_or_offline,
+       COALESCE(per.unknown_cap, 0)::bigint AS unknown_cap,
+       COALESCE(per.unattributed, 0)::bigint AS unattributed,
+       COALESCE(per.ephemeral, 0)::bigint AS ephemeral_samples,
+       COALESCE(per.isolated_lane, 0)::bigint AS isolated_lane_samples,
+       sc.history_start,
+       sc.outside_calendar_samples
+FROM scope sc
+LEFT JOIN (bk LEFT JOIN per ON per.ord = bk.ord) ON true
+ORDER BY idx;
+
+-- name: AnalyticsAllCapacitySlots :many
+-- Issue #4893: the sampled slot series of the Capacity route, one row per route bucket (one
+-- zero-bucket row when the calendar is empty, so the scope columns still travel). Reads the
+-- five-minute worker_capacity_samples. A grid point g belongs to route bucket b when
+-- b_start <= g < min(b_end, now), and a sample at or after the captured now is never read.
+-- Capacity sample: online with a known cap. Use sample: a capacity sample whose attribution is
+-- owner, so its occupancy counts are known. A grid point with an online unknown-cap sample cannot
+-- establish its capacity (and so not its use); a point with an online unattributed sample cannot
+-- establish its use. The use sums share one FILTER with use_slots so numerator, denominator and
+-- the occupancy mean always cover the same grid points. history_start and the outside count are
+-- separate scalar subqueries: folding min and count into one query disables the index min
+-- optimisation. Every instant comes from the parameters.
+WITH
+bk AS (
+    SELECT t.ord::int AS ord, t.s AS b_start, LEAST(t.e, @now::timestamptz) AS b_end
+    FROM ROWS FROM (unnest(@bucket_starts::timestamptz[]), unnest(@bucket_ends::timestamptz[])) WITH ORDINALITY AS t(s, e, ord)
+),
+pt AS (
+    SELECT s.bucket_start AS g,
+           count(*) AS samples,
+           count(*) FILTER (WHERE s.freshness <> 'online') AS stale_or_offline,
+           count(*) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NULL) AS unknown_cap,
+           count(*) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'unavailable') AS unattributed,
+           count(*) FILTER (WHERE s.ephemeral) AS ephemeral,
+           count(*) FILTER (WHERE s.isolated_lane) AS isolated_lane,
+           COALESCE(sum(s.max_concurrent_runs) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL), 0) AS cap_sum,
+           COALESCE(sum(s.max_concurrent_runs) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS point_use_cap_sum,
+           COALESCE(sum(s.ordinary_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS ordinary_sum,
+           COALESCE(sum(s.cross_check_lane_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS cross_check_sum,
+           COALESCE(sum(s.chat_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS chat_sum
+    FROM worker_capacity_samples s
+    WHERE s.bucket_start >= sqlc.arg('from')::timestamptz AND s.bucket_start < @now::timestamptz
+    GROUP BY s.bucket_start
+),
+gp AS (
+    SELECT bk.ord AS ord, pt.samples, pt.stale_or_offline, pt.unknown_cap, pt.unattributed, pt.ephemeral, pt.isolated_lane,
+           pt.cap_sum, pt.point_use_cap_sum, pt.ordinary_sum, pt.cross_check_sum, pt.chat_sum
+    FROM pt
+    INNER JOIN bk ON width_bucket(pt.g, @bucket_starts::timestamptz[]) = bk.ord AND pt.g < bk.b_end
+),
+per AS (
+    SELECT gp.ord,
+           count(*) AS sampled_slots,
+           count(*) FILTER (WHERE gp.unknown_cap = 0) AS capacity_slots,
+           sum(gp.cap_sum) FILTER (WHERE gp.unknown_cap = 0) AS capacity_cap_sum,
+           count(*) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_slots,
+           sum(gp.point_use_cap_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_cap_sum,
+           sum(gp.ordinary_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_ordinary_sum,
+           sum(gp.cross_check_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_cross_check_sum,
+           sum(gp.chat_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_chat_sum,
+           sum(gp.samples) AS samples,
+           sum(gp.stale_or_offline) AS stale_or_offline,
+           sum(gp.unknown_cap) AS unknown_cap,
+           sum(gp.unattributed) AS unattributed,
+           sum(gp.ephemeral) AS ephemeral,
+           sum(gp.isolated_lane) AS isolated_lane
+    FROM gp
+    GROUP BY gp.ord
+),
+scope AS (
+    SELECT (SELECT min(s.bucket_start)
+            FROM worker_capacity_samples s
+            WHERE s.bucket_start < @now::timestamptz
+           )::timestamptz AS history_start,
+           (SELECT count(*)
+            FROM worker_capacity_samples s
+            WHERE s.bucket_start < @now::timestamptz AND s.bucket_start < @outside_before::timestamptz
+           )::bigint AS outside_calendar_samples
+)
+SELECT COALESCE(bk.ord, 0)::int AS idx,
+       COALESCE(per.sampled_slots, 0)::bigint AS sampled_slots,
+       COALESCE(per.capacity_slots, 0)::bigint AS capacity_slots,
+       COALESCE(per.capacity_cap_sum, 0)::bigint AS capacity_cap_sum,
+       COALESCE(per.use_slots, 0)::bigint AS use_slots,
+       COALESCE(per.use_cap_sum, 0)::bigint AS use_cap_sum,
+       COALESCE(per.use_ordinary_sum, 0)::bigint AS use_ordinary_sum,
+       COALESCE(per.use_cross_check_sum, 0)::bigint AS use_cross_check_sum,
+       COALESCE(per.use_chat_sum, 0)::bigint AS use_chat_sum,
+       COALESCE(per.samples, 0)::bigint AS samples,
+       COALESCE(per.stale_or_offline, 0)::bigint AS stale_or_offline,
+       COALESCE(per.unknown_cap, 0)::bigint AS unknown_cap,
+       COALESCE(per.unattributed, 0)::bigint AS unattributed,
+       COALESCE(per.ephemeral, 0)::bigint AS ephemeral_samples,
+       COALESCE(per.isolated_lane, 0)::bigint AS isolated_lane_samples,
+       sc.history_start,
+       sc.outside_calendar_samples
+FROM scope sc
+LEFT JOIN (bk LEFT JOIN per ON per.ord = bk.ord) ON true
+ORDER BY idx;

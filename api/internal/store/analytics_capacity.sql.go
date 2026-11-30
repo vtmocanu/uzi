@@ -258,6 +258,169 @@ func (q *Queries) AnalyticsAllCapacity(ctx context.Context, arg AnalyticsAllCapa
 	return doc, err
 }
 
+const analyticsAllCapacitySlots = `-- name: AnalyticsAllCapacitySlots :many
+WITH
+bk AS (
+    SELECT t.ord::int AS ord, t.s AS b_start, LEAST(t.e, $1::timestamptz) AS b_end
+    FROM ROWS FROM (unnest($2::timestamptz[]), unnest($3::timestamptz[])) WITH ORDINALITY AS t(s, e, ord)
+),
+pt AS (
+    SELECT s.bucket_start AS g,
+           count(*) AS samples,
+           count(*) FILTER (WHERE s.freshness <> 'online') AS stale_or_offline,
+           count(*) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NULL) AS unknown_cap,
+           count(*) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'unavailable') AS unattributed,
+           count(*) FILTER (WHERE s.ephemeral) AS ephemeral,
+           count(*) FILTER (WHERE s.isolated_lane) AS isolated_lane,
+           COALESCE(sum(s.max_concurrent_runs) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL), 0) AS cap_sum,
+           COALESCE(sum(s.max_concurrent_runs) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS point_use_cap_sum,
+           COALESCE(sum(s.ordinary_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS ordinary_sum,
+           COALESCE(sum(s.cross_check_lane_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS cross_check_sum,
+           COALESCE(sum(s.chat_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS chat_sum
+    FROM worker_capacity_samples s
+    WHERE s.bucket_start >= $4::timestamptz AND s.bucket_start < $1::timestamptz
+    GROUP BY s.bucket_start
+),
+gp AS (
+    SELECT bk.ord AS ord, pt.samples, pt.stale_or_offline, pt.unknown_cap, pt.unattributed, pt.ephemeral, pt.isolated_lane,
+           pt.cap_sum, pt.point_use_cap_sum, pt.ordinary_sum, pt.cross_check_sum, pt.chat_sum
+    FROM pt
+    INNER JOIN bk ON width_bucket(pt.g, $2::timestamptz[]) = bk.ord AND pt.g < bk.b_end
+),
+per AS (
+    SELECT gp.ord,
+           count(*) AS sampled_slots,
+           count(*) FILTER (WHERE gp.unknown_cap = 0) AS capacity_slots,
+           sum(gp.cap_sum) FILTER (WHERE gp.unknown_cap = 0) AS capacity_cap_sum,
+           count(*) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_slots,
+           sum(gp.point_use_cap_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_cap_sum,
+           sum(gp.ordinary_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_ordinary_sum,
+           sum(gp.cross_check_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_cross_check_sum,
+           sum(gp.chat_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_chat_sum,
+           sum(gp.samples) AS samples,
+           sum(gp.stale_or_offline) AS stale_or_offline,
+           sum(gp.unknown_cap) AS unknown_cap,
+           sum(gp.unattributed) AS unattributed,
+           sum(gp.ephemeral) AS ephemeral,
+           sum(gp.isolated_lane) AS isolated_lane
+    FROM gp
+    GROUP BY gp.ord
+),
+scope AS (
+    SELECT (SELECT min(s.bucket_start)
+            FROM worker_capacity_samples s
+            WHERE s.bucket_start < $1::timestamptz
+           )::timestamptz AS history_start,
+           (SELECT count(*)
+            FROM worker_capacity_samples s
+            WHERE s.bucket_start < $1::timestamptz AND s.bucket_start < $5::timestamptz
+           )::bigint AS outside_calendar_samples
+)
+SELECT COALESCE(bk.ord, 0)::int AS idx,
+       COALESCE(per.sampled_slots, 0)::bigint AS sampled_slots,
+       COALESCE(per.capacity_slots, 0)::bigint AS capacity_slots,
+       COALESCE(per.capacity_cap_sum, 0)::bigint AS capacity_cap_sum,
+       COALESCE(per.use_slots, 0)::bigint AS use_slots,
+       COALESCE(per.use_cap_sum, 0)::bigint AS use_cap_sum,
+       COALESCE(per.use_ordinary_sum, 0)::bigint AS use_ordinary_sum,
+       COALESCE(per.use_cross_check_sum, 0)::bigint AS use_cross_check_sum,
+       COALESCE(per.use_chat_sum, 0)::bigint AS use_chat_sum,
+       COALESCE(per.samples, 0)::bigint AS samples,
+       COALESCE(per.stale_or_offline, 0)::bigint AS stale_or_offline,
+       COALESCE(per.unknown_cap, 0)::bigint AS unknown_cap,
+       COALESCE(per.unattributed, 0)::bigint AS unattributed,
+       COALESCE(per.ephemeral, 0)::bigint AS ephemeral_samples,
+       COALESCE(per.isolated_lane, 0)::bigint AS isolated_lane_samples,
+       sc.history_start,
+       sc.outside_calendar_samples
+FROM scope sc
+LEFT JOIN (bk LEFT JOIN per ON per.ord = bk.ord) ON true
+ORDER BY idx
+`
+
+type AnalyticsAllCapacitySlotsParams struct {
+	Now           pgtype.Timestamptz   `json:"now"`
+	BucketStarts  []pgtype.Timestamptz `json:"bucket_starts"`
+	BucketEnds    []pgtype.Timestamptz `json:"bucket_ends"`
+	From          pgtype.Timestamptz   `json:"from"`
+	OutsideBefore pgtype.Timestamptz   `json:"outside_before"`
+}
+
+type AnalyticsAllCapacitySlotsRow struct {
+	Idx                    int32              `json:"idx"`
+	SampledSlots           int64              `json:"sampled_slots"`
+	CapacitySlots          int64              `json:"capacity_slots"`
+	CapacityCapSum         int64              `json:"capacity_cap_sum"`
+	UseSlots               int64              `json:"use_slots"`
+	UseCapSum              int64              `json:"use_cap_sum"`
+	UseOrdinarySum         int64              `json:"use_ordinary_sum"`
+	UseCrossCheckSum       int64              `json:"use_cross_check_sum"`
+	UseChatSum             int64              `json:"use_chat_sum"`
+	Samples                int64              `json:"samples"`
+	StaleOrOffline         int64              `json:"stale_or_offline"`
+	UnknownCap             int64              `json:"unknown_cap"`
+	Unattributed           int64              `json:"unattributed"`
+	EphemeralSamples       int64              `json:"ephemeral_samples"`
+	IsolatedLaneSamples    int64              `json:"isolated_lane_samples"`
+	HistoryStart           pgtype.Timestamptz `json:"history_start"`
+	OutsideCalendarSamples int64              `json:"outside_calendar_samples"`
+}
+
+// Issue #4893: the sampled slot series of the Capacity route, one row per route bucket (one
+// zero-bucket row when the calendar is empty, so the scope columns still travel). Reads the
+// five-minute worker_capacity_samples. A grid point g belongs to route bucket b when
+// b_start <= g < min(b_end, now), and a sample at or after the captured now is never read.
+// Capacity sample: online with a known cap. Use sample: a capacity sample whose attribution is
+// owner, so its occupancy counts are known. A grid point with an online unknown-cap sample cannot
+// establish its capacity (and so not its use); a point with an online unattributed sample cannot
+// establish its use. The use sums share one FILTER with use_slots so numerator, denominator and
+// the occupancy mean always cover the same grid points. history_start and the outside count are
+// separate scalar subqueries: folding min and count into one query disables the index min
+// optimisation. Every instant comes from the parameters.
+func (q *Queries) AnalyticsAllCapacitySlots(ctx context.Context, arg AnalyticsAllCapacitySlotsParams) ([]AnalyticsAllCapacitySlotsRow, error) {
+	rows, err := q.db.Query(ctx, analyticsAllCapacitySlots,
+		arg.Now,
+		arg.BucketStarts,
+		arg.BucketEnds,
+		arg.From,
+		arg.OutsideBefore,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AnalyticsAllCapacitySlotsRow{}
+	for rows.Next() {
+		var i AnalyticsAllCapacitySlotsRow
+		if err := rows.Scan(
+			&i.Idx,
+			&i.SampledSlots,
+			&i.CapacitySlots,
+			&i.CapacityCapSum,
+			&i.UseSlots,
+			&i.UseCapSum,
+			&i.UseOrdinarySum,
+			&i.UseCrossCheckSum,
+			&i.UseChatSum,
+			&i.Samples,
+			&i.StaleOrOffline,
+			&i.UnknownCap,
+			&i.Unattributed,
+			&i.EphemeralSamples,
+			&i.IsolatedLaneSamples,
+			&i.HistoryStart,
+			&i.OutsideCalendarSamples,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const analyticsAllCodexGauges = `-- name: AnalyticsAllCodexGauges :many
 WITH ident AS (
     SELECT a.id, a.user_id, a.reauth_required, a.reauth_reason, u.email, u.vault_mode
@@ -629,6 +792,174 @@ func (q *Queries) AnalyticsOwnerCapacity(ctx context.Context, arg AnalyticsOwner
 	var doc []byte
 	err := row.Scan(&doc)
 	return doc, err
+}
+
+const analyticsOwnerCapacitySlots = `-- name: AnalyticsOwnerCapacitySlots :many
+WITH
+bk AS (
+    SELECT t.ord::int AS ord, t.s AS b_start, LEAST(t.e, $1::timestamptz) AS b_end
+    FROM ROWS FROM (unnest($2::timestamptz[]), unnest($3::timestamptz[])) WITH ORDINALITY AS t(s, e, ord)
+),
+pt AS (
+    SELECT s.bucket_start AS g,
+           count(*) AS samples,
+           count(*) FILTER (WHERE s.freshness <> 'online') AS stale_or_offline,
+           count(*) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NULL) AS unknown_cap,
+           count(*) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'unavailable') AS unattributed,
+           count(*) FILTER (WHERE s.ephemeral) AS ephemeral,
+           count(*) FILTER (WHERE s.isolated_lane) AS isolated_lane,
+           COALESCE(sum(s.max_concurrent_runs) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL), 0) AS cap_sum,
+           COALESCE(sum(s.max_concurrent_runs) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS point_use_cap_sum,
+           COALESCE(sum(s.ordinary_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS ordinary_sum,
+           COALESCE(sum(s.cross_check_lane_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS cross_check_sum,
+           COALESCE(sum(s.chat_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS chat_sum
+    FROM worker_capacity_samples s
+    WHERE s.bucket_start >= $4::timestamptz AND s.bucket_start < $1::timestamptz
+      AND s.user_id = $5::uuid  -- owner-only
+    GROUP BY s.bucket_start
+),
+gp AS (
+    SELECT bk.ord AS ord, pt.samples, pt.stale_or_offline, pt.unknown_cap, pt.unattributed, pt.ephemeral, pt.isolated_lane,
+           pt.cap_sum, pt.point_use_cap_sum, pt.ordinary_sum, pt.cross_check_sum, pt.chat_sum
+    FROM pt
+    INNER JOIN bk ON width_bucket(pt.g, $2::timestamptz[]) = bk.ord AND pt.g < bk.b_end
+),
+per AS (
+    SELECT gp.ord,
+           count(*) AS sampled_slots,
+           count(*) FILTER (WHERE gp.unknown_cap = 0) AS capacity_slots,
+           sum(gp.cap_sum) FILTER (WHERE gp.unknown_cap = 0) AS capacity_cap_sum,
+           count(*) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_slots,
+           sum(gp.point_use_cap_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_cap_sum,
+           sum(gp.ordinary_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_ordinary_sum,
+           sum(gp.cross_check_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_cross_check_sum,
+           sum(gp.chat_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_chat_sum,
+           sum(gp.samples) AS samples,
+           sum(gp.stale_or_offline) AS stale_or_offline,
+           sum(gp.unknown_cap) AS unknown_cap,
+           sum(gp.unattributed) AS unattributed,
+           sum(gp.ephemeral) AS ephemeral,
+           sum(gp.isolated_lane) AS isolated_lane
+    FROM gp
+    GROUP BY gp.ord
+),
+scope AS (
+    SELECT (SELECT min(s.bucket_start)
+            FROM worker_capacity_samples s
+            WHERE s.bucket_start < $1::timestamptz
+              AND s.user_id = $5::uuid  -- owner-only
+           )::timestamptz AS history_start,
+           (SELECT count(*)
+            FROM worker_capacity_samples s
+            WHERE s.bucket_start < $1::timestamptz AND s.bucket_start < $6::timestamptz
+              AND s.user_id = $5::uuid  -- owner-only
+           )::bigint AS outside_calendar_samples
+)
+SELECT COALESCE(bk.ord, 0)::int AS idx,
+       COALESCE(per.sampled_slots, 0)::bigint AS sampled_slots,
+       COALESCE(per.capacity_slots, 0)::bigint AS capacity_slots,
+       COALESCE(per.capacity_cap_sum, 0)::bigint AS capacity_cap_sum,
+       COALESCE(per.use_slots, 0)::bigint AS use_slots,
+       COALESCE(per.use_cap_sum, 0)::bigint AS use_cap_sum,
+       COALESCE(per.use_ordinary_sum, 0)::bigint AS use_ordinary_sum,
+       COALESCE(per.use_cross_check_sum, 0)::bigint AS use_cross_check_sum,
+       COALESCE(per.use_chat_sum, 0)::bigint AS use_chat_sum,
+       COALESCE(per.samples, 0)::bigint AS samples,
+       COALESCE(per.stale_or_offline, 0)::bigint AS stale_or_offline,
+       COALESCE(per.unknown_cap, 0)::bigint AS unknown_cap,
+       COALESCE(per.unattributed, 0)::bigint AS unattributed,
+       COALESCE(per.ephemeral, 0)::bigint AS ephemeral_samples,
+       COALESCE(per.isolated_lane, 0)::bigint AS isolated_lane_samples,
+       sc.history_start,
+       sc.outside_calendar_samples
+FROM scope sc
+LEFT JOIN (bk LEFT JOIN per ON per.ord = bk.ord) ON true
+ORDER BY idx
+`
+
+type AnalyticsOwnerCapacitySlotsParams struct {
+	Now           pgtype.Timestamptz   `json:"now"`
+	BucketStarts  []pgtype.Timestamptz `json:"bucket_starts"`
+	BucketEnds    []pgtype.Timestamptz `json:"bucket_ends"`
+	From          pgtype.Timestamptz   `json:"from"`
+	UserID        uuid.UUID            `json:"user_id"`
+	OutsideBefore pgtype.Timestamptz   `json:"outside_before"`
+}
+
+type AnalyticsOwnerCapacitySlotsRow struct {
+	Idx                    int32              `json:"idx"`
+	SampledSlots           int64              `json:"sampled_slots"`
+	CapacitySlots          int64              `json:"capacity_slots"`
+	CapacityCapSum         int64              `json:"capacity_cap_sum"`
+	UseSlots               int64              `json:"use_slots"`
+	UseCapSum              int64              `json:"use_cap_sum"`
+	UseOrdinarySum         int64              `json:"use_ordinary_sum"`
+	UseCrossCheckSum       int64              `json:"use_cross_check_sum"`
+	UseChatSum             int64              `json:"use_chat_sum"`
+	Samples                int64              `json:"samples"`
+	StaleOrOffline         int64              `json:"stale_or_offline"`
+	UnknownCap             int64              `json:"unknown_cap"`
+	Unattributed           int64              `json:"unattributed"`
+	EphemeralSamples       int64              `json:"ephemeral_samples"`
+	IsolatedLaneSamples    int64              `json:"isolated_lane_samples"`
+	HistoryStart           pgtype.Timestamptz `json:"history_start"`
+	OutsideCalendarSamples int64              `json:"outside_calendar_samples"`
+}
+
+// Issue #4893: the sampled slot series of the Capacity route, one row per route bucket (one
+// zero-bucket row when the calendar is empty, so the scope columns still travel). Reads the
+// five-minute worker_capacity_samples. A grid point g belongs to route bucket b when
+// b_start <= g < min(b_end, now), and a sample at or after the captured now is never read.
+// Capacity sample: online with a known cap. Use sample: a capacity sample whose attribution is
+// owner, so its occupancy counts are known. A grid point with an online unknown-cap sample cannot
+// establish its capacity (and so not its use); a point with an online unattributed sample cannot
+// establish its use. The use sums share one FILTER with use_slots so numerator, denominator and
+// the occupancy mean always cover the same grid points. history_start and the outside count are
+// separate scalar subqueries: folding min and count into one query disables the index min
+// optimisation. Every instant comes from the parameters.
+func (q *Queries) AnalyticsOwnerCapacitySlots(ctx context.Context, arg AnalyticsOwnerCapacitySlotsParams) ([]AnalyticsOwnerCapacitySlotsRow, error) {
+	rows, err := q.db.Query(ctx, analyticsOwnerCapacitySlots,
+		arg.Now,
+		arg.BucketStarts,
+		arg.BucketEnds,
+		arg.From,
+		arg.UserID,
+		arg.OutsideBefore,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AnalyticsOwnerCapacitySlotsRow{}
+	for rows.Next() {
+		var i AnalyticsOwnerCapacitySlotsRow
+		if err := rows.Scan(
+			&i.Idx,
+			&i.SampledSlots,
+			&i.CapacitySlots,
+			&i.CapacityCapSum,
+			&i.UseSlots,
+			&i.UseCapSum,
+			&i.UseOrdinarySum,
+			&i.UseCrossCheckSum,
+			&i.UseChatSum,
+			&i.Samples,
+			&i.StaleOrOffline,
+			&i.UnknownCap,
+			&i.Unattributed,
+			&i.EphemeralSamples,
+			&i.IsolatedLaneSamples,
+			&i.HistoryStart,
+			&i.OutsideCalendarSamples,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const analyticsOwnerCodexGauges = `-- name: AnalyticsOwnerCodexGauges :many

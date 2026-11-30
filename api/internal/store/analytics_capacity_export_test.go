@@ -9,6 +9,8 @@ var (
 	AnalyticsAllAnthropicGaugesSQL     = analyticsAllAnthropicGauges
 	AnalyticsOwnerCodexGaugesSQL       = analyticsOwnerCodexGauges
 	AnalyticsAllCodexGaugesSQL         = analyticsAllCodexGauges
+	AnalyticsOwnerCapacitySlotsSQL     = analyticsOwnerCapacitySlots
+	AnalyticsAllCapacitySlotsSQL       = analyticsAllCapacitySlots
 	ListRateLimitsForUserSQL           = listRateLimitsForUser
 	GetCodexAccountRateLimitsOwnerSQL  = getCodexAccountRateLimitsForUser
 	ListCodexAccountRateLimitsAdminSQL = listCodexAccountRateLimits

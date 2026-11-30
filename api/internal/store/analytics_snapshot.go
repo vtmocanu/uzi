@@ -85,6 +85,33 @@ func beginAnalyticsTx(ctx context.Context, beginner AnalyticsBeginner, settings 
 	return tx, &AnalyticsSnapshot{Q: New(tx), tx: tx}, nil
 }
 
+// ForceCustomPlans sets plan_cache_mode = force_custom_plan on the snapshot transaction (SET
+// LOCAL, so it ends with the transaction) and returns a restore function that puts the previous
+// value back. It exists for the Capacity slots statement alone (issue #4893), whose plan is
+// guarded under custom plans (analytics_capacity_slots_plan_livedb_test.go).
+// RunAnalyticsSnapshot is deliberately NOT changed, because the Spend statements have their own
+// generic-plan contract (run_usage_generic_plan_livedb_test.go).
+//
+// Call restore after the slots statement so the statements that follow keep the snapshot's
+// default mode; the restore uses set_config(..., true), which is transaction-local like the SET.
+// Both calls must run on ctx, the snapshot context.
+func (s *AnalyticsSnapshot) ForceCustomPlans(ctx context.Context) (restore func(context.Context) error, err error) {
+	var prev string
+	if err := s.tx.QueryRow(ctx, `SELECT current_setting('plan_cache_mode')`).Scan(&prev); err != nil {
+		return nil, fmt.Errorf("analytics read plan_cache_mode: %w", err)
+	}
+	if _, err := s.tx.Exec(ctx, `SET LOCAL plan_cache_mode = force_custom_plan`); err != nil {
+		return nil, fmt.Errorf("analytics force custom plans: %w", err)
+	}
+	return func(rctx context.Context) error {
+		var ignored string
+		if err := s.tx.QueryRow(rctx, `SELECT set_config('plan_cache_mode', $1, true)`, prev).Scan(&ignored); err != nil {
+			return fmt.Errorf("analytics restore plan_cache_mode: %w", err)
+		}
+		return nil
+	}, nil
+}
+
 // ClassifyAnalyticsErr maps statement-timeout (SQLSTATE 57014), network timeouts and context
 // deadline expiry to ErrAnalyticsTimeout; any other error is returned unchanged.
 func ClassifyAnalyticsErr(err error) error {
