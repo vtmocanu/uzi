@@ -10,8 +10,9 @@ import { CodexAppServerAuthError } from "./codex/appserver-auth.js";
 /**
  * Issue #4897: a worker-log identity for a cross-check failure that can never carry error text. Every
  * value is a fixed literal chosen by exact prototype match or a validated number or allowlisted code;
- * `.name`, `.constructor` and `.message` are never read, so a spoofed or hostile error cannot brand
- * itself into the log.
+ * `.constructor`, `.message` and an own or inherited `.name` property are never read (a genuine
+ * DOMException's name comes only from the native getter), so a spoofed or hostile error cannot
+ * brand itself into the log.
  */
 export interface CrossCheckErrorIdentity {
   readonly error_name: string;

@@ -1503,11 +1503,13 @@ async function runnerThrows(stage: "plan" | "code", run: () => unknown) {
 for (const stage of ["plan", "code"] as const) {
  it("confinement-wording controls " + stage, async () => {
   if (stage === "plan") {
-   const a = await runnerThrows(stage, async () => "confinement not JSON " + sentinel4897);
+   // Short enough that V8 quotes the whole reply in the SyntaxError message (it truncates longer
+   // input), so the confinement wording reaches the message and only the parse-window guard keeps
+   // this a malformed verdict.
+   const a = await runnerThrows(stage, async () => "confinement");
    assert.equal(a.decisions[0].reason_class, "malformed");
    assert.equal(a.warnings[0].subreason, "unclassified_error");
    assert.equal(a.warnings[0].error_name, "SyntaxError");
-   assert.equal(a.serialized.includes(sentinel4897), false);
   }
   const b = await runnerThrows(stage, async () => { throw new Error("cross-check cleanup unconfirmed"); });
   assert.equal(b.decisions[0].reason_class, "confinement_failed");
