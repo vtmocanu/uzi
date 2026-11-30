@@ -160,7 +160,7 @@ Both PRDs landed on one branch, so the couplings above are implemented, not defe
 - Claims, gate and answer preconditions are fenced against invalidated delivery.
 - A held claim is reconciled before an anchor swap, and the swap refuses a live claim.
 - The decided revision is recorded inside the claimed verdict's transaction and survives a swap.
-- The swap leaves the receipt table untouched and resets `gate_state`, including `submitting`, the legacy pending states and the claim columns.
+- The swap leaves the receipt table untouched and resets `gate_state` (including the legacy pending states) and the claim columns. A held `submitting` claim is never reset by the swap: it is reconciled first, and the swap refuses while it is held, so a committed verdict keeps its decided revision.
 - A claim and a pending gate close exclude each other. The close is bound to the exact gate it closes and is repaired if the run returns to that gate.
 - Sweep recovery treats a NULL revision as zero, skips decided revisions and reconciles stale claims.
 - `SetOnDecision` covers modal verdicts and question actions.

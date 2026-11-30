@@ -164,9 +164,9 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   current linked DM. If you relink Slack to another member, the next refresh
   posts a fresh card in the new DM and re-posts the open gate or question in
   its thread; the old message stops being edited, and pressing a button on it
-  answers "already handled". Gate and question edits follow the same
-  rules: each one re-reads your current linked DM first, so a relink never
-  leaves them editing the old message. Card edits share one budget of 40 `chat.update`
+  is refused with a short notice. Gate and question edits follow the same
+  rules: each one re-reads your current linked DM first, so once a relink is
+  seen they stop editing the old message. Card edits share one budget of 40 `chat.update`
   calls per minute across all runs: gate, question and terminal changes go
   first, telemetry refreshes last, and a Slack 429 pauses edits until its
   `Retry-After` and then writes each card's latest state once.
