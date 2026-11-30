@@ -23,11 +23,11 @@ import (
 )
 
 func TestPublicationRetriesProvenPreSendFailureLiveDB(t *testing.T) {
-	testPublicationRefDiscovery(t, http.StatusServiceUnavailable, "", false, false)
+	testPublicationRefDiscovery(t, http.StatusServiceUnavailable, "", false, false, 0)
 }
 
 func TestPublicationReleasesDefinitiveRefDiscoveryRefusalLiveDB(t *testing.T) {
-	testPublicationRefDiscovery(t, http.StatusForbidden, "", false, false)
+	testPublicationRefDiscovery(t, http.StatusForbidden, "", false, false, 0)
 }
 
 func TestPublicationReleasesPreexistingRefLiveDB(t *testing.T) {
@@ -41,16 +41,20 @@ func TestPublicationReleasesPreexistingRefLiveDB(t *testing.T) {
 		{"receive foreign tip", "base", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testPublicationRefDiscovery(t, 0, tc.tip, tc.atReceive, false)
+			testPublicationRefDiscovery(t, 0, tc.tip, tc.atReceive, false, 0)
 		})
 	}
 }
 
 func TestPublicationReconcilesAmbiguousRefWithoutRepreparingLiveDB(t *testing.T) {
-	testPublicationRefDiscovery(t, 0, "", false, true)
+	testPublicationRefDiscovery(t, 0, "", false, true, 0)
 }
 
-func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting string, atReceive, loseReply bool) {
+func TestPublicationReleasesExhaustedPreparationLiveDB(t *testing.T) {
+	testPublicationRefDiscovery(t, 0, "", false, false, http.StatusServiceUnavailable)
+}
+
+func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting string, atReceive, loseReply bool, prepareStatus int) {
 	t.Helper()
 	fixture := newPublicationAdmissionFixture(t)
 	ctx := t.Context()
@@ -116,6 +120,10 @@ func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting 
 		}
 		if r.URL.Query().Get("service") == "git-upload-pack" {
 			uploadDiscoveries.Add(1)
+			if prepareStatus != 0 {
+				w.WriteHeader(prepareStatus)
+				return
+			}
 			if failReadback.Load() {
 				w.WriteHeader(http.StatusBadGateway)
 				return
@@ -214,6 +222,14 @@ func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting 
 		t.Fatal(err)
 	}
 	retry := read()
+	if prepareStatus != 0 {
+		if retry.Stage != pubReleased || retry.Reason.String != "ref_prepare_failed" || retry.Slot.Valid ||
+			uploadDiscoveries.Load() != 3 || discoveries.Load() != 0 || updates.Load() != 0 {
+			t.Fatalf("exhausted preparation: stage=%s reason=%s slot=%+v upload reads=%d receive reads=%d writes=%d",
+				retry.Stage, retry.Reason.String, retry.Slot, uploadDiscoveries.Load(), discoveries.Load(), updates.Load())
+		}
+		return
+	}
 	if loseReply {
 		if retry.Stage != pubRefPending || retry.Reason.String != "ref_create_unacknowledged" ||
 			retry.Slot != first.Slot || updates.Load() != 1 {

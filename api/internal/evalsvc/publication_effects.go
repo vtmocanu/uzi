@@ -412,8 +412,6 @@ func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPa
 		return publicationNext(pubReleased, "ref_already_present"), nil
 	case errors.Is(err, pushbroker.ErrCIConfigGuard):
 		return publicationNext(pubReleased, "ci_config_changed"), nil
-	case !errors.Is(err, evalartifact.ErrInvalid) && !errors.Is(err, evalartifact.ErrTooLarge) && retryablePublicationObservation(err):
-		return publicationWait(pubReserved, "ref_prepare_retry", publicationRetry), nil
 	case err != nil:
 		return publicationNext(pubReleased, "ref_prepare_failed"), nil
 	}
