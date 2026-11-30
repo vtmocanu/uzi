@@ -26809,9 +26809,10 @@ export class RunRunner {
           !(opts.heldAuthenticated && !progress?.dispositionStarted) &&
           // Issue #4838: a hold whose park was sent but not yet acknowledged and whose scope is unwinding with a throw is
           // settled by the outer continuation's authHold arm (which announces on this batcher and then closes it), the
-          // region's outer catch, or recoveryDisposition's shutdown-at-entry close (cancel/fence is excluded upstream
-          // by `!progress?.control`). A normal
-          // return never reaches that continuation, so it still closes here.
+          // region's outer catch, recoveryDisposition's shutdown-at-entry close, or recoveryDisposition's cancel/fence
+          // dispatch for a cancel or fence that lands after the inner catch (one seen earlier sets progress.control,
+          // which the conjunct above already excludes). A normal return never reaches that continuation, so it
+          // still closes here.
           !(authHold && propagating && progress?.dispositionStarted && !progress.parkAcknowledged))
         await batcher.close().catch(() => undefined);
     }

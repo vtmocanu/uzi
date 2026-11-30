@@ -56,4 +56,3 @@ export async function backendServer(root: string, opts: { denyAll?: boolean; red
   return { port, arrivals, control, origin: `http://127.0.0.1:${port}`, url: `http://127.0.0.1:${port}/remote.git`,
     close: () => new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }) };
 }
-

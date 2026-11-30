@@ -405,8 +405,8 @@ cannot be reconstructed after the column and CHECK value are dropped.
 Resume queues one publication-only episode with the current PAT and no model
 work. Two outcomes:
 
-1. **Token fixed:** Resume queues one publication-only episode with the current
-   PAT (no model work).
+1. **Token fixed:** the publication-only episode Resume queues runs with the
+   current PAT and publishes the kept work (no model work).
 2. **Token still rejected:** Resume still queues the run; the next claim's REST
    token check fails and the run ends `failed` with fail origin
    `guardrail_blocked` through the existing claim-recovery path. Only the fresh,

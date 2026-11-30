@@ -1016,8 +1016,8 @@ held `recovery_wait` row.
 
 After you fix the token, **Resume** has two outcomes:
 
-1. Token fixed: Resume queues one publication-only episode with the current token
-   and does no model work.
+1. Token fixed: the publication-only episode Resume queues runs with the current
+   token and publishes the kept work without model work.
 2. Token still rejected: Resume still queues the run, but the next claim's REST
    token check fails and the run ends `failed` with fail origin
    `guardrail_blocked`, through the existing claim-recovery path. Only the fresh,
@@ -1037,7 +1037,7 @@ held generation. Snapshot dedupe is not relaxed.
 accept a late unstamped `failed` report onto the held `recovery_wait` row before
 Resume, and can readopt the held generation or accept a same-generation report
 after Resume. It also
-it answers the new hold reason with 400, which the worker retains. The only
+answers the new hold reason with 400, which the worker retains. The only
 protection that carries back to v0.86.1 is its `set-token` promote, which leaves
 a `forge_unreachable` run with a NULL retry time in place. Resolve held runs
 before an API rollback. See the
