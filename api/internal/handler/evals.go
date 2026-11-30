@@ -1,11 +1,15 @@
 package handler
 
 import (
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
@@ -19,6 +23,7 @@ func (h *Handler) mountEvalRoutes(r chi.Router) {
 		r.Use(h.requireEvalService)
 		r.Post("/evals", h.createEval)
 		r.Get("/evals", h.listEvals)
+		r.Get("/evals/compare", h.compareEvals)
 		r.Get("/evals/{id}/report", h.reportEval)
 		r.Post("/evals/{id}/cancel", h.cancelEval)
 		r.Delete("/evals/{id}", h.deleteEval)
@@ -109,6 +114,56 @@ func (h *Handler) listEvals(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.JSON(w, http.StatusOK, page)
+}
+
+func evalCompareSelector(query url.Values) ([]uuid.UUID, string, bool) {
+	ids, hasIDs := query["ids"]
+	fingerprints, hasFingerprint := query["fingerprint"]
+	if hasIDs == hasFingerprint {
+		return nil, "", false
+	}
+	if hasFingerprint {
+		if len(fingerprints) != 1 || len(fingerprints[0]) != 64 {
+			return nil, "", false
+		}
+		if _, err := hex.DecodeString(fingerprints[0]); err != nil {
+			return nil, "", false
+		}
+		return nil, strings.ToLower(fingerprints[0]), true
+	}
+	if len(ids) != 1 || strings.Count(ids[0], ",") >= 50 {
+		return nil, "", false
+	}
+	values := strings.Split(ids[0], ",")
+	parsed := make([]uuid.UUID, 0, len(values))
+	seen := make(map[uuid.UUID]bool, len(values))
+	for _, value := range values {
+		id, err := uuid.Parse(value)
+		if err != nil || id == uuid.Nil {
+			return nil, "", false
+		}
+		if !seen[id] {
+			seen[id] = true
+			parsed = append(parsed, id)
+		}
+	}
+	return parsed, "", true
+}
+
+func (h *Handler) compareEvals(w http.ResponseWriter, r *http.Request) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	ids, fingerprint, ok := evalCompareSelector(query)
+	if err != nil || !ok {
+		httpx.Error(w, http.StatusBadRequest, "provide up to 50 eval IDs or one SHA-256 fingerprint")
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	comparison, err := h.evalSvc.Compare(r.Context(), user.ID, ids, fingerprint)
+	if err != nil {
+		writeEvalError(w, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, comparison)
 }
 
 func (h *Handler) reportEval(w http.ResponseWriter, r *http.Request) {
