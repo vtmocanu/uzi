@@ -152,6 +152,75 @@ func (f publicationCIFixture) currentDraft(t *testing.T) store.EvalPublication {
 	return row
 }
 
+func TestPublicationCIPicksUpAnotherReplicaWhileCleanupIsFutureLiveDB(t *testing.T) {
+	first := newPublicationCIFixture(t, time.Minute)
+	second := newPublicationCIFixture(t, time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if first.draft.ForgeProjectID == second.draft.ForgeProjectID {
+		t.Fatal("fixtures must use different repositories")
+	}
+	due := "UPDATE eval_publications SET ci_next_poll_at=now() WHERE id=$1"
+	second.exec(t, "UPDATE eval_publications SET ci_next_poll_at=ci_deadline_at WHERE id=$1", second.draft.ID)
+
+	// Keep a forge read in flight while an independent pool makes the next
+	// repository due. A tick is a handshake after the previous pass completes.
+	started, release := make(chan struct{}), make(chan struct{})
+	first.code.beforeRead = func(ctx context.Context) {
+		close(started)
+		select {
+		case <-ctx.Done():
+		case <-release:
+		}
+	}
+	runtime := first.runtime
+	runtime.credential = func(conn store.ForgeConnection) (forge.CodeHost, string, error) {
+		if conn.ID == second.draft.ConnectionID {
+			return second.runtime.credential(conn)
+		}
+		return first.runtime.credential(conn)
+	}
+	ticks, stopped := make(chan time.Time), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		runtime.runCIOnTicks(ctx, ticks)
+	}()
+	defer func() {
+		cancel()
+		<-stopped
+	}()
+	tick := func() {
+		t.Helper()
+		select {
+		case ticks <- time.Now():
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	writer := second.pool
+	if writer == first.pool {
+		t.Fatal("fixture pools must represent independent replicas")
+	}
+	if _, err := writer.Exec(ctx, due, second.draft.ID); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	tick() // Picks up the committed due row without a worker sweep or cleanup.
+	tick() // The second pass has finished.
+	for _, f := range []publicationCIFixture{first, second} {
+		row := f.currentDraft(t)
+		if got := f.check(t); got.State != "passed" || got.ObservedPrID != f.draft.PrID ||
+			row.NextAttemptAt != f.draft.NextAttemptAt || row.Stage != pubPublished || !row.Slot.Valid {
+			t.Fatalf("CI did not attach evidence independently of cleanup: check=%+v row=%+v", got, row)
+		}
+	}
+}
+
 func TestPublicationCIRestartLiveDB(t *testing.T) {
 	f := newPublicationCIFixture(t, 20*time.Minute)
 	draft, code := f.draft, f.code

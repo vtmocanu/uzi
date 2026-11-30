@@ -33,12 +33,16 @@ func publicationCIDelay(attempt int32, jitter float64) time.Duration {
 func (r publicationRuntime) runCI(ctx context.Context) {
 	ticker := time.NewTicker(publicationPoll)
 	defer ticker.Stop()
+	r.runCIOnTicks(ctx, ticker.C)
+}
+
+func (r publicationRuntime) runCIOnTicks(ctx context.Context, ticks <-chan time.Time) {
 	for ctx.Err() == nil {
 		r.tickCI(ctx)
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticks:
 		}
 	}
 }
