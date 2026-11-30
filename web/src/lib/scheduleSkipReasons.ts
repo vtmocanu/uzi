@@ -30,6 +30,7 @@ export const SCHEDULE_SKIP_REASON_LABELS: Record<ScheduleSkipReason, string> = {
   provider_model_unmapped: "model is not mapped by the model provider",
   provider_binding_stale: "inherited provider key or URL changed",
   provider_destination_not_allowed: "provider URL is no longer allowed",
+  provider_not_granted: "no longer granted the organization model provider",
   credential_override_provider_source: "credential override cannot be used with a model provider",
   ci_green: "CI is green",
   ci_already_handled: "failure already handled",

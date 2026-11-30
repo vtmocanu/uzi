@@ -1796,6 +1796,20 @@ describe("non-completion holds (fixtures/hold-reasons/presentation.json)", () =>
     expect(needsHumanAttention("credentials_reset")).toBe(false);
   });
 
+  it("provider_not_granted is a static warning badge that needs the owner and is owner-resumable (PRD #4540)", () => {
+    const b = runBadge(run({ status: "paused", hold_reason: "provider_not_granted" }), NOW);
+    expect(b).toMatchObject({
+      kind: "badge",
+      label: "provider access revoked: owner hold",
+      tone: "warning",
+      pulse: false,
+    });
+    expect(needsHumanAttention("provider_not_granted")).toBe(true);
+    expect(isOwnerResumableHold("provider_not_granted")).toBe(true);
+    // The stale binding is final, so it stays non-resumable next to the new resumable hold.
+    expect(isOwnerResumableHold("provider_binding_stale")).toBe(false);
+  });
+
   it("phase_switch_unavailable is a static warning badge that needs the owner", () => {
     const b = runBadge(run({ status: "paused", hold_reason: "phase_switch_unavailable" }), NOW);
     expect(b).toMatchObject({

@@ -42,6 +42,7 @@ func TestSkipReasonEnumIsHonest(t *testing.T) {
 		SkipProviderModelUnmapped:            true,
 		SkipProviderBindingStale:             true,
 		SkipProviderDestinationNotAllowed:    true,
+		SkipProviderNotGranted:               true,
 		SkipCredentialOverrideProviderSource: true,
 		// PRD #2865: the ci_watch fire path.
 		SkipCIGreen:            true,

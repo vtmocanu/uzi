@@ -1358,12 +1358,16 @@ A few worth knowing:
   model provider definitions an admin shares with every user. `list` prints `NAME`,
   `ENGINE`, `MODE` (`per_user_key` or `operator_key`), `URL`, `AUTH`, `RETIRED`, `REVISION`,
   `SELECTED` (users who selected it), `KEYS` (users with a key attached) and `ORG KEY`
-  (the [organization key](providers.md#organization-key-staged) of an `operator_key`
+  (the [organization key](providers.md#organization-key) of an `operator_key`
   definition: `none`, `enabled` or `disabled`; `-` for a per-user-key one). `get` takes the id,
   or the name matched without regard to case, and prints the fields (including
   `credential_mode`, `org_key` as above, and `org_key_test`: `-` for a per-user-key definition,
   `not tested` when no Test result is current, otherwise `<auth>/<tools> at <time>`) plus the
-  model map; key material is never shown. An unknown
+  model map, plus the `operator_all_users` and `named_grant_count` rows: whether access for all
+  users is on and the number of named grants (always `false` and `0` on a `per_user_key`
+  definition; the same fields in `--json`). Key material is never shown. Who holds a named grant is the paged admin API
+  `GET /api/admin/providers/{id}/grants`, readable with the same `admin_ro` token; granting and
+  revoking recipients are cookie-and-CSRF writes in the web app only. An unknown
   id or name exits 4 (a personal provider is never shown). `--json` carries the
   same fields, as `credential_mode` and `operator_key` (`{present, enabled, set_at, probe}`). Read-only and need an `admin_ro` (`uza_`) token; there is no write
   verb, because creating, editing, retiring and deleting a shared definition, and
@@ -3150,7 +3154,10 @@ providers](./providers.md).
 
 **Admin-shared providers.** `list` also shows definitions your admin shares ([Admin-shared
 providers](./providers.md#admin-shared-providers)); the `MANAGED BY` column says `you` for your own
-and `admin` for a shared one (`--json` carries `credential_mode: "per_user_key"` on shared rows).
+and `admin` for a shared one (`--json` carries `credential_mode: "per_user_key"` on shared rows, or
+`"operator_key"` on an [organization-funded](./providers.md#organization-key) definition you are
+granted; its `KEY` column reads `organization key`, `organization key (disabled)` or `organization key (none)`, and you cannot attach a key to it, edit it or
+test it). `use` selects it like any shared definition, and an ungranted one is a not-found.
 `use` and `test` accept either kind and `use` prints "(shared by your admin)" for a shared one. When an
 owned and a shared definition have the same name, `use` and `test` exit 2 and list the matching ids
 (each marked `yours` or `admin`): pass an id. `edit` and `retire` resolve only your own definitions; a
@@ -4555,6 +4562,16 @@ A run's raw `status` (in `run get --json`, `run list --json` and
   `provider URL not allowed` or `provider binding changed`; `run logs --follow` and `run wait`
   name the next step (wait, or `uzi run cancel` and start a new run). `run resume` is refused with a 409 for both, and neither
   falls back to an Anthropic token. See [Model providers](./providers.md#what-a-run-keeps).
+  A run bound to an [organization-funded key](./providers.md#organization-key) whose owner lost
+  access is held as `hold_reason: provider_not_granted` (a `paused` issue, task or chat run). `run get`
+  prints a `HOLD` row reading `provider access revoked` with the next step, and
+  `run logs --follow` and a no-flag `run wait` stop on it with "held, provider access revoked; ask an
+  admin for access, then Resume; Resume: uzi run resume <id>; Cancel: uzi run cancel <id>". Unlike the two
+  holds above it is owner-resumable: once an admin restores access, `uzi run resume <id>` re-queues it
+  and the next claim decides again (it parks again if access is still missing). A re-grant alone does
+  not resume it. It appears in the TUI NEEDS YOU band. A judge or job ends with the typed reason
+  instead of parking. A schedule skip for it reads "no longer granted the organization model
+  provider".
   A `paused` run can also be **waiting because your credentials were reset**
   (`hold_reason: credentials_reset`): a Claude or chat run created before an
   admin-issued [account reset](auth-design.md) found no model credential at

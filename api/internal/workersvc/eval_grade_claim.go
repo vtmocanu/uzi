@@ -178,7 +178,7 @@ func (s *Service) readGradePayload(ctx context.Context, worker store.Worker, run
 	switch {
 	case payload.Secrets.Provider != nil:
 		if err := RetryEvalGradeProviderFence(ctx, func() error {
-			return s.fenceGradeProviderDelivery(ctx, worker, run)
+			return s.fenceGradeProviderDelivery(ctx, worker, run, payload.Secrets.Provider)
 		}); err != nil {
 			return nil, err
 		}
@@ -223,7 +223,7 @@ func (s *Service) fenceGradeClaudeDelivery(ctx context.Context, worker store.Wor
 
 // Recheck after opening the key. Provider mutations that won the race must
 // prevent delivery, and a new registration cannot inherit the old claim.
-func (s *Service) fenceGradeProviderDelivery(ctx context.Context, worker store.Worker, run store.Run) error {
+func (s *Service) fenceGradeProviderDelivery(ctx context.Context, worker store.Worker, run store.Run, binding *ClaimProviderBinding) error {
 	if s.txBeginner == nil {
 		return errClaimRecoveryNoTx
 	}
@@ -249,7 +249,7 @@ func (s *Service) fenceGradeProviderDelivery(ctx context.Context, worker store.W
 		locked.ModelProviderKeySecretID != run.ModelProviderKeySecretID || locked.ModelProviderKeyRev != run.ModelProviderKeyRev {
 		return ErrProviderBindingStale
 	}
-	reason, err := s.lockedProviderRefusal(ctx, q, locked)
+	reason, err := s.lockedProviderRefusal(ctx, q, locked, binding)
 	if err != nil {
 		return err
 	}

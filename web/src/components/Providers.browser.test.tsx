@@ -58,7 +58,7 @@ it("creates, keys, tests, selects and clears Codex while preserving Claude", asy
   expect((row.getByRole("button", { name: "Delete" }) as HTMLButtonElement).disabled).toBe(true);
   await userEvent.click(row.getByRole("button", { name: "Stop using Codex source" }));
   await waitFor(() => expect(screen.getByTestId("codex-source").textContent).toContain("OpenAI"));
-  expect(screen.getByTestId("claude-source").textContent).toContain("a provider that no longer exists");
+  expect(screen.getByTestId("claude-source-missing").textContent).toContain("Your selected provider is no longer available.");
   expect(codex).toBeNull();
   expect(mock.putProviderKey).toHaveBeenCalledWith("code", secret);
 });
@@ -147,5 +147,41 @@ it("focuses the shared Codex disclosure and selects it as the Codex source on Co
   await userEvent.keyboard("{Enter}");
   await waitFor(() => expect(screen.getByTestId("codex-source").textContent).toContain("shared-codex (managed by your admin)"));
   expect(codex).toBe("sc");
+  expect(mock.setClaudeProviderSource).not.toHaveBeenCalled();
+});
+
+// PRD #4540 R7: a granted organization-funded definition and a missing Codex selection at phone
+// width. Nothing overflows; the row has no key action or Test; the missing selection's Stop using is
+// reachable by keyboard and clears only the Codex source.
+it("lays out an organization-funded row and a missing selection at 390px, and clears it by keyboard", async () => {
+  await page.viewport(390, 844);
+  const mock = vi.mocked(api);
+  const row: ProviderDTO = {
+    id: "org", name: "org-gateway", engine: "claude", retired: false, current_revision: 1,
+    protocol: "anthropic_messages", base_url: "https://gateway.example.com/a/long/path/for/the/organization/gateway/v1", auth_style: "bearer",
+    model_map: { haiku: { model: "org-small", context_window: 65536 } },
+    credential_mode: "operator_key", has_key: true, key_enabled: false, probe: null,
+  };
+  let codex: string | null = "gone";
+  mock.listProviders.mockImplementation(async () => ({ enabled: true, allowed_base_urls: [row.base_url], providers: [row] }));
+  mock.getMySettings.mockImplementation(async () => ({ settings: { claude_provider_id: null, codex_provider_id: codex } }) as never);
+  mock.setCodexProviderSource.mockImplementation(async id => { codex = id; return { codex_provider_id: id }; });
+  mock.setClaudeProviderSource.mockClear();
+  render(<div className="px-4"><Providers /></div>);
+  const r = within(await screen.findByTestId("provider-org"));
+  expect(r.getByText("Organization key")).toBeTruthy();
+  expect(r.getByTestId("operator-note-org").textContent).toBe("Managed by your admin; your organization provides the key.");
+  for (const name of ["Set key", "Rotate key", "Enable key", "Delete key", "Test"]) expect(r.queryByRole("button", { name })).toBeNull();
+  expect((r.getByRole("button", { name: "Use as Claude source" }) as HTMLButtonElement).disabled).toBe(true);
+  const missing = await screen.findByTestId("codex-source-missing");
+  expect(missing.scrollWidth).toBeLessThanOrEqual(missing.clientWidth + 1);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+  const stop = within(missing).getByRole("button", { name: "Stop using Codex source" });
+  stop.focus();
+  expect(document.activeElement).toBe(stop);
+  await userEvent.keyboard("{Enter}");
+  await waitFor(() => expect(screen.queryByTestId("codex-source-missing")).toBeNull());
+  expect(screen.getByTestId("codex-source").textContent).toContain("OpenAI");
+  expect(codex).toBeNull();
   expect(mock.setClaudeProviderSource).not.toHaveBeenCalled();
 });
