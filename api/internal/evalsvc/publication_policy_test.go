@@ -778,9 +778,10 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 			!released.NextAttemptAt.Time.After(time.Now()) {
 			t.Fatalf("unresolved delete was not scheduled for readback: %+v, sends=%d", released, git.deleteAttempts.Load())
 		}
+		git.uploadErrors.Store(3)
 		held := advance(released, pubManual, true)
 		if held.Reason.String != "cleanup_delete_unverified" || git.deleteAttempts.Load() != 1 ||
-			git.tip.Load() != intent.NeutralSha {
+			git.uploadErrors.Load() != 0 || git.tip.Load() != intent.NeutralSha {
 			t.Fatalf("unresolved delete was replayed or lost custody: %+v, sends=%d", held, git.deleteAttempts.Load())
 		}
 		return

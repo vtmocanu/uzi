@@ -2247,8 +2247,10 @@ choices.
 - `uzi eval get <eval-id>`, `uzi eval list [--cursor <cursor>]`, `uzi eval report <eval-id>`
   (trial outcomes, draft PRs, and CI on the live target when available) and
   `uzi eval patch <eval-id> <trial-id>` (the frozen patch on stdout; `--json` gives
-  `patch_base64`). `uzi eval cancel <eval-id>` stops admission and cancels the active trial;
-  `uzi eval delete <eval-id>` removes a draft or finished eval. Details: `uzi docs show evals`.
+  `patch_base64`). `uzi eval cancel <eval-id>` stops admission and cancels any active trial.
+  For a settled eval, cancellation stops further publication and schedules custody-checked
+  cleanup of eligible drafts. `uzi eval delete <eval-id>` removes a draft or finished eval.
+  Details are available via `uzi docs show evals`.
 
 ### Onboarding & concepts — `uzi docs`
 
