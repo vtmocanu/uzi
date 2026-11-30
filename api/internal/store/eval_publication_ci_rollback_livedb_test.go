@@ -167,7 +167,9 @@ func TestEvalPublicationCIRollbackWaitsForWriterLiveDB(t *testing.T) {
 				if !joined {
 					cancel()
 					_ = writer.Rollback(ctx)
-					_ = <-result // Join the canceled migration on an assertion failure.
+					if err := <-result; err != nil && !errors.Is(err, context.Canceled) {
+						t.Logf("migration result during cleanup: %v", err)
+					}
 				}
 			}()
 

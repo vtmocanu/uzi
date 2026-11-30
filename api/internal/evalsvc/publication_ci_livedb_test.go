@@ -654,7 +654,9 @@ func TestPublicationCIStaleDeferralLosesToReplicaLiveDB(t *testing.T) {
 	}()
 	defer func() {
 		cancel()
-		_ = <-result // Join after cancellation on an assertion failure.
+		if err := <-result; err != nil && !errors.Is(err, context.Canceled) {
+			t.Logf("deferral result while releasing the connection: %v", err)
+		}
 	}()
 	for {
 		var waiting bool
