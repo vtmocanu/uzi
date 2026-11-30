@@ -41,7 +41,8 @@ func (c *cardLive) ResetSlackGateForRepost(_ context.Context, a store.ResetSlack
 		return store.SlackRunMessage{}, pgx.ErrNoRows
 	}
 	r := c.row
-	if !r.GateClosePending || r.GateTs != a.ExpectedGateTs || r.GateGeneration != a.ExpectedGateGeneration {
+	// ResetSlackGateForRepost refuses an anchor a claim holds ("gate_state IS DISTINCT FROM 'submitting'").
+	if !r.GateClosePending || r.GateState.String == gateStateSubmitting || r.GateTs != a.ExpectedGateTs || r.GateGeneration != a.ExpectedGateGeneration {
 		return store.SlackRunMessage{}, pgx.ErrNoRows
 	}
 	r.GateTs, r.GateState, r.GateGeneration, r.GateRevision = pgtype.Text{}, pgtype.Text{}, pgtype.Int4{}, pgtype.Int8{}

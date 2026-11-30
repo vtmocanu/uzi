@@ -247,7 +247,10 @@ func (c *fakeClaimer) reconcileAt(_ context.Context, _, claimID uuid.UUID, await
 		c.settled++
 		return GateReconcileResult{Outcome: GateReconcileSettled, Row: *c.cur(), ClaimKind: claimKind, InputKind: in}, nil
 	}
-	if c.now().Sub(c.cur().GateClaimedAt.Time) < gateClaimStaleAfter {
+	// workersvc.reconcileUnlanded: an invalidated anchor on a run still awaiting approval counts as
+	// stale at once (its card is gone), so the swap that replaces it is not held up for 30 s.
+	stale := c.cur().DeliveryInvalidatedAt.Valid && awaiting
+	if !stale && c.now().Sub(c.cur().GateClaimedAt.Time) < gateClaimStaleAfter {
 		return GateReconcileResult{Outcome: GateReconcilePending, Row: *c.cur(), ClaimKind: claimKind}, nil
 	}
 	if !awaiting {

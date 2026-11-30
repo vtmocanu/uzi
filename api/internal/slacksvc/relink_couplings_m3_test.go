@@ -219,16 +219,66 @@ func TestCombinedRelinkAwaitingInputUnansweredQuestionAnswersOnTheNewCard(t *tes
 
 // ---- Orderings: a claim and a relink at the same anchor.
 
-// A claim, then a relink: the relink's replacement cannot proceed while the claim is held (the
-// claim is reconciled first and, being in flight, is left alone), so nothing is posted or swapped
-// under it; the claim's write is then refused by the precondition on the invalidated anchor and
-// the claim restored; the next event swaps and carries a fresh gate that works.
+// A claim, then a relink (production ordering): an invalidated anchor counts as stale at once
+// (workersvc.reconcileUnlanded), so the relink restores the unlanded claim and completes the
+// replacement in the same event, carrying a fresh gate; the claimant's late write finds its claim
+// gone and writes nothing. The fresh gate works.
 func TestOrderingClaimThenRelinkRefusesTheStaleWriteAndRecarded(t *testing.T) {
 	e := newLiveEnv(t, "awaiting_approval")
 	e.withPlan()
 	e.state("awaiting_approval")
 	old := *e.ls.row
 	sub := liveGateSub(e)
+	e.n.SetGateClaimer(sub.cl)
+	g := NewGatekeeper(e.ls, sub, e.fp, nil)
+
+	var during struct{ swaps, invalidations, restored int }
+	sub.cl.beforeSubmit = func(*fakeClaimer, GateSubmitRequest) {
+		sub.cl.beforeSubmit = nil
+		e.relink("U2")
+		e.state("awaiting_approval")
+		during.swaps, during.invalidations, during.restored = len(e.ls.swapped), len(e.ls.invalidated), sub.cl.restored
+	}
+	press := gateAction(ActionGateApprove, e.rc.ID)
+	press.MessageTS = old.GateTs.String
+	m := e.mark()
+	g.HandleBlockAction(context.Background(), press)
+
+	if during.swaps != 1 || during.invalidations != 1 || during.restored != 1 {
+		t.Fatalf("the unlanded claim must be restored and the replacement completed at once: %+v", during)
+	}
+	if len(sub.cl.landed) != 0 || sub.cl.settled != 0 {
+		t.Fatalf("the late write must land nothing: landed %v settled %d", sub.cl.landed, sub.cl.settled)
+	}
+	row := *e.ls.row
+	if row.ChannelID != "D2" || row.DeliveryInvalidatedAt.Valid || row.GateState.String != gateStateOpen || row.GateClaimID.Valid || row.GateDecidedRevision.Valid {
+		t.Fatalf("the replacement must carry an open, undecided gate: %+v", row)
+	}
+	if _, gates := e.postedAfter(m); len(gates) != 1 || gates[0].channel != "D2" {
+		t.Fatalf("the replacement must carry a fresh gate card: %+v", e.fp.blocks[m.blocks:])
+	}
+	press = gateAction(ActionGateApprove, e.rc.ID)
+	press.ChannelID, press.SlackUserID, press.MessageTS = "D2", "U2", row.GateTs.String
+	g.HandleBlockAction(context.Background(), press)
+	if len(sub.cl.landed) != 1 || sub.cl.settled != 1 {
+		t.Fatalf("the new card must approve: landed %v settled %d", sub.cl.landed, sub.cl.settled)
+	}
+}
+
+// Fence-only variant of the claim-then-relink ordering, with an explicit held reconcile result (a
+// claim the reconciler leaves alone, as for a verdict still in flight): the relink's replacement
+// cannot proceed while the claim is held (the claim is reconciled first and left alone), so nothing is posted or swapped
+// under it; the claim's write is then refused by the precondition on the invalidated anchor and
+// the claim restored; the next event swaps and carries a fresh gate that works.
+func TestOrderingHeldClaimThenRelinkFenceOnlyRefusesTheStaleWrite(t *testing.T) {
+	e := newLiveEnv(t, "awaiting_approval")
+	e.withPlan()
+	e.state("awaiting_approval")
+	old := *e.ls.row
+	sub := liveGateSub(e)
+	sub.cl.reconcileResult = func(c *fakeClaimer) (GateReconcileResult, error) {
+		return GateReconcileResult{Outcome: GateReconcilePending, Row: *c.cur(), ClaimKind: c.cur().GateClaimKind.String}, nil
+	}
 	e.n.SetGateClaimer(sub.cl)
 	g := NewGatekeeper(e.ls, sub, e.fp, nil)
 
