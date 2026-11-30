@@ -57,7 +57,7 @@ DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM runs WHERE kind = 'eval_grade')
        OR EXISTS (SELECT 1 FROM evals WHERE grade_config IS NOT NULL) THEN
-        RAISE EXCEPTION 'refusing to roll back 00565: grading configuration or run history remains';
+        RAISE EXCEPTION 'refusing to roll back 00569: grading configuration or run history remains';
     END IF;
 END;
 $$;

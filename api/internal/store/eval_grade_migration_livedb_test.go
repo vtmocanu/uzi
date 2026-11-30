@@ -27,7 +27,6 @@ func TestEvalGradeMigrationRolloutLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	up := func(ctx context.Context) error { return store.MigrateTo(ctx, dsn, version) }
-	down := func(ctx context.Context) error { return store.MigrateDownTo(ctx, dsn, version-1) }
 	if err := store.MigrateTo(ctx, dsn, version-1); err != nil {
 		t.Fatal(err)
 	}
@@ -36,6 +35,13 @@ func TestEvalGradeMigrationRolloutLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
+	// Renumbering can leave gaps between migrations. The Down invariant is
+	// restoration of the applied baseline, whichever number that baseline has.
+	var baselineVersion int64
+	if err := pool.QueryRow(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied`).Scan(&baselineVersion); err != nil {
+		t.Fatal(err)
+	}
+	down := func(ctx context.Context) error { return store.MigrateDownTo(ctx, dsn, baselineVersion) }
 
 	assertSchema := func(up bool) {
 		t.Helper()
@@ -50,7 +56,7 @@ func TestEvalGradeMigrationRolloutLiveDB(t *testing.T) {
 				WHERE conrelid='runs'::regclass AND conname='runs_kind_check')`).Scan(&recorded, &table, &config, &kind); err != nil {
 			t.Fatal(err)
 		}
-		expected := version - 1
+		expected := baselineVersion
 		if up {
 			expected = version
 		}

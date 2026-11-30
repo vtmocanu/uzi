@@ -3292,9 +3292,9 @@ WHERE run.id = $1
       AND (NOT (run.plan_cross_check_required OR (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(w.protocol_capabilities))
       AND (run.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
-      AND (run.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, run.harness, run.model_provider_key_mode IS NOT NULL, run.id))
       AND (NOT (run.kind = 'cross_check' AND run.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
            OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
+      AND (run.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, run.harness, run.model_provider_key_mode IS NOT NULL, run.id))
       AND (NOT (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = run.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
            OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
       AND (NOT (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
@@ -3873,22 +3873,22 @@ WHERE w.user_id = $1
   -- The lane half of ClaimRun's isolated-lane clause: these rungs only run for an UNBOUND run, and a
   -- lane worker never claims an unbound run, so it is never a satisfier here.
   AND NOT w.isolated_lane
-  AND ($2::text <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, $3::text, true, $4::uuid))
   AND (
-    ($3::text = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND ($2::text <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND ($2::text <> 'job' OR 'claude_provider_job_v1' = ANY(w.protocol_capabilities)))
-    OR ($3::text = 'codex'
+    ($2::text = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND ($3::text <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND ($3::text <> 'job' OR 'claude_provider_job_v1' = ANY(w.protocol_capabilities)))
+    OR ($2::text = 'codex'
         AND 'codex_provider_v1' = ANY(w.protocol_capabilities)
         AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
         AND 'codex_runtime_v2' = ANY(w.protocol_capabilities)
         AND 'codex_runtime_v3' = ANY(w.protocol_capabilities)
-        AND ($2::text <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND ($2::text <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities)))
+        AND ($3::text <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND ($3::text <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities)))
   )
+  AND ($3::text <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, $2::text, true, $4::uuid))
 `
 
 type CountOnlineWorkersSatisfyingProviderParams struct {
 	UserID         uuid.UUID   `json:"user_id"`
-	Kind           string      `json:"kind"`
 	Engine         string      `json:"engine"`
+	Kind           string      `json:"kind"`
 	EvalGradeRunID pgtype.UUID `json:"eval_grade_run_id"`
 }
 
@@ -3898,8 +3898,8 @@ type CountOnlineWorkersSatisfyingProviderParams struct {
 func (q *Queries) CountOnlineWorkersSatisfyingProvider(ctx context.Context, arg CountOnlineWorkersSatisfyingProviderParams) (int64, error) {
 	row := q.db.QueryRow(ctx, countOnlineWorkersSatisfyingProvider,
 		arg.UserID,
-		arg.Kind,
 		arg.Engine,
+		arg.Kind,
 		arg.EvalGradeRunID,
 	)
 	var count int64

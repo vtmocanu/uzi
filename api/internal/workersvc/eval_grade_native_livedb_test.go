@@ -82,6 +82,8 @@ func TestEvalGradeNativeClaimAssemblyLiveDB(t *testing.T) {
 		wantErr       error
 	}{
 		{name: "claude alias disabled", harness: harnessClaude},
+		{name: "claude alias rotated during open", harness: harnessClaude},
+		{name: "claude alias disabled during open", harness: harnessClaude},
 		{name: "codex alias disabled", harness: harnessCodex},
 		{name: "claude ciphertext missing", harness: harnessClaude},
 		{name: "claude ciphertext lookup failed", harness: harnessClaude, wantErr: readErr},
@@ -94,6 +96,34 @@ func TestEvalGradeNativeClaimAssemblyLiveDB(t *testing.T) {
 			switch tc.name {
 			case "claude alias disabled", "codex alias disabled":
 				f.setEnabled(aliasID, false)
+			case "claude alias rotated during open", "claude alias disabled during open":
+				sealed, err := f.env.box.Seal([]byte("rotated-grade-fixture"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.svc.q = gradeCiphertextHook{f.env.q, func() error {
+					ctx := f.env.ctx
+					tx, err := f.env.pool.Begin(ctx)
+					if err != nil {
+						return err
+					}
+					defer func() { _ = tx.Rollback(ctx) }()
+					if err := store.LockSecretMutation(ctx, tx, f.userID); err != nil {
+						return err
+					}
+					q := store.New(tx)
+					if tc.name == "claude alias rotated during open" {
+						_, err = q.RotateUserSecret(ctx, store.RotateUserSecretParams{
+							ID: aliasID, UserID: f.userID, Ciphertext: sealed, SealedWith: "master",
+						})
+					} else {
+						_, err = q.SetSecretEnablement(ctx, store.SetSecretEnablementParams{ID: aliasID, UserID: f.userID, Enabled: false})
+					}
+					if err != nil {
+						return err
+					}
+					return tx.Commit(ctx)
+				}}
 			case "claude ciphertext missing":
 				f.svc.q = gradeCiphertextHook{f.env.q, func() error { return pgx.ErrNoRows }}
 			case "claude ciphertext lookup failed":

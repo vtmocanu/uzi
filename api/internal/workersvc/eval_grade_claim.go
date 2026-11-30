@@ -175,16 +175,50 @@ func (s *Service) readGradePayload(ctx context.Context, worker store.Worker, run
 	} else if err := s.bindGradeVendor(ctx, worker, run, row, payload); err != nil {
 		return nil, err
 	}
-	if payload.Secrets.Provider != nil {
+	switch {
+	case payload.Secrets.Provider != nil:
 		if err := RetryEvalGradeProviderFence(ctx, func() error {
 			return s.fenceGradeProviderDelivery(ctx, worker, run)
 		}); err != nil {
 			return nil, err
 		}
-	} else if _, err := readGradeClaim(ctx, s.q, worker, run.ID); err != nil {
-		return nil, err
+	case run.Harness == harnessClaude:
+		if err := s.fenceGradeClaudeDelivery(ctx, worker, run, row); err != nil {
+			return nil, err
+		}
+	default:
+		if _, err := readGradeClaim(ctx, s.q, worker, run.ID); err != nil {
+			return nil, err
+		}
 	}
 	return payload, nil
+}
+
+// After opening the Claude token, serialize the final credential and claim
+// checks against disable and rotation. Take the mutation lock before run reads.
+func (s *Service) fenceGradeClaudeDelivery(ctx context.Context, worker store.Worker, run store.Run, row store.GetClaimedEvalGradeRow) error {
+	if s.txBeginner == nil {
+		return errClaimRecoveryNoTx
+	}
+	tx, err := s.beginReadCommitted(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := store.LockSecretMutationShared(ctx, tx, run.UserID); err != nil {
+		return err
+	}
+	q := store.New(tx)
+	if err := verifyGradeVendor(ctx, q, row, run.UserID, run.Harness, run.CredentialOverrideSecretID); err != nil {
+		if errors.Is(err, ErrNoCredentialForHarness) {
+			return errCredentialUnavailable
+		}
+		return err
+	}
+	if _, err := readGradeClaim(ctx, q, worker, run.ID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // Recheck after opening the key. Provider mutations that won the race must
@@ -264,6 +298,7 @@ func (s *Service) bindGradeVendor(ctx context.Context, worker store.Worker, run 
 		token, err := secretopen.OpenByIDOfKind(ctx, s.q, s.vlt, s.box, run.UserID, uuid.UUID(run.CredentialOverrideSecretID.Bytes), store.KindAnthropicToken)
 		switch {
 		case err == nil:
+			defer clear(token)
 			payload.Secrets.AnthropicOAuthToken = string(token)
 		case errors.Is(err, secretopen.ErrNoSecret), errors.Is(err, secretopen.ErrUndecryptable):
 			return errCredentialUnavailable
