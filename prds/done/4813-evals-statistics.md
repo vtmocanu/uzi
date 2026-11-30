@@ -1,6 +1,7 @@
 # PRD #4813: Evals statistics, uncertainty and trade-offs across evals
 
-**Status**: Draft  
+**Status**: Complete (2026-11-30)
+
 **Priority**: Normal  
 **Umbrella**: #4808  
 **Blocked by**: #4809, #4810
@@ -55,6 +56,8 @@ Acceptance: examples 1 and 2.
 **Blocked by**: M1
 Non-dominated set; owner weights; composite with dropped-term labelling.
 Acceptance: example 3.
+
+- [x] M2 verified at `c406ebfd4`. The CLI golden and authenticated PostgreSQL tests cover unknown subscription and unreported costs, the trade-off set, and dropped-term weights. LiveDB also verified old and new vectors across commit, owner isolation, stored CLI scope, CSRF and constraints. The focused race tests, API gate, migration checks and security scans passed.
 
 ### Landing obligations
 - Full `test:api`, `gate:repo` pending exact-head PR CI.
