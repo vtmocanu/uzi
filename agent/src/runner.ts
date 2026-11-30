@@ -25693,7 +25693,9 @@ export class RunRunner {
             settled.failure = undefined;
             if (flight.steering.claimFence() !== undefined) throw new StaleClaimError();
             if (flight.steering.isCancelled()) throw new Error("run cancelled");
-            // No authHold arm: failCapture returns early for the hold, so it never records progress.failure.
+            // No authHold arm. A held-capture failure re-enters handleRecoveryExhausted with `deferral ? { kind: deferral } : cause`
+            // and an undefined inner authHold, so it can record progress.failure even when this outer invocation holds.
+            // That failure is consumed here and reported generically: the deferral replaces the hold.
             await this.reportGenericFailure(claim, flight, failure.error, failure.options);
             return false;
           }
@@ -26822,7 +26824,7 @@ export class RunRunner {
         own = await this.getObservedRunOwnership(flight, signal);
       } catch (error) {
         signal?.throwIfAborted();
-        flight.runLog.warn("publication forge-auth hold: ownership read failed", { run_id: flight.runId, read, error: errMessage(error) });
+        flight.runLog.warn("publication forge-auth hold: ownership read failed", { run_id: flight.runId, read, error: flight.redactText(errMessage(error)) });
         continue;
       }
       if (own.claim_generation === generation && own.status === "recovery_wait" &&

@@ -13,7 +13,7 @@ import { CodexBoundaryError } from "../src/codex/safety.js";
 import type { StateRequest } from "../src/protocol.js";
 import { api, client, fakeGitlab, fx, git, gitlabClaim, installHarness } from "./runner-harness.js";
 import { backendServer } from "./git-http-backend-server.js";
-import { codexRig, FakeCodexExecutor } from "./runner-codex-sinks-fixture.js";
+import { codexRig, FakeCodexExecutor, manualDeadline } from "./runner-codex-sinks-fixture.js";
 import { nullLogger } from "./helpers.js";
 
 // Issue #4838: the publication forge-auth owner hold under a Codex run. The hold goes through the Codex capture
@@ -60,7 +60,8 @@ type Proto = Record<string, (...a: unknown[]) => Promise<unknown>>;
 let nextIid = 5600;
 
 /** One Codex run whose publication push is refused by a real 401 challenge; `arrange` can wrap the runner. */
-async function codexAuthRun(arrange: (r: RunRunner, claim: { run_id: string }) => void = () => {}) {
+async function codexAuthRun(arrange: (r: RunRunner, claim: { run_id: string }) => void = () => {},
+  armDeadline?: ReturnType<typeof manualDeadline>["armDeadline"]) {
   client.protocolFeatures = FEATURES;
   api.publicationIntentWire = (req) => ({ status: 200, body: {
     enrollment_seq: (req.body.enrollment_seq as number | undefined) ?? 1,
@@ -80,7 +81,7 @@ async function codexAuthRun(arrange: (r: RunRunner, claim: { run_id: string }) =
     gitIn(bare, ["config", "remote.origin.url", url]);
     return realPush(bare, branch, pat, url, ...rest);
   };
-  const rig = codexRig({ authMode: "api_key" });
+  const rig = codexRig({ authMode: "api_key", ...(armDeadline ? { armDeadline } : {}) });
   const executor = Object.assign(
     new FakeCodexExecutor(rig.safety, ctx => new StubExecutor(nullLogger()).run(ctx), rig.settle, rig.capture),
     { sandboxesCommands: true });
@@ -154,31 +155,46 @@ it("a Codex deferral raised during the hold's capture keeps the existing deferra
   assert.notEqual(park[0]!.recovery_phase, "publication", "the park is the deferral's, not the publication hold's");
 });
 
-it("a Codex capture scope that expires right after a 200 park ack without a receipt retains: 200 alone is never proof", async () => {
+/**
+ * A 200 park ack with no receipt, after which the capture scope's boundary deadline fires before the send's
+ * continuation consumes it. Event-driven: the shutdown boundary's deadline is gated by `manualDeadline` and fired from
+ * inside the `reportState` wrapper right after the real ack returns, so no host load can expire the scope before the
+ * park is sent and no sleep is involved.
+ */
+async function expiredAfterAck(ownership: Record<string, unknown>) {
   const reasons: string[] = [];
   let readsAfterPark = 0;
-  const h = await codexAuthRun((r, claim) => {
-    // A short capture episode: its boundary deadline expires while the park ack is held back below.
-    const episode = (r as unknown as { newCaptureEpisode: (f: unknown, parent?: number) => unknown }).newCaptureEpisode.bind(r);
-    (r as unknown as { newCaptureEpisode: (f: unknown) => unknown }).newCaptureEpisode = f => episode(f, Date.now() + 1500);
-    api.stateAckWire = (body, run) => body.publication_hold_reason === HOLD
-      ? { status: 200, body: { run: { ...run, status: "recovery_wait" } } } : undefined;
-    api.ownershipWire.set(claim.run_id, res => {
-      if (api.states.some(st => st.runId === claim.run_id && st.body.publication_hold_reason === HOLD)) readsAfterPark++;
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ status: "running", claim_generation: GEN, claim_released: false }));
-    });
-    // The api's answer is received, then the scope's deadline passes before the send's continuation consumes it.
-    const real = client.reportState.bind(client);
-    client.reportState = (async (...a: Parameters<typeof client.reportState>) => {
-      const ack = await real(...a);
-      if ((a[1] as StateRequest).publication_hold_reason === HOLD) await new Promise(resolve => setTimeout(resolve, 2500));
-      return ack;
-    }) as typeof client.reportState;
-    const original = (r as unknown as Proto).retainForPublicationReconciliation as unknown as (f: unknown, why: string) => void;
-    (r as unknown as { retainForPublicationReconciliation: (f: unknown, why: string) => void }).retainForPublicationReconciliation =
-      function (this: unknown, f, why) { reasons.push(why); return original.call(r, f, why); };
-  });
+  const deadline = manualDeadline("shutdown");
+  const realReport = client.reportState;
+  try {
+    const h = await codexAuthRun((r, claim) => {
+      api.stateAckWire = (body, run) => body.publication_hold_reason === HOLD
+        ? { status: 200, body: { run: { ...run, status: "recovery_wait" } } } : undefined;
+      api.ownershipWire.set(claim.run_id, res => {
+        const parked = api.states.some(st => st.runId === claim.run_id && st.body.publication_hold_reason === HOLD);
+        if (parked) readsAfterPark++;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(parked ? ownership : { status: "running", claim_generation: GEN, claim_released: false }));
+      });
+      const real = client.reportState.bind(client);
+      client.reportState = (async (...a: Parameters<typeof client.reportState>) => {
+        const ack = await real(...a);
+        if ((a[1] as StateRequest).publication_hold_reason === HOLD) deadline.fire();
+        return ack;
+      }) as typeof client.reportState;
+      const original = (r as unknown as Proto).retainForPublicationReconciliation as unknown as (f: unknown, why: string) => void;
+      (r as unknown as { retainForPublicationReconciliation: (f: unknown, why: string) => void }).retainForPublicationReconciliation =
+        function (this: unknown, f, why) { reasons.push(why); return original.call(r, f, why); };
+    }, deadline.armDeadline);
+    assert.equal(deadline.fired(), 1, "the boundary deadline fired once, after the ack");
+    return { h, reasons, readsAfterPark };
+  } finally {
+    client.reportState = realReport;
+  }
+}
+
+it("a Codex capture scope that expires right after a 200 park ack without a receipt retains: 200 alone is never proof", async () => {
+  const { h, reasons, readsAfterPark } = await expiredAfterAck({ status: "running", claim_generation: GEN, claim_released: false });
   assert.equal(parks(h.claim.run_id).length, 1, "sent once");
   assert.ok(readsAfterPark >= 1, "ownership was consulted: the 200 was not taken as proof");
   assert.ok(reasons.includes("auth_hold_unconfirmed"), `retained as unconfirmed: ${reasons.join(",")}`);
@@ -186,4 +202,24 @@ it("a Codex capture scope that expires right after a 200 park ack without a rece
   assert.equal(failed(h.claim.run_id).length, 0);
   assert.equal((await h.outbox.loadPublicationRecord(h.claim.run_id, GEN)).kind, "ok", "no retirement");
   assert.match(gitIn(h.bare, ["config", "--list"]), /uzi-recovery\./, "the clone custody is kept");
+});
+
+it("a Codex capture scope that expires after a 200 park ack that ownership then confirms keeps the clone and the hold intent", async () => {
+  const { h, reasons, readsAfterPark } = await expiredAfterAck({
+    status: "recovery_wait", claim_generation: GEN, claim_released: false, recovery_wait_cause: "forge_unreachable",
+    recovery_wait_phase: "publication", recovery_retry_not_before: null, publication_hold_reason: HOLD,
+    publication_auth_hold_generation: GEN,
+  });
+  assert.equal(parks(h.claim.run_id).length, 1, "sent once");
+  assert.ok(readsAfterPark >= 1, "ownership was consulted");
+  assert.equal(reasons.includes("auth_hold_unconfirmed"), false, "confirmed, not retained as unconfirmed");
+  // No announcement assertion: the region has already closed the batcher when this continuation runs, so the notice is
+  // dropped with a warning (reported to the lead); the hold itself is confirmed through ownership.
+  assert.equal(failed(h.claim.run_id).length, 0);
+  assert.equal((await h.outbox.loadPublicationRecord(h.claim.run_id, GEN)).kind, "ok", "the intent stays active");
+  const config = gitIn(h.bare, ["config", "--list"]);
+  const journaled = /^uzi-recovery\..*\.clone=(.+)$/m.exec(config);
+  assert.ok(journaled, "the retained clone is journaled");
+  const clonePath = (JSON.parse(journaled![1]!) as { clonePath: string }).clonePath;
+  assert.ok(fs.existsSync(clonePath), `the journaled clone directory survives teardown: ${clonePath}`);
 });
