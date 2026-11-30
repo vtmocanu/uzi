@@ -194,9 +194,10 @@ func (e publicationEffect) verifyCleanupReadback(ctx context.Context) (proof pub
 	return proof
 }
 
+// The legacy draft_ref_unverified reason was also written before the mutation.
 func lostDraftAcknowledgement(reason string) bool {
 	switch reason {
-	case "draft_create_unacknowledged", "draft_identity_unverified", "draft_ref_unverified":
+	case "draft_create_unacknowledged", "draft_identity_unverified", "draft_create_ref_unverified":
 		return true
 	default:
 		return false

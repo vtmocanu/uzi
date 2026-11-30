@@ -241,10 +241,12 @@ func TestVerifyPublicationCleanupLostAcknowledgementLiveDB(t *testing.T) {
 		{"still open", pubManual, "draft_create_unacknowledged", func(f publicationCIFixture, _ *publicationGitFixture) {
 			f.code.pr.State = forge.MRStateOpened
 		}, false},
-		{"ref still present", pubManual, "draft_ref_unverified", func(f publicationCIFixture, git *publicationGitFixture) {
+		{"ref still present", pubManual, "draft_create_ref_unverified", func(f publicationCIFixture, git *publicationGitFixture) {
 			git.tip.Store(f.draft.NeutralSha)
 		}, false},
 		{"pending create", pubDraftPending, "draft_create_unacknowledged", nil, false},
+		{"post-send ref read failed", pubManual, "draft_create_ref_unverified", nil, true},
+		{"pre-send or legacy ref read failed", pubManual, "draft_ref_unverified", nil, false},
 		{"unrelated reason", pubManual, "cleanup_ref_unverified", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

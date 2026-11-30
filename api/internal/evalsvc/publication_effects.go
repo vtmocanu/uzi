@@ -604,7 +604,7 @@ func (e publicationEffect) reconcileDraft(ctx context.Context, ack forge.DraftMe
 	drift = drift || publicationBaseChanged(base, pr.BaseSHA)
 	tip, exists, err := e.tip(ctx)
 	if err != nil || !exists || tip != row.NeutralSha {
-		result := publicationNext(pubManual, "draft_ref_unverified")
+		result := publicationNext(pubManual, "draft_create_ref_unverified")
 		if retryablePublicationObservation(err) {
 			result = publicationWait(pubDraftPending, result.reason, publicationRetry)
 			result.readUnresolved = true
@@ -699,6 +699,7 @@ func (e publicationEffect) cleanup(ctx context.Context, send bool) (result publi
 				drift = drift || publicationCIBaseDrift(row, observed)
 			}
 			if errors.Is(closeErr, forge.ErrDraftEvidenceConflict) {
+				invalidate = invalidate || matchesStoredPublicationPR(row, observed)
 				return publicationNext(pubManual, "cleanup_draft_changed")
 			}
 			if classifyPublicationSendFailure(errors.Is(closeErr, forge.ErrDraftPreSend), closeErr) == publicationPreSendTransient {

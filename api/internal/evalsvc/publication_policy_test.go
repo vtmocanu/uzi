@@ -554,6 +554,7 @@ type publicationForgeFixture struct {
 	route          func(forge.DraftRepository, string) error
 	create         func(forge.DraftRepository, forge.DraftMergeRequestInput) (forge.DraftMergeRequest, error)
 	close          func(forge.DraftRepository, forge.DraftMergeRequest) error
+	closeObserved  forge.DraftMergeRequest
 }
 
 func (f *publicationForgeFixture) ResolveDraftRepository(_ context.Context, id int64) (forge.DraftRepository, error) {
@@ -632,7 +633,7 @@ func (f *publicationForgeFixture) GetDraftMergeRequest(_ context.Context, repo f
 func (f *publicationForgeFixture) CloseMergeRequest(_ context.Context, repo forge.DraftRepository, pr forge.DraftMergeRequest) (forge.DraftMergeRequest, error) {
 	f.closed++
 	if f.close != nil {
-		return forge.DraftMergeRequest{}, f.close(repo, pr)
+		return f.closeObserved, f.close(repo, pr)
 	}
 	f.pr.State = forge.MRStateClosed
 	return f.pr, nil
