@@ -720,6 +720,205 @@ func (q *Queries) ListEvalCandidates(ctx context.Context, evalID uuid.UUID) ([]E
 	return items, nil
 }
 
+const listEvalComparisonMetadata = `-- name: ListEvalComparisonMetadata :many
+WITH parents AS NOT MATERIALIZED (
+    SELECT id, repo_id, issue_iid, issue_digest, base_sha, created_at, status, trial_settings, grade_config
+    FROM evals source_eval
+    WHERE source_eval.owner_user_id = $2 AND source_eval.id = ANY($3::uuid[])
+    UNION ALL
+    SELECT id, repo_id, issue_iid, issue_digest, base_sha, created_at, status, trial_settings, grade_config
+    FROM evals source_eval
+    WHERE source_eval.owner_user_id = $2 AND $1::text IS NOT NULL
+    OFFSET 0
+)
+SELECT p.id, p.repo_id, p.issue_iid, p.issue_digest, p.base_sha, p.created_at, p.status,
+       COALESCE(c.candidates, '[]'::jsonb)::jsonb AS candidates,
+       COALESCE(identity.fingerprint, '')::text AS fingerprint,
+       ((jsonb_typeof(p.grade_config -> 'cross_reviewer') = 'object') IS TRUE)::boolean AS cross_enabled,
+       CASE
+           WHEN c.candidate_count <> 2 THEN 'requires_two_candidates'
+           WHEN c.valid_count <> 2 THEN 'frozen_candidate_unavailable'
+           WHEN c.first_hash = c.last_hash THEN 'identical_candidates'
+           WHEN grading.hash IS NULL THEN 'grading_unavailable'
+           ELSE ''
+       END::text AS exclusion
+FROM parents p
+CROSS JOIN LATERAL (
+    SELECT count(*) AS candidate_count, count(v.hash) AS valid_count,
+           min(v.hash COLLATE "C") AS first_hash, max(v.hash COLLATE "C") AS last_hash,
+           jsonb_agg(jsonb_build_object('id', ec.id, 'label', ec.label, 'fingerprint', v.hash)) AS candidates
+    FROM eval_candidates ec
+    CROSS JOIN LATERAL (
+        SELECT p.trial_settings -> 'candidates' -> ec.label AS cfg
+    ) f
+    CROSS JOIN LATERAL (
+        SELECT CASE
+            WHEN jsonb_typeof(f.cfg -> 'harness') = 'string'
+             AND (f.cfg ->> 'harness') = ec.harness
+             AND jsonb_typeof(f.cfg -> 'model') = 'string'
+             AND (f.cfg ->> 'model') NOT IN ('', 'inherit')
+             AND jsonb_typeof(f.cfg -> 'effort') IN ('string', 'null')
+            THEN encode(sha256(convert_to(jsonb_build_array(
+                f.cfg -> 'harness', ec.provider_id, ec.provider_revision,
+                f.cfg -> 'model', f.cfg -> 'effort',
+                CASE WHEN ec.provider_id IS NULL THEN ec.vendor_auth_mode END
+            )::text, 'UTF8')), 'hex') END AS hash
+    ) v
+    WHERE ec.eval_id = p.id
+) c
+CROSS JOIN LATERAL (
+    SELECT CASE
+        WHEN jsonb_typeof(p.grade_config -> 'lead_reviewer') = 'object'
+         AND jsonb_typeof(p.grade_config -> 'rubric_version') = 'number'
+        THEN encode(sha256(convert_to(jsonb_build_array(
+            p.grade_config -> 'lead_reviewer', p.grade_config -> 'lead_provider_revision', p.grade_config -> 'endpoint',
+            p.grade_config -> 'cross_reviewer', p.grade_config -> 'cross_provider_revision', p.grade_config -> 'cross_endpoint',
+            p.grade_config -> 'rubric_version'
+        )::text, 'UTF8')), 'hex') END AS hash
+) grading
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN c.candidate_count = 2 AND c.valid_count = 2
+                     AND c.first_hash <> c.last_hash AND grading.hash IS NOT NULL
+        THEN encode(sha256(convert_to(jsonb_build_array(c.first_hash, c.last_hash, grading.hash)::text, 'UTF8')), 'hex')
+        END AS fingerprint
+) identity
+WHERE $1::text IS NULL OR identity.fingerprint = $1::text
+LIMIT 51
+`
+
+type ListEvalComparisonMetadataParams struct {
+	FingerprintFilter pgtype.Text `json:"fingerprint_filter"`
+	OwnerID           uuid.UUID   `json:"owner_id"`
+	Ids               []uuid.UUID `json:"ids"`
+}
+
+type ListEvalComparisonMetadataRow struct {
+	ID           uuid.UUID          `json:"id"`
+	RepoID       uuid.UUID          `json:"repo_id"`
+	IssueIid     int64              `json:"issue_iid"`
+	IssueDigest  string             `json:"issue_digest"`
+	BaseSha      string             `json:"base_sha"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	Status       string             `json:"status"`
+	Candidates   []byte             `json:"candidates"`
+	Fingerprint  string             `json:"fingerprint"`
+	CrossEnabled bool               `json:"cross_enabled"`
+	Exclusion    string             `json:"exclusion"`
+}
+
+// Explicit IDs and discovery use different owner-scoped access paths. Hash
+// only the two candidate configurations and frozen reviewer settings per eval.
+func (q *Queries) ListEvalComparisonMetadata(ctx context.Context, arg ListEvalComparisonMetadataParams) ([]ListEvalComparisonMetadataRow, error) {
+	rows, err := q.db.Query(ctx, listEvalComparisonMetadata, arg.FingerprintFilter, arg.OwnerID, arg.Ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListEvalComparisonMetadataRow{}
+	for rows.Next() {
+		var i ListEvalComparisonMetadataRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.RepoID,
+			&i.IssueIid,
+			&i.IssueDigest,
+			&i.BaseSha,
+			&i.CreatedAt,
+			&i.Status,
+			&i.Candidates,
+			&i.Fingerprint,
+			&i.CrossEnabled,
+			&i.Exclusion,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listEvalComparisonTrials = `-- name: ListEvalComparisonTrials :many
+SELECT t.eval_id, t.id, t.candidate_id, t.status, t.patch_size,
+       t.failure_reason,
+       t.active_ms, t.cost_status, t.cost_usd,
+       COALESCE(l.result ->> 'verdict', '')::text AS lead_verdict,
+       COALESCE(x.result ->> 'verdict', '')::text AS cross_verdict,
+       jsonb_build_array(
+           l.result #> '{criteria,solves_issue,score}',
+           l.result #> '{criteria,acceptance_criteria,score}',
+           l.result #> '{criteria,correctness,score}',
+           l.result #> '{criteria,tests,score}',
+           l.result #> '{criteria,scope_discipline,score}',
+           l.result #> '{criteria,maintainability,score}'
+       )::jsonb AS lead_scores
+FROM eval_trials t
+JOIN evals e ON e.id = t.eval_id
+LEFT JOIN eval_gradings l ON l.eval_id = t.eval_id AND l.trial_id = t.id
+    AND l.mode = 'single' AND l.reviewer = 'lead'
+LEFT JOIN eval_gradings x ON x.eval_id = t.eval_id AND x.trial_id = t.id
+    AND x.mode = 'single' AND x.reviewer = 'cross'
+WHERE e.owner_user_id = $1 AND e.id = ANY($2::uuid[])
+ORDER BY t.eval_id, t.id
+`
+
+type ListEvalComparisonTrialsParams struct {
+	OwnerID uuid.UUID   `json:"owner_id"`
+	Ids     []uuid.UUID `json:"ids"`
+}
+
+type ListEvalComparisonTrialsRow struct {
+	EvalID        uuid.UUID      `json:"eval_id"`
+	ID            uuid.UUID      `json:"id"`
+	CandidateID   uuid.UUID      `json:"candidate_id"`
+	Status        string         `json:"status"`
+	PatchSize     pgtype.Int8    `json:"patch_size"`
+	FailureReason pgtype.Text    `json:"failure_reason"`
+	ActiveMs      pgtype.Int8    `json:"active_ms"`
+	CostStatus    pgtype.Text    `json:"cost_status"`
+	CostUsd       pgtype.Numeric `json:"cost_usd"`
+	LeadVerdict   string         `json:"lead_verdict"`
+	CrossVerdict  string         `json:"cross_verdict"`
+	LeadScores    []byte         `json:"lead_scores"`
+}
+
+// Extract only verdicts and the six numeric criteria. Retained patch_size is
+// sufficient for the report's denominator rule after artifact pruning.
+func (q *Queries) ListEvalComparisonTrials(ctx context.Context, arg ListEvalComparisonTrialsParams) ([]ListEvalComparisonTrialsRow, error) {
+	rows, err := q.db.Query(ctx, listEvalComparisonTrials, arg.OwnerID, arg.Ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListEvalComparisonTrialsRow{}
+	for rows.Next() {
+		var i ListEvalComparisonTrialsRow
+		if err := rows.Scan(
+			&i.EvalID,
+			&i.ID,
+			&i.CandidateID,
+			&i.Status,
+			&i.PatchSize,
+			&i.FailureReason,
+			&i.ActiveMs,
+			&i.CostStatus,
+			&i.CostUsd,
+			&i.LeadVerdict,
+			&i.CrossVerdict,
+			&i.LeadScores,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listEvalSkillAllocations = `-- name: ListEvalSkillAllocations :many
 WITH chosen AS MATERIALIZED (
     SELECT at.name AS template_name, s.id AS skill_id, s.name AS skill_name, s.scope,

@@ -608,6 +608,8 @@ var wantRouteMounts = []routeMount{
 	// Issue #4809 M2: owner-scoped local reads and state changes, no forge call or token spend.
 	{"GET", "/api/evals", noLimiter},
 	{"GET", "/api/evals/{id}/report", noLimiter},
+	{"GET", "/api/evals/compare", noLimiter},
+	{"PUT", "/api/evals/weights", noLimiter},
 	{"POST", "/api/evals/{id}/cancel", noLimiter},
 	{"DELETE", "/api/evals/{id}", noLimiter},
 	{"GET", "/api/runs/", noLimiter},

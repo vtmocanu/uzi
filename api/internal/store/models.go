@@ -579,6 +579,13 @@ type EvalTrial struct {
 	CostStatus              pgtype.Text        `json:"cost_status"`
 }
 
+type EvalWeight struct {
+	OwnerUserID uuid.UUID `json:"owner_user_id"`
+	Quality     int16     `json:"quality"`
+	Cost        int16     `json:"cost"`
+	ActiveTime  int16     `json:"active_time"`
+}
+
 type FindingDisposition struct {
 	ID               uuid.UUID          `json:"id"`
 	UserID           uuid.UUID          `json:"user_id"`
