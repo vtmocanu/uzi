@@ -1120,8 +1120,11 @@ func TestDefinitionCallOrderPinFiresOnProductionReorder(t *testing.T) {
 		if strings.Count(body, write) != 1 {
 			t.Fatalf("%s: want exactly one %s in the production source", pin.fn, write)
 		}
+		// The write is inserted as its own statement on the line before the lock's statement, so the
+		// mutant parses whether the lock is an assignment or sits in an if header.
 		moved := strings.Replace(body, write, "q.GetSharedModelProviderAdmin(", 1)
-		moved = strings.Replace(moved, lock, write+"r.Context(), id)\n_, _ = "+lock, 1)
+		at := strings.LastIndex(moved[:strings.Index(moved, lock)], "\n") + 1
+		moved = moved[:at] + "_, _ = " + write + "r.Context(), id)\n" + moved[at:]
 		checkCallOrder(t, strings.Replace(src, body, moved, 1), pin, false)
 	}
 }
@@ -1243,6 +1246,11 @@ func callOrderViolations(source string, pin callOrderPin) []string {
 func checkCallOrder(t *testing.T, source string, pin callOrderPin, wantOK bool) {
 	t.Helper()
 	got := callOrderViolations(source, pin)
+	for _, v := range got {
+		if strings.Contains(v, "does not parse") {
+			t.Fatalf("%s %s: the mutant does not parse, so it proves nothing: %s", pin.file, pin.fn, v)
+		}
+	}
 	if (len(got) == 0) != wantOK {
 		t.Fatalf("%s %s: violations = %v, want ok=%v", pin.file, pin.fn, got, wantOK)
 	}
