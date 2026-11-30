@@ -103,7 +103,7 @@ func (s *Service) VerifyPublicationCleanup(ctx context.Context, owner, id uuid.U
 	if !proof.cleanupVerified && !proof.baseDrift && !proof.invalidateCI {
 		return ErrPublicationCleanupUnverified
 	}
-	drift := row.CiBaseDrift
+	var drift bool
 	if proof.cleanupVerified {
 		next, err := q.AdvanceEvalPublicationIntent(ctx, store.AdvanceEvalPublicationIntentParams{
 			ID: id, Generation: row.Generation, NextStage: pubReleased,

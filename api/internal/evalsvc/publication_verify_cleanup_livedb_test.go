@@ -170,7 +170,7 @@ type cleanupGenerationRaceDB struct {
 }
 
 func (db cleanupGenerationRaceDB) Begin(ctx context.Context) (pgx.Tx, error) {
-	tx, err := db.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	tx, err := db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return nil, err
 	}
