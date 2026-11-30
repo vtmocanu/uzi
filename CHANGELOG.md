@@ -465,6 +465,21 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **The history retention pass now keeps a recoverable backlog draining after statement timeouts instead of oscillating ([#4788](https://github.com/vtmocanu/uzi/pull/4788), [#4818](https://github.com/vtmocanu/uzi/pull/4818)).**
   After a timeout a table remembers the batch size that timed out and keeps deleting just below it, so a table that times out at a larger batch but succeeds at a smaller one keeps draining. It logs a warning when it can only delete full batches below the maximum, which can mean the table is falling behind. A backlog the database cannot delete at any batch size is not drained by this change.
 
+- **A stale analytics build failure no longer delays rebuilds or keeps admin all-time reads pending ([#4865](https://github.com/vtmocanu/uzi/pull/4865), [#4873](https://github.com/vtmocanu/uzi/pull/4873)).**
+  Failure writes are now fenced by a per-section publish revision, so a failure from an older attempt is skipped once another replica has published; during a rolling upgrade an old replica's publish does not advance (or may reset) the revision, so a stale failure can still slip through until the roll finishes, bounded by the 1 hour backoff cap.
+
+- **Admin Health no longer asks for prices on custom-provider Codex models ([#4856](https://github.com/vtmocanu/uzi/pull/4856), [#4859](https://github.com/vtmocanu/uzi/pull/4859)).**
+  The `pricing.codex` check now skips runs bound to a custom model provider, whose cost is never priced from the built-in table.
+
+- **A Codex cross-check records usage it observed before its claim expires or is cancelled ([#4842](https://github.com/vtmocanu/uzi/pull/4842), [#4857](https://github.com/vtmocanu/uzi/pull/4857)).**
+  The checker posts bounded cumulative usage checkpoints, so recorded usage is a lower bound; checkpoint delivery never changes the verdict, and the checker's own run page usage panel does not fold them.
+
+- **Analytics snapshot scheduler waits and retries correctly; pooled-session budget documented ([#4805](https://github.com/vtmocanu/uzi/pull/4805), [#4834](https://github.com/vtmocanu/uzi/pull/4834)).**
+  Waiting on a snapshot build no longer risks a panic when the next build starts, retries honour the latest delay any section asked for, and the configuration docs name every session held outside `DB_MAX_CONNS`.
+
+- **Usage folds retry a run cut short by a busy materializer, and keep selecting new runs meanwhile ([#4778](https://github.com/vtmocanu/uzi/pull/4778), [#4826](https://github.com/vtmocanu/uzi/pull/4826)).**
+  A single run whose fold never got the materializer (it was still waiting behind a kick when its lane ended), or got it with less than half its lane budget left and then ran out of time, is retried on subsequent ticks (subject to the per-tick retry allowance) instead of being dropped or skipped for ten minutes. A run that had at least half its budget and still timed out is skipped as before. Each lane now runs its query for new runs first, then its pending retries, so a retry that keeps being cut short no longer stops the lane from selecting new runs; when both are due the query gets a quarter of the lane and the retries keep the rest. Runs a lane had no time left to attempt come back as single-run retries on subsequent ticks, subject to the per-tick retry allowance (when the retry queue is already full they are dropped and found again once the lane's cursor wraps). When a capped query times out, that lane's next query turn runs uncapped and fresh-only (the retries keep their queue) and the turn after is capped again, so a query that needs more than that quarter but fits in the whole lane budget still gets to select new runs (a query slower than the whole lane, or than what the pass has left, still returns none); the cost is that if the stale lane's query is always slower than a whole lane, those uncapped turns are wasted and retry slots are planned on about half the ticks. A missing lane's uncapped full-budget failure still backs off, and the backoff suppresses only its query.
+
 ### Added
 
 - **A preview of the new Overview at /overview/next, decisions first ([#3878](https://github.com/vtmocanu/uzi/pull/3878), [#3952](https://github.com/vtmocanu/uzi/pull/3952)).**
@@ -776,6 +791,15 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Owners see a banner when their forge token has expired, expires soon or could not be verified ([#4817](https://github.com/vtmocanu/uzi/pull/4817), [#4819](https://github.com/vtmocanu/uzi/pull/4819)).**
   Built from your own connections' latest least-privilege check, it shows the most urgent state across connections; the expiring and unverified states can be dismissed for the browser session, the expired one cannot.
 
+- **Slack answers and plan feedback use buttons and forms ([#4847](https://github.com/vtmocanu/uzi/pull/4847), [#4866](https://github.com/vtmocanu/uzi/pull/4866)).**
+  A single-choice question with up to five suggestions gets one button per suggestion plus an Answer form, Request changes and Reject open forms instead of waiting for a threaded reply, and each plan revision accepts one decision; cards from before the upgrade still take their threaded reply, and live Slack rendering is accepted separately in #4844.
+
+- **Compare run configurations on a pinned issue ([#4809](https://github.com/vtmocanu/uzi/pull/4809), [#4858](https://github.com/vtmocanu/uzi/pull/4858)).**
+  Repository owners can compare two configurations through sequential, forge-silent trials. The CLI and API expose frozen patches, spend controls, and reports with cost provenance.
+
+- **Environment variables for all your repos ([#4416](https://github.com/vtmocanu/uzi/pull/4416), [#4853](https://github.com/vtmocanu/uzi/pull/4853)).**
+  Set user-level variables in Settings and list them with `uzi env list`; every repo you own inherits them, a repo variable of the same name wins, and runs that use one need a current worker image (`run_env_v2`) and wait for it otherwise.
+
 ### Changed
 
 - **Routine dependency updates ([#4650](https://github.com/vtmocanu/uzi/pull/4650)).**
@@ -1026,6 +1050,12 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **Breaking change for existing Compose, simple Helm and CloudNativePG installs ([#4827](https://github.com/vtmocanu/uzi/pull/4827)).**
   Bundled PostgreSQL moves to version 18. Existing PostgreSQL 17 data needs a backup and migration before switching images. CloudNativePG mode now fails to render without an explicit `postgres.cluster.imageName` and rejects image catalogs; pin the existing image for a chart-only upgrade. See [Upgrade an existing database to a new PostgreSQL major](https://github.com/vtmocanu/uzi/blob/main/docs/vps-deployment.md#upgrade-an-existing-database-to-a-new-postgresql-major).
+
+- **Agents get cold Go module cache guidance (self-improve) ([#4839](https://github.com/vtmocanu/uzi/pull/4839)).**
+  Agents are told to give required Go build, test, vet and lint commands enough time for a cold module cache, not to run Go commands only to warm it, to report fetch failures or timeouts without weakening a required check, and to find dependency source with `go list -m`.
+
+- **Admin all-users all-time analytics now cover Reliability, Capacity, Quality and Flow as well as Spend ([#4837](https://github.com/vtmocanu/uzi/pull/4837), [#4860](https://github.com/vtmocanu/uzi/pull/4860)).**
+  Each section is stored from its own database snapshot with failure backoff kept per section and shared across replicas, a user or repo delete clears all five sections, and Capacity provider gauges stay live; the Spend-only rolling-upgrade caveat is in docs/usage-analytics.md, and build time per section is reported in the PR for #4837.
 
 ### Security
 
