@@ -65,6 +65,89 @@ func TestGitHubNodeBoundDraftEvidence(t *testing.T) {
 	}
 }
 
+func TestGitHubNodeBoundDraftEvidenceRejectsSlugReassignment(t *testing.T) {
+	const originalNode = `"id":"R_node","databaseId":7,"nameWithOwner":"acme/renamed","visibility":"PRIVATE","defaultBranchRef":{"name":"main"}`
+	replacementNode := strings.NewReplacer("R_node", "R_other", `"databaseId":7`, `"databaseId":8`).Replace(originalNode)
+	// Cleanup uses numeric scope without pinning a mutable repository path.
+	repo := DraftRepository{ID: 7, Visibility: RepositoryPrivate}
+	sourceRef := draftTestInput().SourceRef
+
+	for _, tc := range []struct {
+		name      string
+		pages     bool
+		wantReads int32
+	}{
+		{name: "later page", pages: true, wantReads: 2},
+		{name: "ref absence", wantReads: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reassigned atomic.Bool
+			var reads atomic.Int32
+			g := draftTestDriver(t, map[string]http.HandlerFunc{
+				"/repositories/7": func(w http.ResponseWriter, _ *http.Request) {
+					if !tc.pages {
+						reassigned.Store(true)
+					}
+					_, _ = io.WriteString(w, draftTestRepoJSON(7, "private"))
+				},
+				draftTestRepoPath: func(w http.ResponseWriter, _ *http.Request) {
+					t.Error("contacted slug route")
+					if reassigned.Load() {
+						_, _ = io.WriteString(w, strings.Replace(draftTestRepoJSON(8, "private"), "R_node", "R_other", 1))
+						return
+					}
+					_, _ = io.WriteString(w, draftTestRepoJSON(7, "private"))
+				},
+				"/api/graphql": func(w http.ResponseWriter, r *http.Request) {
+					read := reads.Add(1)
+					var request struct {
+						Query     string
+						Variables map[string]any
+					}
+					if err := json.NewDecoder(r.Body).Decode(&request); err != nil ||
+						request.Variables["repository"] != "R_node" || !strings.Contains(request.Query, "node(id: $repository)") {
+						t.Errorf("node lookup = %+v, %v", request, err)
+					}
+					if !tc.pages {
+						if !reassigned.Load() || request.Variables["ref"] != sourceRef ||
+							!strings.Contains(request.Query, "ref(qualifiedName: $ref)") {
+							t.Errorf("ref lookup after reassignment = %+v", request)
+						}
+						_, _ = fmt.Fprintf(w, `{"data":{"node":{%s,"ref":null}}}`, replacementNode)
+						return
+					}
+					if read == 1 {
+						if request.Variables["after"] != nil || request.Variables["head"] != draftTestSource {
+							t.Errorf("first page lookup = %+v", request)
+						}
+						reassigned.Store(true)
+						_, _ = fmt.Fprintf(w, `{"data":{"node":{%s,"pullRequests":{"nodes":[%s],"pageInfo":{"hasNextPage":true,"endCursor":"next"}}}}}`, originalNode, draftTestNodePR(7))
+						return
+					}
+					if !reassigned.Load() || request.Variables["after"] != "next" || request.Variables["head"] != draftTestSource {
+						t.Errorf("later page lookup after reassignment = %+v", request)
+					}
+					_, _ = fmt.Fprintf(w, `{"data":{"node":{%s,"pullRequests":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}`, replacementNode)
+				},
+			})
+			if tc.pages {
+				got, err := g.ListMergeRequestsBySourceHeadBound(t.Context(), repo, sourceRef)
+				if got != nil || !errors.Is(err, ErrDraftEvidence) {
+					t.Fatalf("listing after reassignment = %+v, %v", got, err)
+				}
+			} else {
+				sha, present, err := g.ReadDraftRef(t.Context(), repo, sourceRef)
+				if sha != "" || present || !errors.Is(err, ErrDraftEvidence) {
+					t.Fatalf("ref after reassignment = %q, %v, %v", sha, present, err)
+				}
+			}
+			if got := reads.Load(); got != tc.wantReads {
+				t.Fatalf("node reads = %d, want %d", got, tc.wantReads)
+			}
+		})
+	}
+}
+
 func TestGitHubCloseReturnsBaseDriftAfterLostAcknowledgement(t *testing.T) {
 	const drift = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	for _, tc := range []struct {

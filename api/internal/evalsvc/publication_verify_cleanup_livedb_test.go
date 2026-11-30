@@ -248,10 +248,12 @@ func TestVerifyPublicationCleanupLostAcknowledgementLiveDB(t *testing.T) {
 		{"post-send ref read failed", pubManual, "draft_create_ref_unverified", nil, true},
 		{"pre-send or legacy ref read failed", pubManual, "draft_ref_unverified", nil, false},
 		{"unrelated reason", pubManual, "cleanup_ref_unverified", nil, false},
+		{"unresolved ref create", pubManual, "ref_absence_unproven", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newPublicationCIFixture(t, time.Minute)
-			f.exec(t, `UPDATE eval_publications SET stage=$2, reason=$3, guarded_target_sha=base_sha,
+			f.exec(t, `UPDATE eval_publications SET stage=$2, reason=$3,
+				guarded_target_sha=CASE WHEN $3='ref_absence_unproven' THEN NULL ELSE base_sha END,
 				pr_id=NULL, pr_number=NULL, pr_node_id=NULL, published_base_sha=NULL WHERE id=$1`, f.draft.ID, tc.stage, tc.reason)
 			before := f.currentDraft(t)
 			git := newPublicationGitFixture(t, before, false)
@@ -349,6 +351,9 @@ func TestVerifyPublicationCleanupPreservesPendingDeleteGenerationLiveDB(t *testi
 	if row, check := readRow(), f.check(t); row != want || check.State != "no_evidence" || check.CheckRunID.Valid {
 		t.Fatalf("invalidation changed pending delete or retained evidence: row=%+v check=%+v", row, check)
 	}
+	if f.code.closed != 0 || git.deleteAttempts.Load() != 0 || git.tip.Load() != before.NeutralSha {
+		t.Fatalf("verifier changed forge state: closes=%d deletes=%d tip=%v", f.code.closed, git.deleteAttempts.Load(), git.tip.Load())
+	}
 	// Resume the invocation that committed the permit. A later observer cannot send.
 	row, send, err := f.runtime.advance(ctx, before, true)
 	if err != nil || send || row.Stage != pubReleased || row.Generation != before.Generation+1 || row.Slot.Valid ||
@@ -356,8 +361,17 @@ func TestVerifyPublicationCleanupPreservesPendingDeleteGenerationLiveDB(t *testi
 		t.Fatalf("pending delete send: row=%+v send=%v closes=%d deletes=%d err=%v",
 			row, send, f.code.closed, git.deleteAttempts.Load(), err)
 	}
-	if _, send, err := f.runtime.advance(ctx, before, false); err != nil || send || git.deleteAttempts.Load() != 1 {
-		t.Fatalf("stale observer retried delete: send=%v deletes=%d err=%v", send, git.deleteAttempts.Load(), err)
+	replica := f.runtime
+	replica.Service = New(f.pool, nil, nil)
+	if stale, send, err := replica.advance(ctx, before, false); err != nil || send || stale.Stage != "" ||
+		git.deleteAttempts.Load() != 1 || f.code.closed != 0 {
+		t.Fatalf("stale observer changed custody: stage=%s send=%v closes=%d deletes=%d err=%v",
+			stale.Stage, send, f.code.closed, git.deleteAttempts.Load(), err)
+	}
+	if current, check := readRow(), f.check(t); current != row || !current.CiBaseDrift ||
+		!current.CleanupVerified || current.Reason.String != "review_ended" ||
+		check.State != "no_evidence" || check.CheckRunID.Valid {
+		t.Fatalf("resume did not preserve the invalidation: row=%+v check=%+v", current, check)
 	}
 }
 

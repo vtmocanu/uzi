@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/auth"
@@ -115,14 +117,93 @@ func TestDeleteRepoPrecheckTimeoutLiveDB(t *testing.T) {
 	if _, err := tx.Exec(ctx, "LOCK TABLE repo_removal_markers IN ACCESS EXCLUSIVE MODE"); err != nil {
 		t.Fatal(err)
 	}
+	rec := removeWithRequestDeadline(t, router, "/api/repos/"+repoID.String(), jwt)
+	assertRemovalTimeout(t, rec.Code, rec.Body.String())
+	assertRemovalRows(t, ctx, pool, connID, repoID, true, true)
+}
+
+func TestDeleteConnectionPrecheckTimeoutLiveDB(t *testing.T) {
+	h, router, pool := cliLiveDB(t)
+	owner := cliSeedUser(t, pool, false)
+	jwt := cliMintJWT(t, pool, owner)
+	connID := rmSeedConn(t, pool, owner)
+	repoID := rmSeedRepo(t, pool, connID, 4811005, false)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(t.Context()) }()
+	// CountLiveSalvageForConnection is the first database precheck for connection removal.
+	if _, err := tx.Exec(ctx, "LOCK TABLE run_salvage IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	h.evalRemovalBeginTx = func(context.Context, pgx.TxOptions) (pgx.Tx, error) {
+		t.Fatal("connection removal reached begin with the precheck blocked")
+		return nil, nil
+	}
+
+	rec := removeWithRequestDeadline(t, router, "/api/forge/connections/"+connID.String(), jwt)
+	assertRemovalTimeout(t, rec.Code, rec.Body.String())
+	assertRemovalRows(t, ctx, pool, connID, repoID, true, true)
+}
+
+func TestRemovalBeginPoolTimeoutLiveDB(t *testing.T) {
+	h, router, pool := cliLiveDB(t)
+	// Keep authentication and prechecks on the fixture pool. Route only BeginTx
+	// through a separate pool whose single slot stays occupied for both requests.
+	cfg := pool.Config()
+	cfg.MaxConns, cfg.MinConns, cfg.MinIdleConns = 1, 0, 0
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	beginPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer beginPool.Close()
+	held, err := beginPool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+
+	owner := cliSeedUser(t, pool, false)
+	jwt := cliMintJWT(t, pool, owner)
+	connID := rmSeedConn(t, pool, owner)
+	repoID := rmSeedRepo(t, pool, connID, 4811006, false)
+	for _, tc := range []struct{ name, path string }{
+		{name: "repo", path: "/api/repos/" + repoID.String()},
+		{name: "connection", path: "/api/forge/connections/" + connID.String()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var beginErr error
+			h.evalRemovalBeginTx = func(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
+				tx, err := beginPool.BeginTx(ctx, opts)
+				beginErr = err
+				return tx, err
+			}
+			t.Cleanup(func() { h.evalRemovalBeginTx = nil })
+
+			rec := removeWithRequestDeadline(t, router, tc.path, jwt)
+			if !errors.Is(beginErr, context.DeadlineExceeded) {
+				t.Fatalf("BeginTx error = %v, want deadline exceeded while acquiring a connection", beginErr)
+			}
+			assertRemovalTimeout(t, rec.Code, rec.Body.String())
+			assertRemovalRows(t, ctx, pool, connID, repoID, true, true)
+		})
+	}
+}
+
+func removeWithRequestDeadline(t *testing.T, router http.Handler, path, jwt string) *httptest.ResponseRecorder {
+	t.Helper()
 	routerWithDeadline := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 		router.ServeHTTP(w, r.WithContext(requestCtx))
 	})
-	rec := cookieReq(t, routerWithDeadline, http.MethodDelete, "/api/repos/"+repoID.String(), jwt, "")
-	assertRemovalTimeout(t, rec.Code, rec.Body.String())
-	assertRemovalRows(t, ctx, pool, connID, repoID, true, true)
+	return cookieReq(t, routerWithDeadline, http.MethodDelete, path, jwt, "")
 }
 
 func assertRemovalTimeout(t *testing.T, status int, body string) {

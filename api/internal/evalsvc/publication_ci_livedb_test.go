@@ -726,6 +726,49 @@ func TestPublicationCIPollSurvivesEarlierDeferralLiveDB(t *testing.T) {
 	}
 }
 
+func TestPublicationCICloseDriverOnlyDriftLiveDB(t *testing.T) {
+	f := newPublicationCIFixture(t, time.Minute)
+	ctx := t.Context()
+	f.runtime.tickCI(ctx)
+	if check := f.check(t); check.State != "passed" || !check.CheckRunID.Valid {
+		t.Fatalf("initial CI evidence: %+v", check)
+	}
+	f.exec(t, `UPDATE eval_publications SET stage=$2, reason=$3 WHERE id=$1`, f.draft.ID, pubCleanup, "review_ended")
+	ready := f.currentDraft(t)
+	git := newPublicationGitFixture(t, ready, true)
+	f.code.url = git.url
+	opened := f.code.pr
+	f.code.closeObserved = opened
+	f.code.closeObserved.CloseBaseDrift = true
+	f.code.close = func(_ forge.DraftRepository, pr forge.DraftMergeRequest) error {
+		if pr != opened {
+			t.Fatalf("close used unexpected draft: %+v", pr)
+		}
+		// The ordinary readback confirms closure at the original base. Only
+		// the close driver's response carries evidence of intermediate drift.
+		f.code.pr.State = forge.MRStateClosed
+		return errors.New("fixture close acknowledgement lost")
+	}
+	if err := f.runtime.process(ctx, ready); err != nil {
+		t.Fatal(err)
+	}
+	row, err := f.q.GetEvalPublicationForOwner(ctx, store.GetEvalPublicationForOwnerParams{
+		ID: ready.ID, OwnerUserID: ready.OwnerUserID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Stage != pubCleanup || row.Reason.String != "review_ended" || !row.CleanupVerified ||
+		!row.CiBaseDrift || row.Slot != ready.Slot || row.Generation != ready.Generation+2 ||
+		f.code.closed != 1 || git.deleteAttempts.Load() != 0 || git.tip.Load() != ready.NeutralSha {
+		t.Fatalf("close did not record drift and retain custody: row=%+v closes=%d deletes=%d",
+			row, f.code.closed, git.deleteAttempts.Load())
+	}
+	if check := f.check(t); check.State != "no_evidence" || check.CheckRunID.Valid {
+		t.Fatalf("driver-only drift retained CI evidence: %+v", check)
+	}
+}
+
 func TestPublicationCICloseConflictInvalidatesEvidenceLiveDB(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

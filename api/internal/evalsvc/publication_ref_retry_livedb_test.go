@@ -1,6 +1,7 @@
 package evalsvc
 
 import (
+	"errors"
 	"net/http"
 	"net/http/cgi" //nolint:gosec // G504: test-only CGI host for git http-backend on a fixed modern Go toolchain; httpoxy (CVE-2016-5386) affects Go < 1.6.3 only.
 	"net/http/httptest"
@@ -16,11 +17,41 @@ import (
 
 	"github.com/vtmocanu/uzi/api/internal/evalartifact"
 	"github.com/vtmocanu/uzi/api/internal/forge"
+	"github.com/vtmocanu/uzi/api/internal/pushbroker"
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
 func TestPublicationRetriesProvenPreSendFailureLiveDB(t *testing.T) {
+	testPublicationRefDiscovery(t, http.StatusServiceUnavailable, "", false, false)
+}
+
+func TestPublicationReleasesDefinitiveRefDiscoveryRefusalLiveDB(t *testing.T) {
+	testPublicationRefDiscovery(t, http.StatusForbidden, "", false, false)
+}
+
+func TestPublicationReleasesPreexistingRefLiveDB(t *testing.T) {
+	for _, tc := range []struct {
+		name, tip string
+		atReceive bool
+	}{
+		{"prepare same tip", "neutral", false},
+		{"prepare foreign tip", "base", false},
+		{"receive same tip", "neutral", true},
+		{"receive foreign tip", "base", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testPublicationRefDiscovery(t, 0, tc.tip, tc.atReceive, false)
+		})
+	}
+}
+
+func TestPublicationReconcilesAmbiguousRefWithoutRepreparingLiveDB(t *testing.T) {
+	testPublicationRefDiscovery(t, 0, "", false, true)
+}
+
+func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting string, atReceive, loseReply bool) {
+	t.Helper()
 	fixture := newPublicationAdmissionFixture(t)
 	ctx := t.Context()
 	root := t.TempDir()
@@ -72,18 +103,29 @@ func TestPublicationRetriesProvenPreSendFailureLiveDB(t *testing.T) {
 	}
 
 	var discoveries, updates atomic.Int32
+	var failReadback atomic.Bool
 	backendPath := filepath.Join(strings.TrimSpace(string(git("", "--exec-path"))), "git-http-backend")
 	if _, err := os.Stat(backendPath); err != nil {
 		t.Fatal(err)
 	}
 	backend := &cgi.Handler{Path: backendPath, Dir: root, Env: []string{"GIT_PROJECT_ROOT=" + root, "GIT_HTTP_EXPORT_ALL=1"}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("service") == "git-receive-pack" && discoveries.Add(1) == 1 {
-			w.WriteHeader(http.StatusServiceUnavailable)
+		if r.URL.Query().Get("service") == "git-receive-pack" && discoveries.Add(1) == 1 && discoveryStatus != 0 {
+			w.WriteHeader(discoveryStatus)
+			return
+		}
+		if r.URL.Query().Get("service") == "git-upload-pack" && failReadback.Load() {
+			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git-receive-pack") {
 			updates.Add(1)
+			if loseReply {
+				backend.ServeHTTP(httptest.NewRecorder(), r)
+				failReadback.Store(true)
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 		}
 		backend.ServeHTTP(w, r)
 	}))
@@ -129,6 +171,31 @@ func TestPublicationRetriesProvenPreSendFailureLiveDB(t *testing.T) {
 		t.Fatalf("reserved publications=%+v err=%v", rows, err)
 	}
 	first := rows[0]
+	wantTip := base
+	if preexisting == "neutral" {
+		wantTip = neutral
+	}
+	wantDiscoveries := int32(0)
+	if preexisting != "" {
+		seedRef := func() {
+			t.Helper()
+			inWork("", "push", remote, wantTip+":"+first.SourceRef)
+		}
+		if atReceive {
+			wantDiscoveries = 1
+			routes := 0
+			code.route = func(forge.DraftRepository, string) error {
+				routes++
+				// The second route resolution follows successful upload preparation.
+				if routes == 2 {
+					seedRef()
+				}
+				return nil
+			}
+		} else {
+			seedRef()
+		}
+	}
 	read := func() store.EvalPublication {
 		t.Helper()
 		rows, err := q.ListEvalPublicationsForOwner(ctx, store.ListEvalPublicationsForOwnerParams{EvalID: created.ID, OwnerUserID: fixture.owner})
@@ -144,6 +211,46 @@ func TestPublicationRetriesProvenPreSendFailureLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	retry := read()
+	if loseReply {
+		if retry.Stage != pubRefPending || retry.Reason.String != "ref_create_unacknowledged" ||
+			retry.Slot != first.Slot || updates.Load() != 1 {
+			t.Fatalf("lost reply did not keep pending custody: stage=%s reason=%s updates=%d", retry.Stage, retry.Reason.String, updates.Load())
+		}
+		failReadback.Store(false)
+		fixture.exec(`UPDATE eval_publications SET next_attempt_at=clock_timestamp() WHERE id=$1`, first.ID)
+		if err := r.process(ctx, read()); err != nil {
+			t.Fatal(err)
+		}
+		held := read()
+		tip, exists, err := pushbroker.ReadEvalTip(ctx, pushbroker.ListRefsOptions{CloneURL: code.url}, first.SourceRef)
+		if err != nil || !exists || tip != neutral || held.Stage != pubManual ||
+			held.Reason.String != "ref_same_tip_unacknowledged" || held.Slot != first.Slot ||
+			discoveries.Load() != 1 || updates.Load() != 1 {
+			t.Fatalf("ambiguous generation escaped custody or replayed: stage=%s reason=%s tip=%s discoveries=%d updates=%d err=%v",
+				held.Stage, held.Reason.String, tip, discoveries.Load(), updates.Load(), err)
+		}
+		return
+	}
+	if discoveryStatus != http.StatusServiceUnavailable {
+		wantReason := "ref_already_present"
+		if discoveryStatus == http.StatusForbidden {
+			wantReason = "ref_create_refused"
+			wantTip = ""
+			wantDiscoveries = 1
+		}
+		if retry.Stage != pubReleased || retry.Reason.String != wantReason || retry.Slot.Valid ||
+			retry.Generation != first.Generation+2 || retry.CleanupVerified ||
+			discoveries.Load() != wantDiscoveries || updates.Load() != 0 ||
+			code.creates != 0 || code.closed != 0 || code.labelled != 0 || code.lists != 0 {
+			t.Fatalf("expected released ref intent with reason %s and no writes: stage=%s reason=%s slot=%+v generation=%d discoveries=%d updates=%d",
+				wantReason, retry.Stage, retry.Reason.String, retry.Slot, retry.Generation, discoveries.Load(), updates.Load())
+		}
+		tip, exists, err := pushbroker.ReadEvalTip(ctx, pushbroker.ListRefsOptions{CloneURL: code.url}, first.SourceRef)
+		if err != nil || tip != wantTip || exists != (wantTip != "") {
+			t.Fatalf("source ref tip=%q exists=%v err=%v, want tip %q", tip, exists, err, wantTip)
+		}
+		return
+	}
 	if retry.Stage != pubReserved || retry.Generation != first.Generation+2 || retry.Slot != first.Slot ||
 		retry.Reason.String != "ref_receive_discovery_retry" || retry.NextAttemptAt.Time.Before(time.Now()) ||
 		discoveries.Load() != 1 || updates.Load() != 0 {
@@ -162,5 +269,29 @@ func TestPublicationRetriesProvenPreSendFailureLiveDB(t *testing.T) {
 	}
 	if got := strings.TrimSpace(string(git("", "-C", remote, "rev-parse", first.SourceRef))); got != neutral {
 		t.Fatalf("created ref=%s want %s", got, neutral)
+	}
+	pending, send, err := r.advance(ctx, sent, false)
+	if err != nil || !send || pending.Stage != pubDraftPending {
+		t.Fatalf("commit draft send permit: stage=%s send=%v err=%v", pending.Stage, send, err)
+	}
+	if err := svc.VerifyPublicationCleanup(ctx, pending.OwnerUserID, pending.ID, r.credential); !errors.Is(err, ErrPublicationCleanupUnverified) ||
+		read() != pending || code.creates != 0 {
+		t.Fatalf("verification displaced pending draft permit: err=%v creates=%d", err, code.creates)
+	}
+	code.create = func(repo forge.DraftRepository, in forge.DraftMergeRequestInput) (forge.DraftMergeRequest, error) {
+		code.pr = forge.DraftMergeRequest{
+			ID: 1, IID: 2, NodeID: "draft-node", CreatedAt: time.Now(),
+			SourceRepositoryID: repo.ID, TargetRepositoryID: repo.ID,
+			SourceRef: in.SourceRef, TargetRef: in.TargetRef, HeadSHA: in.HeadSHA, BaseSHA: base,
+			PublicationID: in.PublicationID, Draft: true, State: forge.MRStateOpened,
+		}
+		return code.pr, nil
+	}
+	settled, send, err := r.advance(ctx, pending, true)
+	if err != nil || send || settled.Stage != pubPublished || settled.Slot != pending.Slot || code.creates != 1 {
+		t.Fatalf("original draft permit did not publish once: stage=%s send=%v creates=%d err=%v", settled.Stage, send, code.creates, err)
+	}
+	if err := r.process(ctx, pending); err != nil || code.creates != 1 || read() != settled {
+		t.Fatalf("stale draft generation replayed or changed custody: creates=%d err=%v", code.creates, err)
 	}
 }
