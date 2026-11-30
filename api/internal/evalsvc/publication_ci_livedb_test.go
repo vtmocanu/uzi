@@ -198,29 +198,37 @@ func TestPublicationCIDeadlineAndClosureLiveDB(t *testing.T) {
 			t.Fatalf("expired draft=%+v check=%+v lists=%d reads=%d", row, check, f.code.lists, f.code.reads)
 		}
 	})
-	t.Run("confirmed closed draft", func(t *testing.T) {
+	t.Run("reopened draft invalidates earlier CI", func(t *testing.T) {
 		f := newPublicationCIFixture(t, time.Minute)
+		ctx := t.Context()
+		f.runtime.tickCI(ctx)
+		passed := f.check(t)
+		if passed.State != "passed" {
+			t.Fatalf("initial evidence: %+v", passed)
+		}
 		f.code.pr.State = forge.MRStateClosed
-		f.runtime.tickCI(t.Context())
+		f.makeDue(t)
+		f.runtime.tickCI(ctx)
 		row, check := f.currentDraft(t), f.check(t)
-		if f.code.lists != 1 || f.code.reads != 1 || row.CiNextPollAt.Valid || !row.Slot.Valid ||
-			row.Stage != pubPublished || !row.NextAttemptAt.Time.Equal(f.draft.NextAttemptAt.Time) ||
-			check.State != "no_evidence" || check.ObservedAt.Valid {
+		if f.code.lists != 2 || f.code.reads != 2 || !row.CiNextPollAt.Valid || !row.Slot.Valid ||
+			row.Stage != pubPublished || !row.NextAttemptAt.Time.Equal(f.draft.NextAttemptAt.Time) || check != passed {
 			t.Fatalf("closed draft=%+v check=%+v lists=%d reads=%d", row, check, f.code.lists, f.code.reads)
 		}
 		f.code.pr.State = forge.MRStateOpened
-		due, err := f.q.ListDueEvalPublications(t.Context(), store.ListDueEvalPublicationsParams{
-			DueAt: publicationTime(time.Now()), BatchLimit: 10000,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, item := range due {
-			if item.ID == row.ID {
-				t.Fatal("reopened draft became due for early cleanup")
-			}
+		f.code.pr.BaseSHA = strings.Repeat("c", 40)
+		// Force only the CI work due from a different query client, leaving
+		// the cleanup schedule in the future and using a fresh runtime.
+		f.makeDue(t)
+		restarted := publicationRuntime{Service: New(f.pool, nil, nil), credential: f.runtime.credential}
+		restarted.tickCI(ctx)
+		row, check = f.currentDraft(t), f.check(t)
+		if f.code.reads != 3 || !row.CiBaseDrift || row.CiNextPollAt.Valid ||
+			check.State != "no_evidence" || check.CheckRunID.Valid || check.ObservedBaseSha.String != f.code.pr.BaseSHA ||
+			!row.NextAttemptAt.Time.Equal(f.draft.NextAttemptAt.Time) || !row.Slot.Valid {
+			t.Fatalf("reopened draft=%+v check=%+v reads=%d", row, check, f.code.reads)
 		}
 	})
+
 }
 
 func (f publicationCIFixture) exec(t *testing.T, query string, args ...any) {
@@ -324,7 +332,7 @@ func TestPublicationCITransientAndLateReadsLiveDB(t *testing.T) {
 				f.code.pr.NodeID = "replacement"
 				f.code.listErr = errors.New("list unavailable")
 			}
-			f.makeDue(t)
+			f.exec(t, `UPDATE eval_publications SET ci_next_poll_at='2000-01-01T00:00:00Z' WHERE id=$1`, f.draft.ID)
 			f.runtime.tickCI(ctx)
 			got, row := f.check(t), f.currentDraft(t)
 			switch mode {

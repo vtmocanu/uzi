@@ -217,14 +217,17 @@ func savePublicationCIPoll(ctx context.Context, q *store.Queries, row store.Eval
 		}
 	}
 
-	var next pgtype.Timestamptz
-	if !closed && !drift {
-		jitter := rand.Float64() // #nosec G404 -- This jitter spaces polls and protects no secret or identity.
-		next = publicationTime(minTime(now.Add(publicationCIDelay(row.CiPollCount, jitter)), row.CiDeadlineAt.Time))
-	} else if closed {
+	if closed {
 		if err := q.SettleEvalPublicationChecks(ctx, store.SettleEvalPublicationChecksParams{PublicationID: row.ID}); err != nil {
 			return err
 		}
+	}
+	// GitHub allows reopening. Keep monitoring the original window even after
+	// a closure, without moving the draft's separate cleanup schedule.
+	var next pgtype.Timestamptz
+	if !drift {
+		jitter := rand.Float64() // #nosec G404 -- This jitter spaces polls and protects no secret or identity.
+		next = publicationTime(minTime(now.Add(publicationCIDelay(row.CiPollCount, jitter)), row.CiDeadlineAt.Time))
 	}
 	return q.RecordEvalPublicationCIPoll(ctx, store.RecordEvalPublicationCIPollParams{
 		ID: row.ID, PolledAt: publicationTime(now), NextPollAt: next, BaseDrift: drift,

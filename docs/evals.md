@@ -45,3 +45,17 @@ Publication requires a clean scan from the worker for the exact frozen artifact 
 Drafts are available for seven days. For a settled eval, `uzi eval cancel <eval-id>` withdraws publication authority and requests custody-checked cleanup. Before closing a draft or deleting its branch, the API checks the recorded PR and ref. An unresolved write, moved ref, or unavailable credential can require manual cleanup. A new repository path or source-branch change can race the last forge check. The branch delete compares the expected commit, which cannot distinguish a branch deleted and recreated at that same commit.
 
 The owner API reads policy at `GET /api/evals/publication/{repo-id}` and configures it with `PUT /api/evals/publication/{repo-id}` using the policy revision.
+
+
+## CI on live target
+
+Configure up to 16 exact GitHub app ID and check name pairs. Run `publication get` first to obtain the current policy revision.
+
+```sh
+uzi eval publication configure --repo <repo-id> --revision <policy-revision> \
+  --draft-pr-enabled=true --check '12345:unit tests' --check '12345:lint'
+```
+
+Each configure request with check flags replaces the list. Leave out the flags to keep the list, or use `--check=` to clear it. The owner policy API accepts `expected_checks` as an array of objects with `app_id` and `name` fields. Confirmed evals keep the expected checks shown in their admission summary.
+
+The report shows each check’s status and verified coordinates under **CI on live target**. A result must match the exact draft PR, app, name, published commit, and target base. Missing, skipped, ambiguous, and mismatched checks are ungraded. An observed target base change invalidates evidence, and a target move and return between polls can go undetected. Drafts are polled for up to 60 minutes from creation. These observations describe CI on the live target and do not establish a tested merge commit or change a trial’s outcome or grade.
