@@ -1,0 +1,226 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/vtmocanu/uzi/api/internal/evalholdout"
+	"github.com/vtmocanu/uzi/api/internal/holdoutjunit"
+	"golang.org/x/sys/unix"
+)
+
+const passingReport = `<testsuite><testcase classname="Fixture" name="declared"/></testsuite>`
+
+func TestLauncherOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name, build, test, want string
+	}{
+		{"passed", "build", "pass", `{"kind":"test_completed","exitCode":0,"declaredCase":"passed"}`},
+		{"failed", "build", "fail", `{"kind":"test_completed","exitCode":7,"declaredCase":"failed"}`},
+		{"mismatch", "build", "mismatch", `{"kind":"test_completed","exitCode":7,"declaredCase":"passed"}`},
+		{"missing", "build", "missing", `{"kind":"test_completed","exitCode":0,"declaredCase":"invalid"}`},
+		{"wrong case", "build", "wrong", `{"kind":"test_completed","exitCode":0,"declaredCase":"invalid"}`},
+		{"duplicate case", "build", "duplicate", `{"kind":"test_completed","exitCode":0,"declaredCase":"invalid"}`},
+		{"symlink", "build", "symlink", `{"kind":"test_completed","exitCode":0,"declaredCase":"invalid"}`},
+		{"replaced directory", "build", "replaced-directory", `{"kind":"test_completed","exitCode":0,"declaredCase":"invalid"}`},
+		{"fifo", "build", "fifo", `{"kind":"test_completed","exitCode":0,"declaredCase":"invalid"}`},
+		{"exact limit", "build", "limit", `{"kind":"test_completed","exitCode":0,"declaredCase":"passed"}`},
+		{"oversized", "build", "oversized", `{"kind":"test_completed","exitCode":0,"declaredCase":"invalid"}`},
+		{"signaled", "build", "signal", `{"kind":"setup_failed"}`},
+		{"failed build", "build-fails", "pass", `{"kind":"setup_failed"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, manifest := fixtureLauncher(t, tc.build, tc.test)
+			raw, err := json.Marshal(manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var frame bytes.Buffer
+			if err := l.serve(nil, bytes.NewReader(raw), &frame); err != nil {
+				t.Fatal(err)
+			}
+			if got := frame.String(); got != tc.want+"\n" {
+				t.Fatalf("got %q, want %q", got, tc.want+"\n")
+			}
+			if tc.build == "build-fails" {
+				entries, err := os.ReadDir(l.scratch)
+				if err != nil || len(entries) != 0 {
+					t.Fatalf("scratch touched after failed build: %v %v", entries, err)
+				}
+			}
+		})
+	}
+}
+
+func TestLauncherStream(t *testing.T) {
+	l, manifest := fixtureLauncher(t, "build", "fail")
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(filepath.Join(l.binPath, "fixture"), "-test.run=^TestFixture$", "--", "serve", l.stage, l.scratch, l.binPath) // #nosec G204 -- The fixture executable is this test binary and its arguments are controlled by the test.
+	cmd.Stdin = bytes.NewReader(raw)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "{\"kind\":\"test_completed\",\"exitCode\":7,\"declaredCase\":\"failed\"}\n"
+	if string(stdout) != want || stderr.Len() != 0 {
+		t.Fatalf("expected one frame and empty stderr, got stdout %q, stderr %q", stdout, stderr.Bytes())
+	}
+}
+
+func TestLauncherFreshPath(t *testing.T) {
+	l, manifest := fixtureLauncher(t, "build", "pass")
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if got := l.run(bytes.NewReader(raw)); got.DeclaredCase != holdoutjunit.Passed {
+			t.Fatalf("unexpected evidence: %v", got.DeclaredCase)
+		}
+	}
+	entries, err := filepath.Glob(filepath.Join(l.scratch, "junit-*"))
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("expected two fresh output directories: %v %v", entries, err)
+	}
+	for _, dir := range entries {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.IsDir() || info.Mode().Perm() != 0o700 {
+			t.Fatalf("unexpected report directory mode: %v", info.Mode())
+		}
+	}
+}
+
+func TestLauncherInvalidInput(t *testing.T) {
+	l, manifest := fixtureLauncher(t, "build", "pass")
+	valid, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{
+		string(valid) + "{}",
+		string(valid) + strings.Repeat(" ", evalholdout.MaxBundleBytes),
+		strings.ReplaceAll(string(valid), reportPlaceholder, ""),
+		strings.ReplaceAll(string(valid), reportPlaceholder, reportPlaceholder+reportPlaceholder),
+		strings.ReplaceAll(string(valid), `"fixture"`, `"./fixture"`),
+	} {
+		if got := l.run(strings.NewReader(raw)); got != (outcome{Kind: setupFailed}) {
+			t.Fatalf("unexpected outcome: %v", got.Kind)
+		}
+	}
+	entries, err := os.ReadDir(l.scratch)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("scratch touched for invalid input: %v %v", entries, err)
+	}
+}
+
+func fixtureLauncher(t *testing.T, build, test string) (launcher, evalholdout.Manifest) {
+	t.Helper()
+	l := launcher{stage: t.TempDir(), scratch: t.TempDir(), binPath: t.TempDir()}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(exe, filepath.Join(l.binPath, "fixture")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(l.stage, reportName), []byte(passingReport), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return l, evalholdout.Manifest{
+		Version: 1, Files: []evalholdout.Overlay{},
+		ImageDigest: "sha256:" + strings.Repeat("a", 64),
+		Assertion:   "Fixture.declared",
+		BuildArgv:   []string{"fixture", "-test.run=^TestFixture$", "--", build},
+		TestArgv:    []string{"fixture", "-test.run=^TestFixture$", "--", test, "--report=" + reportPlaceholder},
+	}
+}
+
+// TestFixture is executed as a child by the launcher tests.
+func TestFixture(t *testing.T) {
+	if len(os.Args) < 4 || os.Args[2] != "--" {
+		return
+	}
+	if os.Args[3] == "serve" {
+		l := launcher{stage: os.Args[4], scratch: os.Args[5], binPath: os.Args[6]}
+		if l.serve(nil, os.Stdin, os.Stdout) != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	_, _ = fmt.Fprintln(os.Stdout, "fixture stdout")
+	_, _ = fmt.Fprintln(os.Stderr, "fixture stderr")
+	if _, err := os.Stat(reportName); err != nil {
+		os.Exit(99)
+	}
+	mode := os.Args[3]
+	switch mode {
+	case "build":
+		os.Exit(0)
+	case "build-fails":
+		os.Exit(2)
+	}
+	path, ok := strings.CutPrefix(os.Args[4], "--report=")
+	if !ok || !filepath.IsAbs(path) {
+		os.Exit(99)
+	}
+	xml, code := passingReport, 0
+	var err error
+	switch mode {
+	case "fail":
+		xml = `<testsuite><testcase classname="Fixture" name="declared"><failure>fixture details</failure></testcase></testsuite>`
+		code = 7
+	case "mismatch":
+		code = 7
+	case "wrong":
+		xml = strings.Replace(xml, "declared", "declaredExtra", 1)
+	case "duplicate":
+		xml = `<testsuites>` + xml + xml + `</testsuites>`
+	case "limit", "oversized":
+		xml += strings.Repeat(" ", holdoutjunit.MaxReportBytes-len(xml))
+		if mode == "oversized" {
+			xml += " "
+		}
+	case "missing":
+		os.Exit(0)
+	case "symlink":
+		target, absErr := filepath.Abs(reportName)
+		if absErr != nil || os.Symlink(target, path) != nil {
+			os.Exit(99)
+		}
+		os.Exit(0)
+	case "replaced-directory":
+		dir := filepath.Dir(path)
+		if os.Rename(dir, dir+"-original") != nil || os.Mkdir(dir, 0o700) != nil { // #nosec G703 -- The test launcher supplies this path inside t.TempDir.
+			os.Exit(99)
+		}
+	case "fifo":
+		if unix.Mkfifo(path, 0o600) != nil {
+			os.Exit(99)
+		}
+		os.Exit(0)
+	case "signal":
+		if unix.Kill(os.Getpid(), unix.SIGKILL) != nil {
+			os.Exit(99)
+		}
+		os.Exit(99)
+	}
+	err = os.WriteFile(path, []byte(xml), 0o600) // #nosec G703 -- The test launcher supplies this path inside t.TempDir.
+	if err != nil {
+		os.Exit(99)
+	}
+	os.Exit(code)
+}
