@@ -500,8 +500,8 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 			err := pool.QueryRow(ctx, `SELECT $1::int = ANY(pg_blocking_pids($2::int))`, releasePID, deletePID).Scan(&blocked)
 			if err != nil {
 				cancel()
-				<-done
-				t.Fatalf("waiting for concurrent parent deletion: %v", err)
+				deleteErr := <-done
+				t.Fatalf("waiting for concurrent parent deletion: %v (deletion returned %v)", err, deleteErr)
 			}
 			if blocked {
 				break

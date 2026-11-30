@@ -225,6 +225,12 @@ func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
 	transition("cleanup", map[string]any{"cleanup": cleanup}, &provision, http.StatusOK)
 	call(http.MethodGet, "/bundle", holdoutToken, uid, "1", "", placement.RunID, placement.WorkerID, http.StatusUnauthorized)
 
+	confirmPath := strings.TrimSuffix(ownerPath, "/holdout") + "/confirm"
+	rec = bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, fmt.Sprintf(`{"revision":%d}`, queued.Revision))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "holdout_admission_unavailable") {
+		t.Fatal("verified attached draft admitted with holdouts enabled")
+	}
+
 	rec = bearerReq(router, http.MethodPost, ownerPath+"/verify", ownerToken)
 	var later evalsvc.HoldoutMetadata
 	if err := json.Unmarshal(rec.Body.Bytes(), &later); rec.Code != http.StatusAccepted || err != nil ||
@@ -246,10 +252,5 @@ func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
 	}
 	if cli != nil {
 		cli.wantReceipt(t, receipt)
-	}
-	confirmPath := strings.TrimSuffix(ownerPath, "/holdout") + "/confirm"
-	rec = bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, fmt.Sprintf(`{"revision":%d}`, receipt.Revision))
-	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "holdout_admission_unavailable") {
-		t.Fatal("verified attached draft admitted with holdouts enabled")
 	}
 }
