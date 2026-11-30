@@ -67,6 +67,9 @@ var ErrActiveFixExists = errors.New("an active CI-fix run already exists for thi
 // ref's branch/worktree (the cross-kind same-branch exclusion). Mapped to 409.
 var ErrBranchInUse = errors.New("an active run already occupies this branch")
 
+// ErrCIFixReservedEvalRef protects the entire eval publication namespace.
+var ErrCIFixReservedEvalRef = errors.New("branches in the reserved uzi/eval/ namespace cannot run Fix CI")
+
 // ErrCIAutofixIneligible is returned by the AUTOMATIC ci_fix create when the in-transaction
 // recheck (issue #4617) finds the branch no longer eligible: no selected run, a selected run
 // owned by another user, or the selected run's effective opt-in is off. The poller swallows
@@ -192,7 +195,7 @@ func isEvalPublicationRef(ref string) bool {
 
 func (s *Service) createCIFixRun(ctx context.Context, userID, repoID uuid.UUID, ref, title, description string, snapshot FailureSnapshot, ciConfigPaths []string, autoApprove bool) (store.Run, error) {
 	if isEvalPublicationRef(ref) {
-		return store.Run{}, ErrBranchInUse
+		return store.Run{}, ErrCIFixReservedEvalRef
 	}
 	row, err := s.q.GetRepoForUser(ctx, store.GetRepoForUserParams{ID: repoID, UserID: userID})
 	if err != nil {
