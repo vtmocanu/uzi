@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -15,21 +16,38 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// Issue #4893: plan guard for the sampled-slots statement pair. Like the historical Capacity guard
-// (analytics_capacity_plan_livedb_test.go) it runs in a private database, EXPLAINs both statements
-// verbatim with sequential scans disabled, and proves the index path EXISTS, not that the planner
-// picks it at any table size; the measurement of the whole route is the milestone's own check.
-// It runs under plan_cache_mode = force_custom_plan, the mode ForceCustomPlans gives the route.
+// Issue #4893: plan guard for the sampled-slots statement pair. Each statement is EXPLAINed
+// verbatim under real parameters and plan_cache_mode = force_custom_plan (the mode ForceCustomPlans
+// gives the route), in databases cloned from the migrated template (slotsDB).
 //
-// Guarded:
-//   - the OWNER statement reaches worker_capacity_samples through worker_capacity_samples_user_idx;
-//   - the grid-point sample scan has an Index Cond on bucket_start (a range, not a filter over the
-//     whole index);
-//   - the history_start subquery is a Limit over an index scan whose Index Cond bounds bucket_start
-//     above (the min read stops at the first qualifying entry);
-//   - the outside-calendar count is an index scan with an Index Cond on bucket_start;
+// What is guarded, per statement:
+//
+//   - OWNER statement: the history_start subquery (ORDER BY user_id, bucket_start LIMIT 1 over the
+//     row comparison on (user_id, bucket_start)) reads worker_capacity_samples through
+//     worker_capacity_samples_user_idx (an Index Scan, an Index Only Scan, or a Bitmap Heap Scan
+//     over a Bitmap Index Scan of that index) on every seed, with a bucket_start upper bound in the
+//     Index Cond. A plain user_id equality let the planner serve history_start through
+//     worker_capacity_samples_bucket_start_idx with user_id as a Filter, which on a late owner reads
+//     every earlier row of the fleet: the late-owner seed is that shape and is the one the guard
+//     must fail on under the old text. The outside-calendar count (plain user_id equality) must read
+//     through user_idx on the late-owner seed and on the uniform seed's calendar from day 3. NOT
+//     asserted, logged with estimated and actual rows: the outside count on the uniform seed's
+//     calendars from day 1 (early outside_before; the planner reads the bucket_start index with a
+//     user_id Filter), and the owner grid-point scan where every row of the calendar range is the
+//     owner's (late-owner seed) or the range is the last 28% of the table (day-3 calendar).
+//   - ALL-USERS statement: the grid-point scan, history_start and the count read an index whose
+//     leading column is bucket_start (worker_capacity_samples_bucket_start_idx); only the grid-point
+//     scan and the count may instead be a sequential scan, and only where the run does not disable
+//     them. A user_idx scan with bucket_start as a non-leading condition fails.
+//   - history_start is a Limit over an index read (no Sort node) and the grid-point scan has a
+//     bucket_start range in its Index Cond.
 //   - no Nested Loop joins the grid-point side with the bucket side (that join is quadratic in
 //     points x buckets), ignoring scans that sit only in an InitPlan or SubPlan under a join input.
+//
+// Two seeds: a uniform fleet explained with sequential scans disabled (proves the index paths
+// exist and carry the bounds), and a late-owner fleet explained WITHOUT any enable_* override after
+// ANALYZE only (no VACUUM, autovacuum off, so the visibility map stays unset), the shape on which
+// the plain-equality form chose the bucket_start index and filtered by owner.
 
 // slotsPlanNode is one node of an EXPLAIN (FORMAT JSON) plan, with the condition fields the
 // guard reads.
@@ -41,6 +59,7 @@ type slotsPlanNode struct {
 	CTEName      string          `json:"CTE Name"`
 	IndexCond    string          `json:"Index Cond"`
 	Filter       string          `json:"Filter"`
+	PlanRows     float64         `json:"Plan Rows"`
 	Plans        []slotsPlanNode `json:"Plans"`
 }
 
@@ -138,64 +157,155 @@ func slotsHasAny(set map[string]bool, names []string) bool {
 	return false
 }
 
-// slotsPlanViolations returns every guard violation of a plan. wantUserIdx is set for the owner
-// statement.
-func slotsPlanViolations(plan slotsPlanNode, wantUserIdx bool) []string {
-	var out []string
-	var scans []slotsPlanNode
-	plan.walk(false, func(n slotsPlanNode, inSub bool) {
-		if n.RelationName != "worker_capacity_samples" || !n.isScan() {
-			return
-		}
-		if !inSub {
-			scans = append(scans, n)
-		}
-	})
+// slotsSubScan is one scan of worker_capacity_samples inside a scalar subquery (an InitPlan or
+// SubPlan), classified by the nodes between it and its subquery root: below a Limit it is the
+// history_start read, else below an Aggregate it is the outside count.
+type slotsSubScan struct {
+	kind   string // "history_start", "outside count" or "other"
+	node   slotsPlanNode
+	sorted bool // a Sort node sits between the subquery root and the scan
+}
 
-	// The grid-point scan: exactly one scan outside any InitPlan, read through an index (a plain or
-	// index-only scan, or a bitmap heap scan over a bitmap index scan) with a bucket_start range.
-	if len(scans) != 1 {
-		out = append(out, fmt.Sprintf("%d grid-point scans of worker_capacity_samples outside InitPlans, want 1", len(scans)))
+func slotsSubScans(plan slotsPlanNode) []slotsSubScan {
+	var out []slotsSubScan
+	var rec func(n slotsPlanNode, inSub bool, ancestors []string)
+	rec = func(n slotsPlanNode, inSub bool, ancestors []string) {
+		if inSub && n.RelationName == "worker_capacity_samples" && n.isScan() {
+			s := slotsSubScan{kind: "other", node: n, sorted: slices.Contains(ancestors, "Sort")}
+			switch {
+			case slices.Contains(ancestors, "Limit"):
+				s.kind = "history_start"
+			case slices.Contains(ancestors, "Aggregate"):
+				s.kind = "outside count"
+			}
+			out = append(out, s)
+		}
+		for _, c := range n.Plans {
+			if c.ParentRel == "InitPlan" || c.ParentRel == "SubPlan" {
+				rec(c, true, nil)
+			} else {
+				rec(c, inSub, append(slices.Clone(ancestors), n.NodeType))
+			}
+		}
 	}
-	for _, s := range scans {
-		idx := s.indexReads()
-		if len(idx) == 0 {
-			out = append(out, "grid-point scan is a "+s.NodeType+" with no index read")
+	rec(plan, false, nil)
+	return out
+}
+
+// slotsUpperBound matches a strict bucket_start upper bound in an Index Cond, either the plain
+// "bucket_start < x" or the row comparison "(user_id, bucket_start) < (u, x)".
+var slotsUpperBound = regexp.MustCompile(`bucket_start\)? < `)
+
+const (
+	slotsUserIdx   = "worker_capacity_samples_user_idx"
+	slotsBucketIdx = "worker_capacity_samples_bucket_start_idx"
+)
+
+// slotsShape says which statement a plan is checked as.
+type slotsShape struct {
+	owner bool // the owner statement: every index read is worker_capacity_samples_user_idx
+	// plainScanOK accepts a sequential scan (parallel or not) for the grid-point scan and the
+	// outside count of the all-users statement, when the run left sequential scans enabled.
+	plainScanOK bool
+	// looseGrid and looseCount let the owner statement's grid-point scan or outside count read
+	// worker_capacity_samples_bucket_start_idx instead (the planner's own cost choice, which the
+	// run does not claim to control). They still need a bucket_start bound in the Index Cond.
+	looseGrid, looseCount bool
+}
+
+// slotsIndexViolations checks the index reads of one scan: each must be on an allowed index, an
+// owner read on the user index must carry a user_id condition, and a read that needs an upper bound
+// must carry a strict bucket_start upper bound.
+func slotsIndexViolations(what string, reads []slotsPlanNode, shape slotsShape, loose, needUpperBound bool) []string {
+	var out []string
+	allowed := []string{slotsBucketIdx}
+	if shape.owner {
+		allowed = []string{slotsUserIdx}
+		if loose {
+			allowed = append(allowed, slotsBucketIdx)
+		}
+	}
+	for _, r := range reads {
+		if !slices.Contains(allowed, r.IndexName) {
+			out = append(out, fmt.Sprintf("%s: reads index %s, want %s (Index Cond %q, Filter %q)", what, r.IndexName, strings.Join(allowed, " or "), r.IndexCond, r.Filter))
 			continue
 		}
-		for _, r := range idx {
-			if !strings.Contains(r.IndexCond, "bucket_start") {
-				out = append(out, fmt.Sprintf("grid-point index read has no bucket_start Index Cond (Index Cond %q, Filter %q)", r.IndexCond, r.Filter))
-			}
-			if wantUserIdx && r.IndexName != "worker_capacity_samples_user_idx" {
-				out = append(out, "grid-point scan uses index "+r.IndexName+", want worker_capacity_samples_user_idx")
-			}
+		if r.IndexName == slotsUserIdx && !strings.Contains(r.IndexCond, "user_id") {
+			out = append(out, fmt.Sprintf("%s: Index Cond %q has no user_id condition", what, r.IndexCond))
+		}
+		switch {
+		case needUpperBound && !slotsUpperBound.MatchString(r.IndexCond):
+			out = append(out, fmt.Sprintf("%s: Index Cond %q has no bucket_start < upper bound", what, r.IndexCond))
+		case !strings.Contains(r.IndexCond, "bucket_start"):
+			out = append(out, fmt.Sprintf("%s: Index Cond %q has no bucket_start condition", what, r.IndexCond))
+		}
+	}
+	return out
+}
+
+// slotsPlanViolations returns every guard violation of a plan.
+func slotsPlanViolations(plan slotsPlanNode, shape slotsShape) []string {
+	var out []string
+	var grid []slotsPlanNode
+	plan.walk(false, func(n slotsPlanNode, inSub bool) {
+		if n.RelationName == "worker_capacity_samples" && n.isScan() && !inSub {
+			grid = append(grid, n)
+		}
+	})
+
+	// The grid-point scan: exactly one scan outside any InitPlan.
+	if len(grid) != 1 {
+		out = append(out, fmt.Sprintf("grid-point: %d scans of worker_capacity_samples outside InitPlans, want 1", len(grid)))
+	}
+	for _, s := range grid {
+		reads := s.indexReads()
+		switch {
+		case len(reads) > 0:
+			out = append(out, slotsIndexViolations("grid-point", reads, shape, shape.looseGrid, false)...)
+		case s.NodeType == "Seq Scan" && shape.plainScanOK && !shape.owner:
+		default:
+			out = append(out, "grid-point: scan is a "+s.NodeType+" with no index read")
 		}
 	}
 
-	// The two scalar subqueries, found by their Parent Relationship: the history_start min is a Limit
-	// over an ordered index scan, the outside count an Aggregate over an index scan, both bounded
-	// above by bucket_start in the Index Cond.
-	var limitOK, countOK bool
-	plan.walk(false, func(n slotsPlanNode, inSub bool) {
-		if !inSub {
-			return
+	// The two scalar subqueries.
+	var history, count []slotsSubScan
+	for _, s := range slotsSubScans(plan) {
+		switch s.kind {
+		case "history_start":
+			history = append(history, s)
+		case "outside count":
+			count = append(count, s)
+		default:
+			out = append(out, "unclassified scan of worker_capacity_samples inside a subquery: "+s.node.NodeType)
 		}
-		bounded := func(c slotsPlanNode) bool {
-			return c.isIndexScan() && c.RelationName == "worker_capacity_samples" && strings.Contains(c.IndexCond, "bucket_start < ")
-		}
-		switch n.NodeType {
-		case "Limit":
-			limitOK = limitOK || n.anyBelow(bounded)
-		case "Aggregate":
-			countOK = countOK || (!n.anyBelow(func(c slotsPlanNode) bool { return c.NodeType == "Limit" }) && n.anyBelow(bounded))
-		}
-	})
-	if !limitOK {
-		out = append(out, "no InitPlan Limit over an index scan with a bucket_start < Index Cond (the history_start min)")
 	}
-	if !countOK {
-		out = append(out, "no InitPlan Aggregate over an index scan with a bucket_start < Index Cond (the outside count)")
+	if len(history) != 1 {
+		out = append(out, fmt.Sprintf("history_start: %d subquery scans below a Limit, want 1", len(history)))
+	}
+	for _, s := range history {
+		reads := s.node.indexReads()
+		switch {
+		case len(reads) == 0:
+			out = append(out, "history_start: scan is a "+s.node.NodeType+" with no index read")
+		case s.sorted:
+			out = append(out, "history_start: a Sort sits between the Limit and the index read (the ORDER BY is not served by the index)")
+		default:
+			out = append(out, slotsIndexViolations("history_start", reads, shape, false, true)...)
+		}
+	}
+	if len(count) != 1 {
+		out = append(out, fmt.Sprintf("outside count: %d subquery scans below an Aggregate, want 1", len(count)))
+	}
+	for _, s := range count {
+		reads := s.node.indexReads()
+		switch {
+		case len(reads) > 0:
+			out = append(out, slotsIndexViolations("outside count", reads, shape, shape.looseCount, true)...)
+		case s.node.NodeType == "Seq Scan" && shape.plainScanOK && !shape.owner:
+		default:
+			out = append(out, "outside count: scan is a "+s.node.NodeType+" with no index read")
+		}
 	}
 
 	// No Nested Loop between the grid-point side and the bucket side.
@@ -226,16 +336,21 @@ func slotsPlanViolations(plan slotsPlanNode, wantUserIdx bool) []string {
 	return out
 }
 
-// slotsExplain returns the JSON plan of sql under real parameters, with sequential scans off and
-// custom plans forced, and the plan's pretty text for failure messages.
-func slotsExplain(ctx context.Context, t *testing.T, pool *pgxpool.Pool, sql string, args []any, settings ...string) (slotsPlanNode, string) {
+// slotsExplain returns the JSON plan of sql under real parameters with custom plans forced, and the
+// plan's pretty text for failure messages. seqscanOff additionally sets enable_seqscan = off; the
+// late-owner run leaves every enable_* setting alone.
+func slotsExplain(ctx context.Context, t *testing.T, pool *pgxpool.Pool, sql string, args []any, seqscanOff bool, settings ...string) (slotsPlanNode, string) {
 	t.Helper()
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	for _, s := range append([]string{`SET LOCAL enable_seqscan = off`, `SET LOCAL plan_cache_mode = force_custom_plan`}, settings...) {
+	pre := []string{`SET LOCAL plan_cache_mode = force_custom_plan`}
+	if seqscanOff {
+		pre = append(pre, `SET LOCAL enable_seqscan = off`)
+	}
+	for _, s := range append(pre, settings...) {
 		if _, err := tx.Exec(ctx, s); err != nil {
 			t.Fatalf("%s: %v", s, err)
 		}
@@ -255,17 +370,28 @@ func slotsExplain(ctx context.Context, t *testing.T, pool *pgxpool.Pool, sql str
 	return doc[0].Plan, b.String()
 }
 
-// slotsSubqueryIndexes lists the indexes the scalar subqueries (InitPlans) read worker_capacity_samples
-// through. They are logged, not asserted: the planner may serve the history_start min and the
-// outside count through either bucket_start index with the user as a Filter, and only the Index
-// Cond bound is guarded.
-func slotsSubqueryIndexes(plan slotsPlanNode) []string {
+// slotsScanSummary lists, for the log, each scan of worker_capacity_samples with its index, Index
+// Cond and Filter: the grid-point scan first, then the two subqueries.
+func slotsScanSummary(plan slotsPlanNode) []string {
 	var out []string
+	line := func(kind string, n slotsPlanNode) {
+		reads := n.indexReads()
+		if len(reads) == 0 {
+			out = append(out, fmt.Sprintf("%s: %s", kind, n.NodeType))
+			return
+		}
+		for _, r := range reads {
+			out = append(out, fmt.Sprintf("%s: %s via %s cond=%s filter=%s", kind, n.NodeType, r.IndexName, r.IndexCond, n.Filter))
+		}
+	}
 	plan.walk(false, func(n slotsPlanNode, inSub bool) {
-		if inSub && n.isIndexScan() && n.RelationName == "worker_capacity_samples" {
-			out = append(out, n.IndexName)
+		if !inSub && n.RelationName == "worker_capacity_samples" && n.isScan() {
+			line("grid-point", n)
 		}
 	})
+	for _, s := range slotsSubScans(plan) {
+		line(s.kind, s.node)
+	}
 	return out
 }
 
@@ -279,16 +405,11 @@ func slotsJoinTypes(n slotsPlanNode, into []string) []string {
 	return into
 }
 
-func TestAnalyticsCapacitySlotsPlanGuardLiveDB(t *testing.T) {
-	ctx, pool := capPrivateDB(t)
-	owner := seedCapUser(ctx, t, pool, "slots-plan-owner@e2e")
-	users := []uuid.UUID{owner}
-	for i := 0; i < 24; i++ {
-		users = append(users, seedCapUser(ctx, t, pool, fmt.Sprintf("slots-plan-%d@e2e", i)))
-	}
-	// 25 users (the owner is one of them) x 4 workers x 1,200 grid points (100 hours), interleaved
-	// so no user's rows are a contiguous heap range. A seventh of the samples are stale and an
-	// eleventh unattributed.
+// slotsSeedRange inserts one sample per user, per each of four workers, per grid point in
+// [from, to], interleaved by grid point. A seventh of the samples are stale and an eleventh
+// unattributed.
+func slotsSeedRange(ctx context.Context, t *testing.T, pool *pgxpool.Pool, users []uuid.UUID, from, to int) {
+	t.Helper()
 	mustExec(ctx, t, pool, `INSERT INTO worker_capacity_samples (
 	        worker_id, bucket_start, user_id, observed_at, freshness, worker_kind, ephemeral, isolated_lane,
 	        max_concurrent_runs, attribution, ordinary_active, cross_check_lane_active, chat_active)
@@ -296,90 +417,250 @@ func TestAnalyticsCapacitySlotsPlanGuardLiveDB(t *testing.T) {
 	           CASE WHEN g % 7 = 0 THEN 'stale' ELSE 'online' END, 'external', false, false,
 	           4, CASE WHEN g % 11 = 0 THEN 'unavailable' ELSE 'owner' END,
 	           CASE WHEN g % 11 = 0 THEN NULL ELSE g % 4 END, CASE WHEN g % 11 = 0 THEN NULL ELSE 0 END, CASE WHEN g % 11 = 0 THEN NULL ELSE 0 END
-	    FROM generate_series(0, 1199) g
+	    FROM generate_series($3::int, $4::int) g
 	    CROSS JOIN unnest($1::uuid[]) AS u(id)
 	    CROSS JOIN LATERAL (SELECT md5(u.id::text || k::text)::uuid AS id FROM generate_series(1, 4) k) w
-	    ORDER BY g, u.id`, users, slotsGrid)
-	mustExec(ctx, t, pool, `ANALYZE worker_capacity_samples`)
+	    ORDER BY g, u.id`, users, slotsGrid, from, to)
+}
 
-	now := slotsGrid.Add(100 * time.Hour)
-	// The two calendar shapes the route sends: 30 day buckets (a fixed window) and 104 weekly
-	// buckets (window=all at its cap). The samples fill only the first days, which is a real shape
-	// too: most buckets of a long calendar are empty.
-	for _, cal := range []struct {
-		name string
-		step int
-		n    int
-	}{{"30 day buckets", 1, 30}, {"104 weekly buckets", 7, 104}} {
-		var starts, ends []time.Time
-		for i := 0; i < cal.n; i++ {
-			starts = append(starts, slotsDay(i*cal.step))
-			ends = append(ends, slotsDay((i+1)*cal.step))
+// slotsFreezeAutovacuum turns autovacuum off for the sample table, so a seed followed by ANALYZE
+// alone leaves the visibility map unset like a table that was just bulk loaded (a background VACUUM
+// would set it and change the plan under test).
+func slotsFreezeAutovacuum(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	mustExec(ctx, t, pool, `ALTER TABLE worker_capacity_samples SET (autovacuum_enabled = false)`)
+}
+
+// slotsCalendar builds n buckets of step days from startDay.
+func slotsCalendar(startDay, step, n int) (starts, ends []time.Time) {
+	for i := 0; i < n; i++ {
+		starts = append(starts, slotsDay(startDay+i*step))
+		ends = append(ends, slotsDay(startDay+(i+1)*step))
+	}
+	return starts, ends
+}
+
+// slotsStatementCalls are the two statements with their real parameters, in the generated Params
+// order: Now, BucketStarts, BucketEnds, From, UserID (owner only), OutsideBefore.
+func slotsStatementCalls(owner uuid.UUID, now time.Time, starts, ends []time.Time, outsideBefore time.Time) (ownerArgs, allArgs []any) {
+	ownerArgs = []any{spendTS(now), spendTSs(starts), spendTSs(ends), spendTS(starts[0]), owner, spendTS(outsideBefore)}
+	allArgs = []any{spendTS(now), spendTSs(starts), spendTSs(ends), spendTS(starts[0]), spendTS(outsideBefore)}
+	return ownerArgs, allArgs
+}
+
+// slotsLogOutsideCount logs the owner statement's outside-count scan: its estimated rows (the
+// planner's, after the scan's filters) against the rows the owner really has below outside_before.
+func slotsLogOutsideCount(ctx context.Context, t *testing.T, pool *pgxpool.Pool, label string, plan slotsPlanNode, owner uuid.UUID, now, outsideBefore time.Time) {
+	t.Helper()
+	var actual int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM worker_capacity_samples WHERE user_id = $1 AND bucket_start < $2 AND bucket_start < $3`,
+		owner, now, outsideBefore).Scan(&actual); err != nil {
+		t.Fatalf("count owner rows: %v", err)
+	}
+	for _, s := range slotsSubScans(plan) {
+		if s.kind != "outside count" {
+			continue
 		}
-		ownerArgs := []any{ // the generated Params order: Now, BucketStarts, BucketEnds, From, UserID, OutsideBefore
-			spendTS(now), spendTSs(starts), spendTSs(ends), spendTS(starts[0]), owner, spendTS(starts[0]),
+		var reads []string
+		for _, r := range s.node.indexReads() {
+			reads = append(reads, r.IndexName+" cond="+r.IndexCond)
 		}
-		allArgs := []any{spendTS(now), spendTSs(starts), spendTSs(ends), spendTS(starts[0]), spendTS(starts[0])}
-		for _, c := range []struct {
-			name      string
-			sql       string
-			args      []any
-			wantOwner bool
-		}{
-			{"AnalyticsOwnerCapacitySlots", store.AnalyticsOwnerCapacitySlotsSQL, ownerArgs, true},
-			{"AnalyticsAllCapacitySlots", store.AnalyticsAllCapacitySlotsSQL, allArgs, false},
-		} {
-			plan, outline := slotsExplain(ctx, t, pool, c.sql, c.args)
-			label := fmt.Sprintf("%s %s", c.name, cal.name)
-			t.Logf("%s: joins %v; scalar subquery indexes %v", label, slotsJoinTypes(plan, nil), slotsSubqueryIndexes(plan))
-			if v := slotsPlanViolations(plan, c.wantOwner); len(v) > 0 {
-				t.Errorf("%s: %s\n%s", label, strings.Join(v, "; "), outline)
-			}
-			if !plan.anyBelow(func(n slotsPlanNode) bool { return n.NodeType == "Function Scan" || n.NodeType == "CTE Scan" }) {
-				t.Errorf("%s: the plan shows no bucket side, so the join check is blind:\n%s", label, outline)
-			}
-		}
+		t.Logf("%s: outside count outside_before=%s estimated rows=%.0f actual rows=%d plan: %s via %s filter=%s", label,
+			outsideBefore.Format(time.RFC3339), s.node.PlanRows, actual, s.node.NodeType, strings.Join(reads, "; "), s.node.Filter)
 	}
 }
 
+func TestAnalyticsCapacitySlotsPlanGuardLiveDB(t *testing.T) {
+	t.Run("uniform fleet, sequential scans disabled", func(t *testing.T) {
+		ctx, pool := slotsDB(t)
+		owner := seedCapUser(ctx, t, pool, "slots-plan-owner@e2e")
+		users := []uuid.UUID{owner}
+		for i := 0; i < 24; i++ {
+			users = append(users, seedCapUser(ctx, t, pool, fmt.Sprintf("slots-plan-%d@e2e", i)))
+		}
+		// 25 users (the owner is one of them) x 4 workers x 1,200 grid points (100 hours), interleaved
+		// so no user's rows are a contiguous heap range.
+		slotsFreezeAutovacuum(ctx, t, pool)
+		slotsSeedRange(ctx, t, pool, users, 0, 1199)
+		mustExec(ctx, t, pool, `ANALYZE worker_capacity_samples`)
+
+		now := slotsGrid.Add(100 * time.Hour)
+		// The two calendar shapes the route sends: 30 day buckets (a fixed window) and 104 weekly
+		// buckets (window=all at its cap), starting on day 1 so the owner's day-0 samples lie before
+		// outside_before: the outside count is a non-empty range. The samples fill only the first days,
+		// which is a real shape too: most buckets of a long calendar are empty.
+		//
+		// On those two calendars outside_before (day 1) is early: the rows below it are 24% of the
+		// table, and on this seed the planner reads the owner's outside count through
+		// worker_capacity_samples_bucket_start_idx with user_id as a Filter (with or without the
+		// row comparison). That read is bounded by the fleet rows below outside_before and is logged,
+		// not asserted (looseCount): the estimate is accurate (1,184 rows against 1,152), the planner just
+		// prices the 29,000-entry bucket_start range cheaper than the user_idx bitmap scan on this
+		// small table. The third calendar starts on day 3, with 72% of the table below outside_before,
+		// and asserts the outside count on user_idx. Its grid-point scan covers only the last 28% of
+		// the table and the planner reads it through bucket_start_idx with a user_id Filter, so it is
+		// loose too (looseGrid); the grid-point scan is not what this change touches.
+		for _, cal := range []struct {
+			name                  string
+			startDay              int
+			step, n               int
+			looseCount, looseGrid bool
+		}{
+			{"30 day buckets from day 1", 1, 1, 30, true, false},
+			{"104 weekly buckets from day 1", 1, 7, 104, true, false},
+			{"30 day buckets from day 3", 3, 1, 30, false, true},
+		} {
+			starts, ends := slotsCalendar(cal.startDay, cal.step, cal.n)
+			ownerArgs, allArgs := slotsStatementCalls(owner, now, starts, ends, starts[0])
+			for _, c := range []struct {
+				name  string
+				sql   string
+				args  []any
+				shape slotsShape
+			}{
+				{"AnalyticsOwnerCapacitySlots", store.AnalyticsOwnerCapacitySlotsSQL, ownerArgs, slotsShape{owner: true, looseCount: cal.looseCount, looseGrid: cal.looseGrid}},
+				{"AnalyticsAllCapacitySlots", store.AnalyticsAllCapacitySlotsSQL, allArgs, slotsShape{}},
+			} {
+				plan, outline := slotsExplain(ctx, t, pool, c.sql, c.args, true)
+				label := fmt.Sprintf("%s %s", c.name, cal.name)
+				t.Logf("%s: joins %v\n  %s", label, slotsJoinTypes(plan, nil), strings.Join(slotsScanSummary(plan), "\n  "))
+				if c.shape.owner {
+					slotsLogOutsideCount(ctx, t, pool, label, plan, owner, now, starts[0])
+				}
+				if v := slotsPlanViolations(plan, c.shape); len(v) > 0 {
+					t.Errorf("%s: %s\n%s", label, strings.Join(v, "; "), outline)
+				}
+				if !plan.anyBelow(func(n slotsPlanNode) bool { return n.NodeType == "Function Scan" || n.NodeType == "CTE Scan" }) {
+					t.Errorf("%s: the plan shows no bucket side, so the join check is blind:\n%s", label, outline)
+				}
+			}
+		}
+	})
+
+	// A late owner on a large fleet: the other users' rows fill the early part of the grid and the
+	// owner's rows, a fifth of the table, sit only at its end. Statistics came from ANALYZE alone,
+	// and no enable_* setting is changed, so the planner chooses for itself. Under the plain
+	// user_id equality the owner's history_start was read through
+	// worker_capacity_samples_bucket_start_idx with user_id as a Filter, walking every earlier row
+	// of the fleet.
+	t.Run("late owner, ANALYZE only, planner's own choice", func(t *testing.T) {
+		ctx, pool := slotsDB(t)
+		owner := seedCapUser(ctx, t, pool, "slots-late-owner@e2e")
+		var others []uuid.UUID
+		for i := 0; i < 5; i++ {
+			others = append(others, seedCapUser(ctx, t, pool, fmt.Sprintf("slots-late-%d@e2e", i)))
+		}
+		slotsFreezeAutovacuum(ctx, t, pool)
+		slotsSeedRange(ctx, t, pool, others, 0, 3999)                // 5 x 4 x 4,000 = 80,000 rows
+		slotsSeedRange(ctx, t, pool, []uuid.UUID{owner}, 4000, 8999) // 4 x 5,000 = 20,000 rows, 20% of the table
+		mustExec(ctx, t, pool, `ANALYZE worker_capacity_samples`)
+
+		// The calendar starts on day 20, after the first of the owner's samples (grid point 4,000 is
+		// day 13): the owner's samples before it (grid points 4,000 to 5,759) are the outside count.
+		now := slotsAt(9100)
+		starts, ends := slotsCalendar(20, 1, 30)
+		ownerArgs, allArgs := slotsStatementCalls(owner, now, starts, ends, starts[0])
+		var outside int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM worker_capacity_samples WHERE user_id = $1 AND bucket_start < $2`, owner, starts[0]).Scan(&outside); err != nil || outside == 0 {
+			t.Fatalf("calibration: the owner has %d samples before outside_before (err %v), want a non-empty range", outside, err)
+		}
+		for _, c := range []struct {
+			name  string
+			sql   string
+			args  []any
+			shape slotsShape
+		}{
+			// The grid-point scan may read bucket_start_idx: every row of the calendar range belongs to
+			// the owner in this seed. The two subqueries must read user_idx.
+			{"AnalyticsOwnerCapacitySlots", store.AnalyticsOwnerCapacitySlotsSQL, ownerArgs, slotsShape{owner: true, looseGrid: true}},
+			// The all-users statement keeps a sequential scan open for the grid-point scan and the count:
+			// they read most of the history.
+			{"AnalyticsAllCapacitySlots", store.AnalyticsAllCapacitySlotsSQL, allArgs, slotsShape{plainScanOK: true}},
+		} {
+			plan, outline := slotsExplain(ctx, t, pool, c.sql, c.args, false)
+			if c.shape.owner {
+				slotsLogOutsideCount(ctx, t, pool, c.name+" late owner", plan, owner, now, starts[0])
+			}
+			t.Logf("%s late owner: joins %v\n  %s", c.name, slotsJoinTypes(plan, nil), strings.Join(slotsScanSummary(plan), "\n  "))
+			if v := slotsPlanViolations(plan, c.shape); len(v) > 0 {
+				t.Errorf("%s late owner: %s\n%s", c.name, strings.Join(v, "; "), outline)
+			}
+		}
+	})
+}
+
 // TestAnalyticsCapacitySlotsPlanGuardNegativeControlLiveDB proves the guard can fail: the all-scope
-// plan is reported when the owner index is demanded, a hand-written sample x bucket Nested Loop is
-// reported, a scan that sits only in an InitPlan under a join input is not mistaken for that
-// input, and unbounded history reads are reported.
+// plan is reported, history_start and outside count both, when the owner index is demanded; an
+// owner-shaped plan is reported when the bucket_start index is demanded; a hand-written sample x
+// bucket Nested Loop is reported; a scan that sits only in an InitPlan under a join input is not
+// mistaken for that input; and unbounded history reads (the plain-equality min and count) are
+// reported.
 func TestAnalyticsCapacitySlotsPlanGuardNegativeControlLiveDB(t *testing.T) {
-	ctx, pool := capPrivateDB(t)
+	ctx, pool := slotsDB(t)
 	owner := seedCapUser(ctx, t, pool, "slots-plan-neg@e2e")
-	mustExec(ctx, t, pool, `INSERT INTO worker_capacity_samples (
-	        worker_id, bucket_start, user_id, observed_at, freshness, worker_kind, ephemeral, isolated_lane,
-	        max_concurrent_runs, attribution, ordinary_active, cross_check_lane_active, chat_active)
-	    SELECT gen_random_uuid(), $2::timestamptz + g * interval '5 minutes', $1, $2::timestamptz, 'online', 'external', false, false,
-	           4, 'owner', 1, 0, 0
-	    FROM generate_series(0, 2999) g`, owner, slotsGrid)
+	other := seedCapUser(ctx, t, pool, "slots-plan-neg-other@e2e")
+	// The owner's 1,000 samples lead the grid and another user's 2,000 follow, so the user index is the
+	// selective path for the owner.
+	slotsFreezeAutovacuum(ctx, t, pool)
+	slotsSeedRange(ctx, t, pool, []uuid.UUID{owner}, 0, 249)
+	slotsSeedRange(ctx, t, pool, []uuid.UUID{other}, 250, 749)
 	mustExec(ctx, t, pool, `ANALYZE worker_capacity_samples`)
 
 	now := slotsGrid.Add(100 * time.Hour)
-	var starts, ends []time.Time
-	for i := 0; i < 30; i++ {
-		starts, ends = append(starts, slotsDay(i)), append(ends, slotsDay(i+1))
-	}
-	allPlan, pretty := slotsExplain(ctx, t, pool, store.AnalyticsAllCapacitySlotsSQL,
-		[]any{spendTS(now), spendTSs(starts), spendTSs(ends), spendTS(starts[0]), spendTS(starts[0])})
-	if v := slotsPlanViolations(allPlan, false); len(v) > 0 {
+	starts, ends := slotsCalendar(0, 1, 30)
+	_, allArgs := slotsStatementCalls(owner, now, starts, ends, starts[0])
+	allPlan, pretty := slotsExplain(ctx, t, pool, store.AnalyticsAllCapacitySlotsSQL, allArgs, true)
+	if v := slotsPlanViolations(allPlan, slotsShape{}); len(v) > 0 {
 		t.Fatalf("calibration: the all-scope plan has violations on its own terms: %v\n%s", v, pretty)
 	}
-	if v := slotsPlanViolations(allPlan, true); len(v) == 0 {
-		t.Error("the all-scope plan was accepted although the owner index was demanded")
+	violations := slotsPlanViolations(allPlan, slotsShape{owner: true})
+	for _, part := range []string{"grid-point", "history_start", "outside count"} {
+		if !slices.ContainsFunc(violations, func(m string) bool { return strings.HasPrefix(m, part) }) {
+			t.Errorf("the all-scope plan was accepted for its %s read although the owner index was demanded (got %v)", part, violations)
+		}
+	}
+
+	// Owner-shaped reads on user_idx, demanded as all-users reads: the grid-point scan reads user_idx
+	// with bucket_start as a non-leading condition, and history_start is the row-comparison read.
+	const userIdxShape = `SELECT (SELECT s.bucket_start FROM worker_capacity_samples s
+	      WHERE s.bucket_start < $2 AND (s.user_id, s.bucket_start) >= ($1::uuid, '-infinity'::timestamptz) AND (s.user_id, s.bucket_start) < ($1::uuid, $2::timestamptz)
+	      ORDER BY s.user_id, s.bucket_start LIMIT 1),
+	   s.bucket_start
+	  FROM worker_capacity_samples s WHERE s.user_id = $1 AND s.bucket_start >= $3 AND s.bucket_start < $2`
+	userShape, pretty := slotsExplain(ctx, t, pool, userIdxShape, []any{owner, spendTS(now), spendTS(slotsAt(100))}, true)
+	// (This hand-written shape has no outside count, so only the grid-point and history_start reads are calibrated.)
+	if v := slotsPlanViolations(userShape, slotsShape{owner: true}); slices.ContainsFunc(v, func(m string) bool {
+		return strings.HasPrefix(m, "grid-point") || strings.HasPrefix(m, "history_start")
+	}) {
+		t.Fatalf("calibration: the user_idx shape has violations on its own terms: %v\n%s", v, pretty)
+	}
+	violations = slotsPlanViolations(userShape, slotsShape{})
+	for _, part := range []string{"grid-point", "history_start"} {
+		if !slices.ContainsFunc(violations, func(m string) bool { return strings.HasPrefix(m, part) && strings.Contains(m, slotsUserIdx) }) {
+			t.Errorf("a user_idx %s read was accepted as an all-users read (got %v)", part, violations)
+		}
+	}
+
+	// The outside count by plain user_id equality, which the owner statement no longer writes: a
+	// user_idx read, so an all-users demand reports it, by the message the outside count carries.
+	plainCount, pretty := slotsExplain(ctx, t, pool, `SELECT (SELECT count(*) FROM worker_capacity_samples c WHERE c.user_id = $1 AND c.bucket_start < $2)`,
+		[]any{owner, spendTS(now)}, true)
+	if v := slotsPlanViolations(plainCount, slotsShape{owner: true}); slices.ContainsFunc(v, func(m string) bool { return strings.HasPrefix(m, "outside count") }) {
+		t.Fatalf("calibration: the plain-equality count has violations on its own terms: %v\n%s", v, pretty)
+	}
+	if v := slotsPlanViolations(plainCount, slotsShape{}); !slices.ContainsFunc(v, func(m string) bool { return strings.HasPrefix(m, "outside count") && strings.Contains(m, slotsUserIdx) }) {
+		t.Errorf("a user_idx outside count was accepted as an all-users read (got %v)", v)
 	}
 
 	// A sample x bucket Nested Loop (hash and merge joins off), the shape the join check exists to catch.
 	loop, _ := slotsExplain(ctx, t, pool, `WITH bk AS MATERIALIZED (SELECT g AS ord, $1::timestamptz + g * interval '1 day' AS s FROM generate_series(1, 5) g)
 	    SELECT count(*) FROM worker_capacity_samples w JOIN bk ON w.bucket_start >= bk.s AND w.bucket_start < bk.s + interval '1 day'
-	    WHERE (SELECT count(*) FROM bk) > 0`, []any{spendTS(slotsGrid)},
+	    WHERE (SELECT count(*) FROM bk) > 0`, []any{spendTS(slotsGrid)}, true,
 		`SET LOCAL enable_hashjoin = off`, `SET LOCAL enable_mergejoin = off`)
 	if !slices.Contains(slotsJoinTypes(loop, nil), "Nested Loop") {
 		t.Fatalf("calibration: the control plan has no Nested Loop: %v", slotsJoinTypes(loop, nil))
 	}
-	if v := slotsPlanViolations(loop, false); !slices.Contains(v, "Nested Loop joins the grid-point side with the bucket side") {
+	if v := slotsPlanViolations(loop, slotsShape{}); !slices.Contains(v, "Nested Loop joins the grid-point side with the bucket side") {
 		t.Errorf("sample x bucket Nested Loop was not reported (got %v)", v)
 	}
 
@@ -387,7 +668,7 @@ func TestAnalyticsCapacitySlotsPlanGuardNegativeControlLiveDB(t *testing.T) {
 	// source, so the join of two bucket-side inputs is not a grid x bucket join.
 	subOnly, _ := slotsExplain(ctx, t, pool, `WITH bk AS MATERIALIZED (SELECT g AS ord FROM generate_series(1, 5) g)
 	    SELECT a.ord FROM bk a JOIN bk b ON b.ord >= a.ord + (SELECT least(count(*), 0) FROM worker_capacity_samples w)`,
-		nil, `SET LOCAL enable_hashjoin = off`, `SET LOCAL enable_mergejoin = off`)
+		nil, true, `SET LOCAL enable_hashjoin = off`, `SET LOCAL enable_mergejoin = off`)
 	var loopWithSub bool
 	subOnly.walk(false, func(n slotsPlanNode, _ bool) {
 		if n.NodeType == "Nested Loop" && slices.ContainsFunc(n.Plans, func(c slotsPlanNode) bool { return c.ParentRel == "InitPlan" }) {
@@ -397,15 +678,22 @@ func TestAnalyticsCapacitySlotsPlanGuardNegativeControlLiveDB(t *testing.T) {
 	if !loopWithSub {
 		t.Fatalf("calibration: the control plan has no Nested Loop carrying an InitPlan child")
 	}
-	for _, v := range slotsPlanViolations(subOnly, false) {
+	for _, v := range slotsPlanViolations(subOnly, slotsShape{}) {
 		if strings.Contains(v, "Nested Loop joins") {
 			t.Errorf("a scan under an InitPlan was counted as a join input: %s", v)
 		}
 	}
 
-	// A min without an upper bound: still an index read, but the Index Cond carries no bucket_start < bound.
-	unbounded, _ := slotsExplain(ctx, t, pool, `SELECT min(s.bucket_start), (SELECT count(*) FROM worker_capacity_samples c WHERE c.user_id = $1) FROM worker_capacity_samples s WHERE s.user_id = $1`, []any{owner})
-	if v := slotsPlanViolations(unbounded, true); !slices.ContainsFunc(v, func(m string) bool { return strings.Contains(m, "history_start min") }) {
-		t.Errorf("an unbounded history read was not reported (got %v)", v)
+	// A min and a count by plain user_id equality, the form the owner statement no longer writes: the
+	// planner reads either user_idx with no bucket_start < bound in the Index Cond or (for the min)
+	// bucket_start_idx with user_id as a Filter. Both are reported, for the history_start read and for
+	// the outside count alike.
+	unbounded, _ := slotsExplain(ctx, t, pool, `SELECT (SELECT min(s.bucket_start) FROM worker_capacity_samples s WHERE s.user_id = $1),
+	    (SELECT count(*) FROM worker_capacity_samples c WHERE c.user_id = $1)`, []any{owner}, true)
+	v := slotsPlanViolations(unbounded, slotsShape{owner: true})
+	for _, part := range []string{"history_start", "outside count"} {
+		if !slices.ContainsFunc(v, func(m string) bool { return strings.HasPrefix(m, part) }) {
+			t.Errorf("a plain-equality %s read was not reported (got %v)", part, v)
+		}
 	}
 }

@@ -307,10 +307,11 @@ per AS (
     GROUP BY gp.ord
 ),
 scope AS (
-    SELECT (SELECT min(s.bucket_start)
+    SELECT (SELECT s.bucket_start
             FROM worker_capacity_samples s
             WHERE s.bucket_start < $1::timestamptz
-           )::timestamptz AS history_start,
+            ORDER BY s.bucket_start  -- all-only
+            LIMIT 1)::timestamptz AS history_start,
            (SELECT count(*)
             FROM worker_capacity_samples s
             WHERE s.bucket_start < $1::timestamptz AND s.bucket_start < $5::timestamptz
@@ -375,8 +376,15 @@ type AnalyticsAllCapacitySlotsRow struct {
 // establish its capacity (and so not its use); a point with an online unattributed sample cannot
 // establish its use. The use sums share one FILTER with use_slots so numerator, denominator and
 // the occupancy mean always cover the same grid points. history_start and the outside count are
-// separate scalar subqueries: folding min and count into one query disables the index min
-// optimisation. Every instant comes from the parameters.
+// separate scalar subqueries (history_start is an ORDER BY .. LIMIT 1 read, which stops at the
+// first qualifying index entry). The owner statement writes the owner bound of history_start as a
+// row comparison on (user_id, bucket_start): with a plain user_id equality the planner read
+// worker_capacity_samples_bucket_start_idx and filtered by owner, walking the fleet history before
+// a late owner's first row, and the plan guard (analytics_capacity_slots_plan_livedb_test.go) saw
+// it on worker_capacity_samples_user_idx with the row comparison. The outside count keeps the plain
+// user_id equality: the planner prices a row comparison from its leading column alone and
+// overestimates it. The all-scope statement reads the bucket_start index.
+// Every instant comes from the parameters.
 func (q *Queries) AnalyticsAllCapacitySlots(ctx context.Context, arg AnalyticsAllCapacitySlotsParams) ([]AnalyticsAllCapacitySlotsRow, error) {
 	rows, err := q.db.Query(ctx, analyticsAllCapacitySlots,
 		arg.Now,
@@ -844,11 +852,13 @@ per AS (
     GROUP BY gp.ord
 ),
 scope AS (
-    SELECT (SELECT min(s.bucket_start)
+    SELECT (SELECT s.bucket_start
             FROM worker_capacity_samples s
             WHERE s.bucket_start < $1::timestamptz
-              AND s.user_id = $5::uuid  -- owner-only
-           )::timestamptz AS history_start,
+              AND (s.user_id, s.bucket_start) >= ($5::uuid, '-infinity'::timestamptz)  -- owner-only
+              AND (s.user_id, s.bucket_start) < ($5::uuid, $1::timestamptz)  -- owner-only
+            ORDER BY s.user_id, s.bucket_start  -- owner-only
+            LIMIT 1)::timestamptz AS history_start,
            (SELECT count(*)
             FROM worker_capacity_samples s
             WHERE s.bucket_start < $1::timestamptz AND s.bucket_start < $6::timestamptz
@@ -915,8 +925,15 @@ type AnalyticsOwnerCapacitySlotsRow struct {
 // establish its capacity (and so not its use); a point with an online unattributed sample cannot
 // establish its use. The use sums share one FILTER with use_slots so numerator, denominator and
 // the occupancy mean always cover the same grid points. history_start and the outside count are
-// separate scalar subqueries: folding min and count into one query disables the index min
-// optimisation. Every instant comes from the parameters.
+// separate scalar subqueries (history_start is an ORDER BY .. LIMIT 1 read, which stops at the
+// first qualifying index entry). The owner statement writes the owner bound of history_start as a
+// row comparison on (user_id, bucket_start): with a plain user_id equality the planner read
+// worker_capacity_samples_bucket_start_idx and filtered by owner, walking the fleet history before
+// a late owner's first row, and the plan guard (analytics_capacity_slots_plan_livedb_test.go) saw
+// it on worker_capacity_samples_user_idx with the row comparison. The outside count keeps the plain
+// user_id equality: the planner prices a row comparison from its leading column alone and
+// overestimates it. The all-scope statement reads the bucket_start index.
+// Every instant comes from the parameters.
 func (q *Queries) AnalyticsOwnerCapacitySlots(ctx context.Context, arg AnalyticsOwnerCapacitySlotsParams) ([]AnalyticsOwnerCapacitySlotsRow, error) {
 	rows, err := q.db.Query(ctx, analyticsOwnerCapacitySlots,
 		arg.Now,

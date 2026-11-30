@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -14,10 +15,40 @@ import (
 )
 
 // Issue #4893: LiveDB tests of the sampled-slots statement pair (AnalyticsOwnerCapacitySlots and
-// AnalyticsAllCapacitySlots) called directly with hand-built bucket arrays. Every test runs in a
-// private database, so the all-scope statement sees only the rows the test inserts. The captured
-// now is pinned to a historical instant for the same reason as a belt and braces: a wall-clock
-// sample another test writes can never fall below it.
+// AnalyticsAllCapacitySlots) called directly with hand-built bucket arrays. A test that calls the
+// all-scope statement runs in its own database (slotsDB), so that statement sees only the rows the
+// test inserts; slotsDB clones the migrated head-query template, so a private database costs a
+// file copy, not a migration. A test that calls only the owner statement uses the shared LiveDB
+// database (slotsSharedOwner), where it seeds its own users and deletes them when it ends (the
+// owner cascade removes their samples). The captured now is pinned to a historical instant as a
+// belt and braces: a wall-clock sample another test writes can never fall below it.
+
+// slotsDB returns a private database cloned from the migrated template, dropped when the test ends.
+func slotsDB(t *testing.T) (context.Context, *pgxpool.Pool) {
+	t.Helper()
+	ctx, dsn := standHeadQueryDB(t, "slots_")
+	pool, err := store.OpenPool(ctx, dsn)
+	if err != nil {
+		t.Fatalf("open private database: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return ctx, pool
+}
+
+// slotsSharedOwner returns the shared LiveDB pool and one new owner (the email is unique per call),
+// deleted with its samples when the test ends. Only owner-scoped statement calls may use it: the
+// all-scope statement would read every other test's samples.
+func slotsSharedOwner(t *testing.T, tag string) (context.Context, *pgxpool.Pool, uuid.UUID) {
+	t.Helper()
+	ctx, pool := openAnalyticsViewsDB(t)
+	owner := seedCapUser(ctx, t, pool, "slots-"+tag+"-"+uuid.NewString()+"@e2e")
+	t.Cleanup(func() {
+		if _, err := pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, owner); err != nil {
+			t.Errorf("delete owner %s: %v", owner, err)
+		}
+	})
+	return ctx, pool, owner
+}
 
 // slotsGrid is the five-minute grid origin of these tests.
 var slotsGrid = time.Date(2001, time.January, 1, 0, 0, 0, 0, time.UTC)
@@ -150,7 +181,7 @@ func tp(t time.Time) *time.Time { return &t }
 // first of three day buckets, an empty bucket between sampled buckets, and a second owner whose
 // samples the owner statement must never see (and the all-scope statement must).
 func TestAnalyticsCapacitySlotsMixedBucketsLiveDB(t *testing.T) {
-	ctx, pool := capPrivateDB(t)
+	ctx, pool := slotsDB(t)
 	q := store.New(pool)
 	u := seedCapUser(ctx, t, pool, "slots-mixed-u@e2e")
 	v := seedCapUser(ctx, t, pool, "slots-mixed-v@e2e")
@@ -210,12 +241,12 @@ func TestAnalyticsCapacitySlotsMixedBucketsLiveDB(t *testing.T) {
 		})
 		// Scope: the earliest owner sample is the one before the calendar; one sample is outside it.
 		for i, r := range rows {
-			wantScope(t, "owner row "+string(rune('0'+i)), r, tp(before), 1)
+			wantScope(t, "owner row "+strconv.Itoa(i), r, tp(before), 1)
 		}
 		// With outside_before = -infinity (a window other than all) nothing is outside the calendar.
 		c.OutsideBefore = slotsNegInf
 		for i, r := range slotsRows(ctx, t, q, c) {
-			wantScope(t, "owner -infinity row "+string(rune('0'+i)), r, tp(before), 0)
+			wantScope(t, "owner -infinity row "+strconv.Itoa(i), r, tp(before), 0)
 		}
 	})
 
@@ -244,7 +275,7 @@ func TestAnalyticsCapacitySlotsMixedBucketsLiveDB(t *testing.T) {
 // unattributed sample. The percentage's numerator and denominator come only from point A, while
 // capacity (and so online slots) counts both points.
 func TestAnalyticsCapacitySlotsMatchingSamplesLiveDB(t *testing.T) {
-	ctx, pool := capPrivateDB(t)
+	ctx, pool := slotsDB(t)
 	q := store.New(pool)
 	u := seedCapUser(ctx, t, pool, "slots-ab-u@e2e")
 	w1, w2, w3 := uuid.New(), uuid.New(), uuid.New()
@@ -275,7 +306,7 @@ func TestAnalyticsCapacitySlotsMatchingSamplesLiveDB(t *testing.T) {
 // start <= g < end. A short (23 hour) day and the partial final bucket (end clipped to now) put
 // the boundary samples on the right side.
 func TestAnalyticsCapacitySlotsHalfOpenGridLiveDB(t *testing.T) {
-	ctx, pool := capPrivateDB(t)
+	ctx, pool := slotsDB(t)
 	q := store.New(pool)
 	u := seedCapUser(ctx, t, pool, "slots-edge-u@e2e")
 	w := uuid.New()
@@ -313,7 +344,7 @@ func TestAnalyticsCapacitySlotsHalfOpenGridLiveDB(t *testing.T) {
 // last bucket's end is not clipped by now) does not absorb the samples at and after its end into
 // its last bucket, although those samples are before now.
 func TestAnalyticsCapacitySlotsCalendarEndIsExclusiveLiveDB(t *testing.T) {
-	ctx, pool := capPrivateDB(t)
+	ctx, pool := slotsDB(t)
 	q := store.New(pool)
 	u := seedCapUser(ctx, t, pool, "slots-end-u@e2e")
 	w := uuid.New()
@@ -333,7 +364,7 @@ func TestAnalyticsCapacitySlotsCalendarEndIsExclusiveLiveDB(t *testing.T) {
 // TestAnalyticsCapacitySlotsNowIsExclusiveInScopeLiveDB: samples at now and after now are absent
 // from the outside count and history_start as well as from the buckets.
 func TestAnalyticsCapacitySlotsNowIsExclusiveInScopeLiveDB(t *testing.T) {
-	ctx, pool := capPrivateDB(t)
+	ctx, pool := slotsDB(t)
 	q := store.New(pool)
 	u := seedCapUser(ctx, t, pool, "slots-now-u@e2e")
 	w := uuid.New()
@@ -363,7 +394,7 @@ func TestAnalyticsCapacitySlotsNowIsExclusiveInScopeLiveDB(t *testing.T) {
 // TestAnalyticsCapacitySlotsZeroBucketCalendarLiveDB: an empty calendar still returns exactly one
 // row (idx 0) so the scope columns travel, with every counter zero.
 func TestAnalyticsCapacitySlotsZeroBucketCalendarLiveDB(t *testing.T) {
-	ctx, pool := capPrivateDB(t)
+	ctx, pool := slotsDB(t)
 	q := store.New(pool)
 	u, other := seedCapUser(ctx, t, pool, "slots-zero-u@e2e"), seedCapUser(ctx, t, pool, "slots-zero-v@e2e")
 	w, wo := uuid.New(), uuid.New()
@@ -418,20 +449,21 @@ func TestAnalyticsCapacitySlotsFutureOnlySamplesLiveDB(t *testing.T) {
 			t.Fatalf("fixed window: %d rows, want 3", len(rows))
 		}
 		for i, r := range rows {
-			wantSlots(t, "fixed bucket "+string(rune('0'+i)), r, int32(i+1), slotsWant{})
-			wantScope(t, "fixed bucket "+string(rune('0'+i)), r, nil, 0)
+			wantSlots(t, "fixed bucket "+strconv.Itoa(i), r, int32(i+1), slotsWant{})
+			wantScope(t, "fixed bucket "+strconv.Itoa(i), r, nil, 0)
 		}
 	}
 	t.Run("owner", func(t *testing.T) {
-		ctx, pool := capPrivateDB(t)
-		u, other := seedCapUser(ctx, t, pool, "slots-future-u@e2e"), seedCapUser(ctx, t, pool, "slots-future-v@e2e")
+		ctx, pool, u := slotsSharedOwner(t, "future-u")
+		other := seedCapUser(ctx, t, pool, "slots-future-v-"+uuid.NewString()+"@e2e")
+		t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, other) })
 		futureOnly(ctx, t, pool, u)
 		// Another user's visible sample: it must not leak into the owner's history_start or outside count.
 		insertSlotSample(ctx, t, pool, slotSample{Worker: uuid.New(), User: other, At: slotsDay(1), Cap: slotsCap(4), Ordinary: 1})
 		check(t, ctx, store.New(pool), u)
 	})
 	t.Run("all users", func(t *testing.T) {
-		ctx, pool := capPrivateDB(t)
+		ctx, pool := slotsDB(t)
 		u := seedCapUser(ctx, t, pool, "slots-future-all@e2e")
 		futureOnly(ctx, t, pool, u)
 		check(t, ctx, store.New(pool), uuid.Nil)
@@ -477,7 +509,7 @@ func slotsPlanCacheMode(ctx context.Context, t *testing.T, s *store.AnalyticsSna
 // force_custom_plan for the rest of the snapshot transaction and its restore puts back whatever
 // the transaction had before, whether the default or another mode.
 func TestAnalyticsCapacitySlotsForceCustomPlansRestoresLiveDB(t *testing.T) {
-	ctx, pool := capPrivateDB(t)
+	ctx, pool := openAnalyticsViewsDB(t)
 	for _, c := range []struct{ name, start, want string }{
 		{"default mode", "", "auto"},
 		{"another mode", "force_generic_plan", "force_generic_plan"},
@@ -555,8 +587,7 @@ func slotsGenericPlans(ctx context.Context, t *testing.T, beginner store.Analyti
 // own fresh connection, is logged only (the default mode may or may not have switched to a generic
 // plan by then).
 func TestAnalyticsCapacitySlotsCustomPlanControlLiveDB(t *testing.T) {
-	ctx, pool := capPrivateDB(t)
-	u := seedCapUser(ctx, t, pool, "slots-plans-u@e2e")
+	ctx, pool, u := slotsSharedOwner(t, "plans-u")
 	w := uuid.New()
 	for k := 0; k < 40; k++ {
 		insertSlotSample(ctx, t, pool, slotSample{Worker: w, User: u, At: slotsAt(k), Cap: slotsCap(4), Ordinary: int32(k % 3)})

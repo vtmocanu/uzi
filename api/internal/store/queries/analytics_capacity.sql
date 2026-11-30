@@ -493,8 +493,15 @@ ORDER BY a.email ASC, a.user_id ASC, a.id ASC;
 -- establish its capacity (and so not its use); a point with an online unattributed sample cannot
 -- establish its use. The use sums share one FILTER with use_slots so numerator, denominator and
 -- the occupancy mean always cover the same grid points. history_start and the outside count are
--- separate scalar subqueries: folding min and count into one query disables the index min
--- optimisation. Every instant comes from the parameters.
+-- separate scalar subqueries (history_start is an ORDER BY .. LIMIT 1 read, which stops at the
+-- first qualifying index entry). The owner statement writes the owner bound of history_start as a
+-- row comparison on (user_id, bucket_start): with a plain user_id equality the planner read
+-- worker_capacity_samples_bucket_start_idx and filtered by owner, walking the fleet history before
+-- a late owner's first row, and the plan guard (analytics_capacity_slots_plan_livedb_test.go) saw
+-- it on worker_capacity_samples_user_idx with the row comparison. The outside count keeps the plain
+-- user_id equality: the planner prices a row comparison from its leading column alone and
+-- overestimates it. The all-scope statement reads the bucket_start index.
+-- Every instant comes from the parameters.
 WITH
 bk AS (
     SELECT t.ord::int AS ord, t.s AS b_start, LEAST(t.e, @now::timestamptz) AS b_end
@@ -544,11 +551,13 @@ per AS (
     GROUP BY gp.ord
 ),
 scope AS (
-    SELECT (SELECT min(s.bucket_start)
+    SELECT (SELECT s.bucket_start
             FROM worker_capacity_samples s
             WHERE s.bucket_start < @now::timestamptz
-              AND s.user_id = @user_id::uuid  -- owner-only
-           )::timestamptz AS history_start,
+              AND (s.user_id, s.bucket_start) >= (@user_id::uuid, '-infinity'::timestamptz)  -- owner-only
+              AND (s.user_id, s.bucket_start) < (@user_id::uuid, @now::timestamptz)  -- owner-only
+            ORDER BY s.user_id, s.bucket_start  -- owner-only
+            LIMIT 1)::timestamptz AS history_start,
            (SELECT count(*)
             FROM worker_capacity_samples s
             WHERE s.bucket_start < @now::timestamptz AND s.bucket_start < @outside_before::timestamptz
@@ -586,8 +595,15 @@ ORDER BY idx;
 -- establish its capacity (and so not its use); a point with an online unattributed sample cannot
 -- establish its use. The use sums share one FILTER with use_slots so numerator, denominator and
 -- the occupancy mean always cover the same grid points. history_start and the outside count are
--- separate scalar subqueries: folding min and count into one query disables the index min
--- optimisation. Every instant comes from the parameters.
+-- separate scalar subqueries (history_start is an ORDER BY .. LIMIT 1 read, which stops at the
+-- first qualifying index entry). The owner statement writes the owner bound of history_start as a
+-- row comparison on (user_id, bucket_start): with a plain user_id equality the planner read
+-- worker_capacity_samples_bucket_start_idx and filtered by owner, walking the fleet history before
+-- a late owner's first row, and the plan guard (analytics_capacity_slots_plan_livedb_test.go) saw
+-- it on worker_capacity_samples_user_idx with the row comparison. The outside count keeps the plain
+-- user_id equality: the planner prices a row comparison from its leading column alone and
+-- overestimates it. The all-scope statement reads the bucket_start index.
+-- Every instant comes from the parameters.
 WITH
 bk AS (
     SELECT t.ord::int AS ord, t.s AS b_start, LEAST(t.e, @now::timestamptz) AS b_end
@@ -636,10 +652,11 @@ per AS (
     GROUP BY gp.ord
 ),
 scope AS (
-    SELECT (SELECT min(s.bucket_start)
+    SELECT (SELECT s.bucket_start
             FROM worker_capacity_samples s
             WHERE s.bucket_start < @now::timestamptz
-           )::timestamptz AS history_start,
+            ORDER BY s.bucket_start  -- all-only
+            LIMIT 1)::timestamptz AS history_start,
            (SELECT count(*)
             FROM worker_capacity_samples s
             WHERE s.bucket_start < @now::timestamptz AND s.bucket_start < @outside_before::timestamptz

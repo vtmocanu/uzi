@@ -151,26 +151,71 @@ func taggedOwnerOnlyLines(block string) []string {
 	return out
 }
 
+// normalizeSlotsBlock drops the "-- name:" line and every line tagged owner-only or all-only, and
+// trims trailing space, so the slots owner block and its all-scope twin compare equal when they
+// have not drifted.
+func normalizeSlotsBlock(block string) string {
+	var out []string
+	for i, line := range strings.Split(block, "\n") {
+		if i == 0 || strings.HasSuffix(line, "-- owner-only") || strings.HasSuffix(line, "-- all-only") {
+			continue
+		}
+		out = append(out, strings.TrimRight(line, " "))
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+// taggedLinesWith returns the trimmed lines of block that carry the given tag comment.
+func taggedLinesWith(block, tag string) []string {
+	var out []string
+	for _, line := range strings.Split(block, "\n") {
+		if strings.Contains(line, tag) {
+			out = append(out, strings.TrimSpace(line))
+		}
+	}
+	return out
+}
+
 // TestAnalyticsCapacitySlotsStatementsDoNotDrift: the sampled-slots pair is kept textually
-// identical except for the three owner-only user predicates (the sample scan, the history_start
-// subquery and the outside-calendar count).
+// identical except for the five lines tagged owner-only (the user equality of the sample scan, the
+// two row-comparison bounds and the user-first ORDER BY of the history_start subquery, and the user
+// equality of the outside-calendar count) and the one all-only ORDER BY. The row-comparison form of
+// history_start is what keeps it on worker_capacity_samples_user_idx (a plain user_id equality let
+// the planner choose the bucket_start index and filter by owner), and the outside count keeps the
+// plain equality, so the exact lines are pinned.
 func TestAnalyticsCapacitySlotsStatementsDoNotDrift(t *testing.T) {
 	blocks := capacitySQLBlocks(t)
 	owner, all := blocks["AnalyticsOwnerCapacitySlots"], blocks["AnalyticsAllCapacitySlots"]
 	if owner == "" || all == "" {
 		t.Fatal("missing Capacity slots statement block")
 	}
-	requireNoCapacityDrift(t, owner, all)
-	got := taggedOwnerOnlyLines(owner)
-	if len(got) != 3 {
-		t.Fatalf("owner slots statement tagged lines = %q, want three user predicates", got)
-	}
-	for _, l := range got {
-		if l != "AND s.user_id = @user_id::uuid  -- owner-only" {
-			t.Errorf("owner-only line %q is not the user predicate", l)
+	if o, a := normalizeSlotsBlock(owner), normalizeSlotsBlock(all); o != a {
+		ol, al := strings.Split(o, "\n"), strings.Split(a, "\n")
+		for i := 0; i < len(ol) && i < len(al); i++ {
+			if ol[i] != al[i] {
+				t.Fatalf("Capacity slots statements drifted at normalised line %d:\n owner: %s\n all:   %s", i+1, ol[i], al[i])
+			}
 		}
+		t.Fatalf("Capacity slots statements drifted in length: %d vs %d lines", len(ol), len(al))
 	}
-	if got := taggedOwnerOnlyLines(all); len(got) != 0 {
+	wantOwnerOnly := []string{
+		"AND s.user_id = @user_id::uuid  -- owner-only",
+		"AND (s.user_id, s.bucket_start) >= (@user_id::uuid, '-infinity'::timestamptz)  -- owner-only",
+		"AND (s.user_id, s.bucket_start) < (@user_id::uuid, @now::timestamptz)  -- owner-only",
+		"ORDER BY s.user_id, s.bucket_start  -- owner-only",
+		"AND s.user_id = @user_id::uuid  -- owner-only",
+	}
+	if got := taggedLinesWith(owner, "-- owner-only"); !reflect.DeepEqual(got, wantOwnerOnly) {
+		t.Errorf("owner slots statement owner-only lines (%d):\n got  %q\n want %q (5)", len(got), got, wantOwnerOnly)
+	}
+	if got := taggedLinesWith(owner, "-- all-only"); len(got) != 0 {
+		t.Errorf("owner slots statement carries all-only lines: %q", got)
+	}
+	wantAllOnly := []string{"ORDER BY s.bucket_start  -- all-only"}
+	if got := taggedLinesWith(all, "-- all-only"); !reflect.DeepEqual(got, wantAllOnly) {
+		t.Errorf("all slots statement all-only lines (%d):\n got  %q\n want %q (1)", len(got), got, wantAllOnly)
+	}
+	if got := taggedLinesWith(all, "-- owner-only"); len(got) != 0 {
 		t.Errorf("all slots statement carries owner-only lines: %q", got)
 	}
 	if strings.Contains(all, "@user_id") {
