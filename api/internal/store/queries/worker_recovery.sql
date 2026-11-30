@@ -128,7 +128,7 @@ ON CONFLICT (worker_id, run_id) DO UPDATE SET
 -- credential switch released must not be revived). Held-state content columns are UNTOUCHED here.
 WITH candidates AS MATERIALIZED (
     SELECT r.id, r.kind FROM runs r, worker_active_runs a
-    WHERE r.kind <> 'eval_trial'
+    WHERE r.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
       AND a.worker_id = @worker_id AND a.run_id = r.id AND a.terminal_pending = false
   AND r.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -342,7 +342,7 @@ RETURNING r.id, r.user_id, r.status;
 -- window plus one heartbeat interval (D4); @max_requeues is RUN_MAX_REQUEUES.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = @worker_id
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -654,7 +654,7 @@ RETURNING runs.id, runs.user_id, runs.status;
 -- never refunded (D2). Chat is a target restriction (kind <> 'chat', D10).
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = @worker_id
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -914,7 +914,7 @@ RETURNING runs.id, runs.user_id, runs.status;
 -- as the sweeper's FailRunsOfStaleWorkersOverCap does.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = @worker_id
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -1170,7 +1170,7 @@ RETURNING runs.id, runs.status;
 -- closing the gap where a register-time requeue reached no live channel.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = @worker_id
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -1380,7 +1380,7 @@ RETURNING runs.id;
 -- as FailWorkerRunsOverCap fails it.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = @worker_id
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -1637,7 +1637,7 @@ RETURNING runs.id, runs.status;
 -- run held when re-queued; claim_generation is unchanged until the next ClaimRun).
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = @worker_id
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -1853,7 +1853,7 @@ RETURNING runs.id, (runs.worker_recovery_episode = 0 AND @max_requeues > 0 AND (
 -- window plus one heartbeat interval (D4); @max_requeues is RUN_MAX_REQUEUES.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = @worker_id
   AND runs.kind <> 'chat'
@@ -2080,7 +2080,7 @@ SELECT id FROM final_targets ORDER BY id;
 -- as the sweeper's FailRunsOfStaleWorkersOverCap does.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = @worker_id
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
@@ -2252,7 +2252,7 @@ SELECT id FROM final_targets ORDER BY id;
 -- as FailWorkerRunsOverCap fails it.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind <> 'eval_trial'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = @worker_id
   AND runs.claim_released_at IS NULL

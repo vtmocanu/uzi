@@ -58,7 +58,7 @@ func (s *Service) SubmitCodeCrossCheck(ctx context.Context, worker store.Worker,
 	if err != nil {
 		return result, ErrCrossCheckRefused
 	}
-	harness, known := oppositeHarness(lead.Harness)
+	harness, known := OppositeHarness(lead.Harness)
 	if !known {
 		return result, ErrCrossCheckRefused
 	}

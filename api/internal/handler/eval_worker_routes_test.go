@@ -83,6 +83,8 @@ POST /runs/{id}/codex/admission-signal
 POST /runs/{id}/codex/operation-admission
 POST /runs/{id}/job-result
 POST /runs/{id}/eval-artifact
+GET /runs/{id}/eval-grade-input
+POST /runs/{id}/eval-grade-result
 GET /runs/{id}/files/{fileID}
 POST /runs/{id}/files
 GET /chat/runs

@@ -26,6 +26,13 @@ type evalCandidateRequest struct {
 	Trials     int    `json:"trials"`
 }
 
+type evalReviewerRequest struct {
+	Harness    string `json:"harness,omitempty"`
+	Model      string `json:"model"`
+	Effort     string `json:"effort,omitempty"`
+	ProviderID string `json:"provider,omitempty"`
+}
+
 type evalCreateRequest struct {
 	RepoID            string                 `json:"repo_id"`
 	IssueIID          int64                  `json:"issue_iid"`
@@ -33,10 +40,15 @@ type evalCreateRequest struct {
 	IdempotencyKey    string                 `json:"idempotency_key"`
 	SpendThresholdUSD *float64               `json:"spend_threshold_usd,omitempty"`
 	Candidates        []evalCandidateRequest `json:"candidates"`
+	LeadReviewer      *evalReviewerRequest   `json:"lead_reviewer,omitempty"`
+	CrossReviewer     *evalReviewerRequest   `json:"cross_reviewer,omitempty"`
 }
 
 type evalConfirmRequest struct {
-	Revision int32 `json:"revision"`
+	Revision               int32 `json:"revision"`
+	ConfirmGrading         bool  `json:"confirm_grading,omitempty"`
+	ConfirmPairwiseGrading bool  `json:"confirm_pairwise_grading,omitempty"`
+	ConfirmCrossGrading    bool  `json:"confirm_cross_grading,omitempty"`
 }
 
 func newEvalCmd(env Env, gf *globalFlags) *cobra.Command {
@@ -54,14 +66,53 @@ func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 	var specs, efforts, providers []string
 	var trials int
 	var threshold float64
+	var reviewerSpec, reviewerEffort, reviewerProvider string
+	var crossModel, crossEffort, crossProvider string
+	var noCross bool
 	cmd := &cobra.Command{
 		Use:   "create",
 		Short: "Create an eval draft for review before confirming",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			req := req
+			if cmd.Flags().Changed("lead-reviewer") {
+				harness, model, ok := strings.Cut(reviewerSpec, ":")
+				harness, model = strings.TrimSpace(harness), strings.TrimSpace(model)
+				if !ok || harness == "" || model == "" {
+					return uzicli.Exitf(uzicli.ExitUsage, "--lead-reviewer requires harness:model")
+				}
+				req.LeadReviewer = &evalReviewerRequest{Harness: harness, Model: model, Effort: reviewerEffort}
+			} else if cmd.Flags().Changed("lead-reviewer-effort") || cmd.Flags().Changed("lead-reviewer-provider") {
+				return uzicli.Exitf(uzicli.ExitUsage, "lead reviewer overrides require --lead-reviewer")
+			}
+			if cmd.Flags().Changed("cross-reviewer") {
+				crossModel := strings.TrimSpace(crossModel)
+				if noCross || req.LeadReviewer == nil || crossModel == "" {
+					return uzicli.Exitf(uzicli.ExitUsage, "--cross-reviewer requires a model, --lead-reviewer, and no --no-cross-reviewer")
+				}
+				req.CrossReviewer = &evalReviewerRequest{Model: crossModel, Effort: crossEffort}
+			} else if cmd.Flags().Changed("cross-reviewer-effort") || cmd.Flags().Changed("cross-reviewer-provider") {
+				return uzicli.Exitf(uzicli.ExitUsage, "cross reviewer overrides require --cross-reviewer")
+			}
 			if err := req.prepare(specs, efforts, providers, trials, cmd.Flags().Changed("spend-threshold"), threshold); err != nil {
 				return err
+			}
+			for _, reviewer := range []struct {
+				request *evalReviewerRequest
+				value   string
+				flag    string
+			}{
+				{req.LeadReviewer, reviewerProvider, "lead-reviewer-provider"},
+				{req.CrossReviewer, crossProvider, "cross-reviewer-provider"},
+			} {
+				if !cmd.Flags().Changed(reviewer.flag) {
+					continue
+				}
+				id, err := resolveEvalReviewerProvider(cmd, env, gf, reviewer.value)
+				if err != nil {
+					return err
+				}
+				reviewer.request.ProviderID = id
 			}
 			return requestEval(cmd, env, gf, http.MethodPost, evalPath, req)
 		},
@@ -71,12 +122,41 @@ func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 	f.Int64Var(&req.IssueIID, "issue", 0, "open issue number")
 	f.StringVar(&req.BaseSHA, "base", "", "base commit SHA (defaults to the default branch head)")
 	f.StringArrayVar(&specs, "candidate", nil, "candidate as label=harness:model")
+	f.StringVar(&reviewerSpec, "lead-reviewer", "", "lead reviewer as harness:model (required for a new eval)")
+	f.StringVar(&reviewerEffort, "lead-reviewer-effort", "", "lead reviewer reasoning effort")
+	f.StringVar(&reviewerProvider, "lead-reviewer-provider", "", "lead reviewer provider name or UUID")
+	f.StringVar(&crossModel, "cross-reviewer", "", "reviewer model on the opposite harness")
+	f.BoolVar(&noCross, "no-cross-reviewer", false, "disable the cross reviewer (the default)")
+	f.StringVar(&crossProvider, "cross-reviewer-provider", "", "cross reviewer provider name or UUID")
+	f.StringVar(&crossEffort, "cross-reviewer-effort", "", "cross reviewer reasoning effort")
 	f.IntVar(&trials, "trials", 1, "trials per candidate (1–3)")
 	f.StringArrayVar(&efforts, "effort", nil, "candidate reasoning effort as label=value")
 	f.StringArrayVar(&providers, "provider-id", nil, "candidate custom provider as label=UUID")
 	f.StringVar(&req.IdempotencyKey, "idempotency-key", "", "reuse this key to retry draft creation (defaults to a generated UUID)")
 	f.Float64Var(&threshold, "spend-threshold", 0, "optional spend threshold in USD")
 	return cmd
+}
+
+func resolveEvalReviewerProvider(cmd *cobra.Command, env Env, gf *globalFlags, raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", uzicli.Exitf(uzicli.ExitUsage, "reviewer provider requires a name or UUID")
+	}
+	if id, err := uuid.Parse(raw); err == nil {
+		if id == uuid.Nil {
+			return "", uzicli.Exitf(uzicli.ExitUsage, "reviewer provider requires a nonzero UUID")
+		}
+		return id.String(), nil
+	}
+	client, err := env.client(gf)
+	if err != nil {
+		return "", err
+	}
+	target, err := resolveProvider(cmd, client, raw, resolveVisible)
+	if err != nil {
+		return "", err
+	}
+	return target.ID, nil
 }
 
 func (req *evalCreateRequest) prepare(specs, efforts, providers []string, trials int, hasThreshold bool, threshold float64) error {
@@ -88,7 +168,11 @@ func (req *evalCreateRequest) prepare(specs, efforts, providers []string, trials
 	if req.IssueIID <= 0 {
 		return uzicli.Exitf(uzicli.ExitUsage, "--issue must be a positive issue number")
 	}
-	legacy := len(specs) == 1 && trials == 1 && strings.TrimSpace(req.IdempotencyKey) != ""
+	explicitKey := strings.TrimSpace(req.IdempotencyKey) != ""
+	if req.LeadReviewer == nil && !explicitKey {
+		return uzicli.Exitf(uzicli.ExitUsage, "--lead-reviewer is required for a new eval")
+	}
+	legacy := len(specs) == 1 && trials == 1 && explicitKey && req.LeadReviewer == nil
 	if (!legacy && len(specs) != 2) || trials < 1 || trials > 3 {
 		return uzicli.Exitf(uzicli.ExitUsage, "eval create requires candidates a and b and 1–3 trials each")
 	}
@@ -169,11 +253,94 @@ func newEvalConfirmCmd(env Env, gf *globalFlags) *cobra.Command {
 			if req.Revision <= 0 {
 				return uzicli.Exitf(uzicli.ExitUsage, "--revision must be a positive revision")
 			}
-			return requestEval(cmd, env, gf, http.MethodPost, evalPath+"/"+id+"/confirm", req)
+			consent := req
+			if env.StdinTTY || req.ConfirmGrading || req.ConfirmPairwiseGrading {
+				proceed, preview, err := previewEvalGrading(cmd, env, gf, id, req)
+				if err != nil || !proceed {
+					return err
+				}
+				consent = preview
+			}
+			return requestEval(cmd, env, gf, http.MethodPost, evalPath+"/"+id+"/confirm", consent)
 		},
 	}
 	cmd.Flags().Int32Var(&req.Revision, "revision", 0, "reviewed draft revision (required)")
+	cmd.Flags().BoolVar(&req.ConfirmGrading, "confirm-grading", false, "consent to the reviewed grading runs and sending trial diffs to the listed endpoint")
+	cmd.Flags().BoolVar(&req.ConfirmPairwiseGrading, "confirm-pairwise-grading", false, "consent to the previewed pairwise grading runs")
 	return cmd
+}
+
+func previewEvalGrading(cmd *cobra.Command, env Env, gf *globalFlags, id string, consent evalConfirmRequest) (bool, evalConfirmRequest, error) {
+	rev := consent.Revision
+	body, err := evalRequest(cmd.Context(), env, gf, http.MethodGet, evalPath+"/"+id, nil, false)
+	if err != nil {
+		return false, consent, err
+	}
+	var draft struct {
+		Revision  int32 `json:"revision"`
+		Admission struct {
+			Grading *struct {
+				Endpoint        string `json:"endpoint"`
+				CrossEndpoint   string `json:"cross_endpoint"`
+				MaxPairwiseRuns int32  `json:"max_pairwise_runs"`
+				MaxRuns         int32  `json:"max_runs"`
+				AdmissionNotice string `json:"admission_notice"`
+			} `json:"grading"`
+		} `json:"admission_summary"`
+	}
+	if err := json.Unmarshal(body, &draft); err != nil {
+		return false, consent, uzicli.Exitf(uzicli.ExitGeneric, "malformed eval draft response")
+	}
+	if draft.Revision != rev {
+		return false, consent, uzicli.Exitf(uzicli.ExitConflict, "draft revision changed")
+	}
+	grading := draft.Admission.Grading
+	if grading == nil {
+		return true, evalConfirmRequest{Revision: rev}, nil
+	}
+	if grading.AdmissionNotice != "" {
+		if _, err := fmt.Fprintln(env.Stderr, uzicli.CellText(grading.AdmissionNotice)); err != nil {
+			return false, consent, err
+		}
+	}
+	endpoints := uzicli.CellText(grading.Endpoint)
+	if grading.CrossEndpoint != "" {
+		endpoints += " (lead) and " + uzicli.CellText(grading.CrossEndpoint) + " (cross)"
+	}
+	suffix := "\n"
+	if !consent.ConfirmGrading {
+		suffix = " Continue? [y/N] "
+	}
+	if _, err := fmt.Fprintf(env.Stderr, "Revision %d allows up to %d grading runs and sends trial diffs to %s.%s",
+		rev, grading.MaxRuns, endpoints, suffix); err != nil {
+		return false, consent, err
+	}
+	if !consent.ConfirmGrading {
+		var answer string
+		_, _ = fmt.Fscanln(env.Stdin, &answer)
+		consent.ConfirmGrading = strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes")
+	}
+	consent.ConfirmCrossGrading = consent.ConfirmGrading && grading.CrossEndpoint != ""
+	if !consent.ConfirmGrading || grading.MaxPairwiseRuns <= 0 {
+		consent.ConfirmPairwiseGrading = false
+		return consent.ConfirmGrading, consent, nil
+	}
+	if _, err := fmt.Fprintf(env.Stderr, "Revision %d also allows up to %d pairwise grading runs sending both paired diffs to %s.\n",
+		rev, grading.MaxPairwiseRuns, endpoints); err != nil {
+		return false, consent, err
+	}
+	if !consent.ConfirmPairwiseGrading {
+		if !env.StdinTTY {
+			return false, consent, uzicli.Exitf(uzicli.ExitUsage, "--confirm-pairwise-grading is required")
+		}
+		if _, err := fmt.Fprint(env.Stderr, "Allow pairwise grading? [y/N] "); err != nil {
+			return false, consent, err
+		}
+		var answer string
+		_, _ = fmt.Fscanln(env.Stdin, &answer)
+		consent.ConfirmPairwiseGrading = strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes")
+	}
+	return consent.ConfirmPairwiseGrading, consent, nil
 }
 
 func newEvalGetCmd(env Env, gf *globalFlags) *cobra.Command {
@@ -311,16 +478,19 @@ func requestEval(cmd *cobra.Command, env Env, gf *globalFlags, method, path stri
 
 func renderEval(p *uzicli.Printer, body []byte) error {
 	var eval struct {
-		ID            string          `json:"id"`
-		Status        string          `json:"status"`
-		Revision      int64           `json:"revision"`
-		Admission     json.RawMessage `json:"admission_summary"`
-		TrialID       string          `json:"trial_id"`
-		Trials        json.RawMessage `json:"trials"`
-		FailureReason string          `json:"failure_reason"`
-		Counts        json.RawMessage `json:"candidate_counts"`
-		CostNotice    string          `json:"cost_notice"`
-		TimingNotice  string          `json:"timing_notice"`
+		ID                string          `json:"id"`
+		Status            string          `json:"status"`
+		Revision          int64           `json:"revision"`
+		Admission         json.RawMessage `json:"admission_summary"`
+		TrialID           string          `json:"trial_id"`
+		Trials            json.RawMessage `json:"trials"`
+		FailureReason     string          `json:"failure_reason"`
+		Counts            json.RawMessage `json:"candidate_counts"`
+		Grades            json.RawMessage `json:"grades"`
+		Preferences       json.RawMessage `json:"preferences"`
+		PreferenceTallies json.RawMessage `json:"preference_tallies"`
+		CostNotice        string          `json:"cost_notice"`
+		TimingNotice      string          `json:"timing_notice"`
 	}
 	if json.Unmarshal(body, &eval) != nil || eval.ID == "" || eval.Status == "" || eval.Revision <= 0 {
 		return printEvalJSON(p, body)
@@ -357,6 +527,26 @@ func renderEval(p *uzicli.Printer, body []byte) error {
 		p.Println("Candidate outcomes")
 		if err := printEvalJSON(p, eval.Counts); err != nil {
 			return err
+		}
+	}
+	if len(eval.Grades) > 0 && string(eval.Grades) != "null" {
+		p.Println("Grades and reviewer spend")
+		if err := printEvalJSON(p, eval.Grades); err != nil {
+			return err
+		}
+	}
+	for _, section := range []struct {
+		label string
+		data  json.RawMessage
+	}{
+		{"Pairwise preference tallies", eval.PreferenceTallies},
+		{"Pairwise preferences and reviewer spend", eval.Preferences},
+	} {
+		if len(section.data) > 0 && string(section.data) != "null" {
+			p.Println(section.label)
+			if err := printEvalJSON(p, section.data); err != nil {
+				return err
+			}
 		}
 	}
 	for _, notice := range []string{eval.CostNotice, eval.TimingNotice} {

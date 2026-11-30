@@ -1,13 +1,13 @@
 # shellcheck shell=bash
 # phase:    eval-zero-forge-writes
-# title:    Evals core (#4809): a two-candidate eval completes with patches and performs zero forge writes (stub)
+# title:    Evals core (#4809): both eval trials finish with patches and perform zero forge writes (stub)
 # critical: no
 # lane:     gitlab
 # executor: stub
 # requires: REPO_ID
 # provides: -
 # handoff:  -
-# mutates:  creates one open issue on the fake forge (left closed); creates one eval with two eval_trial runs (cancelled if still running, then deleted); creates and removes refs/e2e-canary/* refs on the fakeremote bares; installs a phase-scoped hooks/reference-transaction and e2e-ref-updates.log on every fakeremote bare; adds one label-catalog POST and one issue close as negative controls
+# mutates:  creates one open issue on the fake forge (left closed); creates one eval with two eval_trial runs, cancels the eval after the trials finish, then deletes it; creates and removes refs/e2e-canary/* refs on the fakeremote bares; installs a phase-scoped hooks/reference-transaction and e2e-ref-updates.log on every fakeremote bare; adds one label-catalog POST and one issue close as negative controls
 # restores: the eval is deleted; every canary ref is removed; each bare's hook and journal are removed and any pre-existing hooks/reference-transaction is restored from its .e2e78-backup; the setup issue ends closed; the agent scratch clone is removed
 # =============================================================================
 # Evals core (PRD #4809): an eval never writes to the forge. Two claude candidates, one
@@ -418,6 +418,7 @@ pass "window open; baseline stable over ${EZ_T}s (legs a, b, c, e)"
 # --- step 3: create and confirm ---------------------------------------------------------------
 EZ_CREATE="$(jq -nc --arg repo "$REPO_ID" --argjson iid "$EZ_ISSUE_IID" --arg key "e2e78-$$-$RANDOM" '{
   repo_id: $repo, issue_iid: $iid, idempotency_key: $key,
+  lead_reviewer: {harness: "claude", model: "sonnet"},
   candidates: [
     {label: "a", harness: "claude", model: "sonnet", trials: 1},
     {label: "b", harness: "claude", model: "opus", trials: 1}]}')"
@@ -428,11 +429,14 @@ EZ_REV="$(jq -r '.revision' "$EZ_BODY")"
 [ "$(jq -r '.status' "$EZ_BODY")" = draft ] || fail "new eval is not a draft: $(jq -c '{status}' "$EZ_BODY")"
 [ "$(jq -r '.admission_summary.base_sha' "$EZ_BODY")" = "$MAINSHA" ] \
   || fail "eval base_sha $(jq -r '.admission_summary.base_sha' "$EZ_BODY") is not main in repo.git ($MAINSHA)"
-code="$(ez_http POST "/api/evals/$EZ_EVAL_ID/confirm" "$(jq -nc --argjson r "$EZ_REV" '{revision:$r}')")" || fail "eval confirm request failed"
+code="$(ez_http POST "/api/evals/$EZ_EVAL_ID/confirm" "$(jq -nc --argjson r "$EZ_REV" \
+  '{revision:$r, confirm_grading:true, confirm_pairwise_grading:true}')")" || fail "eval confirm request failed"
 [ "$code" = 200 ] || fail "eval confirm expected 200, got $code: $(head -c 300 "$EZ_BODY")"
 pass "eval $EZ_EVAL_ID created (draft, base = main $MAINSHA) and confirmed at revision $EZ_REV"
 
 # --- step 4: execution gate -----------------------------------------------------------------------
+# The stub has no grader and E2E keeps grade admission disabled. The eval stays
+# in grading after trial settlement, with both frozen patches available.
 EZ_TIMEOUT="${UZI_E2E_COMPLETE_TIMEOUT:-$COMPLETE_TIMEOUT_DEFAULT}"
 EZ_DEADLINE=$((SECONDS + 2 * EZ_TIMEOUT + 60))
 EZ_STATUS=""
@@ -440,11 +444,11 @@ while [ "$SECONDS" -lt "$EZ_DEADLINE" ]; do
   code="$(ez_http GET "/api/evals/$EZ_EVAL_ID")" || fail "eval read request failed"
   [ "$code" = 200 ] || fail "eval read expected 200, got $code"
   EZ_STATUS="$(jq -r '.status' "$EZ_BODY")"
-  case "$EZ_STATUS" in completed|failed|cancelled) break ;; esac
+  case "$EZ_STATUS" in grading|completed|failed|cancelled) break ;; esac
   sleep 1
 done
-[ "$EZ_STATUS" = completed ] \
-  || fail "eval did not complete (status ${EZ_STATUS:-none}): $(jq -c '{status, failure_reason, trials: [.trials[]? | {candidate, status, failure_reason}]}' "$EZ_BODY")"
+[ "$EZ_STATUS" = grading ] \
+  || fail "eval did not reach pending grading (status ${EZ_STATUS:-none}): $(jq -c '{status, failure_reason, trials: [.trials[]? | {candidate, status, failure_reason}]}' "$EZ_BODY")"
 jq -e '
   (.trials | length) == 2
   and ([.trials[] | "\(.candidate)/\(.ordinal)"] | sort) == ["a/1","b/1"]
@@ -472,7 +476,7 @@ while read -r tid rid cand; do
     fail "trial $cand patch does not add UZI_RUN.md: $(head -5 "$EZ_DIR/trial-$cand.patch" | tr '\n' '|')"
   fi
 done <<<"$EZ_TRIALS"
-pass "execution gate: eval completed with exactly two completed eval_trial runs (a/1, b/1), each with a non-empty patch adding UZI_RUN.md"
+pass "execution gate: eval reached grading with exactly two completed eval_trial runs (a/1, b/1), each with a non-empty patch adding UZI_RUN.md"
 
 # --- step 5: settle -----------------------------------------------------------------------------------
 EZ_SETTLE_DEADLINE=$((SECONDS + 60))
@@ -484,11 +488,16 @@ while :; do
     || fail "settle: within 60s the two trial claims were not released or worker_active_runs is not empty (released=${released:-unknown}/2, worker_active_runs=${active:-unknown}; deliberately global: no in-flight run of any phase may write during the window)"
   sleep 0.5
 done
+# Cancel the pending grading before closing the window so the same no-write
+# assertion also covers cancellation. Teardown can then delete the eval.
+code="$(ez_http POST "/api/evals/$EZ_EVAL_ID/cancel" '{}')" || fail "eval cancel request failed"
+[ "$code" = 200 ] || fail "eval cancel expected 200, got $code: $(head -c 300 "$EZ_BODY")"
+[ "$(jq -r '.status' "$EZ_BODY")" = cancelled ] || fail "eval did not cancel: $(jq -c '{status}' "$EZ_BODY")"
 ez_snapshot "$EZ_DIR/s1"
 sleep "$EZ_T"
 ez_snapshot "$EZ_DIR/s2"
 ez_same "$EZ_DIR/s1" "$EZ_DIR/s2" "settle: observations still changing after claim release (${EZ_T}s apart)"
-pass "settled: both claims released, no worker_active_runs rows, observations equal ${EZ_T}s apart"
+pass "settled: both claims released, no worker_active_runs rows, eval cancelled, observations equal ${EZ_T}s apart"
 
 # --- step 6: close the window and take the final reads (c, b, a, e, d) -----------------------------
 ez_marker end "$NONCE"

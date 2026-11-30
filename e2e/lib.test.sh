@@ -3833,6 +3833,72 @@ else
   cat "$EZ_FIXTURE/output"
 fi
 
+# Drive phase 78's actual request and execution steps against the stub lane's API
+# contract, with grading pending after both trials finish. No stack or database is needed.
+cases=$((cases + 1))
+EZ_GRADE_FIXTURE="$SEQ_DIR/eval-grade-admission"
+mkdir -p "$EZ_GRADE_FIXTURE"
+awk '/^# --- step 3: / { emit = 1 } /^# --- step 6: / { exit } emit' \
+  "$ROOT/e2e/phases/78-eval-zero-forge-writes.sh" > "$EZ_GRADE_FIXTURE/phase-steps.sh"
+if EZ_GRADE_OUT="$(bash -s -- "$EZ_GRADE_FIXTURE" 2>&1 <<'GRADE_HARNESS'
+set -euo pipefail
+EZ_DIR="$1"
+EZ_BODY="$EZ_DIR/body.json"
+REPO_ID=repo
+EZ_ISSUE_IID=7
+MAINSHA=base
+COMPLETE_TIMEOUT_DEFAULT=2
+EZ_T=0
+BASE=http://fixture
+JAR=unused
+fail() { printf '%s\n' "$1" >&2; exit 1; }
+pass() { :; }
+ez_http() {
+  case "$1 $2" in
+    'POST /api/evals')
+      if ! jq -e '.lead_reviewer == {harness:"claude", model:"sonnet"} and .cross_reviewer == null' <<<"$3" >/dev/null; then
+        echo '{"error":"new evals require lead_reviewer"}' > "$EZ_BODY"
+        echo 400
+        return
+      fi
+      printf '%s\n' '{"id":"eval","revision":1,"status":"draft","admission_summary":{"base_sha":"base"}}' > "$EZ_BODY"
+      echo 201 ;;
+    'POST /api/evals/eval/confirm')
+      jq -e '.revision == 1 and .confirm_grading == true and .confirm_pairwise_grading == true' <<<"$3" >/dev/null || { echo 400; return; }
+      echo 200 ;;
+    'GET /api/evals/eval')
+      jq -n '{status:"grading",trials:["a","b"] | map({id:.,candidate:.,ordinal:1,status:"completed",run_id:("run-" + .),queue_ms:0,elapsed_ms:1})}' > "$EZ_BODY"
+      echo 200 ;;
+    'POST /api/evals/eval/cancel')
+      [ -s "$EZ_DIR/trial-a.patch" ] && [ -s "$EZ_DIR/trial-b.patch" ] || return 1
+      printf '%s\n' '{"status":"cancelled"}' > "$EZ_BODY"
+      echo 200 ;;
+    *) return 1 ;;
+  esac
+}
+apiget() {
+  case "$1" in
+    */messages) printf '%s\n' '{"messages":[{"payload":{"text":"stub work committed locally"}}]}' ;;
+    *) printf '%s\n' '{"run":{"kind":"eval_trial","status":"completed","first_started_at":"now"}}' ;;
+  esac
+}
+curl() {
+  while [ "$1" != -o ]; do shift; done
+  printf '%s\n' 'diff --git a/UZI_RUN.md b/UZI_RUN.md' 'new file mode 100644' > "$2"
+  echo 200
+}
+db_psql() { case "$1" in *claim_released_at*) echo 2 ;; *worker_active_runs*) echo 0 ;; *) return 1 ;; esac; }
+ez_snapshot() { jq -e '.status == "cancelled"' "$EZ_BODY" >/dev/null; }
+ez_same() { :; }
+source "$EZ_DIR/phase-steps.sh"
+jq -e '.status == "cancelled"' "$EZ_BODY" >/dev/null
+GRADE_HARNESS
+)"; then
+  passed=$((passed + 1)); echo 'PASS: eval phase confirms grading, verifies both patches, and cancels before the final observations'
+else
+  echo "FAIL: eval phase grading admission and teardown: $EZ_GRADE_OUT"
+fi
+
 # fake_write_lines (eval zero-forge-writes phase). The REAL helper is extracted from lib.sh; the
 # fixture lines are the forge-fake log() output shapes (ISO timestamp, "[forge-fake]", args joined
 # by a space), with the compose log prefix on some so both shapes are covered. One line per handled

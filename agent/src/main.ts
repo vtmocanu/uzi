@@ -34,7 +34,9 @@ import { IsolatedExecutor } from "./isolated-executor.js";
 import { IsolatedRunner } from "./isolated-runner.js";
 import { ReviewRunner } from "./review-runner.js";
 import { CrossCheckRunner } from "./cross-check-runner.js";
-import { stubClaudeCrossCheckQueryFn } from "./claude-cross-check.js";
+import { runEvalGrade } from "./eval-grade.js";
+import { CodexCrossCheck } from "./codex/cross-check.js";
+import { ClaudeCrossCheck, stubClaudeCrossCheckQueryFn } from "./claude-cross-check.js";
 import { SummaryRunner } from "./summary-runner.js";
 import { stubJudgeQueryFn } from "./judge-runner-stub.js";
 import { defaultQueryFn } from "./sdk-messages.js";
@@ -1231,6 +1233,29 @@ async function mainBody(): Promise<void> {
       log,
     });
   }
+  const gradeClaude = new ClaudeCrossCheck(log, {
+    secretPaths: [...SECRET_PATH_PREFIXES, ...workerSecretDenyPaths(config.workerTokenFile)],
+    ...(config.executor === "stub" ? { queryFn: stubClaudeCrossCheckQueryFn } : {}),
+  });
+  const gradeCodex = new CodexCrossCheck(client, log, { codexExtraCa: config.codexExtraCa });
+  const executeEvalGrade = config.executor === "stub" ? undefined : async (
+    claim: Parameters<typeof runEvalGrade>[0],
+    signal: AbortSignal,
+  ) => {
+    let seq = 0;
+    let tail = Promise.resolve();
+    await runEvalGrade(claim, {
+      client, git, claude: gradeClaude, codex: gradeCodex, log, homeRoot: sdkHomeRoot,
+      pairwise: { queryFn: defaultQueryFn, buildCodex: codexAdviceHarnessFactory },
+      deadline: Date.parse(claim.eval_grade?.wall_deadline_at ?? ""), signal,
+      postUsage(payload) {
+        const frame = { kind: "status" as const, agent: "eval-grader", seq: ++seq, payload };
+        tail = tail.then(() => client.postMessages(claim.run_id, [frame], claim.claim_generation, signal));
+        return tail;
+      },
+    });
+  };
+
   worker = new Worker(
     config,
     client,
@@ -1261,6 +1286,7 @@ async function mainBody(): Promise<void> {
     undefined,
     hibernationPrune,
     hibernation,
+    executeEvalGrade,
   );
 
   // Preserve shutdown ordering: revoke memory, initiate run-lane drain, then

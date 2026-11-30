@@ -606,7 +606,7 @@ SELECT
     -- predicate refuses a run authority over a quarantined/in-progress account.
     cpa.coord_state AS current_coord_state,
     -- The bound alias's own kind, for the bind-time kind↔auth-mode check.
-    us.kind AS bound_kind
+    us.kind AS bound_kind, r.kind AS run_kind
 FROM runs r
 JOIN codex_credential_state ccs
     ON ccs.user_secret_id = r.codex_secret_id AND ccs.user_id = r.user_id
@@ -636,6 +636,7 @@ type GetRunCodexAuthContextRow struct {
 	WorkspaceAccountID        pgtype.Text        `json:"workspace_account_id"`
 	CurrentCoordState         pgtype.Text        `json:"current_coord_state"`
 	BoundKind                 string             `json:"bound_kind"`
+	RunKind                   string             `json:"run_kind"`
 }
 
 // The authority-check read (PRD #1147 M2): the run's FROZEN Codex binding alongside the
@@ -684,6 +685,7 @@ func (q *Queries) GetRunCodexAuthContext(ctx context.Context, id uuid.UUID) (Get
 		&i.WorkspaceAccountID,
 		&i.CurrentCoordState,
 		&i.BoundKind,
+		&i.RunKind,
 	)
 	return i, err
 }

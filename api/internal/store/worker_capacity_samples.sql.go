@@ -41,7 +41,7 @@ WITH clock AS MATERIALIZED (
                        (r.cross_check_lane AND r.kind = 'cross_check')
                        OR (NOT r.cross_check_lane AND r.kind IN (
                            'issue', 'ci_fix', 'chat', 'judge', 'self_improve',
-                           'prompt', 'task', 'mr_rework', 'job', 'cross_check', 'eval_trial')))), false) AS unproven
+                           'prompt', 'task', 'mr_rework', 'job', 'cross_check', 'eval_trial', 'eval_grade')))), false) AS unproven
         FROM runs r
         WHERE r.worker_id = p.id
           AND r.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')

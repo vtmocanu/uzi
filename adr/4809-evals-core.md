@@ -165,6 +165,58 @@ binary can run older claim and lifecycle queries against the widened schema.
 After activation, recover by rolling forward with an eval-aware API, even if
 admission has stopped and eval records have been deleted.
 
+## Grading rollout
+
+Keep eval ingress closed during a mixed-version API rollout. Upgrade every API
+replica serving eval or worker traffic and stop or fence legacy maintenance
+processes sharing the database, even if they are already drained from ingress.
+Upgrade or fence all owner and shared provider edit and pruning paths, and let
+their in-flight writes finish before permitting reviewer-bearing drafts.
+Before reopening eval ingress, confirm every remaining process is running the
+complete #4810 release. Check claim, credential release and route fences, and
+verify worker registration on the provisioned image.
+
+After the cutover, enable grade admission using `UZI_EVAL_GRADING_ENABLED`.
+It defaults to false. With it off, the progression worker leaves expected
+grades pending without creating a run or starting the grade clock. Grade
+workers must advertise `eval_grade_v1`. A provider-bound reviewer also
+requires `eval_grade_provider_v1` and the engine's provider protocol together
+with `claude_provider_judge_v1` or `codex_provider_checker_v1`. Verify the
+provisioned workers advertise the Codex checker capability with the configured
+live checker lane before enabling provider grades on Codex. Grades use ordinary run slots, including when
+the live checker pool is busy. A provider binding that becomes unusable
+settles as reviewer unavailable without sending the diff to another endpoint.
+
+From the first reviewer-bearing draft onward, the complete #4810 release is
+the API rollback floor, including when admission is disabled or evals have
+been deleted. Roll forward within that floor. The migration Down guard
+refuses reversal while reviewer configuration or grade run history remains.
+Use Down only before first use.
+
+Pairwise grading starts only after all single grades settle. A new pairwise
+draft requires revision-specific consent and a database acknowledgement
+before the API can confirm it. Pairwise claims require `eval_grade_pairwise_v1`
+in addition to the single-grade and corresponding provider capabilities.
+Verify this capability on the provisioned worker image before activation.
+
+Record the full-release floor in deployment history as soon as the first
+reviewer-bearing draft is persisted. A rollback rehearsal must refuse binaries
+from before M1, M1 and M2 when that draft exists with zero grade runs. Repeat
+after activation, after switching admission off and deleting the eval. The
+recorded floor still applies. Drain or fence each old maintenance process,
+including replicas with no eval listener, before reopening eval ingress.
+
+Each paired claim verifies both artifacts in independently disposable trees
+before releasing a native Codex credential or calling the reviewer. Its
+model pass has no repository or worker tools. Native Codex refresh is
+disabled. The owner's report reads both orders, grades, and eval status in
+one snapshot.
+
+Grade work reuses the worker-owned exact-SHA cache. Artifact input,
+reconstruction, tree export and rendered prompts have their own size limits.
+An in-flight cold fetch has no hard byte ceiling. Worker admission headroom,
+time limits, redirect refusal and scoped credentials still apply.
+
 ## Owner decision on cold Git disk use
 
 Trial count, wall time, upload limits, and retention bound different parts of

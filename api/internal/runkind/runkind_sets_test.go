@@ -46,7 +46,7 @@ func TestDeliverySupportingPartitionAll(t *testing.T) {
 // between the sets fails here and not only in a downstream ratio.
 func TestDeliverySupportingContents(t *testing.T) {
 	wantDelivery := []string{Issue, MRRework, CIFix, Prompt, SelfImprove, Task, Job}
-	wantSupporting := []string{Judge, CrossCheck, Chat, EvalTrial}
+	wantSupporting := []string{Judge, CrossCheck, Chat, EvalTrial, EvalGrade}
 	eq := func(a, b []string) bool {
 		if len(a) != len(b) {
 			return false

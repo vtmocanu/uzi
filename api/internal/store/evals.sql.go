@@ -118,7 +118,7 @@ func (q *Queries) AdmitEvalTrial(ctx context.Context, arg AdmitEvalTrialParams) 
 const confirmEval = `-- name: ConfirmEval :one
 UPDATE evals SET status = 'running', confirmed_at = now()
 WHERE id = $1 AND owner_user_id = $2 AND revision = $3 AND status = 'draft'
-RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at
+RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config
 `
 
 type ConfirmEvalParams struct {
@@ -152,6 +152,7 @@ func (q *Queries) ConfirmEval(ctx context.Context, arg ConfirmEvalParams) (Eval,
 		&i.CreatedAt,
 		&i.ConfirmedAt,
 		&i.FinishedAt,
+		&i.GradeConfig,
 	)
 	return i, err
 }
@@ -180,7 +181,7 @@ SELECT $1, rp.id, $2, $3, $4, $5,
 FROM repos rp JOIN forge_connections fc ON fc.id = rp.connection_id
 WHERE rp.id = $13 AND fc.user_id = $1
 ON CONFLICT (owner_user_id, idempotency_key) DO NOTHING
-RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at
+RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config
 `
 
 type CreateEvalParams struct {
@@ -238,6 +239,7 @@ func (q *Queries) CreateEval(ctx context.Context, arg CreateEvalParams) (Eval, e
 		&i.CreatedAt,
 		&i.ConfirmedAt,
 		&i.FinishedAt,
+		&i.GradeConfig,
 	)
 	return i, err
 }
@@ -419,7 +421,9 @@ func (q *Queries) EstimateEvalCandidateCost(ctx context.Context, arg EstimateEva
 const evalSpendThresholdReached = `-- name: EvalSpendThresholdReached :one
 SELECT (e.spend_threshold_usd IS NOT NULL AND
     COALESCE((SELECT sum(t.cost_usd) FROM eval_trials t
-              WHERE t.eval_id = e.id AND t.usage_finalized_at IS NOT NULL), 0) >= e.spend_threshold_usd)::boolean
+              WHERE t.eval_id = e.id AND t.usage_finalized_at IS NOT NULL), 0)
+    + COALESCE((SELECT sum(g.cost_usd) FROM eval_gradings g
+                WHERE g.eval_id = e.id AND g.finished_at IS NOT NULL), 0) >= e.spend_threshold_usd)::boolean
 FROM evals e WHERE e.id = $1
 `
 
@@ -431,7 +435,7 @@ func (q *Queries) EvalSpendThresholdReached(ctx context.Context, id uuid.UUID) (
 }
 
 const getEvalByIdempotencyKey = `-- name: GetEvalByIdempotencyKey :one
-SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at FROM evals WHERE owner_user_id = $1 AND idempotency_key = $2
+SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config FROM evals WHERE owner_user_id = $1 AND idempotency_key = $2
 `
 
 type GetEvalByIdempotencyKeyParams struct {
@@ -464,6 +468,7 @@ func (q *Queries) GetEvalByIdempotencyKey(ctx context.Context, arg GetEvalByIdem
 		&i.CreatedAt,
 		&i.ConfirmedAt,
 		&i.FinishedAt,
+		&i.GradeConfig,
 	)
 	return i, err
 }
@@ -504,7 +509,7 @@ func (q *Queries) GetEvalCandidateByRunForOwner(ctx context.Context, arg GetEval
 }
 
 const getEvalForOwner = `-- name: GetEvalForOwner :one
-SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at FROM evals WHERE id = $1 AND owner_user_id = $2
+SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config FROM evals WHERE id = $1 AND owner_user_id = $2
 `
 
 type GetEvalForOwnerParams struct {
@@ -537,6 +542,7 @@ func (q *Queries) GetEvalForOwner(ctx context.Context, arg GetEvalForOwnerParams
 		&i.CreatedAt,
 		&i.ConfirmedAt,
 		&i.FinishedAt,
+		&i.GradeConfig,
 	)
 	return i, err
 }
@@ -777,7 +783,7 @@ func (q *Queries) ListEvalSkillAllocations(ctx context.Context, userID pgtype.UU
 }
 
 const lockEvalForOwner = `-- name: LockEvalForOwner :one
-SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at FROM evals WHERE id = $1 AND owner_user_id = $2 FOR UPDATE
+SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config FROM evals WHERE id = $1 AND owner_user_id = $2 FOR UPDATE
 `
 
 type LockEvalForOwnerParams struct {
@@ -810,6 +816,7 @@ func (q *Queries) LockEvalForOwner(ctx context.Context, arg LockEvalForOwnerPara
 		&i.CreatedAt,
 		&i.ConfirmedAt,
 		&i.FinishedAt,
+		&i.GradeConfig,
 	)
 	return i, err
 }

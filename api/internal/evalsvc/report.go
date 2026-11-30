@@ -4,18 +4,22 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/vtmocanu/uzi/api/internal/evalgrade"
+	"github.com/vtmocanu/uzi/api/internal/providers"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
 const CostNotice = "Only metered costs count toward the soft spend threshold. Subscription and unreported costs are unknown."
 
 type TrialView struct {
+	Disagree       *bool        `json:"disagree,omitempty"`
 	ID             uuid.UUID    `json:"id"`
 	Candidate      string       `json:"candidate"`
 	Ordinal        int32        `json:"ordinal"`
@@ -137,22 +141,110 @@ type CandidateReport struct {
 	Passes                 int    `json:"passes"`
 	Denominator            int    `json:"denominator"`
 	InfrastructureFailures int    `json:"infrastructure_failures"`
+	Ungraded               int    `json:"ungraded,omitempty"`
+	Pending                int    `json:"pending,omitempty"`
+	AllTrialsPassed        string `json:"all_trials_passed,omitempty"`
 	TimingNotice           string `json:"timing_notice,omitempty"`
 }
 
 type Report struct {
 	View
-	Counts       []CandidateReport `json:"candidate_counts"`
-	CostNotice   string            `json:"cost_notice"`
-	TimingNotice string            `json:"timing_notice"`
+	Preferences       []PreferenceReport `json:"preferences,omitempty"`
+	PreferenceTallies []PreferenceTally  `json:"preference_tallies,omitempty"`
+	Grades            []GradeReport      `json:"grades,omitempty"`
+	Counts            []CandidateReport  `json:"candidate_counts"`
+	CostNotice        string             `json:"cost_notice"`
+	TimingNotice      string             `json:"timing_notice"`
+}
+
+type GradeReport struct {
+	ReviewerSharesModel   *bool           `json:"reviewer_shares_model,omitempty"`
+	ReviewerModelIdentity string          `json:"reviewer_model_identity,omitempty"`
+	Usage                 json.RawMessage `json:"usage"`
+	TrialID               uuid.UUID       `json:"trial_id"`
+	Reviewer              string          `json:"reviewer"`
+	Result                json.RawMessage `json:"result,omitempty"`
+	CostUSD               *json.Number    `json:"cost_usd,omitempty"`
 }
 
 func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, error) {
-	view, err := s.Get(ctx, owner, id)
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return Report{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"); err != nil {
+		return Report{}, err
+	}
+	q := s.q.WithTx(tx)
+	view, err := s.getView(ctx, tx, q, owner, id)
 	if err != nil {
 		return Report{}, err
 	}
 	report := Report{View: view, CostNotice: CostNotice, TimingNotice: "Active time includes any usage-limit waits."}
+	grading := view.AdmissionSummary.Grading != nil
+	results := make(map[uuid.UUID]trialGradeResults)
+	if grading {
+		grades, err := q.ListEvalGradings(ctx, store.ListEvalGradingsParams{EvalID: id, OwnerID: owner})
+		if err != nil {
+			return Report{}, err
+		}
+		identities, err := q.ListEvalGradeIdentities(ctx, store.ListEvalGradeIdentitiesParams{EvalID: id, OwnerID: owner})
+		if err != nil {
+			return Report{}, err
+		}
+		identityByGrade := make(map[gradeIdentityKey]providers.IdentityOutcome, len(identities))
+		for _, identity := range identities {
+			identityByGrade[gradeIdentityKey{trialID: identity.TrialID, reviewer: identity.Reviewer}] = evaluateGradeIdentity(identity)
+		}
+		for _, grade := range grades {
+			entry := GradeReport{TrialID: grade.TrialID, Reviewer: grade.Reviewer, Result: grade.Result, Usage: grade.UsageSnapshot}
+			if grade.CostUsd.Valid {
+				value, err := grade.CostUsd.MarshalJSON()
+				if err != nil {
+					return Report{}, err
+				}
+				cost := json.Number(value)
+				entry.CostUSD = &cost
+			}
+			switch identityByGrade[gradeIdentityKey{trialID: grade.TrialID, reviewer: grade.Reviewer}] {
+			case providers.SameModel, providers.Independent:
+				shares := identityByGrade[gradeIdentityKey{trialID: grade.TrialID, reviewer: grade.Reviewer}] == providers.SameModel
+				entry.ReviewerSharesModel = &shares
+			default:
+				entry.ReviewerModelIdentity = "unresolved"
+			}
+			report.Grades = append(report.Grades, entry)
+			if grade.Result != nil {
+				var result evalgrade.Result
+				if err := json.Unmarshal(grade.Result, &result); err != nil {
+					return Report{}, err
+				}
+				pair := results[grade.TrialID]
+				if grade.Reviewer == "lead" {
+					pair.lead = result
+				} else {
+					pair.cross = result
+				}
+				results[grade.TrialID] = pair
+			}
+		}
+	}
+	if grading && view.AdmissionSummary.Grading.MaxPairwiseRuns > 0 {
+		if err := reportPreferences(ctx, q, owner, &report); err != nil {
+			return Report{}, err
+		}
+	}
+	crossEnabled := grading && view.AdmissionSummary.Grading.CrossReviewer != nil
+	if crossEnabled {
+		for i := range report.Trials {
+			pair := results[report.Trials[i].ID]
+			if pair.lead.Verdict != "" && pair.cross.Verdict != "" {
+				disagree := pair.disagree()
+				report.Trials[i].Disagree = &disagree
+			}
+		}
+	}
 	candidates := view.AdmissionSummary.Candidates
 	if len(candidates) == 0 && view.AdmissionSummary.Candidate != nil {
 		candidates = []AdmissionCandidate{{Candidate: *view.AdmissionSummary.Candidate}}
@@ -164,6 +256,14 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 		}
 		for _, t := range view.Trials {
 			if t.Candidate != c.Label {
+				continue
+			}
+			if grading {
+				verdict := results[t.ID].verdict(crossEnabled)
+				if verdict == "" && (view.Status == "completed" || view.Status == "cancelled" || view.Status == "failed") {
+					verdict = "unknown"
+				}
+				countGradedTrial(&count, t, verdict)
 				continue
 			}
 			switch t.Status {
@@ -178,7 +278,120 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 				count.Denominator++
 			}
 		}
+		if grading {
+			switch {
+			case count.Passes < count.Denominator:
+				count.AllTrialsPassed = "no"
+			case count.Ungraded != 0 || count.Pending != 0 || count.Denominator == 0:
+				count.AllTrialsPassed = "unavailable"
+			default:
+				count.AllTrialsPassed = "yes"
+			}
+		}
 		report.Counts = append(report.Counts, count)
 	}
 	return report, nil
+}
+
+func countGradedTrial(count *CandidateReport, t TrialView, verdict string) {
+	switch {
+	case t.Status == "infra_failure":
+		count.InfrastructureFailures++
+	case t.Status == "running" || t.Status == "not_started" && t.FailureReason == nil:
+		count.Pending++
+	case t.Status != "completed" || t.PatchSize == nil || *t.PatchSize <= 0:
+		count.Denominator++
+	case verdict == "":
+		count.Pending++
+	case verdict == "unknown":
+		count.Ungraded++
+	default:
+		count.Denominator++
+		if verdict == "pass" {
+			count.Passes++
+		}
+	}
+}
+
+type trialGradeResults struct {
+	lead, cross evalgrade.Result
+}
+
+func (p trialGradeResults) verdict(crossEnabled bool) string {
+	if !crossEnabled {
+		return p.lead.Verdict
+	}
+	switch {
+	case p.lead.Verdict == "" || p.cross.Verdict == "":
+		return ""
+	case p.lead.Verdict == "unknown" || p.cross.Verdict == "unknown":
+		return "unknown"
+	case p.lead.Verdict == "pass" && p.cross.Verdict == "pass":
+		return "pass"
+	default:
+		return "fail"
+	}
+}
+
+func (p trialGradeResults) disagree() bool {
+	if p.lead.Verdict != p.cross.Verdict {
+		return true
+	}
+	for name, lead := range p.lead.Criteria {
+		cross := p.cross.Criteria[name]
+		if len(lead.Score) == 1 && len(cross.Score) == 1 {
+			delta := int(lead.Score[0]) - int(cross.Score[0])
+			if delta >= 2 || delta <= -2 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type gradeIdentityKey struct {
+	trialID  uuid.UUID
+	reviewer string
+}
+
+func evaluateGradeIdentity(row store.ListEvalGradeIdentitiesRow) providers.IdentityOutcome {
+	trial := gradeIdentitySide(row.TrialHarness, row.TrialProviderBound, row.TrialRequestedModel, row.TrialObservedModel, row.TrialProviderUrl, row.TrialProviderModels, false)
+	grade := gradeIdentitySide(row.GradeHarness, row.GradeProviderBound, row.GradeRequestedModel, row.GradeObservedModel, row.GradeProviderUrl, row.GradeProviderModels, true)
+	if outcome := providers.CompareCheckerIdentity(trial, grade); outcome != providers.NotEvaluated {
+		return outcome
+	}
+	if !trial.Resolved || !grade.Resolved {
+		return providers.Unresolved
+	}
+	if row.TrialHarness == row.GradeHarness && trial.ModelID == grade.ModelID {
+		return providers.SameModel
+	}
+	return providers.Independent
+}
+
+func gradeIdentitySide(harness string, providerBound bool, requested, observed, endpoint pgtype.Text, rawMap []byte, reviewer bool) providers.IdentitySide {
+	resolved := observed.Valid && observed.String != "" && observed.String != "inherit" && observed.String != "default" &&
+		!slices.Contains(providers.ModelAliases, observed.String)
+	if !providerBound {
+		return providers.IdentitySide{ModelID: observed.String, Resolved: resolved}
+	}
+	side := providers.IdentitySide{ProviderBound: true}
+	if !endpoint.Valid {
+		return side
+	}
+	host, err := providers.NormalizedHost(endpoint.String)
+	if err != nil {
+		return side
+	}
+	side.Host = host
+	if resolved {
+		side.ModelID, side.Resolved = observed.String, true
+		return side
+	}
+	var models providers.ModelMap
+	if !reviewer || !requested.Valid || requested.String == "" || json.Unmarshal(rawMap, &models) != nil {
+		return side
+	}
+	side.ModelID, side.Resolved = providers.ResolveModelID(harness, models, requested.String, true)
+	return side
 }

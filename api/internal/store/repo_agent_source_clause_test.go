@@ -20,7 +20,8 @@ var repoAgentSourceInsertExempt = map[string]string{
 	// An eval trial is claimable only by a worker advertising eval_trial_v1, and every image that
 	// advertises it also advertises repo_agent_source_v1 (both unconditional in agent/src/worker.ts);
 	// the trial runs its frozen agent snapshot at the pinned base.
-	"AdmitEvalTrial": "eval trials require eval_trial_v1, which implies repo_agent_source_v1",
+	"AdmitLeadEvalGrade": "graders read an anonymous export without repo agent sources",
+	"AdmitEvalTrial":     "eval trials require eval_trial_v1, which implies repo_agent_source_v1",
 }
 
 func TestRepoAgentSourceRequiredStampedOnEveryRunInsert(t *testing.T) {
