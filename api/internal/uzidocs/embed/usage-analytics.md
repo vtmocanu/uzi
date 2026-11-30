@@ -869,15 +869,14 @@ covers Spend, Reliability, Capacity, Quality and Flow, and is controlled by
 - **After an upgrade.** If an upgrade changes a stored document, the previous
   generation keeps being served until a build publishes successfully. It can
   stay visible longer than one interval when builds fail or back off.
-- **During a rolling upgrade.** Old replicas answer 400 for the four new
-  sections and do not back off on a new replica's failures (extra build
-  attempts, never wrong data). Spend only, since old replicas publish only
-  Spend: an old replica's successful Spend publish does restore a pending
-  response or replace a stale document (serving reads the document, and the
-  scheduler checks freshness before any backoff). Old replicas never read the
-  publish revision, and what they do to it depends on the version.
-  - A released version (rc.31 or earlier) publishes only Spend and never reads
-    or writes the section state table. Its Spend publish does not advance the
+- **During a rolling upgrade.** Old replicas never read the publish revision,
+  and what they do depends on the version.
+  - A released version (rc.31 or earlier) answers 400 for the four new
+    sections, does not back off on a new replica's failures (extra build
+    attempts, never wrong data) and publishes only Spend. Its successful Spend
+    publish does restore a pending response or replace a stale document
+    (serving reads the document, and the scheduler checks freshness before
+    any backoff). It never reads or writes the section state table. Its Spend publish does not advance the
     revision, so a new replica's attempt that spans an old Spend publish still
     matches its fence and can write a stale Spend failure. Its publish also
     never clears a new replica's Spend failure row, which then waits for a
@@ -886,10 +885,13 @@ covers Spend, Reliability, Capacity, Quality and Flow, and is controlled by
     deletes the section row on every publish, for all five sections. That can
     erase a nonzero revision, so a revision can be reset and reused, and a new
     replica's attempt can match a reused revision and write a stale failure.
+    Such a build reads its backoff from the same section row, so it also
+    backs off on that stale failure.
 
-  In both cases the impact is the same as before the fence: the row only
-  delays new replicas' own rebuilds, by its backoff, capped at 1 hour from the
-  last failure. The risk ends once every old publisher has stopped and every
+  In both cases the impact is the same as before the fence: a stale row
+  delays rebuilds of that section (new replicas' own rebuilds, and for a
+  build with the four new sections, its rebuilds too) by its backoff, capped
+  at 1 hour from the last failure. The risk ends once every old publisher has stopped and every
   attempt spanning the roll has finished. A rollback followed by a re-roll
   (migration Down then Up) also resets revisions to 0, the same accepted
   class.
