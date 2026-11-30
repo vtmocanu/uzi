@@ -50,7 +50,7 @@ Acceptance examples:
 Fingerprint; statistics module; compare API and CLI with pass-rate intervals and paired differences; docs, changelog fragment.
 Acceptance: examples 1 and 2.
 
-- [x] M1 verified at `b88d538d9`. Focused race-enabled PostgreSQL tests passed for the authenticated route, five paired issues, discovery planning, timeout and exact cost ties. CLI goldens, the API gate and security scans passed.
+- [x] M1 verified at `b88d538d9`. Focused race-enabled PostgreSQL tests passed for the authenticated route, five paired issues, discovery planning, timeout and exact cost ties. CLI goldens, `task check:api` and security scans passed.
 
 ### M2: Trade-off set and weighted composite
 **Blocked by**: M1
