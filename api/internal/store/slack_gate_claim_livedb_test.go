@@ -20,6 +20,8 @@ func sgcClaim(fx *wpFixture, id uuid.UUID, ts string, rev int64, kind string, al
 	claim := uuid.New()
 	m, err := fx.q.ClaimSlackRunGate(fx.ctx, store.ClaimSlackRunGateParams{
 		Kind: kind, ClaimID: claim, RunID: id, GateTs: ts, GateRevision: rev, Allowed: allowed,
+		// The coordinates sgrAnchor seeds: the claim is fenced to the caller's anchor (PRD #4845).
+		ChannelID: "D1", RootTs: "root-" + id.String(),
 	})
 	return m, claim, err
 }
@@ -291,7 +293,7 @@ func TestSlackGateUnclaimedNotifierWritesLiveDB(t *testing.T) {
 	fx := newWPFixture(t)
 	gen := func(id uuid.UUID, ts string, g int32, rev int64) (store.SlackRunMessage, error) {
 		return fx.q.SetSlackRunGateGenUnclaimed(fx.ctx, store.SetSlackRunGateGenUnclaimedParams{
-			RunID: id, GateTs: pgtype.Text{String: ts, Valid: true}, GateState: pgtype.Text{String: "open", Valid: true},
+			RunID: id, ChannelID: "D1", RootTs: "root-" + id.String(), GateTs: pgtype.Text{String: ts, Valid: true}, GateState: pgtype.Text{String: "open", Valid: true},
 			GateGeneration: pgtype.Int4{Int32: g, Valid: true}, GateRevision: pgtype.Int8{Int64: rev, Valid: rev > 0},
 		})
 	}
@@ -348,7 +350,7 @@ func TestClearSlackRunGateObservedLiveDB(t *testing.T) {
 	fx := newWPFixture(t)
 	obs := func(id uuid.UUID, ts, state string) store.ClearSlackRunGateObservedParams {
 		return store.ClearSlackRunGateObservedParams{
-			RunID: id, GateTs: pgtype.Text{String: ts, Valid: true}, GateState: pgtype.Text{String: state, Valid: true},
+			RunID: id, ChannelID: "D1", RootTs: "root-" + id.String(), GateTs: pgtype.Text{String: ts, Valid: true}, GateState: pgtype.Text{String: state, Valid: true},
 		}
 	}
 

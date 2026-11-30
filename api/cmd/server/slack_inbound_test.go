@@ -13,7 +13,7 @@ import (
 // would silently degrade every submission to an empty ACK.
 func TestSlackInboundWiringPassesInteractive(t *testing.T) {
 	lim := slacksvc.NewLimiter()
-	poster := slacksvc.NewPoster(func(context.Context) (string, error) { return "xoxb-test", nil }, &http.Client{})
+	poster := slacksvc.NewPoster(func(context.Context) (string, error) { return "xoxb-test", nil }, &http.Client{}, nil)
 	mux := slacksvc.InboundMux{}
 
 	i := newSlackInbound(mux, lim, slacksvc.ViewRouter{}, poster)

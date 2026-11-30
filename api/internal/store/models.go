@@ -2315,6 +2315,13 @@ type SlackRunMessage struct {
 	GateClaimedAt               pgtype.Timestamptz `json:"gate_claimed_at"`
 	GateClaimID                 pgtype.UUID        `json:"gate_claim_id"`
 	GateDecidedRevision         pgtype.Int8        `json:"gate_decided_revision"`
+	CardFingerprint             pgtype.Text        `json:"card_fingerprint"`
+	CardSeq                     pgtype.Int8        `json:"card_seq"`
+	CardRenderedStatus          pgtype.Text        `json:"card_rendered_status"`
+	CardCheckedAt               pgtype.Timestamptz `json:"card_checked_at"`
+	CardFinalAt                 pgtype.Timestamptz `json:"card_final_at"`
+	DeliveryInvalidatedAt       pgtype.Timestamptz `json:"delivery_invalidated_at"`
+	GateClosePending            bool               `json:"gate_close_pending"`
 }
 
 type TaskReview struct {
