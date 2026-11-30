@@ -64,7 +64,7 @@ interface Dependencies {
   docker(reserve: ReserveLaunch): HoldoutDockerClient;
   acquire(input: Acquisition, signal: AbortSignal): Promise<void>;
   stage(input: StageInput, timeoutMs: number): Promise<string>;
-  retireAcquisition(): Promise<void>;
+  retireAcquisition?(): Promise<void>;
 }
 
 function refused(): never {
@@ -152,7 +152,6 @@ const production: Dependencies = {
   stage: (input, timeoutMs) => createHoldoutStager(acquisitionGitPath, {
     limits: { timeoutMs },
   })(input),
-  retireAcquisition: () => rm(acquisitionGitPath, { recursive: true, force: true }),
 };
 
 /** Return the exit status for a single execution of the dedicated pod command. */
@@ -160,6 +159,7 @@ export async function runHoldoutWorker(
   args: readonly string[],
   env: NodeJS.ProcessEnv,
   deps: Dependencies = production,
+  acquiredGitPath = acquisitionGitPath,
 ): Promise<0 | 1> {
   try {
     const [attemptId, runId, workerId, imageDigest] = z.tuple([uuid, uuid, uuid, digest]).parse(args);
@@ -293,7 +293,8 @@ export async function runHoldoutWorker(
       if (stageBudget < 1) refused();
       preparation.throwIfAborted();
       const stagePath = await deps.stage({ commit: claim.base_sha, files: manifest.files }, stageBudget);
-      await deps.retireAcquisition();
+      if (deps.retireAcquisition) await deps.retireAcquisition();
+      else await rm(acquiredGitPath, { recursive: true, force: true });
       preparation.throwIfAborted();
 
       const run = createHoldoutRunner({

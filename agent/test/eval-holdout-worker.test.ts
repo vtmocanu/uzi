@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { runHoldoutWorker } from "../src/eval-holdout-worker.js";
 
@@ -235,6 +238,26 @@ test("refuses bundle release if the preloaded image disappears during acquisitio
   const { deps, events } = fixture({ image: "removed-during-fetch" });
   assert.equal(await runHoldoutWorker(args, env, deps), 0);
   assert.deepEqual(events, ["claim", "inspect", "acquire", "inspect", "result"]);
+});
+
+test("the worker removes its acquired Git tree before reserving launch", async t => {
+  const acquisition = await mkdtemp(join(tmpdir(), "holdout-acquisition-"));
+  t.after(() => rm(acquisition, { recursive: true, force: true }));
+  const gitPath = join(acquisition, "git");
+  await mkdir(join(gitPath, "objects"), { recursive: true });
+  await writeFile(join(gitPath, "objects", "fixture"), "private fixture");
+
+  const { deps, events } = fixture();
+  delete deps.retireAcquisition;
+  const fetch = deps.fetch;
+  deps.fetch = async (url, init) => {
+    if (String(url).endsWith("/launch")) {
+      await assert.rejects(stat(gitPath), { code: "ENOENT" });
+    }
+    return fetch(url, init);
+  };
+  assert.equal(await runHoldoutWorker(args, env, deps, gitPath), 0);
+  assert.ok(events.includes("start"));
 });
 
 test("a failed acquisition retirement prevents launch", async () => {
