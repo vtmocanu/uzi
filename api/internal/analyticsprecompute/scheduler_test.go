@@ -773,6 +773,9 @@ func TestShutdownCancelsRunningBuild(t *testing.T) {
 	if !strings.Contains(logs.String(), "build cancelled by shutdown") || strings.Contains(logs.String(), "level=ERROR") {
 		t.Fatalf("shutdown must log at info, not error: %s", logs)
 	}
+	if strings.Contains(logs.String(), "failure not recorded") {
+		t.Fatalf("a shutdown must not be reported as a superseded failure skip: %s", logs)
+	}
 	if len(e.recorded) != 0 {
 		t.Fatalf("a shutdown was recorded as a build failure: %v", e.recorded)
 	}
