@@ -350,10 +350,13 @@ describe("navigation entries", () => {
       { ...base, id: "wmod", label: "Work Mod", navGroup: "work" },
       { ...base, id: "fmod", label: "Factory Mod", navGroup: "factory" },
       { ...base, id: "mmod", label: "Own Mod", navGroup: "modules" },
+      { ...base, id: "admmod", label: "Staff Mod", navGroup: "modules", adminOnly: true },
       { ...base, id: "tmod", label: "Tool Mod", navGroup: "modules", navSection: "Tools" },
     ]);
     mount("/dashboard");
     await screen.findAllByRole("link", { name: "Own Mod" }, { timeout: 5000 });
+    // The signed-in admin sees the admin-only module too, so the gate is shown to cover it.
+    await screen.findAllByRole("link", { name: "Staff Mod" });
     await screen.findAllByRole("link", { name: "Tool Mod" });
     const headings = () => Array.from(document.querySelectorAll("nav p")).map((p) => p.textContent);
     expect(headings()).toContain("Modules");
@@ -370,7 +373,7 @@ describe("navigation entries", () => {
 
     act(() => setDemoMode(true));
     await waitFor(() => expect(screen.queryAllByRole("link", { name: "Own Mod" })).toHaveLength(0));
-    for (const name of ["Tool Mod", "Work Mod", "Factory Mod"]) {
+    for (const name of ["Tool Mod", "Work Mod", "Factory Mod", "Staff Mod"]) {
       expect(screen.queryAllByRole("link", { name })).toHaveLength(0);
     }
     expect(headings()).not.toContain("Modules");
@@ -380,7 +383,11 @@ describe("navigation entries", () => {
 
     act(() => setDemoShowModules(true));
     await waitFor(() => expect(screen.queryAllByRole("link", { name: "Own Mod" }).length).toBeGreaterThan(0));
-    expect(screen.queryAllByRole("link", { name: "Tool Mod" }).length).toBeGreaterThan(0);
+    for (const name of ["Tool Mod", "Work Mod", "Factory Mod", "Staff Mod"]) {
+      expect(screen.queryAllByRole("link", { name }).length).toBeGreaterThan(0);
+    }
+    expect(headings()).toContain("Modules");
+    expect(headings()).toContain("Tools");
     expect(screen.getByRole("dialog", { name: "Command menu" })).toBe(dialog);
     expect(optionTexts().some((t) => t.includes("Own Mod"))).toBe(true);
   }, 30000);

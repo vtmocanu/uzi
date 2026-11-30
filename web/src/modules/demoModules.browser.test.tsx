@@ -134,8 +134,9 @@ describe("module entries in demo mode, in a real browser", () => {
     expect(rect.height).toBeGreaterThan(0);
 
     act(() => setDemoMode(true));
-    await vi.waitFor(() => expect(screen.queryByRole("link", { name: "Own Mod" })).toBeNull());
-    expect(screen.queryByRole("link", { name: "Tool Mod" })).toBeNull();
+    // Removed from the DOM, not merely hidden: a role query skips display:none nodes.
+    await vi.waitFor(() => expect(document.querySelectorAll('a[href="/m/mmod"]')).toHaveLength(0));
+    expect(document.querySelectorAll('a[href="/m/tmod"]')).toHaveLength(0);
     // The rest of the sidebar is still there.
     expect(screen.queryByRole("link", { name: "Workers" })).not.toBeNull();
 
@@ -147,6 +148,8 @@ describe("module entries in demo mode, in a real browser", () => {
   it("command menu: module option hidden in demo mode and shown with the preference", async () => {
     await mountShell();
     expectDesktopSidebarVisible();
+    await vi.waitFor(() => expect(screen.queryByRole("link", { name: "Own Mod" })).not.toBeNull());
+    expect(screen.getByRole("link", { name: "Own Mod" }).getBoundingClientRect().height).toBeGreaterThan(0);
     await pressShortcut();
     const dialog = await screen.findByRole("dialog", { name: "Command menu" });
     const hasOption = (label: string) =>
