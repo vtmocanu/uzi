@@ -315,7 +315,9 @@ uzi job cancel <job-id>
 uzi job list [--limit <n>] [--cursor <cursor>]
 uzi job files <job-id>
 uzi job file get <file-id> [-o <path>]
-uzi eval create --repo <repo-id> --issue <n> --candidate a=<harness>:<model> --candidate b=<harness>:<model> [--trials <n>] [--effort <label=value>] [--provider-id <label=uuid>] [--base <sha>] [--spend-threshold <usd>] [--idempotency-key <key>]
+uzi eval create --repo <repo-id> --issue <n> --candidate a=<harness>:<model> --candidate b=<harness>:<model> [--trials <n>] [--effort <label=value>] [--provider-id <label=uuid>] [--base <sha>] [--spend-threshold <usd>] [--idempotency-key <key>] [--publish local|draft-pr]
+uzi eval publication get --repo <repo-id>
+uzi eval publication configure --repo <repo-id> --revision <n> --draft-pr-enabled=<true|false> [--check <app-id:name>]
 uzi eval confirm <eval-id> --revision <n>
 uzi eval get <eval-id>
 uzi eval list [--cursor <cursor>]
@@ -2233,11 +2235,17 @@ choices.
   nothing. It prints the draft with its revision and admission summary. `--effort`,
   `--provider-id` take `label=value` per candidate; `--base <sha>` pins the base commit;
   `--spend-threshold <usd>` stops admitting trials once finalized metered cost reaches it;
-  `--idempotency-key` makes a retried create return the same draft.
+  `--idempotency-key` makes a retried create return the same draft. Use `--publish local` or
+  `--publish draft-pr` to override the repo policy for this eval. Draft publishing requires a
+  verified, supported GitHub repository.
+- `uzi eval publication get --repo <repo-id>` shows the policy and its revision. With the
+  owner's authorization, `uzi eval publication configure --repo <repo-id> --revision <n>
+  --draft-pr-enabled=<true|false>` updates it. Repeat `--check <app-id:name>` to replace the
+  expected checks, or use `--check=` to clear them.
 - `uzi eval confirm <eval-id> --revision <n>` starts the trials, one at a time, bound to that
-  draft revision. Trials never write to the forge.
+  draft revision. A confirmed draft publication may create review PRs after all trials settle.
 - `uzi eval get <eval-id>`, `uzi eval list [--cursor <cursor>]`, `uzi eval report <eval-id>`
-  (per-trial outcome, failure reason, timing and cost, plus per-candidate pass counts) and
+  (trial outcomes, draft PRs, and CI on the live target when available) and
   `uzi eval patch <eval-id> <trial-id>` (the frozen patch on stdout; `--json` gives
   `patch_base64`). `uzi eval cancel <eval-id>` stops admission and cancels the active trial;
   `uzi eval delete <eval-id>` removes a draft or finished eval. Details: `uzi docs show evals`.

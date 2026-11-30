@@ -576,6 +576,13 @@ func publicationCleanupReadRetry(row store.EvalPublication, send bool) publicati
 	reason := row.Reason.String
 	if send {
 		reason = strings.TrimPrefix(strings.TrimPrefix(reason, closePending), deletePending)
+		return publicationWait(pubCleanup, reason, publicationRetry)
+	}
+	if strings.HasPrefix(reason, closePending) {
+		return publicationNext(pubManual, "cleanup_close_unverified")
+	}
+	if strings.HasPrefix(reason, deletePending) {
+		return publicationNext(pubManual, "cleanup_delete_unverified")
 	}
 	return publicationWait(pubCleanup, reason, publicationRetry)
 }

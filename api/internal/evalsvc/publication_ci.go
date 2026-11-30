@@ -42,7 +42,10 @@ func (r publicationRuntime) runCIOnTicks(ctx context.Context, ticks <-chan time.
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticks:
+		case _, ok := <-ticks:
+			if !ok {
+				return
+			}
 		}
 	}
 }

@@ -311,6 +311,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	}{
 		{publicationRefusalCase, 3},
 		{publicationCloseRollbackCase, 4},
+		{publicationCloseOutageCase, 4},
 		{publicationLostResponsesCase, 4},
 		{publicationRenamedRecoveryCase, 4},
 		{publicationUnknownDeleteCase, 4},
@@ -331,7 +332,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 				}
 			})
 		})
-		if tc.name == publicationCloseRollbackCase {
+		if tc.name == publicationCloseRollbackCase || tc.name == publicationCloseOutageCase {
 			exec(`DELETE FROM eval_publications WHERE id=$1`, intent.ID)
 		}
 		exec(`UPDATE evals SET status='completed', finished_at=now() WHERE id=$1`, eval.ID)
@@ -503,6 +504,7 @@ func (f *publicationForgeFixture) CloseMergeRequest(_ context.Context, repo forg
 }
 
 const (
+	publicationCloseOutageCase      = "unresolved close enters manual custody after readback outage"
 	publicationCloseRollbackCase    = "ambiguous close with rolled-back result is not replayed"
 	publicationRefusalCase          = "definitive draft refusal"
 	publicationLostResponsesCase    = "lost draft create and expiry close responses after route change"
@@ -714,6 +716,16 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 			t.Fatalf("exhausted post-close read: %+v, send=%v, closes=%d, err=%v", next, send, host.closed, err)
 		}
 		row = next
+		if scenario == publicationCloseOutageCase {
+			host.readErrors = 3
+			held := advance(row, pubManual, false)
+			if held.Reason.String != "cleanup_close_unverified" || host.closed != 1 || host.readErrors != 0 ||
+				git.deleteAttempts.Load() != 0 {
+				t.Fatalf("unresolved close did not enter manual custody: %+v, closes=%d, deletes=%d",
+					held, host.closed, git.deleteAttempts.Load())
+			}
+			return
+		}
 	}
 	verified := advance(row, pubCleanup, true)
 	if git.deletes.Load() != 0 || git.tip.Load() != intent.NeutralSha || host.creates != 1 {

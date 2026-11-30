@@ -211,7 +211,8 @@ func TestPublicationCIPicksUpAnotherReplicaWhileCleanupIsFutureLiveDB(t *testing
 	}
 	close(release)
 	tick() // Picks up the committed due row without a worker sweep or cleanup.
-	tick() // The second pass has finished.
+	close(ticks)
+	<-stopped // Shutdown after pass two prevents a later pass from masking a miss.
 	for _, f := range []publicationCIFixture{first, second} {
 		row := f.currentDraft(t)
 		if got := f.check(t); got.State != "passed" || got.ObservedPrID != f.draft.PrID ||
