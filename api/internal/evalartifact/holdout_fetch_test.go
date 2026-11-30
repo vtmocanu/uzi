@@ -113,11 +113,11 @@ func TestFetchHoldoutPackColdHTTPS(t *testing.T) {
 			})
 			got, err := FetchHoldoutPack(t.Context(), server.URL+"/repo.git", auth, pin, roots, tc.budget, limits)
 			if tc.name == "exact cumulative budget" {
-				if err != nil || !bytes.Equal(got, pack) {
-					t.Fatalf("got %d bytes and %v, want original %d bytes", len(got), err, len(pack))
+				if err != nil || got == nil || !bytes.Equal(got.Pack, pack) || len(got.Shallow) != 0 {
+					t.Fatalf("fetch did not return the original %d bytes: %v", len(pack), err)
 				}
 			} else if got != nil || !errors.Is(err, errHoldoutFetchBytes) {
-				t.Fatalf("got %d bytes and %v, want transport budget failure", len(got), err)
+				t.Fatalf("got result=%t and %v, want transport budget failure", got != nil, err)
 			}
 			wantRequests := int32(2)
 			if tc.advertOnly {
@@ -134,6 +134,13 @@ func TestFetchHoldoutPackRejectsUnsupportedProtocol(t *testing.T) {
 	pin, pack, limits := holdoutFixturePack(t)
 	advertisement := holdoutFixtureAdvertisement(pin, "side-band-64k")
 	result := "0008NAK\n" + holdoutFixtureLine("\x01"+string(pack)) + "0000"
+	shallow := holdoutFixtureAdvertisement(pin, "side-band-64k shallow")
+	fallback := holdoutFixtureAdvertisement(strings.Repeat("1", 40), "side-band-64k shallow")
+	boundary := holdoutFixtureLine("shallow " + pin + "\n")
+	var oversized strings.Builder
+	for i := 1; i <= maxHoldoutShallow+1; i++ {
+		oversized.WriteString(holdoutFixtureLine(fmt.Sprintf("shallow %040x\n", i)))
+	}
 	for _, tc := range []struct {
 		name, advert, response string
 	}{
@@ -142,6 +149,13 @@ func TestFetchHoldoutPackRejectsUnsupportedProtocol(t *testing.T) {
 		{"pin unavailable", holdoutFixtureAdvertisement(strings.Repeat("1", 40), "side-band-64k"), result},
 		{"sideband unavailable", holdoutFixtureAdvertisement(pin, "side-band"), result},
 		{"advertisement trailing byte", advertisement + "x", result},
+		{"missing shallow flush", shallow, boundary + result},
+		{"duplicate shallow commit", shallow, boundary + boundary + "0000" + result},
+		{"unexpected shallow commit at depth one", shallow, holdoutFixtureLine("shallow "+strings.Repeat("1", 40)+"\n") + "0000" + result},
+		{"zero shallow ID", fallback, holdoutFixtureLine("shallow "+strings.Repeat("0", 40)+"\n") + "0000" + result},
+		{"unshallow in cold fetch", shallow, holdoutFixtureLine("unshallow "+pin+"\n") + "0000" + result},
+		{"oversized shallow packet", shallow, "fff1" + result},
+		{"oversized shallow list", fallback, oversized.String() + "0000" + result},
 		{"raw pack", advertisement, "0008NAK\n" + string(pack)},
 		{"server error", advertisement, "0008NAK\n" + holdoutFixtureLine("\x03secret diagnostic") + "0000"},
 		{"unsupported delimiter", advertisement, result[:len(result)-4] + "0001"},
@@ -158,9 +172,9 @@ func TestFetchHoldoutPackRejectsUnsupportedProtocol(t *testing.T) {
 				w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
 				_, _ = io.WriteString(w, tc.response)
 			})
-			got, err := FetchHoldoutPack(t.Context(), server.URL, "", pin, roots, 4096, limits)
+			got, err := FetchHoldoutPack(t.Context(), server.URL, "", pin, roots, 1<<20, limits)
 			if got != nil || !errors.Is(err, ErrInvalid) || strings.Contains(err.Error(), "secret diagnostic") {
-				t.Fatalf("got %d bytes and %v, want fixed invalid artifact error", len(got), err)
+				t.Fatalf("got result=%t and %v, want fixed invalid artifact error", got != nil, err)
 			}
 		})
 	}
@@ -186,7 +200,7 @@ func TestFetchHoldoutPackRejectsRedirect(t *testing.T) {
 			})
 			got, err := FetchHoldoutPack(t.Context(), server.URL, "Bearer fixture-secret", pin, roots, 4096, limits)
 			if got != nil || !errors.Is(err, errHoldoutFetchHTTP) {
-				t.Fatalf("got %d bytes and %v, want fixed response error", len(got), err)
+				t.Fatalf("got result=%t and %v, want fixed response error", got != nil, err)
 			}
 		})
 	}
@@ -204,6 +218,6 @@ func TestFetchHoldoutPackCancelsBodyRead(t *testing.T) {
 	})
 	got, err := FetchHoldoutPack(ctx, server.URL, "", pin, roots, 4096, limits)
 	if got != nil || !errors.Is(err, context.Canceled) {
-		t.Fatalf("got %d bytes and %v, want context cancellation", len(got), err)
+		t.Fatalf("got result=%t and %v, want context cancellation", got != nil, err)
 	}
 }

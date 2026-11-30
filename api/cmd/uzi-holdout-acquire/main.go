@@ -127,7 +127,7 @@ func validPin(sha string) bool {
 	return sha1Pattern.MatchString(sha) && sha != strings.Repeat("0", 40)
 }
 
-func download(ctx context.Context, req request) ([]byte, error) {
+func download(ctx context.Context, req request) (*evalartifact.HoldoutPack, error) {
 	return evalartifact.FetchHoldoutPack(ctx, req.repoURL, req.authorization, req.sha, nil, 192<<20,
 		evalartifact.HoldoutPackLimits{
 			PackBytes:     128 << 20,
@@ -137,7 +137,7 @@ func download(ctx context.Context, req request) ([]byte, error) {
 		})
 }
 
-func acquire(ctx context.Context, root string, req request, fetch func(context.Context, request) ([]byte, error)) (result status) {
+func acquire(ctx context.Context, root string, req request, fetch func(context.Context, request) (*evalartifact.HoldoutPack, error)) (result status) {
 	if !validPin(req.sha) {
 		return badRequest
 	}
@@ -162,14 +162,25 @@ func acquire(ctx context.Context, root string, req request, fetch func(context.C
 	}
 
 	pack, err := fetch(ctx, req)
-	if err != nil || ctx.Err() != nil {
+	if err != nil || pack == nil || ctx.Err() != nil {
 		return fetchFailed
 	}
 
 	ingestCtx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	if git(ingestCtx, pending, nil, "init", "--bare", "--object-format=sha1", "--template=").Run() != nil ||
-		git(ingestCtx, pending, bytes.NewReader(pack), "unpack-objects", "--strict").Run() != nil {
+	if git(ingestCtx, pending, nil, "init", "--bare", "--object-format=sha1", "--template=").Run() != nil {
+		return ingestFailed
+	}
+	shallowFile := filepath.Join(pending, "shallow")
+	if len(pack.Shallow) > 0 {
+		if err := os.WriteFile(shallowFile, []byte(strings.Join(pack.Shallow, "\n")+"\n"), 0o600); err != nil {
+			return ingestFailed
+		}
+	}
+	if git(ingestCtx, pending, bytes.NewReader(pack.Pack), "unpack-objects", "--strict").Run() != nil {
+		return ingestFailed
+	}
+	if len(pack.Shallow) > 0 && (!checkShallowCommits(ingestCtx, pending, pack.Shallow) || os.Remove(shallowFile) != nil) {
 		return ingestFailed
 	}
 	if !checkLooseObjects(ingestCtx, pending, req.sha) {
@@ -186,16 +197,22 @@ func acquire(ctx context.Context, root string, req request, fetch func(context.C
 	return success
 }
 
+func checkShallowCommits(ctx context.Context, dir string, ids []string) bool {
+	input := strings.NewReader(strings.Join(ids, "\n") + "\n")
+	out, err := git(ctx, dir, input, "cat-file", "--batch-check=%(objectname) %(objecttype)").Output()
+	return err == nil && string(out) == strings.Join(ids, " commit\n")+" commit\n"
+}
+
 func directoryContainsOnly(dir, name string) bool {
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() {
 		return false
 	}
-	d, err := os.Open(dir)
+	d, err := os.Open(dir) //nolint:gosec // The helper controls the private workspace and its subdirectories.
 	if err != nil {
 		return false
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	names, err := d.Readdirnames(2)
 	if err != nil && err != io.EOF {
 		return false

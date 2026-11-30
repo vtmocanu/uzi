@@ -13,7 +13,12 @@ import (
 	"time"
 )
 
-const holdoutUploadPack = "git-upload-pack"
+const (
+	holdoutUploadPack    = "git-upload-pack"
+	holdoutFallbackDepth = 32
+	maxHoldoutRefs       = 20_000
+	maxHoldoutShallow    = 1024
+)
 
 var (
 	errHoldoutFetchProtocol = invalid("smart HTTPS upload-pack protocol")
@@ -21,8 +26,16 @@ var (
 	errHoldoutFetchBytes    = fmt.Errorf("%w: smart HTTPS response body bytes", ErrTooLarge)
 )
 
-// FetchHoldoutPack requests pin as the only want over Git smart HTTPS v0 with
-// side-band-64k. repoURL and authorization (the full Authorization value,
+// HoldoutPack carries preflighted pack bytes and the server-declared shallow
+// commit IDs needed by strict unpacking in a fresh local repository.
+type HoldoutPack struct {
+	Pack    []byte
+	Shallow []string
+}
+
+// FetchHoldoutPack uses Git smart HTTPS v0 with side-band-64k. It requests the
+// pin directly when permitted, or a shallow window from advertised HEAD.
+// repoURL and authorization (the full Authorization value,
 // optionally empty) must come from a trusted caller. roots is nil for system
 // trust or a caller-supplied TLS root pool. The client uses no proxy or redirects.
 //
@@ -31,7 +44,7 @@ var (
 // a separate limit. Pack and inflated limits apply independently in preflight.
 // The returned bytes still require bounded ingestion and pin verification:
 // preflight checks framing and sizes without reconstructing object identities.
-func FetchHoldoutPack(ctx context.Context, repoURL, authorization, pin string, roots *x509.CertPool, responseBytes int64, limits HoldoutPackLimits) ([]byte, error) {
+func FetchHoldoutPack(ctx context.Context, repoURL, authorization, pin string, roots *x509.CertPool, responseBytes int64, limits HoldoutPackLimits) (*HoldoutPack, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -40,7 +53,7 @@ func FetchHoldoutPack(ctx context.Context, repoURL, authorization, pin string, r
 		repo.User != nil || repo.ForceQuery || repo.RawQuery != "" || repo.Fragment != "" {
 		return nil, invalid("holdout repository URL")
 	}
-	if !holdoutSHA1(pin) || pin == strings.Repeat("0", 40) || responseBytes <= 0 {
+	if !validHoldoutID(pin) || responseBytes <= 0 {
 		return nil, invalid("holdout fetch pin or response limit")
 	}
 
@@ -65,20 +78,32 @@ func FetchHoldoutPack(ctx context.Context, repoURL, authorization, pin string, r
 	if err != nil {
 		return nil, err
 	}
-	err = readHoldoutAdvertisement(advertisement, pin)
+	wantID, depth, err := readHoldoutAdvertisement(advertisement, pin)
 	_ = advertisement.Close()
 	if err != nil {
 		return nil, err
 	}
 
-	want := "want " + pin + " side-band-64k\n"
-	request := fmt.Sprintf("%04x%s00000009done\n", len(want)+4, want)
+	want := "want " + wantID + " side-band-64k"
+	var deepen string
+	if depth > 0 {
+		want += " shallow"
+		deepen = holdoutPktLine(fmt.Sprintf("deepen %d\n", depth))
+	}
+	request := holdoutPktLine(want+"\n") + deepen + "00000009done\n"
 	body, err := holdoutUploadRequest(ctx, client, http.MethodPost, repo.JoinPath(holdoutUploadPack), authorization, request, "result", &responseBytes)
 	if err != nil {
 		return nil, err
 	}
-	defer body.Close()
+	defer func() { _ = body.Close() }()
 	reader := &holdoutPackets{src: body}
+	var shallow []string
+	if depth > 0 {
+		shallow, err = readHoldoutShallow(reader, wantID, depth)
+		if err != nil {
+			return nil, err
+		}
+	}
 	nak, flush, err := reader.next()
 	if err != nil {
 		return nil, err
@@ -86,7 +111,40 @@ func FetchHoldoutPack(ctx context.Context, repoURL, authorization, pin string, r
 	if flush || string(nak) != "NAK\n" {
 		return nil, errHoldoutFetchProtocol
 	}
-	return PreflightHoldoutPack(ctx, &holdoutSideband{packets: reader}, limits)
+	pack, err := PreflightHoldoutPack(ctx, &holdoutSideband{packets: reader}, limits)
+	if err != nil {
+		return nil, err
+	}
+	return &HoldoutPack{Pack: pack, Shallow: shallow}, nil
+}
+
+func holdoutPktLine(payload string) string {
+	return fmt.Sprintf("%04x%s", len(payload)+4, payload)
+}
+
+func readHoldoutShallow(packets *holdoutPackets, wantID string, depth int) ([]string, error) {
+	var ids []string
+	seen := make(map[string]bool)
+	for {
+		data, flush, err := packets.next()
+		if err != nil {
+			return nil, err
+		}
+		if flush {
+			return ids, nil
+		}
+		// A cold client supplied no shallow IDs, so unshallow is invalid.
+		id, ok := strings.CutPrefix(strings.TrimSuffix(string(data), "\n"), "shallow ")
+		if !ok || !validHoldoutID(id) || seen[id] || len(ids) == maxHoldoutShallow || (depth == 1 && id != wantID) {
+			return nil, errHoldoutFetchProtocol
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+}
+
+func validHoldoutID(id string) bool {
+	return holdoutSHA1(id) && id != "0000000000000000000000000000000000000000"
 }
 
 func holdoutSHA1(id string) bool {
@@ -223,61 +281,86 @@ func (p *holdoutPackets) end() error {
 	}
 }
 
-func readHoldoutAdvertisement(src io.Reader, pin string) error {
+func readHoldoutAdvertisement(src io.Reader, pin string) (wantID string, depth int, err error) {
 	packets := &holdoutPackets{src: src}
 	service, flush, err := packets.next()
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	if flush || string(service) != "# service=git-upload-pack\n" {
-		return errHoldoutFetchProtocol
+		return "", 0, errHoldoutFetchProtocol
 	}
 	if _, flush, err := packets.next(); err != nil || !flush {
 		if err != nil {
-			return err
+			return "", 0, err
 		}
-		return errHoldoutFetchProtocol
+		return "", 0, errHoldoutFetchProtocol
 	}
 
-	var advertised, allowUnadvertised, sideband bool
-	for first := true; ; first = false {
+	var advertised, allowTip, allowReachable, sideband, shallow bool
+	var head string
+	for i := 0; ; i++ {
 		data, flush, err := packets.next()
 		if err != nil {
-			return err
+			return "", 0, err
 		}
 		if flush {
 			break
 		}
 		line := strings.TrimSuffix(string(data), "\n")
 		ref, capabilities, hasCapabilities := strings.Cut(line, "\x00")
-		if hasCapabilities != first {
-			return errHoldoutFetchProtocol
+		if i == maxHoldoutRefs || hasCapabilities != (i == 0) {
+			return "", 0, errHoldoutFetchProtocol
 		}
 		id, name, ok := strings.Cut(ref, " ")
 		if !ok || !holdoutSHA1(id) || name == "" || strings.ContainsAny(name, " \t\r\n\x00") {
-			return errHoldoutFetchProtocol
+			return "", 0, errHoldoutFetchProtocol
+		}
+		if name == "HEAD" {
+			if head != "" || !validHoldoutID(id) {
+				return "", 0, errHoldoutFetchProtocol
+			}
+			head = id
 		}
 		advertised = advertised || id == pin
 		for _, capability := range strings.Fields(capabilities) {
 			switch capability {
 			case "side-band-64k":
 				sideband = true
-			case "allow-tip-sha1-in-want", "allow-reachable-sha1-in-want":
-				allowUnadvertised = true
+			case "allow-tip-sha1-in-want":
+				allowTip = true
+			case "allow-reachable-sha1-in-want":
+				allowReachable = true
+			case "shallow":
+				shallow = true
 			default:
 				if strings.HasPrefix(capability, "object-format=") && capability != "object-format=sha1" {
-					return errHoldoutFetchProtocol
+					return "", 0, errHoldoutFetchProtocol
 				}
 			}
 		}
 	}
 	if err := packets.end(); err != nil {
-		return err
+		return "", 0, err
 	}
-	if !sideband || !(advertised || allowUnadvertised) {
-		return errHoldoutFetchProtocol
+	if !sideband {
+		return "", 0, errHoldoutFetchProtocol
 	}
-	return nil
+	if advertised || allowReachable {
+		if shallow {
+			return pin, 1, nil
+		}
+		return pin, 0, nil
+	}
+	if shallow && head != "" {
+		return head, holdoutFallbackDepth, nil
+	}
+	// Legacy servers can permit an unadvertised tip, but that capability
+	// alone says nothing about an ancestor of the current HEAD.
+	if !shallow && allowTip {
+		return pin, 0, nil
+	}
+	return "", 0, errHoldoutFetchProtocol
 }
 
 type holdoutSideband struct {

@@ -3,8 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,11 +77,12 @@ func fixturePack(t *testing.T) (pack, disconnected []byte, pin, blob, tag string
 }
 
 // Use the real preflight seam before passing exact bytes to local Git.
-func localFetch(pack []byte) func(context.Context, request) ([]byte, error) {
-	return func(ctx context.Context, _ request) ([]byte, error) {
-		return evalartifact.PreflightHoldoutPack(ctx, bytes.NewReader(pack), evalartifact.HoldoutPackLimits{
+func localFetch(pack []byte) func(context.Context, request) (*evalartifact.HoldoutPack, error) {
+	return func(ctx context.Context, _ request) (*evalartifact.HoldoutPack, error) {
+		checked, err := evalartifact.PreflightHoldoutPack(ctx, bytes.NewReader(pack), evalartifact.HoldoutPackLimits{
 			PackBytes: 1 << 20, Entries: 32, ObjectBytes: 4096, InflatedBytes: 16 << 10,
 		})
+		return &evalartifact.HoldoutPack{Pack: checked}, err
 	}
 }
 
@@ -167,7 +172,7 @@ func TestAcquireRequiresEmptyWorkspace(t *testing.T) {
 	if err := os.Symlink(root, link); err != nil {
 		t.Fatal(err)
 	}
-	fetch := func(context.Context, request) ([]byte, error) {
+	fetch := func(context.Context, request) (*evalartifact.HoldoutPack, error) {
 		t.Error("invalid workspace reached fetch")
 		return nil, errors.New("test fixture")
 	}
@@ -176,7 +181,7 @@ func TestAcquireRequiresEmptyWorkspace(t *testing.T) {
 			t.Errorf("acquire status %d, want workspace failure", got)
 		}
 	}
-	if got, err := os.ReadFile(foreign); err != nil || string(got) != "keep" {
+	if got, err := os.ReadFile(foreign); err != nil || string(got) != "keep" { //nolint:gosec // Fixed file under the test workspace.
 		t.Fatal("refused workspace was changed")
 	}
 }
@@ -185,8 +190,8 @@ func TestAcquireReservesWorkspace(t *testing.T) {
 	root := t.TempDir()
 	req := request{sha: "0123456789abcdef0123456789abcdef01234567"}
 	failure := errors.New("fixture fetch failed")
-	got := acquire(t.Context(), root, req, func(ctx context.Context, req request) ([]byte, error) {
-		got := acquire(ctx, root, req, func(context.Context, request) ([]byte, error) {
+	got := acquire(t.Context(), root, req, func(ctx context.Context, req request) (*evalartifact.HoldoutPack, error) {
+		got := acquire(ctx, root, req, func(context.Context, request) (*evalartifact.HoldoutPack, error) {
 			t.Error("second acquisition reached fetch")
 			return nil, failure
 		})
@@ -200,5 +205,96 @@ func TestAcquireReservesWorkspace(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
 		t.Fatal("fetch failure left partial output")
+	}
+}
+
+func TestAcquireShallowGitHistory(t *testing.T) {
+	dir := t.TempDir()
+	fixtureGit(t, dir, "", "init", "--bare", "--initial-branch=main", "--object-format=sha1", "--template=")
+	var commits []string
+	var parent string
+	for i := range 34 {
+		blob := strings.TrimSpace(string(fixtureGit(t, dir, fmt.Sprintf("version %d\n", i), "hash-object", "-w", "--stdin")))
+		tree := strings.TrimSpace(string(fixtureGit(t, dir, "100644 blob "+blob+"\tfixture.txt\n", "mktree")))
+		body := fmt.Sprintf("tree %s\n%sauthor Test <test@example.test> 1 +0000\ncommitter Test <test@example.test> 1 +0000\n\nfixture\n", tree, parent)
+		id := strings.TrimSpace(string(fixtureGit(t, dir, body, "hash-object", "-w", "-t", "commit", "--stdin")))
+		commits = append(commits, id)
+		parent = "parent " + id + "\n"
+	}
+
+	for _, tc := range []struct {
+		name         string
+		pin, head    int
+		entries      uint32
+		reachable    bool
+		omitBoundary bool
+		want         status
+	}{
+		{"advertised pin with history", 33, 33, 3, false, false, success},
+		{"undeclared missing parent", 33, 33, 3, false, true, ingestFailed},
+		{"advanced HEAD at depth boundary", 2, 33, 100, false, false, success},
+		{"advanced HEAD beyond depth boundary", 1, 33, 100, false, false, ingestFailed},
+		{"reachable SHA capability", 1, 33, 3, true, false, success},
+		{"pack entry bound", 2, 33, 3, false, false, fetchFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixtureGit(t, dir, "", "update-ref", "refs/heads/main", commits[tc.head])
+			fixtureGit(t, dir, "", "config", "uploadpack.allowReachableSHA1InWant", fmt.Sprint(tc.reachable))
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.RequestURI() {
+				case "GET /info/refs?service=git-upload-pack":
+					w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+					out, err := git(r.Context(), dir, nil, "upload-pack", "--stateless-rpc", "--advertise-refs", ".").Output()
+					if err != nil {
+						t.Errorf("advertise Git fixture: %v", err)
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					_, _ = io.WriteString(w, "001e# service=git-upload-pack\n0000")
+					_, _ = w.Write(out)
+				case "POST /git-upload-pack":
+					w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+					out, err := git(r.Context(), dir, r.Body, "upload-pack", "--stateless-rpc", ".").Output()
+					if err != nil {
+						t.Errorf("serve Git fixture: %v", err)
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					_, _ = w.Write(out)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(server.Close)
+			roots := x509.NewCertPool()
+			roots.AddCert(server.Certificate())
+			root := t.TempDir()
+			req := request{repoURL: server.URL, sha: commits[tc.pin]}
+			got := acquire(t.Context(), root, req, func(ctx context.Context, req request) (*evalartifact.HoldoutPack, error) {
+				fetched, err := evalartifact.FetchHoldoutPack(ctx, req.repoURL, req.authorization, req.sha, roots, 1<<20,
+					evalartifact.HoldoutPackLimits{PackBytes: 1 << 20, Entries: tc.entries, ObjectBytes: 4096, InflatedBytes: 64 << 10})
+				if err == nil && tc.omitBoundary {
+					fetched.Shallow = nil
+				}
+				return fetched, err
+			})
+			if got != tc.want {
+				t.Fatalf("acquire status %d, want %d", got, tc.want)
+			}
+			if got != success {
+				if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+					t.Fatal("failed acquisition left partial output")
+				}
+				return
+			}
+			published := filepath.Join(root, "git")
+			if _, err := os.Lstat(filepath.Join(published, "shallow")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("shallow file should be transient")
+			}
+			gotFile := fixtureGit(t, published, "", "cat-file", "blob", req.sha+":fixture.txt")
+			if string(gotFile) != fmt.Sprintf("version %d\n", tc.pin) {
+				t.Fatal("acquisition did not publish the pinned tree")
+			}
+		})
 	}
 }
