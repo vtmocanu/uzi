@@ -1,0 +1,209 @@
+package evalartifact
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha1" //nolint:gosec // Git SHA-1 object IDs are the wire format.
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func holdoutFixturePack(t *testing.T) (pin string, pack []byte, limits HoldoutPackLimits) {
+	t.Helper()
+	blob := []byte("hello\n")
+	blobID := holdoutFixtureID("blob", blob)
+	tree := append([]byte("100644 hello.txt\x00"), blobID[:]...)
+	treeID := holdoutFixtureID("tree", tree)
+	commit := fmt.Appendf(nil, "tree %x\nauthor Test <test@example.com> 1 +0000\ncommitter Test <test@example.com> 1 +0000\n\nfixture\n", treeID)
+	commitID := holdoutFixtureID("commit", commit)
+	pack = packet(2, 3,
+		packedObject(t, commitObject, len(commit), nil, commit),
+		packedObject(t, treeObject, len(tree), nil, tree),
+		packedObject(t, blobObject, len(blob), nil, blob),
+	)
+	return fmt.Sprintf("%x", commitID), pack, HoldoutPackLimits{
+		PackBytes: len(pack), Entries: 3, ObjectBytes: uint64(len(commit)),
+		InflatedBytes: uint64(len(commit) + len(tree) + len(blob)),
+	}
+}
+
+func holdoutFixtureID(kind string, data []byte) [20]byte {
+	return sha1.Sum(append(fmt.Appendf(nil, "%s %d\x00", kind, len(data)), data...)) //nolint:gosec // Git object ID.
+}
+
+func holdoutFixtureLine(payload string) string {
+	return fmt.Sprintf("%04x%s", len(payload)+4, payload)
+}
+
+func holdoutFixtureAdvertisement(pin, caps string) string {
+	return holdoutFixtureLine("# service=git-upload-pack\n") + "0000" +
+		holdoutFixtureLine(pin+" HEAD\x00"+caps+"\n") + "0000"
+}
+
+func holdoutFixtureServer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *x509.CertPool) {
+	t.Helper()
+	server := httptest.NewTLSServer(handler)
+	t.Cleanup(server.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	return server, roots
+}
+
+func TestFetchHoldoutPackColdHTTPS(t *testing.T) {
+	pin, pack, limits := holdoutFixturePack(t)
+	const auth = "Basic Zml4dHVyZTpwYXNzd29yZA=="
+	advertisement := holdoutFixtureAdvertisement(pin, "side-band-64k object-format=sha1")
+	// Split the pack and put progress between its pieces. The raw pack, object
+	// count, largest object and aggregate inflation are identical in every case.
+	start := "0008NAK\n" + holdoutFixtureLine("\x01"+string(pack[:12]))
+	end := holdoutFixtureLine("\x01"+string(pack[12:])) + "0000"
+	progress := holdoutFixtureLine("\x02counting objects\n")
+	exact := int64(len(advertisement) + len(start) + len(progress) + len(end))
+	for _, tc := range []struct {
+		name       string
+		progress   string
+		budget     int64
+		advertOnly bool
+	}{
+		{"exact cumulative budget", progress, exact, false},
+		{"overflow by one at final flush", progress, exact - 1, false},
+		{"progress exhausts transport budget", strings.Repeat(progress, 128), exact, false},
+		{"discovery exhausts transport budget", progress, int64(len(advertisement) - 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server, roots := holdoutFixtureServer(t, func(w http.ResponseWriter, r *http.Request) {
+				step := requests.Add(1)
+				if r.TLS == nil || r.Header.Get("Authorization") != auth ||
+					r.Header.Get("Git-Protocol") != "version=0" || r.Header.Get("Accept-Encoding") != "identity" {
+					t.Error("unexpected TLS or request headers")
+				}
+				switch r.Method + " " + r.URL.RequestURI() {
+				case "GET /repo.git/info/refs?service=git-upload-pack":
+					if step != 1 {
+						t.Error("discovery was not the first request")
+					}
+					w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+					// Flush before writing so net/http cannot supply Content-Length.
+					w.(http.Flusher).Flush()
+					_, _ = io.WriteString(w, advertisement)
+				case "POST /repo.git/git-upload-pack":
+					data, err := io.ReadAll(r.Body)
+					want := holdoutFixtureLine("want "+pin+" side-band-64k\n") + "00000009done\n"
+					if step != 2 || err != nil || string(data) != want ||
+						r.Header.Get("Content-Type") != "application/x-git-upload-pack-request" {
+						t.Error("unexpected upload-pack request")
+					}
+					w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+					_, _ = io.WriteString(w, start)
+					w.(http.Flusher).Flush()
+					_, _ = io.WriteString(w, tc.progress)
+					_, _ = io.WriteString(w, end)
+				default:
+					t.Error("unexpected fetch path")
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			got, err := FetchHoldoutPack(t.Context(), server.URL+"/repo.git", auth, pin, roots, tc.budget, limits)
+			if tc.name == "exact cumulative budget" {
+				if err != nil || !bytes.Equal(got, pack) {
+					t.Fatalf("got %d bytes and %v, want original %d bytes", len(got), err, len(pack))
+				}
+			} else if got != nil || !errors.Is(err, errHoldoutFetchBytes) {
+				t.Fatalf("got %d bytes and %v, want transport budget failure", len(got), err)
+			}
+			wantRequests := int32(2)
+			if tc.advertOnly {
+				wantRequests = 1
+			}
+			if count := requests.Load(); count != wantRequests {
+				t.Fatalf("sent %d requests, want %d", count, wantRequests)
+			}
+		})
+	}
+}
+
+func TestFetchHoldoutPackRejectsUnsupportedProtocol(t *testing.T) {
+	pin, pack, limits := holdoutFixturePack(t)
+	advertisement := holdoutFixtureAdvertisement(pin, "side-band-64k")
+	result := "0008NAK\n" + holdoutFixtureLine("\x01"+string(pack)) + "0000"
+	for _, tc := range []struct {
+		name, advert, response string
+	}{
+		{"v2", "000eversion 2\n0000", result},
+		{"sha256", holdoutFixtureAdvertisement(pin, "side-band-64k object-format=sha256"), result},
+		{"pin unavailable", holdoutFixtureAdvertisement(strings.Repeat("1", 40), "side-band-64k"), result},
+		{"sideband unavailable", holdoutFixtureAdvertisement(pin, "side-band"), result},
+		{"advertisement trailing byte", advertisement + "x", result},
+		{"raw pack", advertisement, "0008NAK\n" + string(pack)},
+		{"server error", advertisement, "0008NAK\n" + holdoutFixtureLine("\x03secret diagnostic") + "0000"},
+		{"unsupported delimiter", advertisement, result[:len(result)-4] + "0001"},
+		{"missing flush", advertisement, result[:len(result)-4]},
+		{"trailing payload", advertisement, result + "x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, roots := holdoutFixtureServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+					_, _ = io.WriteString(w, tc.advert)
+					return
+				}
+				w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+				_, _ = io.WriteString(w, tc.response)
+			})
+			got, err := FetchHoldoutPack(t.Context(), server.URL, "", pin, roots, 4096, limits)
+			if got != nil || !errors.Is(err, ErrInvalid) || strings.Contains(err.Error(), "secret diagnostic") {
+				t.Fatalf("got %d bytes and %v, want fixed invalid artifact error", len(got), err)
+			}
+		})
+	}
+}
+
+func TestFetchHoldoutPackRejectsRedirect(t *testing.T) {
+	pin, _, limits := holdoutFixturePack(t)
+	for _, phase := range []string{http.MethodGet, http.MethodPost} {
+		t.Run(phase, func(t *testing.T) {
+			server, roots := holdoutFixtureServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/redirect-target" {
+					t.Error("followed redirect")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if r.Method == phase {
+					w.Header().Set("Location", "/redirect-target")
+					w.WriteHeader(http.StatusTemporaryRedirect)
+					return
+				}
+				w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+				_, _ = io.WriteString(w, holdoutFixtureAdvertisement(pin, "side-band-64k"))
+			})
+			got, err := FetchHoldoutPack(t.Context(), server.URL, "Bearer fixture-secret", pin, roots, 4096, limits)
+			if got != nil || !errors.Is(err, errHoldoutFetchHTTP) {
+				t.Fatalf("got %d bytes and %v, want fixed response error", len(got), err)
+			}
+		})
+	}
+}
+
+func TestFetchHoldoutPackCancelsBodyRead(t *testing.T) {
+	pin, _, limits := holdoutFixturePack(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	server, roots := holdoutFixtureServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+		w.(http.Flusher).Flush()
+		cancel()
+		<-r.Context().Done()
+	})
+	got, err := FetchHoldoutPack(ctx, server.URL, "", pin, roots, 4096, limits)
+	if got != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %d bytes and %v, want context cancellation", len(got), err)
+	}
+}
