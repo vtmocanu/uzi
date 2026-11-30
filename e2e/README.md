@@ -390,13 +390,15 @@ headers, not the rows.
 | 75 | codex-rate-limit-meters | gitlab | no | PRD #1209: per-account Codex rate-limit meters (seeded snapshot row -> /me) |
 | 76 | compose-web-dns | any | no | Compose web re-resolves API DNS for REST and WebSocket |
 | 77 | run-env-vars | gitlab | no | PRD #4416 M2: repo run variables reach a run on both harnesses; the secret value never leaves the vault path (stub) |
-| 78 | eval-zero-forge-writes | gitlab | no | Evals core (#4809): a two-candidate eval completes with patches and performs zero forge writes (stub) |
+| 78 | eval-zero-forge-writes | gitlab | no | Evals core (#4809): both eval trials finish with patches and perform zero forge writes (stub) |
 
 <!-- registry:end -->
 
 Phase 78 (`eval-zero-forge-writes`) checks that one two-candidate stub eval (one trial per
 candidate) makes no forge write that the fake forge, the fakeremote bares or the forge-fake log
-can observe during a bounded window. It requires both trials to complete with a patch, and compares
+can observe during a bounded window. It requires both trials to complete with a patch. The eval
+then waits for grading because the stub has no grader and grade admission is disabled. The phase
+cancels the eval inside the observation window and deletes it during teardown. It compares
 five legs across a window bracketed by two `GET /_e2e-window-*` markers: (a) the fake forge's
 recorded state plus its `receivePackPosts` counter, (b) every ref in every fakeremote bare,
 (c) a ref-update journal, (d) the forge-fake log between the markers scanned with
