@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -17,6 +18,8 @@ import (
 func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
 	h, _, pool := cliLiveDB(t)
 	h.cfg.WorkerHostingEnabled = true
+	h.cfg.ControllerTokenSHA256 = jointoken.Hash(testControllerToken)
+	h.cfg.ForgeAllowedBaseURLs = []string{"https://forge.e2e"}
 	h.evalSvc = evalsvc.New(pool, nil, nil)
 	router := controllerRoutes(h)
 	ctx := t.Context()
@@ -24,6 +27,11 @@ func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
 	owner := cliSeedUser(t, pool, false)
 	ownerToken := cliMintToken(t, pool, owner, "user")
 	repo := cliSeedOwnedRepo(t, pool, owner)
+	sourceCiphertext, err := h.box.Seal([]byte("synthetic-fetch-authorization"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliMustExec(t, pool, `UPDATE forge_connections SET token_ciphertext=$2 WHERE user_id=$1`, owner, sourceCiphertext)
 	id := uuid.New()
 	digest := "sha256:" + strings.ReplaceAll(id.String()+uuid.NewString(), "-", "")
 	var originalSetting string
@@ -31,6 +39,8 @@ func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		cliMustExec(t, pool, `DELETE FROM eval_holdout_provisions WHERE attempt_id IN
+			(SELECT id FROM eval_holdout_attempts WHERE eval_id=$1)`, id)
 		cliMustExec(t, pool, `DELETE FROM eval_holdout_attempts WHERE eval_id=$1`, id)
 		cliMustExec(t, pool, `DELETE FROM evals WHERE id=$1`, id)
 		cliMustExec(t, pool, `DELETE FROM runs WHERE user_id=$1`, owner)
@@ -59,19 +69,72 @@ func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT id FROM eval_holdout_attempts WHERE eval_id=$1`, id).Scan(&attempt); err != nil {
 		t.Fatal(err)
 	}
-	placement, err := h.evalSvc.ReserveHoldoutPlacement(ctx, attempt, evalsvc.HoldoutPlacementProfile)
-	if err != nil {
-		t.Fatal(err)
+	controlPath := "/api/controller/holdouts/" + attempt.String()
+	control := func(endpoint string, body any, result any, want int) {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, controlPath+endpoint, strings.NewReader(string(raw)))
+		req.Header.Set("Authorization", "Bearer "+testControllerToken)
+		req.Header.Set(holdoutControllerCapabilityHeader, evalsvc.HoldoutPlacementProfile)
+		req.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		if response.Code != want || response.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("controller %s status %d, want %d", endpoint, response.Code, want)
+		}
+		if result != nil {
+			if err := json.Unmarshal(response.Body.Bytes(), result); err != nil {
+				t.Fatal("invalid controller response")
+			}
+		}
 	}
-
-	holdoutToken, holdoutHash, err := jointoken.Generate()
-	if err != nil {
-		t.Fatal(err)
+	var provision evalsvc.HoldoutProvision
+	control("/provision", map[string]string{"namespace": "holdout-workers"}, &provision, http.StatusOK)
+	if provision.RunID == nil || provision.WorkerID == nil {
+		t.Fatal("controller did not reserve dedicated placement")
 	}
-	const uid = "trusted-pod-uid"
-	cliMustExec(t, pool, `UPDATE eval_holdout_attempts SET
-		pod_uid=$2,join_token_hash=$3,prepared_image_digest=$4,profile_verified_at=clock_timestamp() WHERE id=$1`,
-		attempt, uid, holdoutHash, digest)
+	placement := evalsvc.HoldoutPlacement{RunID: *provision.RunID, WorkerID: *provision.WorkerID}
+	transition := func(action string, extra map[string]any, result any, want int) {
+		t.Helper()
+		body := map[string]any{"action": action, "revision": provision.Revision}
+		for key, value := range extra {
+			body[key] = value
+		}
+		control("/transition", body, result, want)
+	}
+	var authorized evalsvc.HoldoutCreateAuthorization
+	transition("authorize", map[string]any{"resource": "secret"}, &authorized, http.StatusOK)
+	if authorized.JoinToken == "" {
+		t.Fatal("Secret create was not granted one-shot identity")
+	}
+	holdoutToken := authorized.JoinToken
+	provision = authorized.HoldoutProvision
+	transition("authorize", map[string]any{"resource": "secret"}, nil, http.StatusConflict)
+	transition("observe", map[string]any{"observation": evalsvc.HoldoutCreateObservation{
+		Resource: evalsvc.HoldoutProvisionSecret, Outcome: evalsvc.HoldoutCreateSucceeded, UID: "trusted-secret-uid",
+	}}, &provision, http.StatusOK)
+	authorized = evalsvc.HoldoutCreateAuthorization{}
+	transition("authorize", map[string]any{"resource": "pod"}, &authorized, http.StatusOK)
+	if authorized.JoinToken != "" {
+		t.Fatal("pod create response repeated join material")
+	}
+	provision = authorized.HoldoutProvision
+	const uid, node = "trusted-pod-uid", "trusted-node"
+	transition("observe", map[string]any{"observation": evalsvc.HoldoutCreateObservation{
+		Resource: evalsvc.HoldoutProvisionPod, Outcome: evalsvc.HoldoutCreateSucceeded, UID: uid, NodeName: node,
+	}}, &provision, http.StatusOK)
+	evidence := evalsvc.HoldoutProfileEvidence{
+		PodUID: uid, NodeName: node, ObservedAt: time.Now().UTC(), ImageDigest: digest, LocalImageID: digest,
+		Rootless: true, Preloaded: true, OuterCgroupEnforced: true, CgroupControlsHidden: true,
+		CPUMillis: 1000, MemoryBytes: 2 << 30, PIDs: 128, ScratchBytes: 512 << 20, StageBytes: 256 << 20,
+	}
+	rootful := evidence
+	rootful.Rootless = false
+	transition("bind", map[string]any{"profile": rootful}, nil, http.StatusBadRequest)
+	transition("bind", map[string]any{"profile": evidence}, &provision, http.StatusOK)
 
 	composeToken, composeHash, err := jointoken.Generate()
 	if err != nil {
@@ -110,9 +173,13 @@ func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
 	call(http.MethodPost, "/claim", holdoutToken, uid, "", "", uuid.New(), placement.WorkerID, http.StatusUnauthorized)
 	call(http.MethodPost, "/claim", holdoutToken, uid, "", "", placement.RunID, uuid.New(), http.StatusUnauthorized)
 	rec = call(http.MethodPost, "/claim", holdoutToken, uid, "", "", placement.RunID, placement.WorkerID, http.StatusOK)
-	var claimed evalsvc.HoldoutClaim
+	var claimed struct {
+		evalsvc.HoldoutClaim
+		Source holdoutFetchSource `json:"source"`
+	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &claimed); err != nil || claimed.ClaimGeneration != 1 ||
-		claimed.RunID != placement.RunID || claimed.BaseSHA != strings.Repeat("2", 40) {
+		claimed.RunID != placement.RunID || claimed.BaseSHA != strings.Repeat("2", 40) ||
+		claimed.Source.RepoURL != "https://forge.e2e/g/r.git" || !strings.HasPrefix(claimed.Source.Authorization, "Basic ") {
 		t.Fatal("claim omitted its pinned coordinates")
 	}
 
@@ -130,6 +197,16 @@ func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
 	result := `{"verdict":"red","elapsed_ms":23}`
 	call(http.MethodPost, "/result", holdoutToken, uid, "1", result, placement.RunID, placement.WorkerID, http.StatusNoContent)
 	call(http.MethodPost, "/result", holdoutToken, uid, "1", result, placement.RunID, placement.WorkerID, http.StatusConflict)
+
+	transition("stop", nil, &provision, http.StatusOK)
+	transition("process_stopped", map[string]any{"pod_uid": uid, "node_name": node}, &provision, http.StatusOK)
+	cleanup := evalsvc.HoldoutCleanupEvidence{
+		PodUID: uid, NodeName: node, PodTerminated: true, SecretUID: "trusted-secret-uid", JoinRemoved: true,
+	}
+	transition("cleanup", map[string]any{"cleanup": cleanup}, nil, http.StatusConflict)
+	cleanup.VolumesRemoved = true
+	transition("cleanup", map[string]any{"cleanup": cleanup}, &provision, http.StatusOK)
+	call(http.MethodGet, "/bundle", holdoutToken, uid, "1", "", placement.RunID, placement.WorkerID, http.StatusUnauthorized)
 
 	rec = bearerReq(router, http.MethodGet, ownerPath, ownerToken)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"verification":"red"`) ||

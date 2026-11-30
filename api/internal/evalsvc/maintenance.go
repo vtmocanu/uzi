@@ -51,6 +51,7 @@ func (s *Service) Maintain(ctx context.Context) error {
 		ORDER BY e.finished_at,e.id LIMIT $3`
 	return errors.Join(
 		s.expireHoldoutCiphertext(ctx),
+		s.maintainHoldoutCustody(ctx),
 		s.maintainPage(ctx, gradeReconciliationPage, &s.maintenance.grades, s.reconcileGrade),
 		s.maintainPage(ctx, progress, &s.maintenance.progress, s.Advance),
 		s.maintainPage(ctx, expiry, &s.maintenance.expiry, s.expireArtifacts),

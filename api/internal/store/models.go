@@ -579,6 +579,25 @@ type EvalHoldoutPolicyGeneration struct {
 	Generation int64  `json:"generation"`
 }
 
+type EvalHoldoutProvision struct {
+	AttemptID      uuid.UUID          `json:"attempt_id"`
+	Namespace      string             `json:"namespace"`
+	RunID          pgtype.UUID        `json:"run_id"`
+	WorkerID       pgtype.UUID        `json:"worker_id"`
+	ImageDigest    string             `json:"image_digest"`
+	Revision       int64              `json:"revision"`
+	SecretCreate   string             `json:"secret_create"`
+	SecretUid      string             `json:"secret_uid"`
+	PodCreate      string             `json:"pod_create"`
+	PodUid         string             `json:"pod_uid"`
+	NodeName       string             `json:"node_name"`
+	Bound          bool               `json:"bound"`
+	Stopping       bool               `json:"stopping"`
+	ProcessStopped bool               `json:"process_stopped"`
+	Stopped        bool               `json:"stopped"`
+	CleanedAt      pgtype.Timestamptz `json:"cleaned_at"`
+}
+
 type EvalHoldoutResult struct {
 	AttemptID uuid.UUID          `json:"attempt_id"`
 	Verdict   string             `json:"verdict"`

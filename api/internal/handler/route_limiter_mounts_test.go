@@ -834,6 +834,9 @@ var wantRouteMounts = []routeMount{
 	// attempt-bound identity. Neither surface carries a per-user limiter.
 	{"GET", "/api/controller/holdouts", noLimiter},
 	{"POST", "/api/controller/holdouts/{attemptID}/reserve", noLimiter},
+	{"GET", "/api/controller/holdouts/{attemptID}/provision", noLimiter},
+	{"POST", "/api/controller/holdouts/{attemptID}/provision", noLimiter},
+	{"POST", "/api/controller/holdouts/{attemptID}/transition", noLimiter},
 	{"GET", "/api/holdout-worker/{attemptID}/bundle", noLimiter},
 	{"POST", "/api/holdout-worker/{attemptID}/claim", noLimiter},
 	{"POST", "/api/holdout-worker/{attemptID}/launch", noLimiter},

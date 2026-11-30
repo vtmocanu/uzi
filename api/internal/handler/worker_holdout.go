@@ -2,9 +2,13 @@ package handler
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"net/http"
+	"net/url"
+	"path"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -81,7 +85,48 @@ func (h *Handler) holdoutWorkerClaim(w http.ResponseWriter, r *http.Request) {
 		writeHoldoutWorkerError(w, err)
 		return
 	}
-	httpx.JSON(w, http.StatusOK, claim)
+	source, err := h.holdoutSource(r, claim.RunID)
+	if err != nil {
+		writeHoldoutWorkerError(w, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, struct {
+		evalsvc.HoldoutClaim
+		Source holdoutFetchSource `json:"source"`
+	}{HoldoutClaim: claim, Source: source})
+}
+
+type holdoutFetchSource struct {
+	RepoURL       string `json:"repo_url"`
+	Authorization string `json:"authorization"`
+}
+
+// Resolve only the registered repository behind this committed claim. The
+// acquisition helper accepts HTTPS and rejects redirects.
+func (h *Handler) holdoutSource(r *http.Request, runID uuid.UUID) (holdoutFetchSource, error) {
+	rc, err := h.q.GetRunClaimContext(r.Context(), runID)
+	if err != nil || h.box == nil || !h.cfg.ForgeBaseURLAllowed(rc.BaseUrl) {
+		return holdoutFetchSource{}, evalsvc.ErrHoldoutUnavailable
+	}
+	base, baseErr := url.Parse(rc.BaseUrl)
+	repo, repoErr := url.Parse(rc.RepoWebUrl)
+	if baseErr != nil || repoErr != nil || repo.Scheme != "https" || base.Scheme != "https" ||
+		!strings.EqualFold(repo.Host, base.Host) || repo.User != nil || repo.RawQuery != "" ||
+		repo.ForceQuery || repo.Fragment != "" || path.Clean(repo.Path) != repo.Path ||
+		!strings.HasPrefix(repo.Path, strings.TrimSuffix(base.Path, "/")+"/") ||
+		rc.BotUsername == "" || strings.Contains(rc.BotUsername, ":") {
+		return holdoutFetchSource{}, evalsvc.ErrHoldoutUnavailable
+	}
+	pat, err := h.box.Open(rc.TokenCiphertext)
+	if err != nil || len(pat) == 0 {
+		return holdoutFetchSource{}, evalsvc.ErrHoldoutUnavailable
+	}
+	repo.Path += ".git"
+	repo.RawPath = ""
+	return holdoutFetchSource{
+		RepoURL:       repo.String(),
+		Authorization: "Basic " + base64.StdEncoding.EncodeToString([]byte(rc.BotUsername+":"+string(pat))),
+	}, nil
 }
 
 func (h *Handler) holdoutWorkerBundle(w http.ResponseWriter, r *http.Request) {

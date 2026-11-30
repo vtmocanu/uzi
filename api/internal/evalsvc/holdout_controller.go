@@ -2,6 +2,8 @@ package evalsvc
 
 import (
 	"context"
+	"errors"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -44,7 +46,7 @@ func (s *Service) ListHoldoutControllerWork(ctx context.Context, profile string,
 		  AND ((a.run_id IS NOT NULL AND (a.state IN ('finished','revoked') OR a.delete_requested
 		          OR e.id IS NULL OR a.deadline_at <= statement_timestamp() OR NOT $1::boolean))
 		       OR ($1::boolean AND e.status='draft' AND h.ciphertext IS NOT NULL AND i.digest IS NOT NULL
-		          AND a.state='pending' AND NOT a.delete_requested AND a.deadline_at > statement_timestamp()
+		          AND a.state IN ('pending','active') AND NOT a.delete_requested AND a.deadline_at > statement_timestamp()
 		          AND (a.run_id IS NOT NULL OR NOT fn_instance_intake_paused())))
 		ORDER BY a.id LIMIT $3`, enabled, after, maintenanceBatchSize)
 	if err != nil {
@@ -62,4 +64,23 @@ func (s *Service) ListHoldoutControllerWork(ctx context.Context, profile string,
 		return nil, err
 	}
 	return work, nil
+}
+
+// This scan stays active when admission is disabled. It never treats deadline
+// or orphan absence as teardown evidence. It retires the controller's scoped
+// coordinates only after positive cleanup has been committed.
+func (s *Service) maintainHoldoutCustody(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	_, expiredErr := s.db.Exec(ctx, `WITH expired AS (
+		SELECT id FROM eval_holdout_attempts WHERE state IN ('pending','active')
+		  AND deadline_at <= clock_timestamp() ORDER BY deadline_at,id LIMIT $1 FOR UPDATE SKIP LOCKED
+	)
+	UPDATE eval_holdout_attempts a SET state='revoked' FROM expired e WHERE a.id=e.id`, maintenanceBatchSize)
+	_, pruneErr := s.db.Exec(ctx, `WITH retired AS (
+		SELECT attempt_id FROM eval_holdout_provisions WHERE stopped AND cleaned_at <= clock_timestamp()-interval '24 hours'
+		ORDER BY cleaned_at,attempt_id LIMIT $1 FOR UPDATE SKIP LOCKED
+	)
+	DELETE FROM eval_holdout_provisions p USING retired r WHERE p.attempt_id=r.attempt_id`, maintenanceBatchSize)
+	return errors.Join(expiredErr, pruneErr)
 }
