@@ -280,14 +280,15 @@ SELECT * FROM eval_publications WHERE id = @id AND owner_user_id = @owner_user_i
 
 -- name: ListHeldEvalPublicationsForConnection :many
 -- The owner fence serializes these reads with reservation and effect transitions.
-SELECT p.id, p.source_ref
+SELECT p.id, p.source_ref, count(*) OVER () AS total_blocking_count
 FROM eval_publications p
 JOIN forge_connections c ON c.id = p.connection_id AND c.user_id = p.owner_user_id
 WHERE p.owner_user_id = @owner_user_id AND p.connection_id = @connection_id
   AND p.slot IS NOT NULL AND p.stage <> 'reserved'
   AND NOT (p.stage = 'cleanup_pending' AND p.reason IS NOT DISTINCT FROM 'authority_revoked_before_ref'
            AND p.authority_revoked_at IS NOT NULL)
-ORDER BY p.id;
+ORDER BY p.created_at, p.id
+LIMIT 50;
 
 -- name: ListHeldEvalPublicationsForRepo :many
 SELECT p.id, p.source_ref

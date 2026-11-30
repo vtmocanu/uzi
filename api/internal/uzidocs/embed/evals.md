@@ -48,7 +48,9 @@ The owner API reads policy at `GET /api/evals/publication/{repo-id}` and configu
 
 ### Verify draft cleanup
 
-Disable a repository before removing it. If an eval publication still needs cleanup, removing its repository or forge connection returns an owner-scoped `409 Conflict` with each blocking publication ID and exact source ref. Keep the forge connection and run the following command for each publication as its owner.
+Disable a repository before removing it. If eval publications still need cleanup, repository removal returns a `409 Conflict` with the complete list of blocking publication IDs and exact source refs. For forge connection removal, the `409 Conflict` lists up to 50 owner-scoped publication ID and exact source ref pairs in the JSON `error` message, oldest first with publication ID breaking ties. The JSON response includes `total_blocking_count` for the full owner-scoped count and `truncated` to indicate whether the list omits any holds.
+
+Keep the forge connection and run the following command for each listed publication as its owner.
 
 ```sh
 uzi eval publication verify-cleanup <publication-id>
@@ -56,7 +58,7 @@ uzi eval publication verify-cleanup <publication-id>
 
 The authenticated API equivalent is `POST /api/evals/publication/verify-cleanup/{publication-id}`. Cookie-authenticated requests require CSRF protection. Verification uses the retained connection and remains available after the eval is deleted or the repository is disabled.
 
-Verification is read-only on GitHub. For a recorded PR, uzi checks that the exact PR is closed and unmerged and that the recorded ref is absent. Successful verification clears the publication hold so you can retry removing the repository or connection.
+Verification is read-only on GitHub. For a recorded PR, uzi checks that the exact PR is closed and unmerged and that the recorded ref is absent. Successful verification clears the publication hold. After clearing the listed holds, retry the same delete request. If more holds remain, the connection removal response lists the next batch.
 
 An unresolved PR or ref create requires affirmative evidence that the create has settled. A read that finds no PR or ref, even after waiting, is insufficient to settle an unresolved create. If verification cannot clear the hold, keep the connection and give the publication ID and exact ref to your forge administrator or support for investigation. The hold stays in place until cleanup is verified. Administrators follow the same verification requirement.
 

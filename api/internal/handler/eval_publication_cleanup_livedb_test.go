@@ -266,3 +266,91 @@ func TestEvalPublicationCleanupLiveDB(t *testing.T) {
 		})
 	}
 }
+
+func TestConnectionDeletionBatchesEvalPublicationHoldsLiveDB(t *testing.T) {
+	h, router, pool := cliLiveDB(t)
+	owner := cliSeedUser(t, pool, false)
+	repo := cliSeedOwnedRepo(t, pool, owner)
+	jwt := cliMintJWT(t, pool, owner)
+	var conn uuid.UUID
+	if err := pool.QueryRow(t.Context(), "SELECT connection_id FROM repos WHERE id=$1", repo).Scan(&conn); err != nil {
+		t.Fatal(err)
+	}
+	cliMustExec(t, pool, "UPDATE forge_connections SET forge_type='github', base_url=$2 WHERE id=$1", conn, cleanupForgeOrigin)
+	observer := &prerequisiteRemovalDB{DBTX: pool}
+	observer.install(h)
+
+	// Reverse the ID order across creation times. The first two records share
+	// a creation time and use ascending IDs to exercise the tie breaker.
+	ids := make([]uuid.UUID, 51)
+	prefix := uuid.New()
+	for i := range ids {
+		ids[i] = prefix
+		ids[i][15] = byte(len(ids) - i)
+	}
+	ids[0], ids[1] = ids[1], ids[0]
+	projectBase := int64(481200000000) + int64(prefix.ID())*100
+	cliMustExec(t, pool, `INSERT INTO eval_publications (
+		id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision,
+		forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha,
+		tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, stage,
+		repository_visibility, created_at)
+	SELECT id, id, gen_random_uuid(), $1, gen_random_uuid(), $2, 1, 0,
+		'https://api.github.com', $4::bigint + seq, gen_random_uuid(),
+		repeat('d',64), repeat('b',40), repeat('e',40), repeat('a',40), repeat('a',40),
+		'refs/heads/uzi/eval/' || id || '/' || repeat('c',32), 'refs/heads/main', 604800, 1,
+		'manual_cleanup', 'private', TIMESTAMPTZ '2020-01-01T00:00:00Z' + greatest(seq, 2) * interval '1 second'
+	FROM unnest($3::uuid[]) WITH ORDINALITY AS held(id, seq) ORDER BY seq DESC`, owner, conn, ids, projectBase)
+	t.Cleanup(func() {
+		if _, err := pool.Exec(context.Background(), "DELETE FROM eval_publications WHERE id=ANY($1)", ids); err != nil {
+			t.Error(err)
+		}
+	})
+	path := "/api/forge/connections/" + conn.String()
+	blocked := func(want []uuid.UUID, total int64, truncated bool) {
+		t.Helper()
+		rec := cookieReq(t, router, http.MethodDelete, path, jwt, "")
+		if rec.Code != http.StatusConflict || observer.deletes != 0 {
+			t.Fatalf("held connection delete: status=%d delete attempts=%d body=%s", rec.Code, observer.deletes, rec.Body)
+		}
+		var body struct {
+			Error     string `json:"error"`
+			Count     int64  `json:"total_blocking_count"`
+			Truncated *bool  `json:"truncated"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body.Count != total ||
+			body.Truncated == nil || *body.Truncated != truncated {
+			t.Fatalf("wrong conflict metadata: count=%d truncated=%v decode error=%v", body.Count, body.Truncated, err)
+		}
+		list, guidance, found := strings.Cut(strings.TrimPrefix(body.Error, "eval publication cleanup is required for "), ". Keep")
+		if !found || !strings.Contains(guidance, "uzi eval publication verify-cleanup <publication-id>") ||
+			!strings.Contains(guidance, "retry the delete") {
+			t.Fatal("missing cleanup and retry guidance")
+		}
+		pairs := strings.Split(list, ", ")
+		if len(pairs) != len(want) {
+			t.Fatalf("listed %d publication pairs, want %d", len(pairs), len(want))
+		}
+		for i, id := range want {
+			wantPair := id.String() + " (refs/heads/uzi/eval/" + id.String() + "/" + strings.Repeat("c", 32) + ")"
+			if pairs[i] != wantPair {
+				t.Fatalf("publication pair %d = %q, want %q", i, pairs[i], wantPair)
+			}
+		}
+	}
+	release := func(ids []uuid.UUID) {
+		t.Helper()
+		// The existing route test covers remote proof. Move these fixtures to
+		// its committed release state to drive the next removal attempt.
+		cliMustExec(t, pool, `UPDATE eval_publications SET stage='released', slot=NULL,
+			generation=generation+1, cleanup_verified=true WHERE id=ANY($1)`, ids)
+	}
+	blocked(ids[:50], 51, true)
+	release(ids[:50])
+	blocked(ids[50:], 1, false)
+	release(ids[50:])
+	rec := cookieReq(t, router, http.MethodDelete, path, jwt, "")
+	if rec.Code != http.StatusNoContent || observer.deletes != 1 {
+		t.Fatalf("released connection delete: status=%d delete attempts=%d body=%s", rec.Code, observer.deletes, rec.Body)
+	}
+}

@@ -642,14 +642,15 @@ func (q *Queries) ListEvalPublicationsForOwner(ctx context.Context, arg ListEval
 }
 
 const listHeldEvalPublicationsForConnection = `-- name: ListHeldEvalPublicationsForConnection :many
-SELECT p.id, p.source_ref
+SELECT p.id, p.source_ref, count(*) OVER () AS total_blocking_count
 FROM eval_publications p
 JOIN forge_connections c ON c.id = p.connection_id AND c.user_id = p.owner_user_id
 WHERE p.owner_user_id = $1 AND p.connection_id = $2
   AND p.slot IS NOT NULL AND p.stage <> 'reserved'
   AND NOT (p.stage = 'cleanup_pending' AND p.reason IS NOT DISTINCT FROM 'authority_revoked_before_ref'
            AND p.authority_revoked_at IS NOT NULL)
-ORDER BY p.id
+ORDER BY p.created_at, p.id
+LIMIT 50
 `
 
 type ListHeldEvalPublicationsForConnectionParams struct {
@@ -658,8 +659,9 @@ type ListHeldEvalPublicationsForConnectionParams struct {
 }
 
 type ListHeldEvalPublicationsForConnectionRow struct {
-	ID        uuid.UUID `json:"id"`
-	SourceRef string    `json:"source_ref"`
+	ID                 uuid.UUID `json:"id"`
+	SourceRef          string    `json:"source_ref"`
+	TotalBlockingCount int64     `json:"total_blocking_count"`
 }
 
 // The owner fence serializes these reads with reservation and effect transitions.
@@ -672,7 +674,7 @@ func (q *Queries) ListHeldEvalPublicationsForConnection(ctx context.Context, arg
 	items := []ListHeldEvalPublicationsForConnectionRow{}
 	for rows.Next() {
 		var i ListHeldEvalPublicationsForConnectionRow
-		if err := rows.Scan(&i.ID, &i.SourceRef); err != nil {
+		if err := rows.Scan(&i.ID, &i.SourceRef, &i.TotalBlockingCount); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

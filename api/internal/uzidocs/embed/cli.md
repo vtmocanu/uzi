@@ -1487,9 +1487,17 @@ uzi job file get <file-id> [-o path]
 uzi eval publication verify-cleanup <publication-id>
 ```
 
-Run as the publication owner with the ID from the repository or forge connection
-removal conflict. The command reads GitHub and works after eval deletion or
-repository disablement. If the hold remains, retain the connection and give the
+A repository removal `409 Conflict` lists the complete set of blocking publication
+IDs and exact source refs. A forge connection removal `409 Conflict` lists up to
+50 owner-scoped publication ID and exact source ref pairs in the JSON `error`
+message, oldest first with publication ID breaking ties. The response includes
+`total_blocking_count` for the full owner-scoped count and `truncated` to indicate
+whether any holds were omitted.
+
+Run the command above as the publication owner for each listed ID. The command
+reads GitHub and works after eval deletion or repository disablement. Once the
+listed holds are cleared, retry the same delete request to see any remaining
+holds. If verification leaves a hold in place, retain the connection and give the
 publication ID and exact source ref to your forge administrator or support.
 See [Verify draft cleanup](./evals.md#verify-draft-cleanup).
 

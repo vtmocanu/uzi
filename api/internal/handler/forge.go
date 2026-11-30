@@ -647,7 +647,7 @@ func (h *Handler) DeleteConnection(w http.ResponseWriter, r *http.Request) {
 			for _, publication := range held {
 				refs = append(refs, publication.ID.String()+" ("+publication.SourceRef+")")
 			}
-			return 0, evalPublicationRemovalConflict{refs: refs}
+			return 0, evalPublicationRemovalConflict{refs: refs, connectionBlockingCount: held[0].TotalBlockingCount}
 		}
 		return q.DeleteForgeConnectionForUser(r.Context(), store.DeleteForgeConnectionForUserParams{ID: id, UserID: user.ID})
 	})
@@ -1756,13 +1756,18 @@ func writeEnableGuardBlocked(w http.ResponseWriter, res privcheck.GuardResult) {
 }
 
 type evalPublicationRemovalConflict struct {
-	refs []string
+	refs                    []string
+	connectionBlockingCount int64
 }
 
 func (e evalPublicationRemovalConflict) Error() string {
-	return "eval publication cleanup is required for " + strings.Join(e.refs, ", ") +
+	message := "eval publication cleanup is required for " + strings.Join(e.refs, ", ") +
 		". Keep the forge connection and run uzi eval publication verify-cleanup <publication-id> for each publication. " +
 		"If cleanup cannot be verified, keep the hold and investigate the exact publication ID and ref with your forge administrator or support."
+	if e.connectionBlockingCount > 0 {
+		message += " Resolve the listed holds and retry the delete to see any remaining publications."
+	}
+	return message
 }
 
 func writeEvalPublicationRemovalConflict(w http.ResponseWriter, err error) bool {
@@ -1770,7 +1775,18 @@ func writeEvalPublicationRemovalConflict(w http.ResponseWriter, err error) bool 
 	if !errors.As(err, &conflict) {
 		return false
 	}
-	httpx.Error(w, http.StatusConflict, conflict.Error())
+	if conflict.connectionBlockingCount > 0 {
+		httpx.JSON(w, http.StatusConflict, struct {
+			Error              string `json:"error"`
+			TotalBlockingCount int64  `json:"total_blocking_count"`
+			Truncated          bool   `json:"truncated"`
+		}{
+			Error: conflict.Error(), TotalBlockingCount: conflict.connectionBlockingCount,
+			Truncated: conflict.connectionBlockingCount > int64(len(conflict.refs)),
+		})
+	} else {
+		httpx.Error(w, http.StatusConflict, conflict.Error())
+	}
 	return true
 }
 
