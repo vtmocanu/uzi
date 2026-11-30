@@ -3,14 +3,19 @@ package kube
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	ktesting "k8s.io/client-go/testing"
 )
 
@@ -51,7 +56,13 @@ func holdoutLifecycleFixture() (HoldoutLifecycle, *fake.Clientset, *holdoutTestS
 	client := fake.NewSimpleClientset(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{
 		Name: spec.JoinSecretName, Namespace: cfg.DockerNamespace, UID: store.intent.JoinSecretUID,
 	}})
-	return HoldoutLifecycle{Client: client, Config: cfg, Store: store}, client, store
+	lifecycle := HoldoutLifecycle{
+		Client: client, Config: cfg, Store: store,
+		createPod: func(ctx context.Context, pod *corev1.Pod) (*corev1.Pod, error) {
+			return client.CoreV1().Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
+		},
+	}
+	return lifecycle, client, store
 }
 
 func holdoutPass(t *testing.T, l HoldoutLifecycle, s *holdoutTestStore, stop bool) HoldoutProgress {
@@ -84,6 +95,34 @@ func markHoldoutTerminal(pod *corev1.Pod) {
 	}
 }
 
+func TestHoldoutPodCreateDoesNotRetry(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/pods") {
+			t.Error("expected a single pod create")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"TooManyRequests","code":429}`))
+	}))
+	t.Cleanup(server.Close)
+	client, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, cfg := holdoutRenderInput()
+	pod, err := RenderHoldoutPod(spec, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := HoldoutLifecycle{Client: client}
+	if _, err := l.createOnce(t.Context(), pod); err == nil || requests.Load() != 1 {
+		t.Fatalf("ambiguous create request count %d, error %v", requests.Load(), err)
+	}
+}
+
 func TestHoldoutLifecycleLostReplyAndLateCreate(t *testing.T) {
 	l, client, store := holdoutLifecycleFixture()
 	var late *corev1.Pod
@@ -109,22 +148,30 @@ func TestHoldoutLifecycleLostReplyAndLateCreate(t *testing.T) {
 	if store.intent.PodUID != "" || store.intent.Stopped {
 		t.Fatal("absence supplied pod identity or stop proof")
 	}
+	for _, action := range client.Actions() {
+		if action.Matches("delete", "pods") || action.GetResource().Resource == "secrets" {
+			t.Fatalf("absence crossed unresolved create barrier: %s %s", action.GetVerb(), action.GetResource().Resource)
+		}
+	}
 
 	markHoldoutTerminal(late)
 	if err := client.Tracker().Add(late); err != nil {
 		t.Fatal(err)
 	}
-	for range 3 {
-		requireHoldoutPending(t, holdoutPass(t, l, store, false))
+	requireHoldoutPending(t, holdoutPass(t, l, store, false))
+	if store.intent.PodUID != late.UID || store.intent.Create != HoldoutCreateSucceeded {
+		t.Fatalf("observed exact late pod did not resolve its single create: %+v", store.intent)
 	}
-	if store.intent.PodUID != late.UID || !store.intent.Stopped || store.intent.Create != HoldoutCreateOutstanding {
-		t.Fatalf("late observation failed to record exact stop independently of create outcome: %+v", store.intent)
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	requireHoldoutPending(t, holdoutPass(t, l, store, true))
+	if !holdoutPass(t, l, store, true).Cleaned {
+		t.Fatal("late pod and join secret survived cleanup")
 	}
-	for _, action := range client.Actions() {
-		if action.Matches("delete", "pods") || action.GetResource().Resource == "secrets" {
-			t.Fatalf("cleanup crossed unresolved create barrier: %s %s", action.GetVerb(), action.GetResource().Resource)
-		}
+	if !store.intent.Stopped {
+		t.Fatal("late pod was removed before its stop was confirmed")
 	}
+
 }
 
 func TestHoldoutLifecycleTerminalUIDAndCleanup(t *testing.T) {

@@ -71,10 +71,11 @@ type HoldoutNodeFence interface {
 // The client must not replay an ambiguous POST. Dependencies must honor context
 // cancellation. A nil Fence leaves ambiguous stop observations pending.
 type HoldoutLifecycle struct {
-	Client kubernetes.Interface
-	Config RenderConfig
-	Store  HoldoutIntentStore
-	Fence  HoldoutNodeFence
+	Client    kubernetes.Interface
+	Config    RenderConfig
+	Store     HoldoutIntentStore
+	Fence     HoldoutNodeFence
+	createPod func(context.Context, *corev1.Pod) (*corev1.Pod, error)
 }
 
 type HoldoutProgress struct {
@@ -145,7 +146,7 @@ func (l HoldoutLifecycle) create(ctx context.Context, intent HoldoutIntent, pod 
 	if err != nil || !saved {
 		return err
 	}
-	created, err := l.Client.CoreV1().Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
+	created, err := l.createOnce(ctx, pod)
 	if err != nil {
 		// Even a rejection can describe only the last transport attempt.
 		return errors.New("holdout pod create outcome is unresolved")
@@ -157,8 +158,12 @@ func (l HoldoutLifecycle) create(ctx context.Context, intent HoldoutIntent, pod 
 		if err != nil {
 			return err
 		}
-		if current.Create != HoldoutCreateOutstanding || !observeHoldoutPod(&current, pod, created) {
+		if (current.Create != HoldoutCreateOutstanding && current.Create != HoldoutCreateSucceeded) ||
+			!observeHoldoutPod(&current, pod, created) {
 			return errors.New("holdout create response conflicts with durable intent")
+		}
+		if current.Create == HoldoutCreateSucceeded {
+			return nil
 		}
 		current.Create = HoldoutCreateSucceeded
 		saved, err := l.save(ctx, current)
@@ -167,6 +172,25 @@ func (l HoldoutLifecycle) create(ctx context.Context, intent HoldoutIntent, pod 
 		}
 	}
 	return errors.New("holdout create outcome could not be persisted")
+}
+
+func (l HoldoutLifecycle) createOnce(ctx context.Context, pod *corev1.Pod) (*corev1.Pod, error) {
+	if l.createPod != nil {
+		return l.createPod(ctx, pod)
+	}
+	client := l.Client.CoreV1().RESTClient()
+	if client == nil {
+		return nil, errors.New("holdout pod REST client is missing")
+	}
+	created := &corev1.Pod{}
+	// An ambiguous POST must have no automatic retry. The observed pod at the
+	// reserved name can resolve this single dispatch across controller restarts.
+	err := client.Post().Namespace(pod.Namespace).Resource("pods").MaxRetries(0).
+		Body(pod).Do(ctx).Into(created)
+	if err != nil {
+		return nil, err
+	}
+	return created, nil
 }
 
 func observeHoldoutPod(intent *HoldoutIntent, expected, observed *corev1.Pod) bool {
@@ -200,7 +224,11 @@ func (l HoldoutLifecycle) observe(ctx context.Context, intent HoldoutIntent, exp
 		if !observeHoldoutPod(&intent, expected, pod) {
 			return HoldoutProgress{}, errors.New("holdout pod identity mismatch")
 		}
-		if intent.PodUID != previous.PodUID || intent.NodeName != previous.NodeName {
+		// In this controller-owned namespace only the one authorized,
+		// non-retried POST can create the reserved name. A matching observed
+		// object proves that POST committed even if its response was lost.
+		intent.Create = HoldoutCreateSucceeded
+		if intent.Create != previous.Create || intent.PodUID != previous.PodUID || intent.NodeName != previous.NodeName {
 			_, err := l.save(ctx, intent)
 			return HoldoutProgress{}, err
 		}
