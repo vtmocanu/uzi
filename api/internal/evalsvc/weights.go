@@ -86,7 +86,7 @@ func weightUnits(value json.Number) (int16, bool) {
 	if shift < 0 || len(trimmed)+shift > 5 {
 		return 0, false
 	}
-	units, err := strconv.Atoi(trimmed + strings.Repeat("0", shift))
+	units, err := strconv.ParseInt(trimmed+strings.Repeat("0", shift), 10, 16)
 	if err != nil || units > 10000 {
 		return 0, false
 	}
