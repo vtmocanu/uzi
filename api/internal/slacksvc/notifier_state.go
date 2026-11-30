@@ -130,6 +130,9 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 			// A publication park also carries its own thread line (the hold's reason), posted
 			// to the fresh root; the marker is stamped only after it is delivered.
 			tblocks, tfallback, _ := publicationThreadBlocks(rc, *pp, base)
+			// This first-root branch runs only without the live card (the card case returned above),
+			// and Card only needs the card, so held is false here today; the gate is kept so the site
+			// follows the same rule as every other thread post if that ever changes.
 			held := n.holdsBackRun(prefs, classOfParkReply(rc, pp, nil), rc)
 			st, perr := n.sendAnchored(ctx, rc, &anchor, render, heldOp(held, func(ch string) error {
 				_, e := n.poster.PostBlocks(ctx, ch, anchor.RootTs, tfallback, tblocks)
@@ -279,7 +282,8 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 // held (PRD #4849) marks a timed limit_wait park whose thread reply the owner's Card-only
 // preference held back: the marker and park_kind are then written together with
 // park_suppressed_at, the episode held back, in one statement. It has no effect for any other
-// park, which never holds its reply back.
+// park: a held-back timed publication park is stamped as usual and its late re-post is deduped
+// elsewhere (holdAnnounced on the owner episode), and paused holds are never held back.
 //
 // It reports stepStop when the fenced write matched no row (the anchor moved), so the caller ends
 // the event; every other outcome is stepOK.

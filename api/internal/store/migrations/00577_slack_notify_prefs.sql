@@ -13,8 +13,8 @@ SET LOCAL lock_timeout = '5s';
 --   slack_run_messages.park_suppressed_at  the park episode (the run's status_since) whose timed
 --                                          limit_wait thread reply was suppressed by a Card-only
 --                                          preference; written only together with limit_paused_at
---                                          and park_kind, so the later resume line knows to stay
---                                          silent too.
+--                                          and park_kind, so a later delivery of the same park
+--                                          episode does not post that pause reply late.
 ALTER TABLE notifications ADD COLUMN slack_suppressed_reason text;
 ALTER TABLE slack_run_messages ADD COLUMN park_suppressed_at timestamptz;
 

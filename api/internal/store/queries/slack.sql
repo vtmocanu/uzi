@@ -329,7 +329,8 @@ RETURNING *;
 -- so the pause marker and the suppression marker commit atomically: a crash can never leave a
 -- marker that says the reply was suppressed without the pause it belongs to, nor the reverse.
 -- A later delivery of the same park compares park_suppressed_at with the run's status_since (the
--- episode, by equality, never as a boolean) and skips the already-handled pause reply. The resume
+-- episode, by equality, never as a boolean) and skips the already-handled pause reply while that
+-- reply is still progress-class (an attention reply, e.g. one that gained a weekly-limit fix, posts). The resume
 -- line follows its own class and the owner's current preference, and ClearSlackRunLimitPause
 -- consumes the pause as usual. SwapSlackRunAnchor resets only the columns it lists, so this
 -- marker survives an anchor swap along with limit_paused_at and park_kind.
