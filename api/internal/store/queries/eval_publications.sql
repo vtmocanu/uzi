@@ -264,6 +264,7 @@ SET stage = sqlc.arg(next_stage)::text,
     review_expires_at = COALESCE(review_expires_at, sqlc.narg(review_expires_at)),
     ci_next_poll_at = CASE WHEN sqlc.arg(next_stage)::text = 'published' THEN ci_next_poll_at END,
     ci_base_drift = ci_base_drift OR sqlc.arg(base_drift)::boolean OR COALESCE(reason = 'publication_base_drift', false),
+    guarded_target_sha = COALESCE(guarded_target_sha, sqlc.narg(guarded_target_sha)),
     -- Only the original create acknowledgment can populate the baseline.
     published_base_sha = CASE
         WHEN stage = 'draft_pending' AND pr_id IS NULL THEN

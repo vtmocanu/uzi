@@ -167,10 +167,11 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 		t.Helper()
 		exec(`INSERT INTO eval_publications (eval_id,trial_id,owner_user_id,repo_id,connection_id,eval_revision,
 			policy_revision,forge_origin,forge_project_id,artifact_receipt_id,artifact_digest,base_sha,original_head_sha,
-			tree_sha,neutral_sha,source_ref,target_ref,review_lifetime_seconds,slot,stage,repository_visibility)
+			tree_sha,neutral_sha,source_ref,target_ref,review_lifetime_seconds,slot,stage,repository_visibility,guarded_target_sha)
 			SELECT e.id,t.id,e.owner_user_id,e.repo_id,s.connection_id,s.eval_revision,s.policy_revision,s.forge_origin,
 			s.forge_project_id,t.artifact_receipt_id,t.artifact_digest,t.base_sha,t.head_sha,t.tree_sha,repeat('c',40),
-			'refs/heads/uzi/eval/'||e.id||'/'||repeat('1',32),s.target_ref,s.review_lifetime_seconds,$2,$3,s.repository_visibility
+			'refs/heads/uzi/eval/'||e.id||'/'||repeat('1',32),s.target_ref,s.review_lifetime_seconds,$2,$3,s.repository_visibility,
+			CASE WHEN $3='ref_created' THEN t.base_sha END
 			FROM evals e JOIN eval_trials t ON t.eval_id=e.id JOIN eval_publication_settings s ON s.eval_id=e.id
 			WHERE e.id=$1 ORDER BY t.id LIMIT 1`, evalID, slot, stage)
 		return loadIntent(t, evalID)
@@ -310,6 +311,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 		slot int32
 	}{
 		{publicationRefusalCase, 3},
+		{publicationMovedTargetCase, 3},
 		{publicationCloseRollbackCase, 4},
 		{publicationCloseOutageCase, 4},
 		{publicationLostResponsesCase, 4},
@@ -510,6 +512,7 @@ const (
 	publicationLostResponsesCase    = "lost draft create and expiry close responses after route change"
 	publicationRenamedRecoveryCase  = "lost draft create after consented route changes"
 	publicationMovedBeforeDraftCase = "ref moved during pre-create draft listing"
+	publicationMovedTargetCase      = "target moved after ref acknowledgment"
 	publicationUnknownDeleteCase    = "ambiguous delete is reconciled without a second send"
 	publicationMovedRefCase         = "ref moved after verified close"
 )
@@ -587,6 +590,9 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 		if scenario == publicationMovedBeforeDraftCase {
 			git.tip.Store(foreign)
 		}
+		if scenario == publicationMovedTargetCase {
+			git.targetTip.Store(foreign)
+		}
 		return nil
 	}
 	runtime.credential = func(conn store.ForgeConnection) (forge.CodeHost, string, error) {
@@ -621,6 +627,22 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 		t.Fatal(err)
 	}
 	row := load()
+	if scenario == publicationMovedTargetCase {
+		if row.Stage != pubCleanup || row.Reason.String != "draft_target_changed" || host.creates != 0 ||
+			row.PrID.Valid || git.tip.Load() != intent.NeutralSha || git.deletes.Load() != 0 || row.Slot != intent.Slot {
+			t.Fatalf("moved target did not skip draft creation and keep ref custody: %+v, creates=%d", row, host.creates)
+		}
+		verified := advance(row, pubCleanup, true)
+		if err := runtime.process(ctx, verified); err != nil {
+			t.Fatal(err)
+		}
+		released := load()
+		if released.Stage != pubReleased || released.Slot.Valid || released.Reason.String != "draft_target_changed" ||
+			host.creates != 0 || host.closed != 0 || git.deletes.Load() != 1 || git.tip.Load() != "" {
+			t.Fatalf("moved target cleanup: %+v, creates=%d, closes=%d, deletes=%d", released, host.creates, host.closed, git.deletes.Load())
+		}
+		return
+	}
 	if scenario == publicationMovedBeforeDraftCase {
 		if row.Stage != pubManual || row.Reason.String != "draft_ref_unverified" ||
 			host.creates != 0 || host.closed != 0 || host.labelled != 0 ||
@@ -803,6 +825,7 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 type publicationGitFixture struct {
 	url             string
 	tip             atomic.Value // string, empty after deletion
+	targetTip       atomic.Value // string
 	deletes         atomic.Int32
 	uploadErrors    atomic.Int32
 	discoveryErrors atomic.Int32
@@ -814,6 +837,7 @@ func newPublicationGitFixture(t *testing.T, row store.EvalPublication, allowDele
 	t.Helper()
 	f := &publicationGitFixture{}
 	f.tip.Store(row.NeutralSha)
+	f.targetTip.Store(row.BaseSha)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		service := r.URL.Query().Get("service")
 		enc := pktline.NewEncoder(w)
@@ -827,7 +851,7 @@ func newPublicationGitFixture(t *testing.T, row store.EvalPublication, allowDele
 			w.Header().Set("Content-Type", "application/x-"+service+"-advertisement")
 			_ = enc.EncodeString("# service=" + service + "\n")
 			_ = enc.Flush()
-			_ = enc.EncodeString(row.BaseSha + " refs/heads/main\x00report-status delete-refs\n")
+			_ = enc.EncodeString(f.targetTip.Load().(string) + " " + row.TargetRef + "\x00report-status delete-refs\n")
 			if tip := f.tip.Load().(string); tip != "" {
 				_ = enc.EncodeString(tip + " " + row.SourceRef + "\n")
 			}
@@ -863,6 +887,24 @@ func newPublicationGitFixture(t *testing.T, row store.EvalPublication, allowDele
 	return f
 }
 
+func TestPublicationSkipsDraftWhenGuardedTargetMoves(t *testing.T) {
+	guarded := strings.Repeat("a", 40)
+	row := store.EvalPublication{
+		BaseSha: guarded, GuardedTargetSha: pgconv.Text(guarded), NeutralSha: strings.Repeat("c", 40),
+		SourceRef: "refs/heads/uzi/eval/" + uuid.NewString() + "/" + strings.Repeat("1", 32), TargetRef: "refs/heads/main",
+	}
+	git := newPublicationGitFixture(t, row, false)
+	git.targetTip.Store(strings.Repeat("b", 40))
+	host := &publicationForgeFixture{
+		create: func(forge.DraftRepository, forge.DraftMergeRequestInput) (forge.DraftMergeRequest, error) {
+			return forge.DraftMergeRequest{}, forge.ErrDraftRefused
+		}}
+	effect := publicationEffect{row: row, code: host, remote: pushbroker.ListRefsOptions{CloneURL: git.url}}
+	if result := effect.createDraft(t.Context()); result.stage != pubCleanup || result.reason != "draft_target_changed" || host.creates != 0 {
+		t.Fatalf("draft create after target moved: stage=%q reason=%q creates=%d", result.stage, result.reason, host.creates)
+	}
+}
+
 func TestPublicationInitialBaseEvidence(t *testing.T) {
 	id := uuid.New()
 	ref := "refs/heads/uzi/eval/" + id.String() + "/" + strings.Repeat("a", 32)
@@ -893,6 +935,12 @@ func TestPublicationInitialBaseEvidence(t *testing.T) {
 	result = effect.reconcileDraft(t.Context(), forge.DraftMergeRequest{}, true)
 	if result.stage != pubCleanup || !result.baseDrift {
 		t.Fatalf("changed readback after restart: %+v", result)
+	}
+	effect.row.PublishedBaseSha = pgconv.TextOrNull("")
+	effect.row.GuardedTargetSha = pgconv.Text(createBase)
+	result = effect.reconcileDraft(t.Context(), pr, true)
+	if result.stage != pubCleanup || !result.baseDrift {
+		t.Fatalf("create acknowledged an unguarded target: %+v", result)
 	}
 }
 

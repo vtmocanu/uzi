@@ -539,6 +539,7 @@ type EvalPublication struct {
 	ReviewExpiresAt       pgtype.Timestamptz `json:"review_expires_at"`
 	PrNumber              pgtype.Int8        `json:"pr_number"`
 	PrUrl                 pgtype.Text        `json:"pr_url"`
+	GuardedTargetSha      pgtype.Text        `json:"guarded_target_sha"`
 	PublishedBaseSha      pgtype.Text        `json:"published_base_sha"`
 	Reason                pgtype.Text        `json:"reason"`
 	RepositoryVisibility  pgtype.Text        `json:"repository_visibility"`

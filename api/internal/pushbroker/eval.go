@@ -152,16 +152,11 @@ func evalObjectID(sha string) bool { return isObjectID(sha) && !plumbing.NewHash
 
 // ReadEvalTip reads only the exact reserved ref, with bounded discovery.
 func ReadEvalTip(ctx context.Context, o ListRefsOptions, ref string) (string, bool, error) {
-	if !validEvalRef(ref) || !validEvalEndpoint(o.CloneURL) {
+	if !validEvalRef(ref) {
 		return "", false, ErrInvalidRef
 	}
-	ctx, cancel := context.WithTimeout(WithoutRedirects(ctx), 5*time.Second)
-	defer cancel()
-	tips, err := evalAdvertisedRefs(ctx, o.CloneURL, authFor(Options{Username: o.Username, PAT: o.PAT}))
+	tips, err := readEvalRefs(ctx, o)
 	if err != nil {
-		return "", false, err
-	}
-	if err := ctx.Err(); err != nil {
 		return "", false, err
 	}
 	id, present := tips[ref]
@@ -172,6 +167,32 @@ func ReadEvalTip(ctx context.Context, o ListRefsOptions, ref string) (string, bo
 		return "", false, ErrInvalidRef
 	}
 	return id.String(), true, nil
+}
+
+type EvalDraftTips struct {
+	Source, Target string
+}
+
+// ReadEvalDraftTips observes the reserved source and live target in one bounded
+// ref advertisement, so the final source check does not precede a second read.
+func ReadEvalDraftTips(ctx context.Context, o ListRefsOptions, source, target string) (EvalDraftTips, error) {
+	if !validEvalRef(source) || !validRefUnder(target, "refs/heads/") || strings.HasPrefix(target, evalRefPrefix) {
+		return EvalDraftTips{}, ErrInvalidRef
+	}
+	tips, err := readEvalRefs(ctx, o)
+	if err != nil {
+		return EvalDraftTips{}, err
+	}
+	return EvalDraftTips{Source: tips[source].String(), Target: tips[target].String()}, nil
+}
+
+func readEvalRefs(ctx context.Context, o ListRefsOptions) (map[string]plumbing.Hash, error) {
+	if !validEvalEndpoint(o.CloneURL) {
+		return nil, ErrInvalidRef
+	}
+	ctx, cancel := context.WithTimeout(WithoutRedirects(ctx), 5*time.Second)
+	defer cancel()
+	return evalAdvertisedRefs(ctx, o.CloneURL, authFor(Options{Username: o.Username, PAT: o.PAT}))
 }
 
 // SendEvalCreate invokes at most one zero-old-tip CAS. Readback at the same tip

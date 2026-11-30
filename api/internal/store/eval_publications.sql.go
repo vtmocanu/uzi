@@ -30,15 +30,16 @@ SET stage = $1::text,
     review_expires_at = COALESCE(review_expires_at, $9),
     ci_next_poll_at = CASE WHEN $1::text = 'published' THEN ci_next_poll_at END,
     ci_base_drift = ci_base_drift OR $3::boolean OR COALESCE(reason = 'publication_base_drift', false),
+    guarded_target_sha = COALESCE(guarded_target_sha, $10),
     -- Only the original create acknowledgment can populate the baseline.
     published_base_sha = CASE
         WHEN stage = 'draft_pending' AND pr_id IS NULL THEN
-            COALESCE(published_base_sha, $10)
+            COALESCE(published_base_sha, $11)
         ELSE published_base_sha
     END,
-    cleanup_verified = cleanup_verified OR $11::boolean
-WHERE id = $12 AND generation = $13
-RETURNING id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified, ci_deadline_at, ci_next_poll_at, ci_last_polled_at, ci_poll_count, ci_base_drift
+    cleanup_verified = cleanup_verified OR $12::boolean
+WHERE id = $13 AND generation = $14
+RETURNING id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, guarded_target_sha, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified, ci_deadline_at, ci_next_poll_at, ci_last_polled_at, ci_poll_count, ci_base_drift
 `
 
 type AdvanceEvalPublicationIntentParams struct {
@@ -51,6 +52,7 @@ type AdvanceEvalPublicationIntentParams struct {
 	PrNodeID         pgtype.Text        `json:"pr_node_id"`
 	PrUrl            pgtype.Text        `json:"pr_url"`
 	ReviewExpiresAt  pgtype.Timestamptz `json:"review_expires_at"`
+	GuardedTargetSha pgtype.Text        `json:"guarded_target_sha"`
 	PublishedBaseSha pgtype.Text        `json:"published_base_sha"`
 	CleanupVerified  bool               `json:"cleanup_verified"`
 	ID               uuid.UUID          `json:"id"`
@@ -68,6 +70,7 @@ func (q *Queries) AdvanceEvalPublicationIntent(ctx context.Context, arg AdvanceE
 		arg.PrNodeID,
 		arg.PrUrl,
 		arg.ReviewExpiresAt,
+		arg.GuardedTargetSha,
 		arg.PublishedBaseSha,
 		arg.CleanupVerified,
 		arg.ID,
@@ -103,6 +106,7 @@ func (q *Queries) AdvanceEvalPublicationIntent(ctx context.Context, arg AdvanceE
 		&i.ReviewExpiresAt,
 		&i.PrNumber,
 		&i.PrUrl,
+		&i.GuardedTargetSha,
 		&i.PublishedBaseSha,
 		&i.Reason,
 		&i.RepositoryVisibility,
@@ -438,7 +442,7 @@ func (q *Queries) ListDueEvalPublicationBatches(ctx context.Context, batchLimit 
 }
 
 const listDueEvalPublications = `-- name: ListDueEvalPublications :many
-SELECT id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified, ci_deadline_at, ci_next_poll_at, ci_last_polled_at, ci_poll_count, ci_base_drift FROM eval_publications
+SELECT id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, guarded_target_sha, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified, ci_deadline_at, ci_next_poll_at, ci_last_polled_at, ci_poll_count, ci_base_drift FROM eval_publications
 WHERE stage NOT IN ('manual_cleanup', 'released') AND next_attempt_at <= $1
 ORDER BY next_attempt_at, id
 LIMIT $2::int
@@ -487,6 +491,7 @@ func (q *Queries) ListDueEvalPublications(ctx context.Context, arg ListDueEvalPu
 			&i.ReviewExpiresAt,
 			&i.PrNumber,
 			&i.PrUrl,
+			&i.GuardedTargetSha,
 			&i.PublishedBaseSha,
 			&i.Reason,
 			&i.RepositoryVisibility,
@@ -510,7 +515,7 @@ func (q *Queries) ListDueEvalPublications(ctx context.Context, arg ListDueEvalPu
 }
 
 const listEvalPublicationsForOwner = `-- name: ListEvalPublicationsForOwner :many
-SELECT id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified, ci_deadline_at, ci_next_poll_at, ci_last_polled_at, ci_poll_count, ci_base_drift FROM eval_publications WHERE eval_id = $1 AND owner_user_id = $2 ORDER BY id
+SELECT id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, guarded_target_sha, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified, ci_deadline_at, ci_next_poll_at, ci_last_polled_at, ci_poll_count, ci_base_drift FROM eval_publications WHERE eval_id = $1 AND owner_user_id = $2 ORDER BY id
 `
 
 type ListEvalPublicationsForOwnerParams struct {
@@ -556,6 +561,7 @@ func (q *Queries) ListEvalPublicationsForOwner(ctx context.Context, arg ListEval
 			&i.ReviewExpiresAt,
 			&i.PrNumber,
 			&i.PrUrl,
+			&i.GuardedTargetSha,
 			&i.PublishedBaseSha,
 			&i.Reason,
 			&i.RepositoryVisibility,
@@ -658,7 +664,7 @@ func (q *Queries) ListReadyEvalPublicationTrials(ctx context.Context, arg ListRe
 }
 
 const lockEvalPublicationIntent = `-- name: LockEvalPublicationIntent :one
-SELECT id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified, ci_deadline_at, ci_next_poll_at, ci_last_polled_at, ci_poll_count, ci_base_drift FROM eval_publications WHERE id = $1 AND generation = $2 FOR UPDATE
+SELECT id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, guarded_target_sha, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified, ci_deadline_at, ci_next_poll_at, ci_last_polled_at, ci_poll_count, ci_base_drift FROM eval_publications WHERE id = $1 AND generation = $2 FOR UPDATE
 `
 
 type LockEvalPublicationIntentParams struct {
@@ -698,6 +704,7 @@ func (q *Queries) LockEvalPublicationIntent(ctx context.Context, arg LockEvalPub
 		&i.ReviewExpiresAt,
 		&i.PrNumber,
 		&i.PrUrl,
+		&i.GuardedTargetSha,
 		&i.PublishedBaseSha,
 		&i.Reason,
 		&i.RepositoryVisibility,
@@ -841,7 +848,7 @@ FROM target CROSS JOIN matched JOIN free USING (position)
 WHERE (SELECT count(*) FROM eligible) <= (SELECT count(*) FROM free)
   AND (SELECT count(*) FROM eligible) = (SELECT count(*) FROM input)
   AND (SELECT count(*) FROM eligible) = (SELECT count(DISTINCT id) FROM matched)
-RETURNING id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified, ci_deadline_at, ci_next_poll_at, ci_last_polled_at, ci_poll_count, ci_base_drift
+RETURNING id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, guarded_target_sha, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified, ci_deadline_at, ci_next_poll_at, ci_last_polled_at, ci_poll_count, ci_base_drift
 `
 
 type ReserveEvalPublicationBatchParams struct {
@@ -892,6 +899,7 @@ func (q *Queries) ReserveEvalPublicationBatch(ctx context.Context, arg ReserveEv
 			&i.ReviewExpiresAt,
 			&i.PrNumber,
 			&i.PrUrl,
+			&i.GuardedTargetSha,
 			&i.PublishedBaseSha,
 			&i.Reason,
 			&i.RepositoryVisibility,

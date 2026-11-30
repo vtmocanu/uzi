@@ -70,6 +70,10 @@ and hidden tests.
   comparison. A changed path, missing comparison evidence or guard refusal
   keeps the trial local with `ci_config_changed`. Do not rebase the neutral commit
   to make it publishable.
+  Save the guarded target SHA on ref acknowledgement and require it to match
+  immediately before opening the draft. If the target moved, clean up the ref
+  through the existing custody checks. A base change observed in the create
+  acknowledgement invalidates CI evidence.
 - Add `CreateDraftMergeRequest`, `CloseMergeRequest`, and a bounded check listing
   with app identity and PR associations to `forge.CodeHost`. Update GitHub,
   GitLab, Forgejo and `forgetest.BaseFake`. GitLab and Forgejo return

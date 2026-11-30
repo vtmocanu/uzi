@@ -37,6 +37,7 @@ type publicationResult struct {
 	next            time.Time
 	pr              forge.DraftMergeRequest
 	base            string
+	guardedTarget   string
 	cleanupVerified bool
 	readUnresolved  bool
 	baseDrift       bool
@@ -133,7 +134,8 @@ func (r publicationRuntime) advance(ctx context.Context, observed store.EvalPubl
 	}
 	params := store.AdvanceEvalPublicationIntentParams{
 		ID: row.ID, Generation: row.Generation, NextStage: result.stage, Reason: pgconv.TextOrNull(result.reason),
-		NextAttemptAt: publicationTime(result.next), CleanupVerified: result.cleanupVerified, BaseDrift: result.baseDrift,
+		GuardedTargetSha: pgconv.TextOrNull(result.guardedTarget),
+		NextAttemptAt:    publicationTime(result.next), CleanupVerified: result.cleanupVerified, BaseDrift: result.baseDrift,
 	}
 	if result.pr.ID > 0 {
 		params.PrID = pgtype.Int8{Int64: result.pr.ID, Valid: true}
@@ -398,7 +400,9 @@ func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPa
 	outcome, err := pushbroker.SendEvalCreate(ctx, prepared)
 	switch outcome {
 	case pushbroker.EvalCreateAcknowledged:
-		return publicationNext(pubRefCreated, ""), nil
+		result := publicationNext(pubRefCreated, "")
+		result.guardedTarget = prepared.LiveTargetTip()
+		return result, nil
 	case pushbroker.EvalCreateAmbiguousSameTip:
 		return publicationNext(pubManual, "ref_same_tip_unacknowledged"), nil
 	case pushbroker.EvalCreateForeignTip:
@@ -463,12 +467,22 @@ func (e publicationEffect) createDraft(ctx context.Context) publicationResult {
 	if err != nil || len(before) != 0 {
 		return publicationNext(pubManual, "draft_preexisting_or_unverified")
 	}
-	tip, exists, err = e.tip(ctx)
+	tips, err := retryPublicationRead(ctx, publicationReadLimit, func(ctx context.Context) (pushbroker.EvalDraftTips, error) {
+		return pushbroker.ReadEvalDraftTips(ctx, e.remote, row.SourceRef, row.TargetRef)
+	})
 	if retryablePublicationObservation(err) {
 		return publicationWait(pubRefCreated, "draft_read_retry", publicationRetry)
 	}
-	if err != nil || !exists || tip != row.NeutralSha {
+	if err != nil || tips.Source != row.NeutralSha {
 		return publicationNext(pubManual, "draft_ref_unverified")
+	}
+	// The source ref was created under a guard for one target tip. Do not
+	// open a draft (and trigger automation) on a different target snapshot.
+	if !row.GuardedTargetSha.Valid {
+		return publicationNext(pubCleanup, "draft_target_unverified")
+	}
+	if tips.Target != row.GuardedTargetSha.String {
+		return publicationNext(pubCleanup, "draft_target_changed")
 	}
 	created, err := e.code.CreateDraftMergeRequest(ctx, e.repo, forge.DraftMergeRequestInput{
 		SourceRef: row.SourceRef, TargetRef: row.TargetRef, HeadSHA: row.NeutralSha, PublicationID: row.ID,
@@ -525,7 +539,8 @@ func (e publicationEffect) reconcileDraft(ctx context.Context, ack forge.DraftMe
 	if ack.ID > 0 {
 		base = ack.BaseSHA
 	}
-	drift := publicationBaseChanged(base, refs[0].BaseSHA)
+	drift := publicationBaseChanged(base, refs[0].BaseSHA) ||
+		publicationBaseChanged(row.GuardedTargetSha.String, base)
 	pr, err := e.getDraft(ctx, refs[0].IID)
 	if err != nil || !e.matchesPR(pr) || !samePublicationPR(pr, refs[0]) ||
 		(pr.State != forge.MRStateOpened && pr.State != forge.MRStateClosed) {

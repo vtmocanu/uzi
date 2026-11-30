@@ -73,6 +73,7 @@ CREATE TABLE eval_publications (
     review_expires_at timestamptz,
     pr_number bigint CHECK (pr_number > 0),
     pr_url text,
+    guarded_target_sha text CHECK (guarded_target_sha ~ '^[0-9a-f]{40}([0-9a-f]{24})?$'),
     published_base_sha text CHECK (published_base_sha ~ '^[0-9a-f]{40}([0-9a-f]{24})?$'),
     reason text,
     UNIQUE (forge_origin, forge_project_id, source_ref),
