@@ -25838,8 +25838,9 @@ export class RunRunner {
               // invocation, which this continuation never shares (it is declared after the early region return).
               // The inner finally left the batcher open for this arm's announcement; every exit closes it once.
               try {
-                const outcome = settled.publicationAuthHoldAck ? "confirmed" :
-                  await this.reconcilePublicationAuthHold(flight, this.shutdownSignal.signal);
+                const outcome = await this.reconcilePublicationAuthHold(
+                  flight, this.shutdownSignal.signal, settled.publicationAuthHoldAck === true,
+                );
                 // retainCaptureSource (run before every resume) already latches these flags, so this lambda is defensive.
                 return await this.settlePublicationAuthHold(flight, batcher, outcome, settled, () => {
                   flight.preserveRecoveryClone = true;
@@ -26961,14 +26962,17 @@ export class RunRunner {
    *    no retry stamp, an unreleased claim, the new hold reason and the auth-hold generation equal to this one
    *    (every field must be present; an absent field is never confirmation);
    *  - `resumed`: an owner Resume re-queued the same generation (unreleased, auth-hold generation equal to it).
-   * A terminal status, another generation, or exhausted reads is `unconfirmed`.
+   * A terminal status, another generation, or exhausted reads is `unconfirmed`. After a joined
+   * capture expiry, a saved ACK allows one fresh read. The receipt is a fallback for a transport
+   * failure, never for a readable row or a client-side refusal such as loss of ownership.
    */
   private async reconcilePublicationAuthHold(
-    flight: RunFlight, signal?: AbortSignal,
+    flight: RunFlight, signal?: AbortSignal, savedParkAck = false,
   ): Promise<"confirmed" | "resumed" | "unconfirmed"> {
     const generation = flight.claimGeneration;
     if (!Number.isSafeInteger(generation) || generation < 1) return "unconfirmed";
-    for (let read = 0; read < PUBLICATION_AUTH_HOLD_RECONCILE_READS; read++) {
+    const maxReads = savedParkAck ? 1 : PUBLICATION_AUTH_HOLD_RECONCILE_READS;
+    for (let read = 0; read < maxReads; read++) {
       if (read > 0) await this.waitRecoveryRetry(flight, false, this.recoveryRetryMs, signal);
       signal?.throwIfAborted();
       if (flight.active?.shuttingDown || this.shuttingDownGlobal || Date.now() >= (this.shutdownDeadlineAt ?? Infinity)) return "unconfirmed";
@@ -26978,6 +26982,7 @@ export class RunRunner {
       } catch (error) {
         signal?.throwIfAborted();
         flight.runLog.warn("publication forge-auth hold: ownership read failed", { run_id: flight.runId, read, error: flight.redactText(errMessage(error)) });
+        if (savedParkAck && (!(error instanceof RequestError) || error.status >= 500)) return "confirmed";
         continue;
       }
       if (own.claim_generation === generation && own.status === "recovery_wait" &&

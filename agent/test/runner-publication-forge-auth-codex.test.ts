@@ -184,7 +184,9 @@ it("keeps the auth hold source if the Codex credential-free fallback fails", asy
  * inside the `reportState` wrapper right after the real ack returns, so no host load can expire the scope before the
  * park is sent and no sleep is involved.
  */
-async function expiredAfterAck(ownership: Record<string, unknown>, withReceipt = false) {
+async function expiredAfterAck(ownership: Record<string, unknown>, opts: {
+  withReceipt?: boolean; ownershipStatus?: number;
+} = {}) {
   const reasons: string[] = [];
   const retired: string[] = [];
   const batchers: Array<{ closed: boolean }> = [];
@@ -196,11 +198,11 @@ async function expiredAfterAck(ownership: Record<string, unknown>, withReceipt =
     const h = await codexAuthRun((r, claim) => {
       api.stateAckWire = (body, run) => body.publication_hold_reason === HOLD
         ? { status: 200, body: { run: { ...run, status: "recovery_wait" },
-          ...(withReceipt ? { publication_hold_receipt: { reason: HOLD, claim_generation: GEN } } : {}) } } : undefined;
+          ...(opts.withReceipt ? { publication_hold_receipt: { reason: HOLD, claim_generation: GEN } } : {}) } } : undefined;
       api.ownershipWire.set(claim.run_id, res => {
         const parked = api.states.some(st => st.runId === claim.run_id && st.body.publication_hold_reason === HOLD);
         if (parked) readsAfterPark++;
-        res.writeHead(parked && withReceipt ? 503 : 200, { "content-type": "application/json" });
+        res.writeHead(parked ? opts.ownershipStatus ?? 200 : 200, { "content-type": "application/json" });
         res.end(JSON.stringify(parked ? ownership : { status: "running", claim_generation: GEN, claim_released: false }));
       });
       const reconcile = (r as unknown as Proto).reconcilePublicationAuthHold!.bind(r);
@@ -243,11 +245,37 @@ it("a Codex capture scope that expires right after a 200 park ack without a rece
 });
 
 it("a matching auth hold receipt survives Codex capture expiry when ownership is unavailable", async () => {
-  const { h, reconciliations, retired } = await expiredAfterAck({}, true);
+  const { h, reconciliations, retired } = await expiredAfterAck({}, { withReceipt: true, ownershipStatus: 503 });
   assert.equal(parks(h.claim.run_id).length, 1);
   assert.ok(announced(h.claim.run_id), "the applied receipt confirms the hold");
-  assert.equal(reconciliations, 0, "the receipt obviates hold reconciliation");
+  assert.equal(reconciliations, 1, "the joined flight checks ownership before using the saved receipt");
   assert.deepEqual(retired.filter(x => x === "recovery_park_accepted"), ["recovery_park_accepted"]);
+  assert.equal(failed(h.claim.run_id).length, 0);
+});
+
+it("an owner Resume after the saved auth hold receipt wins during Codex capture expiry", async () => {
+  const { h, reconciliations, retired, reasons, batchers } = await expiredAfterAck({
+    status: "queued", claim_generation: GEN, claim_released: false, publication_auth_hold_generation: GEN,
+  }, { withReceipt: true });
+  assert.equal(parks(h.claim.run_id).length, 1, "the park is sent once");
+  assert.equal(announced(h.claim.run_id), false, "the run is queued, so the owner no longer needs to Resume");
+  assert.equal(reconciliations, 1, "the saved receipt does not skip the joined ownership read");
+  assert.ok(!retired.includes("recovery_park_accepted"), "Resume keeps the finalize record");
+  assert.ok(!reasons.includes("auth_hold_unconfirmed"), "the queued row positively confirmed Resume");
+  assert.equal(failed(h.claim.run_id).length, 0);
+  assert.ok(batchers.every(b => b.closed));
+  assert.equal((await h.outbox.loadPublicationRecord(h.claim.run_id, GEN)).kind, "ok");
+  assert.match(gitIn(h.bare, ["config", "--list"]), /uzi-recovery\./);
+});
+
+it("a saved auth hold receipt cannot confirm a terminal ownership row after Codex capture expiry", async () => {
+  const { h, retired, reasons } = await expiredAfterAck({
+    status: "cancelled", claim_generation: GEN, claim_released: false,
+  }, { withReceipt: true });
+  assert.equal(parks(h.claim.run_id).length, 1);
+  assert.equal(announced(h.claim.run_id), false);
+  assert.ok(!retired.includes("recovery_park_accepted"));
+  assert.ok(reasons.includes("auth_hold_unconfirmed"));
   assert.equal(failed(h.claim.run_id).length, 0);
 });
 

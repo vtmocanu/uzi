@@ -998,7 +998,11 @@ then sends one owner-hold park: `recovery_wait`, cause `forge_unreachable`,
 phase `publication`, `publication_hold_reason=publication_forge_auth_rejected`
 and a NULL retry time. It never re-sends. It treats the hold as confirmed only
 by the ACK's `publication_hold_receipt` (reason and claim generation) or by a
-strict ownership read (at most 3 reads). Otherwise it keeps the work locally
+strict ownership read (at most 3 reads). If a Codex capture scope expires
+after an applied ACK, the worker checks ownership once after joining the
+scope. The saved receipt can confirm the hold if that read fails in transport.
+If the owner already resumed, the worker keeps the work and finalize record
+without announcing another hold. Otherwise, an unconfirmed outcome keeps the work locally
 (clone, session, custody, intent) without reporting the run failed. Unenrolled
 runs, runs without the capability and other errors (workflow scope, a GH013
 secret block, history rewritten, residue, a deadline abort, a 429 or rate limit)
