@@ -275,11 +275,7 @@ func TestPublicationAuthFenceParkVersusArmedFailedRaceLiveDB(t *testing.T) {
 			ID: f.runID, WorkerID: pgconv.UUID(f.workerID), RefusePublicationAuthHold: pgtype.Bool{Bool: true, Valid: true},
 		})
 	}()
-	select {
-	case <-done:
-		t.Fatal("the armed failure finished while the park held the run row lock")
-	case <-time.After(500 * time.Millisecond):
-	}
+	waitForPublicationParkWriter(t, f, tx, done)
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -320,6 +316,67 @@ func TestPublicationAuthHoldTypedParkThenLateReportsLiveDB(t *testing.T) {
 	// Full Resume interval with the typed hold: the heartbeat listing the run live does not readopt it.
 	f.heartbeat(t, 1, entry(f.runID, 1, "running", false))
 	f.wantUnchanged(t, "the heartbeat snapshot", queued)
+}
+
+func TestPublicationAuthHoldRefusesLateAwaitingWritesLiveDB(t *testing.T) {
+	for _, state := range []string{"awaiting_input", "awaiting_followup"} {
+		t.Run(state, func(t *testing.T) {
+			f := newFenceFixture(t)
+			if res, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, f.runID, f.authReport()); err != nil || !res.Applied {
+				t.Fatalf("hold = %v, %v", res.Applied, err)
+			}
+			before := f.rowImage(t)
+			tx, err := f.env.pool.Begin(f.env.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(f.env.ctx) }()
+			q := store.New(tx)
+			// Use the enrollment authority so an unrelated trigger refusal cannot mask
+			// a missing predicate in the actual status writer.
+			if err := q.OptInPublicationResume(f.env.ctx); err != nil {
+				t.Fatal(err)
+			}
+			var rows int64
+			if state == "awaiting_input" {
+				rows, err = q.SetRunAwaitingInput(f.env.ctx, store.SetRunAwaitingInputParams{
+					ID: f.runID, WorkerID: pgconv.UUID(f.workerID), OpenQuestionID: pgconv.Text("late-question"),
+				})
+			} else {
+				rows, err = q.SetRunAwaitingFollowup(f.env.ctx, store.SetRunAwaitingFollowupParams{ID: f.runID, WorkerID: pgconv.UUID(f.workerID)})
+			}
+			if err != nil || rows != 0 {
+				t.Fatalf("%s matched %d rows: %v, want zero", state, rows, err)
+			}
+			if err := tx.Commit(f.env.ctx); err != nil {
+				t.Fatal(err)
+			}
+			f.wantUnchanged(t, state, before)
+			f.wantIntentAndCustody(t)
+		})
+	}
+}
+
+func TestPublicationAuthHoldRefusesLateLimitOptOutLiveDB(t *testing.T) {
+	for _, state := range []string{"recovery_wait", "queued"} {
+		t.Run(state, func(t *testing.T) {
+			f := newFenceFixture(t)
+			f.env.exec(`UPDATE runs SET wait_on_limit=false WHERE id=$1`, f.runID)
+			if res, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, f.runID, f.authReport()); err != nil || !res.Applied {
+				t.Fatalf("hold = %v, %v", res.Applied, err)
+			}
+			if state == "queued" {
+				f.resume(t)
+			}
+			before := f.rowImage(t)
+			run, applied, err := f.svc.SetState(f.env.ctx, f.wkr, f.runID, StateRequest{State: "limit_wait", ClaimGeneration: i64Ptr(1)})
+			if err != nil || applied || run.Status != state {
+				t.Fatalf("limit opt-out = %q applied=%v err=%v, want unchanged %s", run.Status, applied, err, state)
+			}
+			f.wantUnchanged(t, "limit_wait", before)
+			f.wantIntentAndCustody(t)
+		})
+	}
 }
 
 // Replay the terminal journal's stamped completion and the legacy unstamped report

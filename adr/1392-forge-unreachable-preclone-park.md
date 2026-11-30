@@ -390,7 +390,8 @@ refuses:
 - a same-generation `completed` report while the auth hold is active and while
   the run is queued after Resume;
 - a same-generation `awaiting_input`, `awaiting_followup` or
-  `awaiting_approval` report onto the queued row after Resume.
+  `awaiting_approval` report onto the active hold or the queued row after
+  Resume, and a late rate-limit opt-out that would fail the run.
 
 The next claim increments `claim_generation`, which lapses P with no clearing
 write. The fence does not cover other writers: it is not a general lock on the
@@ -440,7 +441,8 @@ v0.86.1's `PromoteRecoveryWaitRunNow`: `recovery_wait_cause IS DISTINCT FROM
 'forge_unreachable' OR recovery_retry_not_before IS NOT NULL`, which keeps a
 NULL-stamp `forge_unreachable` hold out of the `set-token` promote. It is the
 only protection an older API provides for this hold. Before rolling back the
-API, resolve (Resume or Cancel) held runs.
+API, cancel the held run and confirm it is terminal, or Resume and confirm its
+next claim has advanced the generation.
 
 ### Verification boundary
 

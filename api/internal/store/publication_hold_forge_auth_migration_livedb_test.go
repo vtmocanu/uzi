@@ -20,7 +20,7 @@ import (
 // UZI_TEST_DATABASE_URL points at a throwaway Postgres.
 func TestPublicationHoldForgeAuthMigrationLiveDB(t *testing.T) {
 	ctx, dsn := standIsolatedDB(t, "pub_hold_forge_auth_migration_")
-	paths, err := filepath.Glob("migrations/*_publication_hold_forge_auth.sql")
+	paths, err := filepath.Glob("migrations/[0-9][0-9][0-9][0-9][0-9]_publication_hold_forge_auth.sql")
 	if err != nil || len(paths) != 1 {
 		t.Fatalf("find forge-auth-hold migration: paths=%v err=%v", paths, err)
 	}
@@ -95,6 +95,23 @@ func TestPublicationHoldForgeAuthMigrationLiveDB(t *testing.T) {
 	if columnCount() != 1 {
 		t.Fatal("the migration did not add the fence column")
 	}
+	assertCheckValidated := func(want bool) {
+		t.Helper()
+		var validated bool
+		err := pool.QueryRow(ctx, `SELECT convalidated FROM pg_constraint
+			WHERE conrelid = 'run_publication_resume'::regclass
+			AND conname = 'run_publication_resume_hold_reason_check'`).Scan(&validated)
+		if err != nil || validated != want {
+			t.Fatalf("hold CHECK validated=%v, err=%v, want %v", validated, err, want)
+		}
+	}
+	// Validation must not scan the side table while the schema migration holds
+	// ACCESS EXCLUSIVE on runs.
+	assertCheckValidated(false)
+	if err := store.Migrate(ctx, dsn); err != nil {
+		t.Fatal(err)
+	}
+	assertCheckValidated(true)
 	var nullable string
 	if err := pool.QueryRow(ctx, `SELECT is_nullable FROM information_schema.columns
 	  WHERE table_name='runs' AND column_name='publication_auth_hold_generation'`).Scan(&nullable); err != nil || nullable != "YES" {

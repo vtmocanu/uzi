@@ -549,6 +549,8 @@ export class ScratchPublicationError extends Error {
 // `exit` is the child's numeric exit code only when it is positively known: numeric, not killed, no signal,
 // no output-limit failure. A signal death (reported as 128 inside a boundary scope) leaves it undefined.
 const retainedGitDiagnostics = new WeakMap<Error, { stderr: string; context: string; exit?: number }>();
+// Only execScoped can prove that a signalled child's boundary joined its process group.
+const joinedBoundarySignalFailures = new WeakSet<Error>();
 
 /** Exit evidence of an exec failure: the numeric code only when nothing says the child was cut short.
  *  Boundary scopes: the tick spawner reports a signal death as 128 plus `signal` (carried onto the failure by
@@ -30069,7 +30071,10 @@ try {
         outputStream?: "stdout" | "stderr"; signal?: string };
       failure.code = terminal.code;
       // A signal death is reported as the numeric 128 by the spawner; carry the signal so it is never read as a git exit.
-      if (terminal.signal) failure.signal = terminal.signal;
+      if (terminal.signal) {
+        failure.signal = terminal.signal;
+        joinedBoundarySignalFailures.add(failure);
+      }
       if (stdout.oversized || stderr.oversized) {
         if (epoch) this.retainedCause(failure, "metadata_byte_cap");
         failure.outputExceeded = true;
@@ -30159,7 +30164,8 @@ try {
         context: `${barePath}: git ${args.join(" ")}`,
       });
       const e = err as { code?: unknown; killed?: unknown; signal?: unknown; syscall?: unknown };
-      const knownExit = typeof e.code === "number" && e.killed !== true && !e.signal;
+      const knownExit = typeof e.code === "number" && e.killed !== true &&
+        (!e.signal || (err instanceof Error && joinedBoundarySignalFailures.has(err)));
       const noStart = typeof e.code === "string" && typeof e.syscall === "string" &&
         e.syscall.startsWith("spawn") && e.killed !== true;
       if (noStart) {

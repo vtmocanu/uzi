@@ -199,21 +199,17 @@ func ownerHoldRefusesReport(run store.Run, req StateRequest) bool {
 		(*req.RecoveryCause == recoveryCauseDataVolumeFull || *req.RecoveryCause == recoveryCauseAnthropicSpendLimit) {
 		return false
 	}
-	// Issue #4838: the run-row generation fences failed reports without a stamped stop and
-	// completions onto the active publication auth hold. The queued row after Resume also
-	// refuses late gate and terminal reports until the next claim advances the generation.
+	// Issue #4838: keep the active publication auth hold and its queued state after
+	// Resume until the next claim advances the generation.
 	if publicationAuthFenced(run) {
-		if req.State == "failed" && (!run.StopKind.Valid || run.StopKind.String == "") {
+		if req.State == "failed" && (run.Status == "queued" || !run.StopKind.Valid || run.StopKind.String == "") {
 			return true
 		}
-		if req.State == "completed" && run.Status == "recovery_wait" &&
-			run.RecoveryWaitCause.String == "forge_unreachable" && run.RecoveryWaitPhase.String == publicationPhase &&
-			!run.RecoveryRetryNotBefore.Valid {
-			return true
-		}
-		if run.Status == "queued" {
+		activeHold := run.Status == "recovery_wait" && run.RecoveryWaitCause.String == "forge_unreachable" &&
+			run.RecoveryWaitPhase.String == publicationPhase && !run.RecoveryRetryNotBefore.Valid
+		if activeHold || run.Status == "queued" {
 			switch req.State {
-			case "awaiting_input", "awaiting_followup", "awaiting_approval", "completed", "failed":
+			case "awaiting_input", "awaiting_followup", "awaiting_approval", "completed":
 				return true
 			}
 		}

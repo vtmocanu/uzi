@@ -66,8 +66,16 @@ func TestOwnerHoldRefusesReportPublicationAuthFence(t *testing.T) {
 		{"queued running is not widened", authFencedRun("queued", 3, 3, ""), StateRequest{State: "running"}, false},
 		{"a retried typed park reaches the park writer", authFencedRun("queued", 3, 3, ""), pubHoldReport(3, "publication_forge_auth_rejected"), false},
 		{"queued gate report after a newer claim", authFencedRun("queued", 4, 3, ""), StateRequest{State: "awaiting_input"}, false},
-		{"recovery_wait awaiting_input is not widened", authFencedRun("recovery_wait", 3, 3, ""), StateRequest{State: "awaiting_input"}, false},
+		{"unrelated recovery_wait awaiting_input is unchanged", authFencedRun("recovery_wait", 3, 3, ""), StateRequest{State: "awaiting_input"}, false},
 		{"unfenced queued awaiting_input is unchanged", authFencedRun("queued", 3, 0, ""), StateRequest{State: "awaiting_input"}, false},
+	}
+	activeHold := authFencedRun("recovery_wait", 3, 3, "")
+	activeHold.RecoveryWaitCause = pgtype.Text{String: "forge_unreachable", Valid: true}
+	activeHold.RecoveryWaitPhase = pgtype.Text{String: publicationPhase, Valid: true}
+	for _, state := range []string{"awaiting_input", "awaiting_followup"} {
+		if !ownerHoldRefusesReport(activeHold, StateRequest{State: state}) {
+			t.Errorf("active publication auth hold accepted %s", state)
+		}
 	}
 	for _, tc := range tests {
 		if got := ownerHoldRefusesReport(tc.run, tc.req); got != tc.want {

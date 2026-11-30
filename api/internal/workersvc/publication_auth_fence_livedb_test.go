@@ -1,6 +1,7 @@
 package workersvc
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"testing"
@@ -22,6 +23,39 @@ import (
 // These tests seed the held state with plain SQL and drive SetState, Heartbeat, ClaimRun and the
 // store statements, never the new typed report, so they run unchanged against a tree that lacks the
 // fence. Skipped unless UZI_TEST_DATABASE_URL points at a throwaway Postgres (./e2e/run-store-it.sh).
+
+// A timer alone can release the lock before the writer reaches PostgreSQL.
+// Observe a connection waiting on this transaction before testing the write predicate.
+func waitForPublicationParkWriter(t *testing.T, f *fenceFixture, tx pgx.Tx, done <-chan struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(f.env.ctx, 5*time.Second)
+	defer cancel()
+	var pid int32
+	if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var waiting bool
+		err := f.env.pool.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
+		)`, pid).Scan(&waiting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			return
+		}
+		select {
+		case <-done:
+			t.Fatal("writer finished before it waited on the park transaction")
+		case <-ctx.Done():
+			t.Fatal("writer did not wait on the park transaction")
+		case <-ticker.C:
+		}
+	}
+}
 
 type fenceFixture struct {
 	*publicationParkFixture
@@ -238,11 +272,7 @@ func TestPublicationAuthFenceParkVersusUnstampedFailedRaceLiveDB(t *testing.T) {
 		defer close(done)
 		bRun, bApplied, bErr = f.lateReport(t, "failed", nil)
 	}()
-	select {
-	case <-done:
-		t.Fatal("the failed report finished while the park held the run row lock")
-	case <-time.After(500 * time.Millisecond):
-	}
+	waitForPublicationParkWriter(t, f, tx, done)
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -287,11 +317,7 @@ func TestPublicationAuthFenceParkVersusUnstampedSupersedeRaceLiveDB(t *testing.T
 			State: "failed", BranchMoved: &moved, FailureReason: strPtr("branch moved"),
 		})
 	}()
-	select {
-	case <-done:
-		t.Fatal("the supersede finished while the park held the run row lock")
-	case <-time.After(500 * time.Millisecond):
-	}
+	waitForPublicationParkWriter(t, f, tx, done)
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -337,11 +363,7 @@ func TestPublicationAuthFenceParkVersusArmedSupersedeRaceLiveDB(t *testing.T) {
 		defer close(done)
 		n, berr = supersede(pgtype.Bool{Bool: true, Valid: true})
 	}()
-	select {
-	case <-done:
-		t.Fatal("the armed supersede finished while the park held the run row lock")
-	case <-time.After(500 * time.Millisecond):
-	}
+	waitForPublicationParkWriter(t, f, tx, done)
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}

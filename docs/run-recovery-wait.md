@@ -1009,9 +1009,9 @@ The hold is released only by its owner. A token update (`uzi run set-token`,
 which is refused with 409 while the hold is in place) leaves it until Resume.
 While the run is held, and after Resume until the next claim, the API refuses a
 late same-generation `completed` report or a `failed` report without a stamped
-stop kind. After Resume, while the row is queued and before the next claim, it
-also refuses readoption of that generation and same-generation `awaiting_input`,
-`awaiting_followup` or `awaiting_approval` reports.
+stop kind. It also refuses late `awaiting_input`, `awaiting_followup` and
+`awaiting_approval` reports, and rate-limit opt-out cannot end the hold. After
+Resume, readoption of the held generation is refused until the next claim.
 
 After you fix the token, **Resume** has two outcomes:
 
@@ -1038,8 +1038,9 @@ accept a late `completed` or unstamped `failed` report onto the held
 after Resume. It also
 answers the new hold reason with 400, which the worker retains. The only
 protection that carries back to v0.86.1 is its `set-token` promote, which leaves
-a `forge_unreachable` run with a NULL retry time in place. Resolve held runs
-before an API rollback. See the
+a `forge_unreachable` run with a NULL retry time in place. Before API rollback,
+cancel each held run and confirm it is terminal, or Resume and confirm its
+next claim has advanced the generation. See the
 [ADR-1392 amendment](../adr/1392-forge-unreachable-preclone-park.md#amendment--2026-11-29-a-forge-auth-rejection-at-publication-is-an-owner-hold-4838).
 
 ### API-origin cooldown

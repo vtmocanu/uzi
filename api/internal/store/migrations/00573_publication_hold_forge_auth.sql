@@ -13,8 +13,8 @@ SET LOCAL lock_timeout = '5s';
 -- runs is hot: its ALTER runs FIRST so its lock is taken before anything else (the same ordering
 -- rule as 00391). The column is nullable with no default, so it is a catalog-only change.
 ALTER TABLE runs ADD COLUMN publication_auth_hold_generation bigint NULL;
--- The side table is tiny; swap its hold_reason CHECK for the six-value set. Pin the constraint
--- name first: a renamed or missing constraint must fail the migration, not drop something else.
+-- Widen the existing CHECK without a side-table scan while holding the runs lock.
+-- The next migration validates it. New writes still have to pass the CHECK.
 -- +goose StatementBegin
 DO $$
 BEGIN
@@ -31,7 +31,7 @@ ALTER TABLE run_publication_resume ADD CONSTRAINT run_publication_resume_hold_re
     CHECK (hold_reason IN (
         'publication_retry_exhausted', 'publication_model_required',
         'publication_source_unavailable', 'publication_intent_mismatch',
-        'publication_custodian_unavailable', 'publication_forge_auth_rejected'));
+        'publication_custodian_unavailable', 'publication_forge_auth_rejected')) NOT VALID;
 
 -- +goose Down
 SET LOCAL lock_timeout = '5s';

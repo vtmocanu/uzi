@@ -27924,10 +27924,15 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason IN ('provider_unavailable','codex_policy_hold'), FALSE))
   -- PRD #3252 m4: nor may one leave the phase-switch hold, which keeps this claim through ResumePausedRun's queued interval.
   AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE))
-  -- Issue #4838: a publication_forge_auth_rejected hold keeps its claim and generation through the
-  -- owner's Resume (queued, same worker); a late same-generation report must not move the queued row.
-  -- publication_auth_hold_generation = claim_generation is the fence; the next claim lifts it.
-  AND NOT (status = 'queued' AND publication_auth_hold_generation IS NOT NULL AND publication_auth_hold_generation = claim_generation)
+  -- Issue #4838: a late report cannot move the active publication auth hold or its queued
+  -- Resume at the same generation. The next claim advances the generation.
+  AND NOT (publication_auth_hold_generation IS NOT NULL
+           AND publication_auth_hold_generation = claim_generation
+           AND (status = 'queued' OR
+                (status = 'recovery_wait'
+                 AND recovery_wait_cause IS NOT DISTINCT FROM 'forge_unreachable'
+                 AND recovery_wait_phase IS NOT DISTINCT FROM 'publication'
+                 AND recovery_retry_not_before IS NULL)))
   -- Issue #3181: a credential-switch hold (settling or unsettled) leaves paused only by the owner's
   -- resume/cancel, and a late park report must not rewrite its status_since (the incarnation fence).
   AND NOT (status = 'paused' AND COALESCE(hold_reason IN ('credential_switch_settling', 'credential_switch_unsettled'), FALSE))
@@ -27999,10 +28004,15 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason IN ('provider_unavailable','codex_policy_hold'), FALSE))
   -- PRD #3252 m4: nor may one leave the phase-switch hold, which keeps this claim through ResumePausedRun's queued interval.
   AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE))
-  -- Issue #4838: a publication_forge_auth_rejected hold keeps its claim and generation through the
-  -- owner's Resume (queued, same worker); a late same-generation report must not move the queued row.
-  -- publication_auth_hold_generation = claim_generation is the fence; the next claim lifts it.
-  AND NOT (status = 'queued' AND publication_auth_hold_generation IS NOT NULL AND publication_auth_hold_generation = claim_generation)
+  -- Issue #4838: a late report cannot move the active publication auth hold or its queued
+  -- Resume at the same generation. The next claim advances the generation.
+  AND NOT (publication_auth_hold_generation IS NOT NULL
+           AND publication_auth_hold_generation = claim_generation
+           AND (status = 'queued' OR
+                (status = 'recovery_wait'
+                 AND recovery_wait_cause IS NOT DISTINCT FROM 'forge_unreachable'
+                 AND recovery_wait_phase IS NOT DISTINCT FROM 'publication'
+                 AND recovery_retry_not_before IS NULL)))
   -- Issue #3181: a credential-switch hold (settling or unsettled) leaves paused only by the owner's
   -- resume/cancel, and a late park report must not rewrite its status_since (the incarnation fence).
   AND NOT (status = 'paused' AND COALESCE(hold_reason IN ('credential_switch_settling', 'credential_switch_unsettled'), FALSE))

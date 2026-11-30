@@ -258,7 +258,26 @@ func TestRecoveryPublicationForgeAuthRejectedLine(t *testing.T) {
 			if got := strings.Count(out, want); (got == 1) != tc.show || got > 1 {
 				t.Errorf("%s specific=%v: line count=%d want shown=%v\n%s", tc.name, specific, got, tc.show, out)
 			}
-			if jout, _, _ := runCLI(t, fakeEnv(fc), append(args, "--json")...); strings.Contains(jout, "failure_reason") {
+			jout, jerr, jcode := runCLI(t, fakeEnv(fc), append(args, "--json")...)
+			if jcode != uzicli.ExitOK {
+				t.Fatalf("%s: JSON exit=%d stderr=%s", tc.name, jcode, jerr)
+			}
+			var data json.RawMessage = []byte(jout)
+			if !specific {
+				var owner struct{ Holds json.RawMessage }
+				if err := json.Unmarshal(data, &owner); err != nil {
+					t.Fatal(err)
+				}
+				data = owner.Holds
+			}
+			var holds []map[string]any
+			if err := json.Unmarshal(data, &holds); err != nil {
+				t.Fatal(err)
+			}
+			if len(holds) != 1 || holds[0]["id"] != "h1" {
+				t.Fatalf("%s: JSON must contain hold h1: %s", tc.name, jout)
+			}
+			if _, found := holds[0]["failure_reason"]; found {
 				t.Errorf("%s: JSON gained failure_reason: %s", tc.name, jout)
 			}
 		}

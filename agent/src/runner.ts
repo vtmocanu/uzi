@@ -839,6 +839,7 @@ interface CaptureProgress {
   provisionalCancel?: { held: HeldAuthenticatedCapture; error: Error };
   dispositionStarted: boolean;
   parkAcknowledged: boolean;
+  publicationAuthHoldAck?: true;
   idleParkPossiblyApplied: boolean;
   idleParkRefusal?: StateReportUnappliedError;
   idleParkNotices: Set<string>;
@@ -9408,9 +9409,12 @@ export class RunRunner {
       return;
     }
     if (flight.completionHoldOutcome === "unresolved") return;
-    // Issue #4838: an unsettled publication enrollment retains instead of reporting terminally (cancel and stale keep theirs).
-    if (flight.publicationEnrollmentUncertain && !flight.steering.isCancelled() && flight.steering.claimFence() === undefined) {
-      this.retainForPublicationReconciliation(flight, "enrollment_unsettled");
+    // An unsettled intent or a reserved auth hold retains through capture failures,
+    // including the Codex credential-deferral fallback. Cancel and stale keep their own handling.
+    if ((flight.publicationEnrollmentUncertain || flight.terminalWinner === "auth_hold") &&
+        !flight.steering.isCancelled() && flight.steering.claimFence() === undefined) {
+      this.retainForPublicationReconciliation(flight,
+        flight.terminalWinner === "auth_hold" ? "auth_hold_capture_failed" : "enrollment_unsettled");
       await flight.batcher.close().catch(() => undefined);
       return;
     }
@@ -25821,8 +25825,8 @@ export class RunRunner {
             settled.failure = undefined;
             if (flight.steering.claimFence() !== undefined) throw new StaleClaimError();
             if (flight.steering.isCancelled()) throw new Error("run cancelled");
-            // For an auth hold, only a Codex deferral reaches here: the fallback re-enters with `{ kind: deferral }`,
-            // so its inner authHold is undefined and failCapture records progress.failure; the deferral replaces the hold.
+            // The deferral fallback may record a failure after an auth hold won.
+            // reportGenericFailure keeps that flight retained without a terminal report.
             await this.reportGenericFailure(claim, flight, failure.error, failure.options);
             return false;
           }
@@ -25834,7 +25838,8 @@ export class RunRunner {
               // invocation, which this continuation never shares (it is declared after the early region return).
               // The inner finally left the batcher open for this arm's announcement; every exit closes it once.
               try {
-                const outcome = await this.reconcilePublicationAuthHold(flight, this.shutdownSignal.signal);
+                const outcome = settled.publicationAuthHoldAck ? "confirmed" :
+                  await this.reconcilePublicationAuthHold(flight, this.shutdownSignal.signal);
                 // retainCaptureSource (run before every resume) already latches these flags, so this lambda is defensive.
                 return await this.settlePublicationAuthHold(flight, batcher, outcome, settled, () => {
                   flight.preserveRecoveryClone = true;
@@ -26632,16 +26637,18 @@ export class RunRunner {
           if (progress && ((!idleTyped && !authHold && ack.status === "recovery_wait") || (idleTyped && idleAccepted) ||
               (providerTyped && ack.status === "paused" && ack.holdReason === PROVIDER_HOLD_REASON)))
             progress.parkAcknowledged = true;
+          const authRefusal = authHold ? publicationParkRefusal(ack) : undefined;
+          const receipt = ack.publicationHoldReceipt;
+          // The receipt proves the commit, while the status tells us if Resume or Cancel already won.
+          // Keep this evidence before joining an expired Codex scope.
+          const authParkAccepted = authHold !== undefined && !authRefusal && ack.status === "recovery_wait" &&
+            (ack.recoveryCause === undefined || ack.recoveryCause === "forge_unreachable") && receipt?.reason === "publication_forge_auth_rejected" && receipt.claim_generation === flight.claimGeneration;
+          if (progress && authParkAccepted) progress.publicationAuthHoldAck = true;
           captureSignal?.throwIfAborted();
           if (authHold) {
-            // Issue #4838: always returns; never reaches the generic transient arm, the free fallback or a re-send.
-            const refusal = publicationParkRefusal(ack);
-            if (refusal) return await publicationRefused(refusal);
-            const receipt = ack.publicationHoldReceipt;
-            if (receipt !== undefined && receipt.reason === "publication_forge_auth_rejected" &&
-                receipt.claim_generation === flight.claimGeneration) {
-              return await finishAuthHold("confirmed");
-            }
+            // Never reach the generic transient arm, the free fallback or a re-send.
+            if (authRefusal) return await publicationRefused(authRefusal);
+            if (authParkAccepted) return await finishAuthHold("confirmed");
             // 409 duplicate, a 200 that raced a Resume or Cancel, or an ack without a receipt: only ownership decides.
             return await finishAuthHold(await this.reconcilePublicationAuthHold(flight, captureSignal));
           }

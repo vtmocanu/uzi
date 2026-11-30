@@ -97,12 +97,12 @@ const originBranch = (iid: number): string | undefined => {
  * `existingBranch` seeds the run's branch on the origin so the floor refresh reaches its fetch.
  */
 async function httpClaim(iid: number, opts: { existingBranch?: boolean } = {}) {
-  const server = await backendServer(path.dirname(fx.originPath));
-  const url = `${server.origin}/${path.basename(fx.originPath)}`;
   const claim = gitlabClaim(iid, {
     claim_generation: GEN, repo: { id: REPO_ID, url: "https://gitlab.example.test/org/repo", clone_url: fx.originPath, default_branch: "main" },
   });
   if (opts.existingBranch) gitIn(fx.originPath, ["branch", `agent/issue-${iid}`, "main"]);
+  const server = await backendServer(path.dirname(fx.originPath));
+  const url = `${server.origin}/${path.basename(fx.originPath)}`;
   const real = git.pushBranch.bind(git);
   const seen = { bare: "" };
   git.pushBranch = async (bare, branch, pat, _repoUrl, ...rest) => {
@@ -172,12 +172,16 @@ async function holdAtPush(arrange: (h: Omit<Hold, "r" | "bare">) => void | Promi
   ackIntents();
   const outbox = withOutbox ? await mkOutbox() : undefined;
   const { server, claim, seen } = await httpClaim(nextIid++);
-  const registry = new ActiveRunRegistry();
-  await arrange({ claim, outbox: outbox as Outbox, server, registry });
-  const r = build(outbox, { activeRuns: registry });
-  tweak?.(r);
-  try { await r.execute(claim); } finally { await server.close(); }
-  return { r, claim, outbox: outbox as Outbox, server, registry, bare: () => seen.bare };
+  try {
+    const registry = new ActiveRunRegistry();
+    await arrange({ claim, outbox: outbox as Outbox, server, registry });
+    const r = build(outbox, { activeRuns: registry });
+    tweak?.(r);
+    await r.execute(claim);
+    return { r, claim, outbox: outbox as Outbox, server, registry, bare: () => seen.bare };
+  } finally {
+    await server.close();
+  }
 }
 
 const ownershipReads = (runId: string): number => api.ownershipRequests.filter(id => id === runId).length;
@@ -258,10 +262,18 @@ for (const [name, over] of [
 }
 
 it("a park the api never commits (500) is retained, never retried and never announced", async () => {
+  let refused = 0;
   const h = await holdAtPush(({ claim }) => {
-    api.failStateWhen(claim.run_id, b => b.publication_hold_reason === HOLD, { httpStatus: 500 });
+    api.failStateWhen(claim.run_id, b => {
+      if (b.publication_hold_reason !== HOLD) return false;
+      refused++;
+      return true;
+    }, { httpStatus: 500 });
   });
-  assert.equal(parks(h.claim.run_id).length, 0, "the refused POST was not recorded and not sent again");
+  assert.equal(refused, 1, "the hold POST reached the API");
+  assert.equal(parks(h.claim.run_id).length, 0, "the refusal was never applied and the worker did not resend");
+  assert.equal((await h.outbox.loadPublicationRecord(h.claim.run_id, GEN)).kind, "ok");
+  assert.match(gitIn(h.bare(), ["config", "--list"]), /uzi-recovery\./);
   assert.equal(failed(h.claim.run_id).length, 0);
   assert.equal(announced(h.claim.run_id), false);
 });
@@ -270,7 +282,7 @@ it("a 200 that raced an owner Resume ends the flight kept: queued at G, nothing 
   const releaseReasons: string[] = [];
   const h = await holdAtPush(({ claim }) => {
     api.stateAckWire = (body, run) => body.publication_hold_reason === HOLD
-      ? { status: 200, body: { run: { ...run, status: "queued" } } } : undefined;
+      ? { status: 200, body: { run: { ...run, status: "queued" }, publication_hold_receipt: { reason: HOLD, claim_generation: GEN } } } : undefined;
     api.ownershipWire.set(claim.run_id, ownershipAfterPark(claim.run_id,
       { status: "queued", claim_generation: GEN, claim_released: false, publication_auth_hold_generation: GEN }));
   }, FEATURES, true, r => {
@@ -427,14 +439,16 @@ it("the failure hook journals nothing while an enrollment is unsettled", async (
   const outbox = await mkOutbox();
   const claim = gitlabClaim(nextIid++, { claim_generation: GEN });
   const r = build(outbox);
+  const observed: Array<{ pending: boolean; winner?: string }> = [];
   proto(r).enrollPublication = async (c, flight) => {
     (flight as { publicationEnrollmentUncertain?: boolean }).publicationEnrollmentUncertain = true;
     await proto(r).handlePermanentFailure!(c, flight, "hook during enrollment");
-    assert.equal(outbox.hasPendingTerminal(claim.run_id, GEN), false);
-    assert.equal((flight as { terminalWinner?: string }).terminalWinner, undefined);
+    const winner = (flight as { terminalWinner?: string }).terminalWinner;
+    observed.push({ pending: outbox.hasPendingTerminal(claim.run_id, GEN), ...(winner !== undefined ? { winner } : {}) });
     throw new Error("enrollment interrupted");
   };
   await r.execute(claim);
+  assert.deepEqual(observed, [{ pending: false }]);
   assert.equal(failed(claim.run_id).length, 0);
 });
 
@@ -503,16 +517,21 @@ it("a not_enrolled answer clears the fence: a later failure still reports failed
 
 it("a park the api cannot write transactionally (503 publication_hold_unavailable) retains at once: one send, no ownership reads", async () => {
   let readsAfterPark = 0;
+  let attempts = 0;
   const h = await holdAtPush(({ claim }) => {
-    api.stateAckWire = (body) => body.publication_hold_reason === HOLD
-      ? { status: 503, body: { error: "publication hold unavailable", reason: "publication_hold_unavailable" } } : undefined;
+    api.answerStateOnce(claim.run_id, body => {
+      if (body.publication_hold_reason !== HOLD) return false;
+      attempts++;
+      return true;
+    }, { httpStatus: 503, runStatus: "running", gateRevision: 0, reason: "publication_hold_unavailable" });
     api.ownershipWire.set(claim.run_id, res => {
-      if (api.states.some(st => st.runId === claim.run_id && st.body.publication_hold_reason === HOLD)) readsAfterPark++;
+      if (attempts > 0) readsAfterPark++;
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ status: "running", claim_generation: GEN, claim_released: false }));
     });
   });
-  assert.equal(parks(h.claim.run_id).length, 1, "the park was sent exactly once");
+  assert.equal(attempts, 1, "the park was sent exactly once");
+  assert.equal(parks(h.claim.run_id).length, 0, "the API did not apply the park and the worker did not resend");
   assert.equal(readsAfterPark, 0, "no reconcile reads for a definite nothing-written answer");
   assert.equal(failed(h.claim.run_id).length, 0);
   assert.equal(announced(h.claim.run_id), false);
@@ -568,15 +587,22 @@ it("an owner Resume that raced the park: nothing is reported at G and the same w
   const first = build(outbox, { activeRuns: registry });
   try { await first.execute(claim); } finally { await server.close(); }
   assert.equal(parks(claim.run_id).length, 1, "the park was sent once");
-  assert.equal(failed(claim.run_id).length, 0, "nothing is reported at G");
+  assert.equal(states(claim.run_id).at(-1)?.publication_hold_reason, HOLD, "the park was the last report from G");
+  assert.equal(failed(claim.run_id).length, 0, "nothing is reported after the park at G");
   assert.equal(registry.has(claim.run_id), false);
   assert.equal(originBranch(iid), undefined, "the push was refused: nothing is published yet");
 
   // The owner resumed: the next claim is G+1 and carries the enrollment. The forge is reachable again.
   const intent = (api.publicationIntentRequests.filter(q => q.runId === claim.run_id).at(-1)!.body as { intent: Record<string, unknown> }).intent;
-  git.pushBranch = realPush;
+  const replacementPat = "replacement-forge-fixture";
+  const pushPats: string[] = [];
+  git.pushBranch = async (bare, branch, pat, ...rest) => {
+    pushPats.push(pat);
+    await realPush(bare, branch, pat, ...rest);
+  };
   gitIn(seen.bare, ["config", "remote.origin.url", fx.originPath]);
-  const resumed = { ...claim, claim_generation: GEN + 1, publication_resume: { enrollment_seq: 1, candidate_seq: 1, intent } } as unknown as typeof claim;
+  const resumed = { ...claim, secrets: { ...claim.secrets, forge_pat: replacementPat },
+    claim_generation: GEN + 1, publication_resume: { enrollment_seq: 1, candidate_seq: 1, intent } } as unknown as typeof claim;
   api.setOwnershipStatus(resumed.run_id, "running", GEN + 1, resumed.inventory_guarded);
   api.ownershipWire.delete(claim.run_id);
   api.stateAckWire = undefined;
@@ -584,6 +610,7 @@ it("an owner Resume that raced the park: nothing is reported at G and the same w
   const second = build(outbox, { activeRuns: registry });
   (second as unknown as { log: unknown }).log = diagnostic.logger;
   await second.execute(resumed);
+  assert.deepEqual(pushPats, [replacementPat], "publication used the fresh claim token");
   assert.equal(failed(claim.run_id).length, 0, JSON.stringify(states(claim.run_id).map(s => s.status)));
   assert.equal(states(claim.run_id).filter(b => b.status === "completed").length, 1, JSON.stringify(states(claim.run_id).map(s => [s.status, s.claim_generation])));
   assert.equal(originBranch(iid), (intent as { candidate: string }).candidate, "the retained candidate is what landed");

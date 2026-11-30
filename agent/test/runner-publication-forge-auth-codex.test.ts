@@ -11,6 +11,7 @@ import { RunRunner } from "../src/runner.js";
 import { ActiveRunRegistry } from "../src/active-run-registry.js";
 import { CodexBoundaryError } from "../src/codex/safety.js";
 import { RequestError } from "../src/client.js";
+import { ResidueQuarantinedError } from "../src/residue-quarantine.js";
 import type { StateRequest } from "../src/protocol.js";
 import { api, client, fakeGitlab, fx, git, gitlabClaim, installHarness } from "./runner-harness.js";
 import { backendServer } from "./git-http-backend-server.js";
@@ -70,34 +71,38 @@ async function codexAuthRun(arrange: (r: RunRunner, claim: { run_id: string }) =
   api.stateAckWire = receiptWire;
   const iid = nextIid++;
   const server = await backendServer(path.dirname(fx.originPath));
-  const url = `${server.origin}/${path.basename(fx.originPath)}`;
-  const claim = gitlabClaim(iid, {
-    claim_generation: GEN, repo: { id: REPO_ID, url: "https://gitlab.example.test/org/repo", clone_url: fx.originPath, default_branch: "main" },
-    secrets: { forge_pat: "fixture-forge-pat-000000", codex: CODEX },
-  });
-  const realPush = git.pushBranch.bind(git);
-  const seen = { bare: "" };
-  git.pushBranch = async (bare, branch, pat, _repoUrl, ...rest) => {
-    seen.bare = bare;
-    gitIn(bare, ["config", "remote.origin.url", url]);
-    return realPush(bare, branch, pat, url, ...rest);
-  };
-  const rig = codexRig({ authMode: "api_key", ...(armDeadline ? { armDeadline } : {}) });
-  const executor = Object.assign(
-    new FakeCodexExecutor(rig.safety, ctx => new StubExecutor(nullLogger()).run(ctx), rig.settle, rig.capture),
-    { sandboxesCommands: true });
-  const outbox = await mkOutbox();
-  const registry = new ActiveRunRegistry();
-  const r = new RunRunner(client, git, () => ({ executor }), nullLogger(), 20, undefined, {
-    pollMs: 5, planApprovalTimeoutMs: 0, prDescriptionHeadLagMs: 0, recoveryRetryMs: 5,
-    checkpointTestHooks: { retryBackoffMs: [0, 0] }, gitlab: fakeGitlab().gitlab, outbox, activeRuns: registry,
-  });
-  const seams = r as unknown as { forgeRetrySleep: (ms: number) => Promise<void>; publicationRetry: unknown };
-  seams.forgeRetrySleep = async () => {};
-  seams.publicationRetry = { retryDelaysMs: [0, 0, 0], sleep: async () => {} };
-  arrange(r, claim);
-  try { await r.execute(claim); } finally { await server.close(); }
-  return { claim, outbox, registry, rig, bare: seen.bare, server };
+  try {
+    const url = `${server.origin}/${path.basename(fx.originPath)}`;
+    const claim = gitlabClaim(iid, {
+      claim_generation: GEN, repo: { id: REPO_ID, url: "https://gitlab.example.test/org/repo", clone_url: fx.originPath, default_branch: "main" },
+      secrets: { forge_pat: "fixture-forge-pat-000000", codex: CODEX },
+    });
+    const realPush = git.pushBranch.bind(git);
+    const seen = { bare: "" };
+    git.pushBranch = async (bare, branch, pat, _repoUrl, ...rest) => {
+      seen.bare = bare;
+      gitIn(bare, ["config", "remote.origin.url", url]);
+      return realPush(bare, branch, pat, url, ...rest);
+    };
+    const rig = codexRig({ authMode: "api_key", ...(armDeadline ? { armDeadline } : {}) });
+    const executor = Object.assign(
+      new FakeCodexExecutor(rig.safety, ctx => new StubExecutor(nullLogger()).run(ctx), rig.settle, rig.capture),
+      { sandboxesCommands: true });
+    const outbox = await mkOutbox();
+    const registry = new ActiveRunRegistry();
+    const r = new RunRunner(client, git, () => ({ executor }), nullLogger(), 20, undefined, {
+      pollMs: 5, planApprovalTimeoutMs: 0, prDescriptionHeadLagMs: 0, recoveryRetryMs: 5,
+      checkpointTestHooks: { retryBackoffMs: [0, 0] }, gitlab: fakeGitlab().gitlab, outbox, activeRuns: registry,
+    });
+    const seams = r as unknown as { forgeRetrySleep: (ms: number) => Promise<void>; publicationRetry: unknown };
+    seams.forgeRetrySleep = async () => {};
+    seams.publicationRetry = { retryDelaysMs: [0, 0, 0], sleep: async () => {} };
+    arrange(r, claim);
+    await r.execute(claim);
+    return { claim, outbox, registry, rig, bare: seen.bare, server };
+  } finally {
+    await server.close();
+  }
 }
 
 it("a Codex run refused for authentication at finalize goes through the Codex capture gate and ends in the auth hold", async () => {
@@ -141,6 +146,7 @@ it("a capture failure inside the Codex continuation region retains the work: no 
 
 it("a Codex deferral raised during the hold's capture keeps the existing deferral rewrite: the typed deferral park, never failed and never the hold", async () => {
   const h = await codexAuthRun(r => {
+    client.protocolFeatures = [...FEATURES, "recovery_cause_vault_locked"];
     const original = (r as unknown as Proto).captureRecoveryRestorePoint!.bind(r);
     let thrown = false;
     (r as unknown as Proto).captureRecoveryRestorePoint = async (...a) => {
@@ -152,8 +158,24 @@ it("a Codex deferral raised during the hold's capture keeps the existing deferra
   assert.equal(announced(h.claim.run_id), false, "the hold announcement is not issued for a deferred capture");
   const park = parks(h.claim.run_id);
   assert.equal(park.length, 1, "the deferral parks once");
+  assert.equal(park[0]!.recovery_cause, "vault_locked");
   assert.equal(park[0]!.publication_hold_reason, undefined, "the deferral rewrite replaced the hold cause");
   assert.notEqual(park[0]!.recovery_phase, "publication", "the park is the deferral's, not the publication hold's");
+});
+
+it("keeps the auth hold source if the Codex credential-free fallback fails", async () => {
+  let captures = 0;
+  const h = await codexAuthRun(r => {
+    (r as unknown as Proto).captureRecoveryRestorePoint = async () => {
+      if (++captures === 1) throw new CodexBoundaryError("reconcile", [], undefined, "vault_locked");
+      throw new ResidueQuarantinedError("git", "fallback test quarantine");
+    };
+  });
+  assert.equal(captures, 2, "the credential-free fallback was reached");
+  assert.equal(failed(h.claim.run_id).length, 0, "the fallback cannot fail an enrolled auth rejection");
+  assert.equal(parks(h.claim.run_id).length, 0);
+  assert.equal((await h.outbox.loadPublicationRecord(h.claim.run_id, GEN)).kind, "ok");
+  assert.match(gitIn(h.bare, ["config", "--list"]), /uzi-recovery\./);
 });
 
 /**
@@ -162,23 +184,30 @@ it("a Codex deferral raised during the hold's capture keeps the existing deferra
  * inside the `reportState` wrapper right after the real ack returns, so no host load can expire the scope before the
  * park is sent and no sleep is involved.
  */
-async function expiredAfterAck(ownership: Record<string, unknown>) {
+async function expiredAfterAck(ownership: Record<string, unknown>, withReceipt = false) {
   const reasons: string[] = [];
   const retired: string[] = [];
   const batchers: Array<{ closed: boolean }> = [];
   let readsAfterPark = 0;
+  let reconciliations = 0;
   const deadline = manualDeadline("shutdown");
   const realReport = client.reportState;
   try {
     const h = await codexAuthRun((r, claim) => {
       api.stateAckWire = (body, run) => body.publication_hold_reason === HOLD
-        ? { status: 200, body: { run: { ...run, status: "recovery_wait" } } } : undefined;
+        ? { status: 200, body: { run: { ...run, status: "recovery_wait" },
+          ...(withReceipt ? { publication_hold_receipt: { reason: HOLD, claim_generation: GEN } } : {}) } } : undefined;
       api.ownershipWire.set(claim.run_id, res => {
         const parked = api.states.some(st => st.runId === claim.run_id && st.body.publication_hold_reason === HOLD);
         if (parked) readsAfterPark++;
-        res.writeHead(200, { "content-type": "application/json" });
+        res.writeHead(parked && withReceipt ? 503 : 200, { "content-type": "application/json" });
         res.end(JSON.stringify(parked ? ownership : { status: "running", claim_generation: GEN, claim_released: false }));
       });
+      const reconcile = (r as unknown as Proto).reconcilePublicationAuthHold!.bind(r);
+      (r as unknown as Proto).reconcilePublicationAuthHold = async (...a) => {
+        reconciliations++;
+        return reconcile(...a);
+      };
       const real = client.reportState.bind(client);
       client.reportState = (async (...a: Parameters<typeof client.reportState>) => {
         const ack = await real(...a);
@@ -194,7 +223,7 @@ async function expiredAfterAck(ownership: Record<string, unknown>) {
         function (this: unknown, f, why) { reasons.push(why); return original.call(r, f, why); };
     }, deadline.armDeadline);
     assert.equal(deadline.fired(), 1, "the boundary deadline fired once, after the ack");
-    return { h, reasons, readsAfterPark, retired, batchers };
+    return { h, reasons, readsAfterPark, reconciliations, retired, batchers };
   } finally {
     client.reportState = realReport;
   }
@@ -211,6 +240,15 @@ it("a Codex capture scope that expires right after a 200 park ack without a rece
   assert.equal(failed(h.claim.run_id).length, 0);
   assert.equal((await h.outbox.loadPublicationRecord(h.claim.run_id, GEN)).kind, "ok", "no retirement");
   assert.match(gitIn(h.bare, ["config", "--list"]), /uzi-recovery\./, "the clone custody is kept");
+});
+
+it("a matching auth hold receipt survives Codex capture expiry when ownership is unavailable", async () => {
+  const { h, reconciliations, retired } = await expiredAfterAck({}, true);
+  assert.equal(parks(h.claim.run_id).length, 1);
+  assert.ok(announced(h.claim.run_id), "the applied receipt confirms the hold");
+  assert.equal(reconciliations, 0, "the receipt obviates hold reconciliation");
+  assert.deepEqual(retired.filter(x => x === "recovery_park_accepted"), ["recovery_park_accepted"]);
+  assert.equal(failed(h.claim.run_id).length, 0);
 });
 
 it("a Codex capture scope that expires after a 200 park ack that ownership then confirms keeps the clone and the hold intent", async () => {

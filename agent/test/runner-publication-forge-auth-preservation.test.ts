@@ -11,6 +11,7 @@ import { RunRunner } from "../src/runner.js";
 import { RunResidueBlockedError } from "../src/residue-quarantine.js";
 import { api, client, fakeGitlab, fx, git, gitlabClaim, installHarness } from "./runner-harness.js";
 import { makeClaim, nullLogger } from "./helpers.js";
+import { backendServer } from "./git-http-backend-server.js";
 
 // Issue #4838 preservation: with an enrolled run, an outbox and the forge-auth hold advertised, every failure that
 // is NOT a positively classified forge authentication challenge keeps today's outcome. These expectations hold on a
@@ -96,35 +97,54 @@ for (const [name, stderr, origin] of [
   });
 }
 
-it("a residue block at ls-remote keeps today's failure instead of holding", async () => {
-  const claim = claimFor(5501);
-  failSub("ls-remote", () => new RunResidueBlockedError("a surviving run process"));
-  await enrolledRunner(await mkOutbox()).execute(claim);
-  assert.equal(parksOf(claim.run_id).length, 0);
-  assert.equal(failedOf(claim.run_id).length, 1);
-});
+for (const [hop, iid] of [["ls-remote", 5501], ["push", 5502]] as const) {
+  it(`a residue block at ${hop} keeps today's failure instead of holding`, async () => {
+    const claim = claimFor(iid);
+    const detail = "a surviving run process";
+    let hits = 0;
+    failSub(hop, () => { hits++; return new RunResidueBlockedError(detail); });
+    await enrolledRunner(await mkOutbox()).execute(claim);
+    assert.equal(hits, 1);
+    assert.equal(parksOf(claim.run_id).length, 0);
+    const failed = failedOf(claim.run_id);
+    assert.equal(failed.length, 1);
+    assert.ok(failed[0]!.failure_reason?.includes(detail), "the failure came from the injected residue block");
+  });
+}
 
-it("a residue block at push keeps today's failure instead of holding", async () => {
-  const claim = claimFor(5502);
-  failSub("push", () => new RunResidueBlockedError("a surviving run process"));
-  await enrolledRunner(await mkOutbox()).execute(claim);
-  assert.equal(parksOf(claim.run_id).length, 0);
-  assert.equal(failedOf(claim.run_id).length, 1);
-});
-
-it("a deadline abort at push keeps today's behaviour: no hold park", async t => {
-  const claim = claimFor(5503);
-  const abort = new AbortController();
-  failSub("push", () => { abort.abort(); return Object.assign(new Error("aborted"), { code: 128, stderr: "fatal: terminal prompts disabled\n" }); });
-  const r = enrolledRunner(await mkOutbox());
-  const original = (Object.getPrototypeOf(r) as { phasePublish: (...a: unknown[]) => Promise<void> }).phasePublish;
-  const mockMethod = t.mock.method.bind(t.mock) as unknown as (o: object, n: string, f: (...a: never[]) => unknown) => unknown;
-  mockMethod(r, "phasePublish", (async (c: unknown, f: unknown, _signal: unknown, ...rest: unknown[]) =>
-    original.call(r, c, f, abort.signal, ...rest)) as never);
-  await r.execute(claim);
-  assert.equal(parksOf(claim.run_id).length, 0);
-  assert.ok(!states(claim.run_id).some(b => b.publication_hold_reason !== undefined));
-});
+for (const aborted of [true, false]) {
+  it(`an exact push challenge ${aborted ? "under a deadline abort does not hold" : "without an abort holds"}`, async t => {
+    const claim = claimFor(5503);
+    const abort = new AbortController();
+    const server = await backendServer(path.dirname(fx.originPath));
+    try {
+      const repoURL = `${server.origin}/${path.basename(fx.originPath)}`;
+      const realPush = git.pushBranch.bind(git);
+      git.pushBranch = async (bare, branch, pat, _repoURL, ...rest) => {
+        execFileSync("git", ["-C", bare, "config", "remote.origin.url", repoURL]);
+        return realPush(bare, branch, pat, repoURL, ...rest);
+      };
+      let pushes = 0;
+      const challenge = exec(`fatal: could not read Username for '${server.origin}': terminal prompts disabled\n`);
+      failSub("push", () => {
+        pushes++;
+        if (aborted) abort.abort();
+        return challenge();
+      });
+      const r = enrolledRunner(await mkOutbox());
+      const original = (Object.getPrototypeOf(r) as { phasePublish: (...a: unknown[]) => Promise<void> }).phasePublish;
+      const mockMethod = t.mock.method.bind(t.mock) as unknown as (o: object, n: string, f: (...a: never[]) => unknown) => unknown;
+      mockMethod(r, "phasePublish", (async (c: unknown, f: unknown, _signal: unknown, ...rest: unknown[]) =>
+        original.call(r, c, f, abort.signal, ...rest)) as never);
+      await r.execute(claim);
+      assert.equal(pushes, 1, "the exact push challenge was injected");
+      assert.deepEqual(parksOf(claim.run_id).map(park => park.publication_hold_reason),
+        aborted ? [] : ["publication_forge_auth_rejected"]);
+    } finally {
+      await server.close();
+    }
+  });
+}
 
 it("history_rewritten keeps its typed failure when the run is enrolled and the hold is advertised", async () => {
   const ENV = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
