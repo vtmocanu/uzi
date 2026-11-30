@@ -157,7 +157,8 @@ func TestRenderHoldoutPodVolumeIsolation(t *testing.T) {
 		container corev1.Container
 		want      []corev1.VolumeMount
 	}{
-		{worker, []corev1.VolumeMount{stage, readOnlySocket, {Name: "holdout-join", MountPath: "/run/secrets", ReadOnly: true}}},
+		{worker, []corev1.VolumeMount{stage, {Name: "holdout-acquisition", MountPath: "/var/lib/uzi-holdout/acquisition"},
+			readOnlySocket, {Name: "holdout-join", MountPath: "/run/secrets", ReadOnly: true}}},
 		{helper, []corev1.VolumeMount{socket}},
 		{daemon, []corev1.VolumeMount{readOnlyStage, socket, {Name: "dind-data", MountPath: "/home/rootless/.local/share/docker"}}},
 	} {
@@ -169,13 +170,18 @@ func TestRenderHoldoutPodVolumeIsolation(t *testing.T) {
 	for _, volume := range pod.Spec.Volumes {
 		volumes[volume.Name] = volume.VolumeSource
 	}
-	if len(pod.Spec.Volumes) != 4 || volumes["dind-sock"].EmptyDir == nil || volumes["dind-data"].EmptyDir == nil {
+	if len(pod.Spec.Volumes) != 5 || volumes["dind-sock"].EmptyDir == nil || volumes["dind-data"].EmptyDir == nil {
 		t.Fatal("socket and daemon data must be per-Pod emptyDirs")
 	}
 	staging := volumes["holdout-stage"].EmptyDir
 	if staging == nil || staging.Medium != corev1.StorageMediumMemory || staging.SizeLimit == nil ||
 		staging.SizeLimit.Cmp(resource.MustParse("256Mi")) != 0 {
 		t.Fatalf("unexpected staging volume: %+v", staging)
+	}
+	acquisition := volumes["holdout-acquisition"].EmptyDir
+	if acquisition == nil || acquisition.Medium != corev1.StorageMediumMemory || acquisition.SizeLimit == nil ||
+		acquisition.SizeLimit.Cmp(resource.MustParse("448Mi")) != 0 {
+		t.Fatalf("unexpected acquisition volume: %+v", acquisition)
 	}
 	join := volumes["holdout-join"].Secret
 	wantItems := []corev1.KeyToPath{{Key: "worker_token", Path: "worker_token"}}

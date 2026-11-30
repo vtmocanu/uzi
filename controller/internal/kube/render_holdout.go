@@ -16,13 +16,15 @@ import (
 )
 
 const (
-	LabelHoldoutAttemptID = "uzi.dev/holdout-attempt-id"
-	HoldoutStagePath      = "/var/lib/uzi-holdout/stage"
-	holdoutNamePrefix     = "uzi-holdout-"
-	holdoutManagedBy      = "uzi-holdout"
-	holdoutStageVolume    = "holdout-stage"
-	holdoutJoinVolume     = "holdout-join"
-	holdoutDeadline       = int64(300)
+	LabelHoldoutAttemptID    = "uzi.dev/holdout-attempt-id"
+	HoldoutStagePath         = "/var/lib/uzi-holdout/stage"
+	holdoutAcquisitionPath   = "/var/lib/uzi-holdout/acquisition"
+	holdoutNamePrefix        = "uzi-holdout-"
+	holdoutManagedBy         = "uzi-holdout"
+	holdoutStageVolume       = "holdout-stage"
+	holdoutAcquisitionVolume = "holdout-acquisition"
+	holdoutJoinVolume        = "holdout-join"
+	holdoutDeadline          = int64(300)
 )
 
 var holdoutPinnedImage = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}$`)
@@ -99,6 +101,7 @@ func RenderHoldoutPod(attempt HoldoutPodSpec, cfg RenderConfig) (*corev1.Pod, er
 		},
 		VolumeMounts: []corev1.VolumeMount{
 			stage,
+			{Name: holdoutAcquisitionVolume, MountPath: holdoutAcquisitionPath},
 			{Name: socket.Name, MountPath: socket.MountPath, ReadOnly: true},
 			{Name: holdoutJoinVolume, MountPath: cfg.secretMountPath(), ReadOnly: true},
 		},
@@ -157,6 +160,9 @@ func RenderHoldoutPod(attempt HoldoutPodSpec, cfg RenderConfig) (*corev1.Pod, er
 				}}},
 				{Name: holdoutStageVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
 					Medium: corev1.StorageMediumMemory, SizeLimit: ptr(resource.MustParse("256Mi")),
+				}}},
+				{Name: holdoutAcquisitionVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
+					Medium: corev1.StorageMediumMemory, SizeLimit: ptr(resource.MustParse("448Mi")),
 				}}},
 				{Name: holdoutJoinVolume, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
 					SecretName:  attempt.JoinSecretName,
