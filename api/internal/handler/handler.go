@@ -1073,7 +1073,7 @@ func (h *Handler) Routes(authLimiter, forgeLimiter, slackDMLimiter, chatLimiter,
 		h.mountMeRoutes(r, authLimiter)
 		h.mountModuleRoutes(r)
 		h.mountSchedulesRoutes(r, forgeLimiter)
-		h.mountEvalRoutes(r)
+		h.mountEvalRoutes(r, forgeLimiter)
 		h.mountVaultRoutes(r, authLimiter)
 		h.mountSlackRoutes(r, slackDMLimiter)
 		h.mountAgentRoutes(r)

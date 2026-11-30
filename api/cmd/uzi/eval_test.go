@@ -283,6 +283,20 @@ func TestEvalPublicationCommands(t *testing.T) {
 	}
 }
 
+func TestEvalVerifyPublicationCleanupCommand(t *testing.T) {
+	code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || len(body) != 0 || r.Method != http.MethodPost ||
+			r.URL.Path != "/api/evals/publication/verify-cleanup/"+evalTestRepo {
+			t.Errorf("verify cleanup request: %s %s %q (%v)", r.Method, r.URL.Path, body, err)
+		}
+		_, _ = io.WriteString(w, `{"publication_id":"`+evalTestRepo+`","stage":"released"}`)
+	}, false, "publication", "verify-cleanup", evalTestRepo)
+	if code != uzicli.ExitOK || !strings.Contains(out, "released") {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+}
+
 func TestEvalCreatePublishOverride(t *testing.T) {
 	for _, mode := range []string{"local", "draft-pr"} {
 		t.Run(mode, func(t *testing.T) {

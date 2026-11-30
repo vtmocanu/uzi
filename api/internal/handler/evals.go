@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
@@ -13,13 +14,14 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-func (h *Handler) mountEvalRoutes(r chi.Router) {
+func (h *Handler) mountEvalRoutes(r chi.Router, forgeLimiter *mw.Limiter) {
 	r.Group(func(r chi.Router) {
 		r.Use(h.requireUser())
 		r.Use(h.requireEvalService)
 		r.Post("/evals", h.createEval)
 		r.Get("/evals/publication/{repo}", h.getEvalPublicationPolicy)
 		r.Put("/evals/publication/{repo}", h.configureEvalPublicationPolicy)
+		r.With(forgeLimiter.PerUserMiddleware).Post("/evals/publication/verify-cleanup/{publication-id}", h.verifyEvalPublicationCleanup)
 		r.Get("/evals", h.listEvals)
 		r.Get("/evals/{id}/report", h.reportEval)
 		r.Post("/evals/{id}/cancel", h.cancelEval)
@@ -235,4 +237,23 @@ func (h *Handler) configureEvalPublicationPolicy(w http.ResponseWriter, r *http.
 		return
 	}
 	httpx.JSON(w, http.StatusOK, policy)
+}
+
+func (h *Handler) verifyEvalPublicationCleanup(w http.ResponseWriter, r *http.Request) {
+	id, ok := httpx.PathUUID(w, r, "publication-id", "publication")
+	if !ok {
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	err := h.evalSvc.VerifyPublicationCleanup(r.Context(), user.ID, id, h.evalPublicationCredential)
+	switch {
+	case err == nil:
+		httpx.JSON(w, http.StatusOK, map[string]string{"publication_id": id.String(), "stage": "released"})
+	case errors.Is(err, pgx.ErrNoRows):
+		httpx.Error(w, http.StatusNotFound, "eval publication not found")
+	case errors.Is(err, evalsvc.ErrPublicationCleanupUnverified):
+		httpx.Error(w, http.StatusConflict, "eval publication cleanup could not be verified. Keep the forge connection and investigate the publication ID and ref with your forge administrator or support before retrying.")
+	default:
+		writeEvalError(w, err)
+	}
 }

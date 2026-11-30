@@ -1481,6 +1481,18 @@ uzi job file get <file-id> [-o path]
 
 `uzi job` needs a `uzc_` user token: a `uzp_` product token is refused by the CLI and a `uza_` admin token is refused by `/api/v1`. Refusals print the server's error message (not the machine `reason` token): for example a 422 about no model credential (add an Anthropic credential in uzi) or a 429 when you reach the active-job cap (10 per user by default). A `job_type_not_allowed` 403 applies only to product tokens, so `uzi job` does not hit it.
 
+## Verify eval publication cleanup
+
+```sh
+uzi eval publication verify-cleanup <publication-id>
+```
+
+Run as the publication owner with the ID from the repository or forge connection
+removal conflict. The command reads GitHub and works after eval deletion or
+repository disablement. If the hold remains, retain the connection and give the
+publication ID and exact source ref to your forge administrator or support.
+See [Verify draft cleanup](./evals.md#verify-draft-cleanup).
+
 ## Recovering unpublished work: `uzi run export`
 
 When a run commits useful work but then fails to publish its head (a workflow or

@@ -293,7 +293,9 @@ func TestPrerequisiteRemovalGuardsLiveDB(t *testing.T) {
 			}
 			before := f.read(r)
 			d := &prerequisiteRemovalDB{DBTX: f.pool}
-			f.h.q = store.New(d)
+			oldQ, oldBegin := f.h.q, f.h.evalRemovalBeginTx
+			t.Cleanup(func() { f.h.q, f.h.evalRemovalBeginTx = oldQ, oldBegin })
+			d.install(f.h)
 			for _, route := range []string{"repo", "connection"} {
 				rec := cookieReq(t, f.router, http.MethodDelete, removalPath(route, r), f.jwt, "")
 				assertPrerequisiteRemovalConflict(t, rec, 1)
@@ -308,7 +310,6 @@ func TestPrerequisiteRemovalGuardsLiveDB(t *testing.T) {
 				after.CleanupExhaustedAt != before.CleanupExhaustedAt {
 				t.Fatalf("removal changed closure: before=%+v after=%+v", before, after)
 			}
-			f.h.q = store.New(f.pool)
 		})
 	}
 }

@@ -11,8 +11,18 @@ import (
 )
 
 func newEvalPublicationCmd(env Env, gf *globalFlags) *cobra.Command {
-	cmd := &cobra.Command{Use: "publication", Short: "Manage repository eval publication policy"}
+	cmd := &cobra.Command{Use: "publication", Short: "Manage eval draft publication"}
 	cmd.AddCommand(newEvalPublicationPolicyCmd(env, gf, false), newEvalPublicationPolicyCmd(env, gf, true))
+	cmd.AddCommand(&cobra.Command{
+		Use: "verify-cleanup <publication-id>", Short: "Verify cleanup and release publication custody", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id, err := evalUUID(args[0], "publication-id")
+			if err != nil {
+				return err
+			}
+			return requestEval(cmd, env, gf, http.MethodPost, evalPath+"/publication/verify-cleanup/"+id, nil)
+		},
+	})
 	return cmd
 }
 

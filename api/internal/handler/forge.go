@@ -636,9 +636,25 @@ func (h *Handler) DeleteConnection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, err := h.withEvalRemovalFence(r.Context(), user.ID, func(q *store.Queries) (int64, error) {
+		held, err := q.ListHeldEvalPublicationsForConnection(r.Context(), store.ListHeldEvalPublicationsForConnectionParams{
+			ConnectionID: id, OwnerUserID: user.ID,
+		})
+		if err != nil {
+			return 0, err
+		}
+		if len(held) > 0 {
+			var refs []string
+			for _, publication := range held {
+				refs = append(refs, publication.ID.String()+" ("+publication.SourceRef+")")
+			}
+			return 0, evalPublicationRemovalConflict{refs: refs}
+		}
 		return q.DeleteForgeConnectionForUser(r.Context(), store.DeleteForgeConnectionForUserParams{ID: id, UserID: user.ID})
 	})
 	if err != nil {
+		if writeEvalPublicationRemovalConflict(w, err) {
+			return
+		}
 		// A sweep recorded a salvage row between the count above and this delete: the
 		// RESTRICT FK refused the cascade. Same 409 as the guard, never a 500.
 		if isSalvageRestrict(err) {
@@ -1109,9 +1125,25 @@ func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
 		if active > 0 {
 			return 0, errRepoHasActiveRuns
 		}
+		held, err := q.ListHeldEvalPublicationsForRepo(r.Context(), store.ListHeldEvalPublicationsForRepoParams{
+			RepoID: id, OwnerUserID: user.ID,
+		})
+		if err != nil {
+			return 0, err
+		}
+		if len(held) > 0 {
+			var refs []string
+			for _, publication := range held {
+				refs = append(refs, publication.ID.String()+" ("+publication.SourceRef+")")
+			}
+			return 0, evalPublicationRemovalConflict{refs: refs}
+		}
 		return q.DeleteRepoForUser(r.Context(), store.DeleteRepoForUserParams{ID: id, UserID: user.ID})
 	})
 	if err != nil {
+		if writeEvalPublicationRemovalConflict(w, err) {
+			return
+		}
 		if errors.Is(err, errRepoHasActiveRuns) {
 			httpx.Error(w, http.StatusConflict, errRepoHasActiveRuns.Error())
 			return
@@ -1721,6 +1753,25 @@ func writeEnableGuardBlocked(w http.ResponseWriter, res privcheck.GuardResult) {
 		"findings": blockFindingDTOs(res.Findings),
 		"waivable": privcheck.AllBlocksWaivable(res.Findings),
 	})
+}
+
+type evalPublicationRemovalConflict struct {
+	refs []string
+}
+
+func (e evalPublicationRemovalConflict) Error() string {
+	return "eval publication cleanup is required for " + strings.Join(e.refs, ", ") +
+		". Keep the forge connection and run uzi eval publication verify-cleanup <publication-id> for each publication. " +
+		"If cleanup cannot be verified, keep the hold and investigate the exact publication ID and ref with your forge administrator or support."
+}
+
+func writeEvalPublicationRemovalConflict(w http.ResponseWriter, err error) bool {
+	var conflict evalPublicationRemovalConflict
+	if !errors.As(err, &conflict) {
+		return false
+	}
+	httpx.Error(w, http.StatusConflict, conflict.Error())
+	return true
 }
 
 // Serialize with eval settlement before the delete query locks cross-check lead rows.

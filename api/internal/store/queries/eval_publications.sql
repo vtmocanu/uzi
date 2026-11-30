@@ -274,3 +274,28 @@ SET stage = sqlc.arg(next_stage)::text,
     cleanup_verified = cleanup_verified OR sqlc.arg(cleanup_verified)::boolean
 WHERE id = @id AND generation = @generation
 RETURNING *;
+
+-- name: GetEvalPublicationForOwner :one
+SELECT * FROM eval_publications WHERE id = @id AND owner_user_id = @owner_user_id;
+
+-- name: ListHeldEvalPublicationsForConnection :many
+-- The owner fence serializes these reads with reservation and effect transitions.
+SELECT p.id, p.source_ref
+FROM eval_publications p
+JOIN forge_connections c ON c.id = p.connection_id AND c.user_id = p.owner_user_id
+WHERE p.owner_user_id = @owner_user_id AND p.connection_id = @connection_id
+  AND p.slot IS NOT NULL AND p.stage <> 'reserved'
+  AND NOT (p.stage = 'cleanup_pending' AND p.reason IS NOT DISTINCT FROM 'authority_revoked_before_ref'
+           AND p.authority_revoked_at IS NOT NULL)
+ORDER BY p.id;
+
+-- name: ListHeldEvalPublicationsForRepo :many
+SELECT p.id, p.source_ref
+FROM eval_publications p
+JOIN repos r ON r.id = p.repo_id
+JOIN forge_connections c ON c.id = r.connection_id AND c.user_id = p.owner_user_id
+WHERE p.owner_user_id = @owner_user_id AND p.repo_id = @repo_id
+  AND p.slot IS NOT NULL AND p.stage <> 'reserved'
+  AND NOT (p.stage = 'cleanup_pending' AND p.reason IS NOT DISTINCT FROM 'authority_revoked_before_ref'
+           AND p.authority_revoked_at IS NOT NULL)
+ORDER BY p.id;

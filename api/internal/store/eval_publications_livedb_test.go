@@ -155,7 +155,6 @@ func TestEvalPublicationReadinessAndCustodyLiveDB(t *testing.T) {
 		}
 	}
 	settlePublicationTrial(t, fx, ids[0])
-	mustExec(fx.ctx, t, fx.pool, `UPDATE eval_trials SET publication_scan_digest=NULL, publication_scanned_at=NULL WHERE id=$1`, ids[0])
 	settlePublicationTrial(t, fx, ids[1])
 	mustExec(fx.ctx, t, fx.pool, `UPDATE eval_trials SET patch=NULL, neutral_pack=NULL, artifacts_purged_at=now()
         WHERE id=$1`, ids[1])
@@ -172,6 +171,8 @@ func TestEvalPublicationReadinessAndCustodyLiveDB(t *testing.T) {
 	ready(0)
 	mustExec(fx.ctx, t, fx.pool, `UPDATE eval_trials SET usage_finalized_at=now(), usage_snapshot='{}',
         cost_status='unreported' WHERE id=$1`, ids[2])
+	ready(1)
+	mustExec(fx.ctx, t, fx.pool, `UPDATE eval_trials SET publication_scan_digest=NULL, publication_scanned_at=NULL WHERE id=$1`, ids[0])
 	ready(0)
 	unscanned, err := fx.q.HasUnscannedEvalPublicationTrials(fx.ctx, eval.ID)
 	if err != nil || !unscanned {
@@ -279,10 +280,15 @@ func TestEvalPublicationReadinessAndCustodyLiveDB(t *testing.T) {
 	if err != nil || released.PublishedBaseSha.Valid || !released.CiBaseDrift || released.Reason != row.Reason || released.Slot.Valid {
 		t.Fatalf("release after cleanup drift: %+v, %v", released, err)
 	}
-	if err := store.MigrateDownTo(fx.ctx, dsn, 573); err != nil {
-		t.Fatalf("Down after custody is released: %v", err)
+	if err := store.MigrateDownTo(fx.ctx, dsn, 573); err == nil || !strings.Contains(err.Error(), "00575: eval publication CI evidence remains") {
+		t.Fatalf("Down with released custody and retained drift: %v", err)
 	}
 	assertHistoricalCustody("released", false)
+	var retainedDrift bool
+	if err := fx.pool.QueryRow(fx.ctx, `SELECT ci_base_drift FROM eval_publications WHERE id=$1`, row.ID).
+		Scan(&retainedDrift); err != nil || !retainedDrift {
+		t.Fatalf("Down did not retain the drift latch: %v, %v", retainedDrift, err)
+	}
 }
 
 func beginPublicationReservation(t *testing.T, fx *rollAffinityFixture) (pgx.Tx, *store.Queries) {

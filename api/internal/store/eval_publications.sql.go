@@ -223,6 +223,63 @@ func (q *Queries) FreezeEvalPublicationSettings(ctx context.Context, arg FreezeE
 	return i, err
 }
 
+const getEvalPublicationForOwner = `-- name: GetEvalPublicationForOwner :one
+SELECT id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, guarded_target_sha, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified, ci_deadline_at, ci_next_poll_at, ci_last_polled_at, ci_poll_count, ci_base_drift FROM eval_publications WHERE id = $1 AND owner_user_id = $2
+`
+
+type GetEvalPublicationForOwnerParams struct {
+	ID          uuid.UUID `json:"id"`
+	OwnerUserID uuid.UUID `json:"owner_user_id"`
+}
+
+func (q *Queries) GetEvalPublicationForOwner(ctx context.Context, arg GetEvalPublicationForOwnerParams) (EvalPublication, error) {
+	row := q.db.QueryRow(ctx, getEvalPublicationForOwner, arg.ID, arg.OwnerUserID)
+	var i EvalPublication
+	err := row.Scan(
+		&i.ID,
+		&i.EvalID,
+		&i.TrialID,
+		&i.OwnerUserID,
+		&i.RepoID,
+		&i.ConnectionID,
+		&i.EvalRevision,
+		&i.PolicyRevision,
+		&i.ForgeOrigin,
+		&i.ForgeProjectID,
+		&i.ArtifactReceiptID,
+		&i.ArtifactDigest,
+		&i.BaseSha,
+		&i.OriginalHeadSha,
+		&i.TreeSha,
+		&i.NeutralSha,
+		&i.SourceRef,
+		&i.TargetRef,
+		&i.ReviewLifetimeSeconds,
+		&i.Slot,
+		&i.Generation,
+		&i.Stage,
+		&i.AuthorityRevokedAt,
+		&i.NextAttemptAt,
+		&i.CreatedAt,
+		&i.ReviewExpiresAt,
+		&i.PrNumber,
+		&i.PrUrl,
+		&i.GuardedTargetSha,
+		&i.PublishedBaseSha,
+		&i.Reason,
+		&i.RepositoryVisibility,
+		&i.PrID,
+		&i.PrNodeID,
+		&i.CleanupVerified,
+		&i.CiDeadlineAt,
+		&i.CiNextPollAt,
+		&i.CiLastPolledAt,
+		&i.CiPollCount,
+		&i.CiBaseDrift,
+	)
+	return i, err
+}
+
 const getEvalPublicationPolicy = `-- name: GetEvalPublicationPolicy :one
 SELECT COALESCE(p.revision, 0)::bigint AS revision,
        COALESCE(p.draft_pr_enabled, true)::boolean AS draft_pr_enabled,
@@ -574,6 +631,90 @@ func (q *Queries) ListEvalPublicationsForOwner(ctx context.Context, arg ListEval
 			&i.CiPollCount,
 			&i.CiBaseDrift,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHeldEvalPublicationsForConnection = `-- name: ListHeldEvalPublicationsForConnection :many
+SELECT p.id, p.source_ref
+FROM eval_publications p
+JOIN forge_connections c ON c.id = p.connection_id AND c.user_id = p.owner_user_id
+WHERE p.owner_user_id = $1 AND p.connection_id = $2
+  AND p.slot IS NOT NULL AND p.stage <> 'reserved'
+  AND NOT (p.stage = 'cleanup_pending' AND p.reason IS NOT DISTINCT FROM 'authority_revoked_before_ref'
+           AND p.authority_revoked_at IS NOT NULL)
+ORDER BY p.id
+`
+
+type ListHeldEvalPublicationsForConnectionParams struct {
+	OwnerUserID  uuid.UUID `json:"owner_user_id"`
+	ConnectionID uuid.UUID `json:"connection_id"`
+}
+
+type ListHeldEvalPublicationsForConnectionRow struct {
+	ID        uuid.UUID `json:"id"`
+	SourceRef string    `json:"source_ref"`
+}
+
+// The owner fence serializes these reads with reservation and effect transitions.
+func (q *Queries) ListHeldEvalPublicationsForConnection(ctx context.Context, arg ListHeldEvalPublicationsForConnectionParams) ([]ListHeldEvalPublicationsForConnectionRow, error) {
+	rows, err := q.db.Query(ctx, listHeldEvalPublicationsForConnection, arg.OwnerUserID, arg.ConnectionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListHeldEvalPublicationsForConnectionRow{}
+	for rows.Next() {
+		var i ListHeldEvalPublicationsForConnectionRow
+		if err := rows.Scan(&i.ID, &i.SourceRef); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHeldEvalPublicationsForRepo = `-- name: ListHeldEvalPublicationsForRepo :many
+SELECT p.id, p.source_ref
+FROM eval_publications p
+JOIN repos r ON r.id = p.repo_id
+JOIN forge_connections c ON c.id = r.connection_id AND c.user_id = p.owner_user_id
+WHERE p.owner_user_id = $1 AND p.repo_id = $2
+  AND p.slot IS NOT NULL AND p.stage <> 'reserved'
+  AND NOT (p.stage = 'cleanup_pending' AND p.reason IS NOT DISTINCT FROM 'authority_revoked_before_ref'
+           AND p.authority_revoked_at IS NOT NULL)
+ORDER BY p.id
+`
+
+type ListHeldEvalPublicationsForRepoParams struct {
+	OwnerUserID uuid.UUID `json:"owner_user_id"`
+	RepoID      uuid.UUID `json:"repo_id"`
+}
+
+type ListHeldEvalPublicationsForRepoRow struct {
+	ID        uuid.UUID `json:"id"`
+	SourceRef string    `json:"source_ref"`
+}
+
+func (q *Queries) ListHeldEvalPublicationsForRepo(ctx context.Context, arg ListHeldEvalPublicationsForRepoParams) ([]ListHeldEvalPublicationsForRepoRow, error) {
+	rows, err := q.db.Query(ctx, listHeldEvalPublicationsForRepo, arg.OwnerUserID, arg.RepoID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListHeldEvalPublicationsForRepoRow{}
+	for rows.Next() {
+		var i ListHeldEvalPublicationsForRepoRow
+		if err := rows.Scan(&i.ID, &i.SourceRef); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
