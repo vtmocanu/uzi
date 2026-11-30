@@ -233,22 +233,38 @@ func TestEvalPublicationReadinessAndCustodyLiveDB(t *testing.T) {
 	if err := store.MigrateDownTo(fx.ctx, dsn, 565); err == nil || !strings.Contains(err.Error(), "00566: eval publication custody remains") {
 		t.Fatalf("Down with occupied custody: %v", err)
 	}
+	assertHistoricalCustody := func(stage string, occupied bool) {
+		t.Helper()
+		var gotStage string
+		var gotOccupied, hasBase bool
+		err := fx.pool.QueryRow(fx.ctx, `SELECT stage, slot IS NOT NULL, published_base_sha IS NOT NULL
+			FROM eval_publications WHERE id=$1`, row.ID).Scan(&gotStage, &gotOccupied, &hasBase)
+		if err != nil || gotStage != stage || gotOccupied != occupied || hasBase {
+			t.Fatalf("historical custody stage=%q occupied=%v hasBase=%v err=%v", gotStage, gotOccupied, hasBase, err)
+		}
+	}
+	// Goose committed the newer Down steps before the custody guard refused 00566.
+	assertHistoricalCustody("cleanup_pending", true)
+	if err := store.Migrate(fx.ctx, dsn); err != nil {
+		t.Fatalf("restore current schema before generated queries: %v", err)
+	}
 	params := store.AdvanceEvalPublicationIntentParams{
 		ID: row.ID, Generation: row.Generation, NextStage: "cleanup_pending", NextAttemptAt: row.NextAttemptAt,
-		BaseDrift: true, PublishedBaseSha: pgtype.Text{String: strings.Repeat("b", 40), Valid: true},
+		Reason: row.Reason, BaseDrift: true, PublishedBaseSha: pgtype.Text{String: strings.Repeat("b", 40), Valid: true},
 	}
 	drifted, err := fx.q.AdvanceEvalPublicationIntent(fx.ctx, params)
-	if err != nil || drifted.PublishedBaseSha.Valid || drifted.Reason.String != "publication_base_drift" {
-		t.Fatalf("initial base drift: %+v, %v", drifted, err)
+	if err != nil || drifted.PublishedBaseSha.Valid || !drifted.CiBaseDrift || drifted.Reason != row.Reason || !drifted.Slot.Valid {
+		t.Fatalf("drift during cleanup: %+v, %v", drifted, err)
 	}
 	params.Generation, params.NextStage, params.BaseDrift = drifted.Generation, "released", false
 	released, err := fx.q.AdvanceEvalPublicationIntent(fx.ctx, params)
-	if err != nil || released.PublishedBaseSha.Valid || released.Reason.String != "publication_base_drift" || released.Slot.Valid {
-		t.Fatalf("release after initial base drift: %+v, %v", released, err)
+	if err != nil || released.PublishedBaseSha.Valid || !released.CiBaseDrift || released.Reason != row.Reason || released.Slot.Valid {
+		t.Fatalf("release after cleanup drift: %+v, %v", released, err)
 	}
 	if err := store.MigrateDownTo(fx.ctx, dsn, 565); err != nil {
 		t.Fatalf("Down after custody is released: %v", err)
 	}
+	assertHistoricalCustody("released", false)
 }
 
 func beginPublicationReservation(t *testing.T, fx *rollAffinityFixture) (pgx.Tx, *store.Queries) {

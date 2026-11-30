@@ -140,23 +140,9 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 		return publicationResult{}, observed, err
 	}
 	validScope := publicationScopeMatches(scope, row.ConnectionID, row.ForgeProjectID, row.ForgeOrigin)
-	authorized := !row.AuthorityRevokedAt.Valid && validScope && scope.Enabled &&
-		eval.Revision == row.EvalRevision && eval.RepoID == row.RepoID && eval.ConfirmedAt.Valid && eval.Status != "cancelled"
-	if authorized {
-		settings, err := q.GetEvalPublicationSettings(ctx, store.GetEvalPublicationSettingsParams{EvalID: row.EvalID, OwnerUserID: row.OwnerUserID})
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return publicationResult{}, row, err
-		}
-		authorized = !settings.CancelledAt.Valid && settings.ConnectionID == row.ConnectionID &&
-			settings.PolicyRevision == row.PolicyRevision && settings.ForgeProjectID == row.ForgeProjectID &&
-			settings.ForgeOrigin == row.ForgeOrigin && settings.TargetRef == row.TargetRef &&
-			settings.RepositoryVisibility.Valid && settings.RepositoryVisibility == row.RepositoryVisibility
-	}
-	if authorized {
-		authorized, err = publicationPolicyAllows(ctx, q, eval, row.PolicyRevision)
-		if err != nil {
-			return publicationResult{}, row, err
-		}
+	authorized, err := publicationAuthorized(ctx, q, scope, eval, row)
+	if err != nil {
+		return publicationResult{}, row, err
 	}
 	if !authorized && !row.AuthorityRevokedAt.Valid {
 		if err := q.RevokeEvalPublicationAuthority(ctx, store.RevokeEvalPublicationAuthorityParams{EvalID: row.EvalID, OwnerUserID: row.OwnerUserID}); err != nil {
@@ -444,7 +430,8 @@ func (e publicationEffect) cleanup(ctx context.Context) (result publicationResul
 	}()
 	row := e.row
 	tip, exists, err := e.tip(ctx)
-	if err != nil || (exists && tip != row.NeutralSha) {
+	invalidate = err == nil && exists && tip != row.NeutralSha
+	if err != nil || invalidate {
 		return publicationNext(pubManual, "cleanup_ref_unverified")
 	}
 	if row.PrNumber.Valid {

@@ -20,9 +20,17 @@ WHERE id = @id
 RETURNING *;
 
 -- name: ListDueEvalPublicationCI :many
-SELECT * FROM eval_publications
-WHERE ci_next_poll_at IS NOT NULL AND stage = 'published' AND ci_next_poll_at <= @due_at
-ORDER BY ci_next_poll_at, id
+SELECT p.* FROM eval_publications p
+WHERE p.stage = 'published' AND (
+    p.ci_next_poll_at <= @due_at OR (
+        p.ci_deadline_at IS NULL AND p.review_expires_at IS NOT NULL AND EXISTS (
+            SELECT 1 FROM eval_publication_settings s
+            WHERE s.eval_id = p.eval_id AND s.eval_revision = p.eval_revision
+              AND jsonb_array_length(s.expected_checks) > 0
+        )
+    )
+)
+ORDER BY p.ci_next_poll_at NULLS FIRST, p.id
 LIMIT sqlc.arg(batch_limit)::int;
 
 -- name: ListEvalPublicationChecks :many
@@ -41,9 +49,7 @@ UPDATE eval_publications
 SET ci_last_polled_at = @polled_at,
     ci_next_poll_at = sqlc.narg(next_poll_at),
     ci_poll_count = ci_poll_count + 1,
-    ci_base_drift = ci_base_drift OR sqlc.arg(base_drift)::boolean,
-    next_attempt_at = CASE WHEN sqlc.arg(closed)::boolean
-        THEN LEAST(next_attempt_at, clock_timestamp()) ELSE next_attempt_at END
+    ci_base_drift = ci_base_drift OR sqlc.arg(base_drift)::boolean
 WHERE id = @id;
 
 -- name: RecordEvalTrialCheck :exec

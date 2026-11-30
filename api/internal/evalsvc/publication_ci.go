@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
@@ -65,6 +66,13 @@ func (r publicationRuntime) tickCI(ctx context.Context) {
 	}
 }
 
+func (r publicationRuntime) ciNow() time.Time {
+	if r.ciClock != nil {
+		return r.ciClock()
+	}
+	return time.Now()
+}
+
 func (r publicationRuntime) pollCI(ctx context.Context, observed store.EvalPublication) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -72,9 +80,16 @@ func (r publicationRuntime) pollCI(ctx context.Context, observed store.EvalPubli
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := r.q.WithTx(tx)
+	if err := q.LockEvalOwner(ctx, observed.OwnerUserID); err != nil {
+		return err
+	}
 	scope, err := q.GetEvalPublicationScope(ctx, store.GetEvalPublicationScopeParams{
 		RepoID: observed.RepoID, OwnerUserID: observed.OwnerUserID,
 	})
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	eval, err := q.LockEvalForOwner(ctx, store.LockEvalForOwnerParams{ID: observed.EvalID, OwnerUserID: observed.OwnerUserID})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
@@ -85,15 +100,36 @@ func (r publicationRuntime) pollCI(ctx context.Context, observed store.EvalPubli
 	if err != nil {
 		return err
 	}
-	now := time.Now()
-	if row.Stage != pubPublished || !row.CiNextPollAt.Valid || !row.CiDeadlineAt.Valid ||
-		!row.CiNextPollAt.Time.Equal(observed.CiNextPollAt.Time) || row.CiPollCount != observed.CiPollCount ||
-		now.Before(row.CiNextPollAt.Time) {
+	now := r.ciNow()
+	if row.Stage != pubPublished || row.CiDeadlineAt != observed.CiDeadlineAt ||
+		row.CiNextPollAt != observed.CiNextPollAt || row.CiPollCount != observed.CiPollCount {
 		return nil
 	}
+	if !row.CiDeadlineAt.Valid && row.ReviewExpiresAt.Valid {
+		// Older publishers persisted the forge creation time plus the frozen
+		// review lifetime. Recover the original CI window from those values.
+		created := row.ReviewExpiresAt.Time.Add(-time.Duration(row.ReviewLifetimeSeconds) * time.Second)
+		if err := q.SeedEvalPublicationChecks(ctx, row.ID); err != nil {
+			return err
+		}
+		row, err = q.ScheduleEvalPublicationCI(ctx, store.ScheduleEvalPublicationCIParams{
+			ID: row.ID, DeadlineAt: publicationTime(created.Add(publicationCIWindow)),
+		})
+		if err != nil {
+			return err
+		}
+		now = r.ciNow()
+	}
+	if !row.CiNextPollAt.Valid || !row.CiDeadlineAt.Valid || now.Before(row.CiNextPollAt.Time) {
+		return tx.Commit(ctx)
+	}
+	authorized, err := publicationAuthorized(ctx, q, scope, eval, row)
+	if err != nil {
+		return err
+	}
 	var snapshot publicationCISnapshot
-	active := now.Before(row.CiDeadlineAt.Time)
-	if active && !row.CiBaseDrift && publicationScopeMatches(scope, row.ConnectionID, row.ForgeProjectID, row.ForgeOrigin) {
+	active := authorized && now.Before(row.CiDeadlineAt.Time) && !row.CiBaseDrift
+	if active {
 		conn, err := q.GetForgeConnectionForUser(ctx, store.GetForgeConnectionForUserParams{
 			ID: row.ConnectionID, UserID: row.OwnerUserID,
 		})
@@ -107,8 +143,8 @@ func (r publicationRuntime) pollCI(ctx context.Context, observed store.EvalPubli
 			}
 		}
 	}
-	now = time.Now()
-	if err := savePublicationCIPoll(ctx, q, row, snapshot, now, active); err != nil {
+	now = r.ciNow()
+	if err := savePublicationCIPoll(ctx, q, row, snapshot, now, active && now.Before(row.CiDeadlineAt.Time)); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -117,6 +153,7 @@ func (r publicationRuntime) pollCI(ctx context.Context, observed store.EvalPubli
 type publicationCISnapshot struct {
 	pr       forge.DraftMergeRequest
 	runs     []forge.DraftCheckRun
+	prRead   bool
 	complete bool
 }
 
@@ -131,7 +168,7 @@ func readPublicationCI(ctx context.Context, row store.EvalPublication, code forg
 	if ctx.Err() != nil || readErr != nil {
 		return publicationCISnapshot{}
 	}
-	return publicationCISnapshot{pr: pr, runs: runs, complete: listErr == nil && len(runs) <= publicationCICheckRunLimit}
+	return publicationCISnapshot{pr: pr, runs: runs, prRead: true, complete: listErr == nil && len(runs) <= publicationCICheckRunLimit}
 }
 
 func minTime(a, b time.Time) time.Time {
@@ -155,15 +192,6 @@ func publicationCIBaseDrift(row store.EvalPublication, pr forge.DraftMergeReques
 }
 
 func savePublicationCIPoll(ctx context.Context, q *store.Queries, row store.EvalPublication, snapshot publicationCISnapshot, now time.Time, active bool) error {
-	pr := snapshot.pr
-	drift := publicationCIBaseDrift(row, pr)
-	exact := publicationCIIdentity(row, pr) && pr.SourceRef == row.SourceRef && pr.TargetRef == row.TargetRef &&
-		pr.HeadSHA == row.NeutralSha && row.PublishedBaseSha.Valid && row.PublishedBaseSha.String != "" &&
-		pr.BaseSHA == row.PublishedBaseSha.String && pr.Draft && !pr.Merged
-	closed := publicationCIIdentity(row, pr) && pr.State == forge.MRStateClosed
-	expired := !now.Before(row.CiDeadlineAt.Time)
-	valid := !row.CiBaseDrift && !drift && exact && pr.State == forge.MRStateOpened && snapshot.complete && !expired
-
 	if !active {
 		if err := q.SettleEvalPublicationChecks(ctx, store.SettleEvalPublicationChecksParams{
 			PublicationID: row.ID, Invalidate: row.CiBaseDrift,
@@ -174,20 +202,48 @@ func savePublicationCIPoll(ctx context.Context, q *store.Queries, row store.Eval
 			ID: row.ID, PolledAt: row.CiLastPolledAt,
 		})
 	}
-	checks, err := q.ListEvalPublicationChecks(ctx, row.ID)
+
+	pr := snapshot.pr
+	drift := publicationCIBaseDrift(row, pr)
+	exact := publicationCIIdentity(row, pr) && pr.SourceRef == row.SourceRef && pr.TargetRef == row.TargetRef &&
+		pr.HeadSHA == row.NeutralSha && row.PublishedBaseSha.Valid && row.PublishedBaseSha.String != "" &&
+		pr.BaseSHA == row.PublishedBaseSha.String && pr.Draft && !pr.Merged
+	closed := exact && pr.State == forge.MRStateClosed
+	valid := exact && pr.State == forge.MRStateOpened && snapshot.complete
+	contradicted := snapshot.prRead && (!exact || (!closed && pr.State != forge.MRStateOpened))
+	if contradicted || valid {
+		if err := recordPublicationCIObservations(ctx, q, row.ID, snapshot, now, valid); err != nil {
+			return err
+		}
+	}
+
+	var next pgtype.Timestamptz
+	if !closed && !drift {
+		jitter := rand.Float64() // #nosec G404 -- This jitter spaces polls and protects no secret or identity.
+		next = publicationTime(minTime(now.Add(publicationCIDelay(row.CiPollCount, jitter)), row.CiDeadlineAt.Time))
+	} else if closed {
+		if err := q.SettleEvalPublicationChecks(ctx, store.SettleEvalPublicationChecksParams{PublicationID: row.ID}); err != nil {
+			return err
+		}
+	}
+	return q.RecordEvalPublicationCIPoll(ctx, store.RecordEvalPublicationCIPollParams{
+		ID: row.ID, PolledAt: publicationTime(now), NextPollAt: next, BaseDrift: drift,
+	})
+}
+
+func recordPublicationCIObservations(ctx context.Context, q *store.Queries, id uuid.UUID, snapshot publicationCISnapshot, now time.Time, valid bool) error {
+	checks, err := q.ListEvalPublicationChecks(ctx, id)
 	if err != nil {
 		return err
 	}
+	pr := snapshot.pr
 	for _, check := range checks {
 		state, runID := "no_evidence", pgtype.Int8{}
-		switch {
-		case valid:
+		if valid {
 			state, runID = attributePublicationCheck(pr, check, snapshot.runs)
-		case closed && exact && !row.CiBaseDrift && (check.State == "passed" || check.State == "failed"):
-			state, runID = check.State, check.CheckRunID
 		}
 		if err := q.RecordEvalTrialCheck(ctx, store.RecordEvalTrialCheckParams{
-			PublicationID: row.ID, AppID: check.AppID, CheckName: check.CheckName,
+			PublicationID: id, AppID: check.AppID, CheckName: check.CheckName,
 			State: state, CheckRunID: runID, ObservedAt: publicationTime(now),
 			ObservedPrID: positiveID(pr.ID), ObservedPrNumber: positiveID(pr.IID),
 			ObservedSourceRepositoryID: positiveID(pr.SourceRepositoryID),
@@ -198,15 +254,7 @@ func savePublicationCIPoll(ctx context.Context, q *store.Queries, row store.Eval
 			return err
 		}
 	}
-	var next pgtype.Timestamptz
-	// Continue monitoring even after a positive result so later drift can
-	// invalidate it. Proven drift and exact closure end collection.
-	if !expired && !closed && !drift && !row.CiBaseDrift {
-		next = publicationTime(minTime(now.Add(publicationCIDelay(row.CiPollCount, rand.Float64())), row.CiDeadlineAt.Time))
-	}
-	return q.RecordEvalPublicationCIPoll(ctx, store.RecordEvalPublicationCIPollParams{
-		ID: row.ID, PolledAt: publicationTime(now), NextPollAt: next, BaseDrift: drift, Closed: closed,
-	})
+	return nil
 }
 
 var publicationCICommit = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)

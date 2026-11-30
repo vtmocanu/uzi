@@ -2,6 +2,7 @@ package evalsvc
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -16,19 +17,29 @@ import (
 
 type publicationCIForge struct {
 	forgetest.BaseFake
-	pr           forge.DraftMergeRequest
-	runs         []forge.DraftCheckRun
-	lists, reads int
+	pr               forge.DraftMergeRequest
+	runs             []forge.DraftCheckRun
+	lists, reads     int
+	listErr, readErr error
+	beforeRead       func(context.Context)
+	cloneURL         string
 }
 
 func (f *publicationCIForge) ListDraftCheckRuns(_ context.Context, _ forge.DraftRepository, _ string) ([]forge.DraftCheckRun, error) {
 	f.lists++
-	return f.runs, nil
+	return f.runs, f.listErr
 }
 
-func (f *publicationCIForge) GetDraftMergeRequest(_ context.Context, _ forge.DraftRepository, _ int64) (forge.DraftMergeRequest, error) {
+func (f *publicationCIForge) GetDraftMergeRequest(ctx context.Context, _ forge.DraftRepository, _ int64) (forge.DraftMergeRequest, error) {
 	f.reads++
-	return f.pr, nil
+	if f.beforeRead != nil {
+		f.beforeRead(ctx)
+	}
+	return f.pr, f.readErr
+}
+
+func (f *publicationCIForge) ResolveEvalGitURL(context.Context, forge.DraftRepository, string) (string, error) {
+	return f.cloneURL, nil
 }
 
 type publicationCIFixture struct {
@@ -74,7 +85,8 @@ func newPublicationCIFixture(t *testing.T, draftAge time.Duration) publicationCI
 	prCreated := time.Now().Add(-draftAge).Truncate(time.Microsecond)
 	draft, err := f.q.AdvanceEvalPublicationIntent(ctx, store.AdvanceEvalPublicationIntentParams{
 		ID: id, Generation: 1, NextStage: pubPublished, NextAttemptAt: publicationTime(prCreated.Add(7 * 24 * time.Hour)),
-		PrID: positiveID(100), PrNumber: positiveID(4), PrNodeID: pgconv.TextOrNull("node"),
+		ReviewExpiresAt: publicationTime(prCreated.Add(7 * 24 * time.Hour)),
+		PrID:            positiveID(100), PrNumber: positiveID(4), PrNodeID: pgconv.TextOrNull("node"),
 		PublishedBaseSha: pgconv.TextOrNull(base),
 	})
 	if err != nil {
@@ -90,6 +102,11 @@ func newPublicationCIFixture(t *testing.T, draftAge time.Duration) publicationCI
 	if err != nil || !draft.CiDeadlineAt.Time.Equal(deadline) {
 		t.Fatalf("schedule deadline=%v err=%v, want %v", draft.CiDeadlineAt, err, deadline)
 	}
+	t.Cleanup(func() {
+		if _, err := f.pool.Exec(context.Background(), `UPDATE eval_publications SET ci_next_poll_at=NULL, ci_deadline_at=COALESCE(ci_deadline_at, clock_timestamp()) WHERE id=$1`, id); err != nil {
+			t.Error(err)
+		}
+	})
 	code := &publicationCIForge{pr: forge.DraftMergeRequest{
 		ID: 100, IID: 4, NodeID: "node", PublicationID: id, Draft: true, State: forge.MRStateOpened,
 		SourceRepositoryID: projectID, TargetRepositoryID: projectID, SourceRef: draft.SourceRef,
@@ -105,7 +122,7 @@ func newPublicationCIFixture(t *testing.T, draftAge time.Duration) publicationCI
 		if conn.ID != draft.ConnectionID || conn.UserID != owner {
 			t.Fatalf("CI selected a different owner connection: %v / %v", conn.ID, conn.UserID)
 		}
-		return code, "", nil
+		return code, "fixture", nil
 	}
 	return publicationCIFixture{
 		artifactFixture: f, draft: draft, code: code,
@@ -187,9 +204,205 @@ func TestPublicationCIDeadlineAndClosureLiveDB(t *testing.T) {
 		f.runtime.tickCI(t.Context())
 		row, check := f.currentDraft(t), f.check(t)
 		if f.code.lists != 1 || f.code.reads != 1 || row.CiNextPollAt.Valid || !row.Slot.Valid ||
-			row.Stage != pubPublished || row.NextAttemptAt.Time.After(time.Now()) ||
-			check.State != "no_evidence" || !check.ObservedAt.Valid {
+			row.Stage != pubPublished || !row.NextAttemptAt.Time.Equal(f.draft.NextAttemptAt.Time) ||
+			check.State != "no_evidence" || check.ObservedAt.Valid {
 			t.Fatalf("closed draft=%+v check=%+v lists=%d reads=%d", row, check, f.code.lists, f.code.reads)
 		}
+		f.code.pr.State = forge.MRStateOpened
+		due, err := f.q.ListDueEvalPublications(t.Context(), store.ListDueEvalPublicationsParams{
+			DueAt: publicationTime(time.Now()), BatchLimit: 10000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range due {
+			if item.ID == row.ID {
+				t.Fatal("reopened draft became due for early cleanup")
+			}
+		}
 	})
+}
+
+func (f publicationCIFixture) exec(t *testing.T, query string, args ...any) {
+	t.Helper()
+	if _, err := f.pool.Exec(t.Context(), query, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f publicationCIFixture) makeDue(t *testing.T) {
+	t.Helper()
+	f.exec(t, `UPDATE eval_publications SET ci_next_poll_at=clock_timestamp() WHERE id=$1`, f.draft.ID)
+}
+
+func TestPublicationCIRevokedDueLiveDB(t *testing.T) {
+	for _, mode := range []string{"disabled repo", "cancelled settings", "revoked generation"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPublicationCIFixture(t, time.Minute)
+			ctx := t.Context()
+			f.runtime.tickCI(ctx)
+			before := f.check(t)
+			if before.State != "passed" {
+				t.Fatalf("initial evidence: %+v", before)
+			}
+			f.exec(t, `INSERT INTO eval_trial_checks (publication_id, app_id, check_name, state)
+				VALUES ($1, 8, 'other', 'pending')`, f.draft.ID)
+			f.makeDue(t)
+			stale := f.currentDraft(t)
+			switch mode {
+			case "disabled repo":
+				f.exec(t, `UPDATE repos SET enabled=false WHERE id=$1`, f.draft.RepoID)
+			case "cancelled settings":
+				f.exec(t, `UPDATE eval_publication_settings SET cancelled_at=clock_timestamp() WHERE eval_id=$1`, f.evalID)
+			case "revoked generation":
+				if err := f.q.RevokeEvalPublicationAuthority(ctx, store.RevokeEvalPublicationAuthorityParams{
+					EvalID: f.evalID, OwnerUserID: f.draft.OwnerUserID,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode != "cancelled settings" {
+				if err := f.runtime.pollCI(ctx, stale); err != nil {
+					t.Fatal(err)
+				}
+				f.draft.Generation++
+				if row := f.currentDraft(t); !row.CiNextPollAt.Valid || row.CiPollCount != stale.CiPollCount {
+					t.Fatalf("stale poll modified revoked row: %+v", row)
+				}
+			}
+			f.runtime.tickCI(ctx)
+			checks, err := f.q.ListEvalPublicationChecks(ctx, f.draft.ID)
+			if err != nil || len(checks) != 2 || checks[0] != before || checks[1].State != "no_evidence" ||
+				checks[1].ObservedAt.Valid || f.code.lists != 1 || f.code.reads != 1 {
+				t.Fatalf("revoked poll checks=%+v err=%v lists=%d reads=%d", checks, err, f.code.lists, f.code.reads)
+			}
+			row := f.currentDraft(t)
+			if row.CiNextPollAt.Valid || row.Stage != pubPublished || row.Slot != stale.Slot {
+				t.Fatalf("stopped CI changed custody or left a poll scheduled: %+v", row)
+			}
+		})
+	}
+}
+
+func TestPublicationCITransientAndLateReadsLiveDB(t *testing.T) {
+	for _, mode := range []string{"list error", "incomplete list", "PR error", "late contradiction", "late first result", "complete unattribution", "identity contradiction"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPublicationCIFixture(t, time.Minute)
+			ctx := t.Context()
+			if mode != "late first result" {
+				f.runtime.tickCI(ctx)
+				if got := f.check(t); got.State != "passed" {
+					t.Fatalf("initial evidence: %+v", got)
+				}
+			}
+			before := f.check(t)
+			prior := f.currentDraft(t)
+			switch mode {
+			case "list error":
+				f.code.listErr = errors.New("list unavailable")
+			case "incomplete list":
+				f.code.runs = make([]forge.DraftCheckRun, publicationCICheckRunLimit+1)
+			case "PR error":
+				f.code.readErr = errors.New("PR unavailable")
+			case "late contradiction", "late first result":
+				clock := time.Now().Add(time.Second)
+				deadline := clock.Add(time.Minute).Truncate(time.Microsecond)
+				f.exec(t, `UPDATE eval_publications SET ci_deadline_at=$2 WHERE id=$1`, f.draft.ID, deadline)
+				f.runtime.ciClock = func() time.Time { return clock }
+				if mode == "late contradiction" {
+					f.code.pr.BaseSHA = strings.Repeat("c", 40)
+				}
+				f.code.beforeRead = func(ctx context.Context) {
+					if readDeadline, ok := ctx.Deadline(); !ok || readDeadline.After(deadline) {
+						t.Fatalf("PR read deadline %v exceeds window end %v", readDeadline, deadline)
+					}
+					clock = deadline
+				}
+			case "complete unattribution":
+				f.code.runs = nil
+			case "identity contradiction":
+				f.code.pr.NodeID = "replacement"
+				f.code.listErr = errors.New("list unavailable")
+			}
+			f.makeDue(t)
+			f.runtime.tickCI(ctx)
+			got, row := f.check(t), f.currentDraft(t)
+			switch mode {
+			case "late contradiction", "late first result":
+				want := "passed"
+				if mode == "late first result" {
+					want = "no_evidence"
+				}
+				if got.State != want ||
+					got.ObservedAt != before.ObservedAt || got.CheckRunID != before.CheckRunID ||
+					row.CiNextPollAt.Valid || row.CiBaseDrift || row.CiLastPolledAt != prior.CiLastPolledAt ||
+					f.code.reads != int(prior.CiPollCount)+1 || f.code.lists != f.code.reads {
+					t.Fatalf("late poll check=%+v row=%+v lists=%d reads=%d", got, row, f.code.lists, f.code.reads)
+				}
+			case "complete unattribution", "identity contradiction":
+				if got.State != "no_evidence" || got.CheckRunID.Valid || !got.ObservedAt.Time.After(before.ObservedAt.Time) {
+					t.Fatalf("contradiction check=%+v before=%+v", got, before)
+				}
+			default:
+				if got != before || !row.CiNextPollAt.Valid || row.CiPollCount != prior.CiPollCount+1 {
+					t.Fatalf("transient read check=%+v before=%+v row=%+v", got, before, row)
+				}
+			}
+		})
+	}
+}
+
+func TestPublicationCIMixedVersionScheduleLiveDB(t *testing.T) {
+	for _, age := range []time.Duration{20 * time.Minute, 2 * time.Hour} {
+		t.Run(age.String(), func(t *testing.T) {
+			f := newPublicationCIFixture(t, age)
+			f.exec(t, `DELETE FROM eval_trial_checks WHERE publication_id=$1`, f.draft.ID)
+			f.exec(t, `UPDATE eval_publications SET ci_deadline_at=NULL, ci_next_poll_at=NULL WHERE id=$1`, f.draft.ID)
+			restarted := publicationRuntime{Service: New(f.pool, nil, nil), credential: f.runtime.credential}
+			restarted.tickCI(t.Context())
+			row := f.currentDraft(t)
+			if !row.CiDeadlineAt.Time.Equal(f.draft.CiDeadlineAt.Time) {
+				t.Fatalf("original deadline=%v recovered=%v", f.draft.CiDeadlineAt, row.CiDeadlineAt)
+			}
+			if age < time.Hour && f.code.lists == 0 {
+				// The scheduling SQL may use a database time just after the
+				// runtime's due snapshot. A subsequent tick owns that poll.
+				restarted.tickCI(t.Context())
+			}
+			got := f.check(t)
+			if age < time.Hour {
+				if got.State != "passed" || f.code.lists != 1 {
+					t.Fatalf("recovered active check=%+v lists=%d", got, f.code.lists)
+				}
+			} else if got.State != "no_evidence" || got.ObservedAt.Valid || f.code.lists != 0 || row.CiNextPollAt.Valid {
+				t.Fatalf("recovered expired check=%+v lists=%d row=%+v", got, f.code.lists, row)
+			}
+			restarted.tickCI(t.Context())
+			if again := f.currentDraft(t); !again.CiDeadlineAt.Time.Equal(row.CiDeadlineAt.Time) || f.code.lists > 1 {
+				t.Fatalf("restart replaced schedule: %+v", again)
+			}
+		})
+	}
+}
+
+func TestPublicationCICleanupMovedTipLiveDB(t *testing.T) {
+	f := newPublicationCIFixture(t, time.Minute)
+	ctx := t.Context()
+	f.runtime.tickCI(ctx)
+	before := f.check(t)
+	if before.State != "passed" {
+		t.Fatalf("initial evidence: %+v", before)
+	}
+	git := newPublicationGitFixture(t, f.draft, false)
+	git.tip.Store(strings.Repeat("e", 40))
+	f.code.cloneURL = git.url
+	f.exec(t, `UPDATE eval_publications SET stage='cleanup_pending' WHERE id=$1`, f.draft.ID)
+	row, _, err := f.runtime.advance(ctx, f.currentDraft(t), false)
+	if err != nil || row.Stage != pubManual || row.Reason.String != "cleanup_ref_unverified" || !row.Slot.Valid ||
+		f.code.reads != 1 || git.deletes.Load() != 0 {
+		t.Fatalf("cleanup row=%+v err=%v PR reads=%d deletes=%d", row, err, f.code.reads, git.deletes.Load())
+	}
+	if got := f.check(t); got.State != "no_evidence" || got.CheckRunID.Valid || got.ObservedAt != before.ObservedAt {
+		t.Fatalf("cleanup left old evidence: %+v", got)
+	}
 }

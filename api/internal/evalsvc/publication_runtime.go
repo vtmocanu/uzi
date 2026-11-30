@@ -33,6 +33,7 @@ type publicationRuntime struct {
 	*Service
 	credential PublicationCredential
 	ciPaths    []string
+	ciClock    func() time.Time
 }
 
 // RunPublications runs separate due loops for publication effects and CI.
@@ -249,6 +250,26 @@ func reservePublicationTrials(ctx context.Context, q *store.Queries, settings st
 		return time.Now().Add(publicationRetry), "artifact_changed", nil
 	}
 	return settled, reason, nil
+}
+
+func publicationAuthorized(ctx context.Context, q *store.Queries, scope store.GetEvalPublicationScopeRow, eval store.Eval, row store.EvalPublication) (bool, error) {
+	validScope := publicationScopeMatches(scope, row.ConnectionID, row.ForgeProjectID, row.ForgeOrigin)
+	authorized := !row.AuthorityRevokedAt.Valid && validScope && scope.Enabled &&
+		eval.Revision == row.EvalRevision && eval.RepoID == row.RepoID && eval.ConfirmedAt.Valid && eval.Status != "cancelled"
+	if authorized {
+		settings, err := q.GetEvalPublicationSettings(ctx, store.GetEvalPublicationSettingsParams{EvalID: row.EvalID, OwnerUserID: row.OwnerUserID})
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return false, err
+		}
+		authorized = !settings.CancelledAt.Valid && settings.ConnectionID == row.ConnectionID &&
+			settings.PolicyRevision == row.PolicyRevision && settings.ForgeProjectID == row.ForgeProjectID &&
+			settings.ForgeOrigin == row.ForgeOrigin && settings.TargetRef == row.TargetRef &&
+			settings.RepositoryVisibility.Valid && settings.RepositoryVisibility == row.RepositoryVisibility
+	}
+	if !authorized {
+		return false, nil
+	}
+	return publicationPolicyAllows(ctx, q, eval, row.PolicyRevision)
 }
 
 func publicationScopeMatches(scope store.GetEvalPublicationScopeRow, conn uuid.UUID, projectID int64, origin string) bool {

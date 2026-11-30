@@ -13,9 +13,17 @@ import (
 )
 
 const listDueEvalPublicationCI = `-- name: ListDueEvalPublicationCI :many
-SELECT id, eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision, forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha, tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, generation, stage, authority_revoked_at, next_attempt_at, created_at, review_expires_at, pr_number, pr_url, published_base_sha, reason, repository_visibility, pr_id, pr_node_id, cleanup_verified, ci_deadline_at, ci_next_poll_at, ci_last_polled_at, ci_poll_count, ci_base_drift FROM eval_publications
-WHERE ci_next_poll_at IS NOT NULL AND stage = 'published' AND ci_next_poll_at <= $1
-ORDER BY ci_next_poll_at, id
+SELECT p.id, p.eval_id, p.trial_id, p.owner_user_id, p.repo_id, p.connection_id, p.eval_revision, p.policy_revision, p.forge_origin, p.forge_project_id, p.artifact_receipt_id, p.artifact_digest, p.base_sha, p.original_head_sha, p.tree_sha, p.neutral_sha, p.source_ref, p.target_ref, p.review_lifetime_seconds, p.slot, p.generation, p.stage, p.authority_revoked_at, p.next_attempt_at, p.created_at, p.review_expires_at, p.pr_number, p.pr_url, p.published_base_sha, p.reason, p.repository_visibility, p.pr_id, p.pr_node_id, p.cleanup_verified, p.ci_deadline_at, p.ci_next_poll_at, p.ci_last_polled_at, p.ci_poll_count, p.ci_base_drift FROM eval_publications p
+WHERE p.stage = 'published' AND (
+    p.ci_next_poll_at <= $1 OR (
+        p.ci_deadline_at IS NULL AND p.review_expires_at IS NOT NULL AND EXISTS (
+            SELECT 1 FROM eval_publication_settings s
+            WHERE s.eval_id = p.eval_id AND s.eval_revision = p.eval_revision
+              AND jsonb_array_length(s.expected_checks) > 0
+        )
+    )
+)
+ORDER BY p.ci_next_poll_at NULLS FIRST, p.id
 LIMIT $2::int
 `
 
@@ -177,17 +185,14 @@ UPDATE eval_publications
 SET ci_last_polled_at = $1,
     ci_next_poll_at = $2,
     ci_poll_count = ci_poll_count + 1,
-    ci_base_drift = ci_base_drift OR $3::boolean,
-    next_attempt_at = CASE WHEN $4::boolean
-        THEN LEAST(next_attempt_at, clock_timestamp()) ELSE next_attempt_at END
-WHERE id = $5
+    ci_base_drift = ci_base_drift OR $3::boolean
+WHERE id = $4
 `
 
 type RecordEvalPublicationCIPollParams struct {
 	PolledAt   pgtype.Timestamptz `json:"polled_at"`
 	NextPollAt pgtype.Timestamptz `json:"next_poll_at"`
 	BaseDrift  bool               `json:"base_drift"`
-	Closed     bool               `json:"closed"`
 	ID         uuid.UUID          `json:"id"`
 }
 
@@ -196,7 +201,6 @@ func (q *Queries) RecordEvalPublicationCIPoll(ctx context.Context, arg RecordEva
 		arg.PolledAt,
 		arg.NextPollAt,
 		arg.BaseDrift,
-		arg.Closed,
 		arg.ID,
 	)
 	return err
