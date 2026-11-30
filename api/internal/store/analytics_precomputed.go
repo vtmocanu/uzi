@@ -47,9 +47,11 @@ import (
 //     the remaining causes of SQLSTATE 40001 for a REPEATABLE READ or SERIALIZABLE users/repos deleter
 //     are a publish, another users/repos delete or TRUNCATE, and (only during a mixed-version roll) an
 //     old replica's failure record, each committed on the state row after the deleter's snapshot; it
-//     fails closed. During a roll, old replicas back off only on the shared state-row failure_count,
-//     which new replicas no longer increment, so old replicas do not back off on a new replica's
-//     failures: extra build attempts during the roll, never wrong data. An old replica's publish
+//     fails closed. During a roll from a released version (rc.31 or earlier), old replicas back off
+//     only on the shared state-row failure_count, which new replicas no longer increment, so they
+//     do not back off on a new replica's failures: extra build attempts during the roll, never
+//     wrong data. A build with #4860 but without the fence reads its backoff from the section row,
+//     so it does back off on a new replica's failures, stale ones included. An old replica's publish
 //     does not advance the revision correctly: a released version (rc.31 or earlier) publishes only
 //     Spend and never touches the section row, and a build with #4860 but without the fence deletes
 //     the section row on publish, which can reset a revision; see migration 00566 for that accepted

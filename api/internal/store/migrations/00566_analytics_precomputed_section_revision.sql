@@ -33,9 +33,11 @@ SET LOCAL lock_timeout = '5s';
 --       publish by a new replica, which may come after the last old replica is gone.
 --   (B) A build containing #4860 but not this change deletes the section row on every publish, for
 --       all five sections. That can erase a nonzero revision, so a revision can be reset and
---       reused, and a new replica's attempt can match it and write a stale failure.
--- In both cases the impact is the same as the bug being fixed: the row only delays new replicas' own
--- rebuilds, bounded by backoff (capped at 1 hour from the last failure). The risk ends once every
+--       reused, and a new replica's attempt can match it and write a stale failure. Such a build
+--       reads its backoff from this same row, so it backs off on that stale failure too.
+-- In both cases the impact is the same as the bug being fixed: a stale row delays rebuilds of that
+-- section (new replicas' own, and under (B) the old replicas' too), bounded by backoff (capped at
+-- 1 hour from the last failure). The risk ends once every
 -- old publisher has stopped and every attempt that spans the roll has finished. A Down followed by
 -- a re-Up (rollback and re-roll) likewise resets surviving rows to revision 0, the same class.
 ALTER TABLE analytics_precomputed_section_state
