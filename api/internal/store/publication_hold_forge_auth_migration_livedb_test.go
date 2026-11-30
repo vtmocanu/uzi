@@ -127,7 +127,7 @@ func TestPublicationHoldForgeAuthMigrationLiveDB(t *testing.T) {
 	}
 
 	// (i) a side row carrying the reason, in any state, refuses the Down.
-	if err := runDown(); err == nil || !strings.Contains(err.Error(), "refusing to roll back "+prefix+"") {
+	if err := runDown(); err == nil || !strings.Contains(err.Error(), "refusing to roll back "+prefix+":") {
 		t.Fatalf("Down with an active reason row: %v, want refusal", err)
 	}
 	// Retire it: history keeps the reason, so the Down still refuses.
@@ -144,7 +144,7 @@ func TestPublicationHoldForgeAuthMigrationLiveDB(t *testing.T) {
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := runDown(); err == nil || !strings.Contains(err.Error(), "refusing to roll back "+prefix+"") {
+	if err := runDown(); err == nil || !strings.Contains(err.Error(), "refusing to roll back "+prefix+":") {
 		t.Fatalf("Down with a retired reason row: %v, want refusal", err)
 	}
 
@@ -163,7 +163,7 @@ func TestPublicationHoldForgeAuthMigrationLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustExec(ctx, t, pool, `UPDATE runs SET publication_auth_hold_generation = claim_generation WHERE id=$1`, fenced)
-	if err := runDown(); err == nil || !strings.Contains(err.Error(), "refusing to roll back "+prefix+"") {
+	if err := runDown(); err == nil || !strings.Contains(err.Error(), "refusing to roll back "+prefix+":") {
 		t.Fatalf("Down with a live fenced run: %v, want refusal", err)
 	}
 	// A fence below the current generation is lifted, not live, and does not refuse.

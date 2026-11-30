@@ -759,6 +759,9 @@ SELECT r.id, r.user_id, r.status, r.mr_iid, r.mr_web_url, r.mr_state, r.failure_
        -- PRD #1497 M1: budget_finalize_seconds is the third RunDeadline term; hold_reason lets the
        -- board badge render a wall park ('budget_exhausted') as needing the owner.
        r.budget_finalize_seconds, r.hold_reason,
+       COALESCE((SELECT p.hold_reason FROM run_publication_resume p
+                 WHERE p.run_id = r.id AND p.state = 'active'
+                   AND r.status = 'recovery_wait' AND r.recovery_wait_phase = 'publication'), '')::text AS publication_hold_reason,
        r.auto_approve_blocked_reasons,
        r.created_at, r.updated_at,
        -- Maintenance outranks the PRD #3522 weekly reserve, which outranks account admission; the
@@ -814,6 +817,7 @@ type GetLatestRunForIssueRow struct {
 	BudgetExtensionSeconds    int32              `json:"budget_extension_seconds"`
 	BudgetFinalizeSeconds     int32              `json:"budget_finalize_seconds"`
 	HoldReason                pgtype.Text        `json:"hold_reason"`
+	PublicationHoldReason     string             `json:"publication_hold_reason"`
 	AutoApproveBlockedReasons []string           `json:"auto_approve_blocked_reasons"`
 	CreatedAt                 pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt                 pgtype.Timestamptz `json:"updated_at"`
@@ -863,6 +867,7 @@ func (q *Queries) GetLatestRunForIssue(ctx context.Context, arg GetLatestRunForI
 		&i.BudgetExtensionSeconds,
 		&i.BudgetFinalizeSeconds,
 		&i.HoldReason,
+		&i.PublicationHoldReason,
 		&i.AutoApproveBlockedReasons,
 		&i.CreatedAt,
 		&i.UpdatedAt,
@@ -1693,6 +1698,9 @@ SELECT DISTINCT ON (r.issue_iid)
        -- PRD #1497 M1: budget_finalize_seconds is the third RunDeadline term; hold_reason lets the
        -- board badge render a wall park ('budget_exhausted') as needing the owner.
        r.budget_finalize_seconds, r.hold_reason,
+       COALESCE((SELECT p.hold_reason FROM run_publication_resume p
+                 WHERE p.run_id = r.id AND p.state = 'active'
+                   AND r.status = 'recovery_wait' AND r.recovery_wait_phase = 'publication'), '')::text AS publication_hold_reason,
        r.auto_approve_blocked_reasons,
        r.created_at, r.updated_at,
        -- Maintenance outranks the PRD #3522 weekly reserve, which outranks account admission; the
@@ -1743,6 +1751,7 @@ type ListLatestRunsForRepoRow struct {
 	BudgetExtensionSeconds    int32              `json:"budget_extension_seconds"`
 	BudgetFinalizeSeconds     int32              `json:"budget_finalize_seconds"`
 	HoldReason                pgtype.Text        `json:"hold_reason"`
+	PublicationHoldReason     string             `json:"publication_hold_reason"`
 	AutoApproveBlockedReasons []string           `json:"auto_approve_blocked_reasons"`
 	CreatedAt                 pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt                 pgtype.Timestamptz `json:"updated_at"`
@@ -1809,6 +1818,7 @@ func (q *Queries) ListLatestRunsForRepo(ctx context.Context, repoID uuid.UUID) (
 			&i.BudgetExtensionSeconds,
 			&i.BudgetFinalizeSeconds,
 			&i.HoldReason,
+			&i.PublicationHoldReason,
 			&i.AutoApproveBlockedReasons,
 			&i.CreatedAt,
 			&i.UpdatedAt,

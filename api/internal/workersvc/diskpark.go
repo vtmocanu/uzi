@@ -199,13 +199,16 @@ func ownerHoldRefusesReport(run store.Run, req StateRequest) bool {
 		(*req.RecoveryCause == recoveryCauseDataVolumeFull || *req.RecoveryCause == recoveryCauseAnthropicSpendLimit) {
 		return false
 	}
-	// Issue #4838: a publication_forge_auth_rejected hold is fenced by its run-row generation, not by
-	// the owner-null predicate (its retry stamp is NULL but isOwnerNullHold stays narrow). While the
-	// fence holds, a failed report without a stamped stop is refused, and so is any gate or terminal
-	// report onto the queued row the owner's Resume left at the same generation. Every other state,
-	// including a retried typed park, is unchanged.
+	// Issue #4838: the run-row generation fences failed reports without a stamped stop and
+	// completions onto the active publication auth hold. The queued row after Resume also
+	// refuses late gate and terminal reports until the next claim advances the generation.
 	if publicationAuthFenced(run) {
 		if req.State == "failed" && (!run.StopKind.Valid || run.StopKind.String == "") {
+			return true
+		}
+		if req.State == "completed" && run.Status == "recovery_wait" &&
+			run.RecoveryWaitCause.String == "forge_unreachable" && run.RecoveryWaitPhase.String == publicationPhase &&
+			!run.RecoveryRetryNotBefore.Valid {
 			return true
 		}
 		if run.Status == "queued" {

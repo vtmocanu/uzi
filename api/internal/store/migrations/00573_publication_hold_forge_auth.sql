@@ -3,9 +3,8 @@
 -- (recovery_wait / forge_unreachable / phase publication / NULL stamp). The new runs column is the
 -- same-generation fence: while it equals claim_generation, it refuses a late same-generation
 -- report onto the queued row after Resume, a late unstamped failed report (and the branch_moved
--- supersede), and a same-generation readoption. It does not cover completed or awaiting_* reports
--- onto the recovery_wait row. A newer claim moves claim_generation past it, which lifts the fence
--- without any clearing write.
+-- supersede), a late completion onto the active auth hold, and a same-generation readoption.
+-- A newer claim advances claim_generation and lifts the fence without a clearing write.
 
 -- +goose Up
 -- The first statement: both statements below wait on locks, so the bound must cover them. A lock

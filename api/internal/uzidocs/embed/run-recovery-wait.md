@@ -1008,11 +1008,10 @@ credentials. Check or update the token in Settings → Forge, then Resume."
 The hold is released only by its owner. A token update (`uzi run set-token`,
 which is refused with 409 while the hold is in place) leaves it until Resume.
 While the run is held, and after Resume until the next claim, the API refuses a
-late same-generation `failed` report without a stamped stop kind. After Resume,
-while the row is queued and before the next claim, it also refuses readoption of
-that generation and same-generation `awaiting_input`, `awaiting_followup`,
-`awaiting_approval` or `completed` reports; those refusals do not apply to the
-held `recovery_wait` row.
+late same-generation `completed` report or a `failed` report without a stamped
+stop kind. After Resume, while the row is queued and before the next claim, it
+also refuses readoption of that generation and same-generation `awaiting_input`,
+`awaiting_followup` or `awaiting_approval` reports.
 
 After you fix the token, **Resume** has two outcomes:
 
@@ -1034,8 +1033,8 @@ persisted-list blocker: a claimant's current request snapshot must also omit the
 held generation. Snapshot dedupe is not relaxed.
 
 **Mixed-version fleets.** An older API replica lacks these guards. It can
-accept a late unstamped `failed` report onto the held `recovery_wait` row before
-Resume, and can readopt the held generation or accept a same-generation report
+accept a late `completed` or unstamped `failed` report onto the held
+`recovery_wait` row before Resume, and can readopt the held generation or accept a same-generation report
 after Resume. It also
 answers the new hold reason with 400, which the worker retains. The only
 protection that carries back to v0.86.1 is its `set-token` promote, which leaves

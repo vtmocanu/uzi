@@ -377,7 +377,7 @@ preserves the run's health columns and does not touch `forge_park_count`. Code:
 
 ### The scoped fence
 
-Migration 00561 (renumbered at merge if needed) adds
+The forge-auth-hold migration adds
 `runs.publication_auth_hold_generation` and widens the side table's
 `hold_reason` CHECK to six values. The fence P is
 `publication_auth_hold_generation = claim_generation`, scoped to the run row. It
@@ -387,8 +387,10 @@ refuses:
   including the `branch_moved` supersede;
 - readoption of that generation, in both readopt statements (these act on the
   queued row after Resume);
-- a same-generation `awaiting_input`, `awaiting_followup`, `awaiting_approval`
-  or `completed` report onto the queued row after Resume, until the next claim.
+- a same-generation `completed` report while the auth hold is active and while
+  the run is queued after Resume;
+- a same-generation `awaiting_input`, `awaiting_followup` or
+  `awaiting_approval` report onto the queued row after Resume.
 
 The next claim increments `claim_generation`, which lapses P with no clearing
 write. The fence does not cover other writers: it is not a general lock on the
@@ -429,9 +431,9 @@ generation G. Snapshot dedupe is not relaxed.
 
 ### Mixed-version residual and rollback floor
 
-An older-image API replica lacks every new conjunct (`SetRunFailed`, both
-readopts and the four report writers). It can accept a late unstamped
-`failed` report onto the held `recovery_wait` row before Resume, and can readopt G
+An older API replica lacks these report and readoption fences. It can accept a
+late `completed` or unstamped `failed` report onto the held `recovery_wait`
+row before Resume, and can readopt G
 or accept a same-generation report after Resume. It also answers the new reason with 400,
 which the worker retains. The floor for rollback is the conjunct already in
 v0.86.1's `PromoteRecoveryWaitRunNow`: `recovery_wait_cause IS DISTINCT FROM

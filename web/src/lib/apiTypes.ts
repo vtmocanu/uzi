@@ -1454,6 +1454,7 @@ export interface ToolAllowlistWriteInput {
 // issue has never run. Display-only: no secrets. is_mine gates the in-app run-view
 // link (a non-owner would 403 on the run); run_count drives the "×N" retry hint.
 export interface LatestRun {
+  publication_hold_reason?: string;
   fail_origin?: string | null;
   /** Stored creation history; [] on a current API. Optional for older payloads. */
   auto_approve_blocked_reasons?: string[];

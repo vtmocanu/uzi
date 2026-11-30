@@ -322,6 +322,44 @@ func TestPublicationAuthHoldTypedParkThenLateReportsLiveDB(t *testing.T) {
 	f.wantUnchanged(t, "the heartbeat snapshot", queued)
 }
 
+// Replay the terminal journal's stamped completion and the legacy unstamped report
+// while the original claim still owns a confirmed auth hold.
+func TestPublicationAuthHoldRefusesCompletedReplayLiveDB(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		generation *int64
+	}{
+		{"stamped", i64Ptr(1)},
+		{"legacy unstamped", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFenceFixture(t)
+			f.env.exec(`UPDATE runs SET completion_contract_version=NULL WHERE id=$1`, f.runID)
+			if res, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, f.runID, f.authReport()); err != nil || !res.Applied {
+				t.Fatalf("hold = %v, %v", res.Applied, err)
+			}
+			before := f.rowImage(t)
+			req := StateRequest{State: "completed", ClaimGeneration: tc.generation}
+			if tc.generation != nil {
+				req.MessagesThroughSeq = i64Ptr(0)
+			}
+			run, applied, err := f.svc.SetState(f.env.ctx, f.wkr, f.runID, req)
+			if err != nil || applied || run.Status != "recovery_wait" {
+				t.Fatalf("late completed = %q applied=%v err=%v, want unchanged hold", run.Status, applied, err)
+			}
+			f.wantUnchanged(t, "terminal replay", before)
+			f.wantIntentAndCustody(t)
+			if rows, err := f.env.q.SetRunCompleted(f.env.ctx, store.SetRunCompletedParams{
+				ID: f.runID, WorkerID: pgconv.UUID(f.workerID),
+			}); err != nil || rows != 0 {
+				t.Fatalf("direct SetRunCompleted = %d, %v, want no change", rows, err)
+			}
+			f.wantUnchanged(t, "direct completion", before)
+			f.wantIntentAndCustody(t)
+		})
+	}
+}
+
 // Resume, then a claim whose forge token is rejected by the guardrail's REST check: the run ends
 // guardrail_blocked, and only the fresh claim's own custody hold is released.
 func TestPublicationAuthHoldResumeThenRejectedTokenClaimLiveDB(t *testing.T) {

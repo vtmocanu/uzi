@@ -28215,10 +28215,15 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   -- claim (claim_released_at stays NULL) and ResumePausedRun leaves it queued with the same worker and
   -- generation, so only this predicate stops the old flight's report reviving it.
   AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE))
-  -- Issue #4838: a publication_forge_auth_rejected hold keeps its claim and generation through the
-  -- owner's Resume (queued, same worker); a late same-generation report must not move the queued row.
-  -- publication_auth_hold_generation = claim_generation is the fence; the next claim lifts it.
-  AND NOT (status = 'queued' AND publication_auth_hold_generation IS NOT NULL AND publication_auth_hold_generation = claim_generation)
+  -- Issue #4838: reject a replay onto the active auth hold or its queued Resume at the same
+  -- generation. Recheck at the write in case the hold committed after the service read.
+  AND NOT (publication_auth_hold_generation IS NOT NULL
+           AND publication_auth_hold_generation = claim_generation
+           AND (status = 'queued' OR
+                (status = 'recovery_wait'
+                 AND recovery_wait_cause IS NOT DISTINCT FROM 'forge_unreachable'
+                 AND recovery_wait_phase IS NOT DISTINCT FROM 'publication'
+                 AND recovery_retry_not_before IS NULL)))
   -- PRD #1908: a job is completed only from a live (claimed or running) status. In particular the
   -- issue #329 supersede arm below must never flip a job the wall backstop failed with
   -- fail_origin 'run_timeout' to completed: the runner's result POST is refused as terminal, so
