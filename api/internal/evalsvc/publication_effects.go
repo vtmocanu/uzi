@@ -399,6 +399,8 @@ func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPa
 	}
 	outcome, err := pushbroker.SendEvalCreate(ctx, prepared)
 	switch outcome {
+	case pushbroker.EvalCreatePreSend:
+		return publicationWait(pubReserved, "ref_receive_discovery_retry", publicationRetry), nil
 	case pushbroker.EvalCreateAcknowledged:
 		result := publicationNext(pubRefCreated, "")
 		result.guardedTarget = prepared.LiveTargetTip()

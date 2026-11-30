@@ -172,6 +172,21 @@ func TestEvalPrepareWorkerPatchPaths(t *testing.T) {
 	})
 }
 
+func TestEvalPrepareOrdinaryLiveOnlyChange(t *testing.T) {
+	f, _, o := evalFixture(t, "candidate", "new\n", "base\n")
+	f.git("checkout", "--detach", o.BaseSHA)
+	live := f.commit("elsewhere", "live\n", "live edit")
+	f.git("push", "origin", live+":refs/heads/main")
+
+	p, err := pushbroker.PrepareEvalCreate(t.Context(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := p.LiveTargetTip(); got != live {
+		t.Fatalf("prepared live target = %s, want %s", got, live)
+	}
+}
+
 func TestEvalPrepareRefusals(t *testing.T) {
 	tests := []struct {
 		name, path, contents, baseContents string
@@ -230,12 +245,64 @@ func TestEvalPrepareRefusals(t *testing.T) {
 			if p != nil || !errors.Is(err, tt.want) || f.originRef(o.Ref) != "" {
 				t.Fatalf("prepare = %v, %v, want %v", p != nil, err, tt.want)
 			}
+			if tt.name == "live-only workflow change" && !strings.Contains(err.Error(), "protected path differs from the default branch") {
+				t.Fatalf("prepare = %v, want refusal for the live protected path difference", err)
+			}
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			if r.seen["git-receive-pack"] != 0 {
 				t.Fatal("prepare opened a receive session")
 			}
 		})
+	}
+}
+
+func TestEvalSendReceiveDiscoveryFailure(t *testing.T) {
+	f, remote, o := evalFixture(t, "candidate", "new\n", "base\n")
+	var failDiscovery atomic.Bool
+	failDiscovery.Store(true)
+	var receivePosts atomic.Int32
+	front := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/info/refs") &&
+			req.URL.Query().Get("service") == "git-receive-pack" && failDiscovery.Swap(false) {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/git-receive-pack") {
+			receivePosts.Add(1)
+		}
+		remote.srv.Config.Handler.ServeHTTP(w, req)
+	}))
+	defer front.Close()
+	o.CloneURL = front.URL + strings.TrimPrefix(o.CloneURL, remote.srv.URL)
+
+	ctx := t.Context()
+	prepared, err := pushbroker.PrepareEvalCreate(ctx, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !failDiscovery.Load() {
+		t.Fatal("prepare attempted receive discovery")
+	}
+	if out, err := pushbroker.SendEvalCreate(ctx, prepared); out != pushbroker.EvalCreatePreSend || err == nil {
+		t.Fatalf("send = %v, %v, want EvalCreatePreSend and a discovery error", out, err)
+	}
+	if failDiscovery.Load() {
+		t.Fatal("send did not hit the receive discovery failure")
+	}
+	if posts, tip := receivePosts.Load(), f.originRef(o.Ref); posts != 0 || tip != "" {
+		t.Fatalf("failed discovery left %d receive POSTs and ref %q, want zero POSTs and no ref", posts, tip)
+	}
+
+	retry, err := pushbroker.PrepareEvalCreate(ctx, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := pushbroker.SendEvalCreate(ctx, retry); out != pushbroker.EvalCreateAcknowledged || err != nil {
+		t.Fatalf("retry = %v, %v, want EvalCreateAcknowledged", out, err)
+	}
+	if posts, tip := receivePosts.Load(), f.originRef(o.Ref); posts != 1 || tip != o.NeutralSHA {
+		t.Fatalf("retry left %d receive POSTs and ref %q, want one POST and %q", posts, tip, o.NeutralSHA)
 	}
 }
 

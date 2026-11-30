@@ -58,6 +58,7 @@ const (
 	EvalCreateAmbiguousSameTip
 	EvalCreateForeignTip
 	EvalCreateRefused
+	EvalCreatePreSend // Receive discovery failed before sending an update.
 )
 
 var (
@@ -209,7 +210,7 @@ func SendEvalCreate(ctx context.Context, p *PreparedEvalCreate) (EvalCreateOutco
 	sess, adv, err := openPrereqReceive(sendCtx, p.remote.CloneURL,
 		authFor(Options{Username: p.remote.Username, PAT: p.remote.PAT}), raw)
 	if err != nil {
-		return EvalCreateUnknown, errors.Join(ErrEvalCreateUnknown, &safeReportError{text: "pushbroker: eval receive discovery failed", cause: err})
+		return EvalCreatePreSend, &safeReportError{text: "pushbroker: eval receive discovery failed", cause: err}
 	}
 	if current, exists := adv.References[p.Ref()]; exists {
 		err := sess.Close()
