@@ -420,6 +420,51 @@ test("pairwise input and result preserve UTF-8 and original rubric-version limit
   }
 });
 
+for (const earlierFailure of [false, true]) test(`single grade holds its result when the terminal usage delivery fails (earlier checker failure: ${earlierFailure})`, async t => {
+  const { fixture, git, cache, baseSha, directory } = await setup(t);
+  await fs.writeFile(path.join(fixture.originPath, "README.md"), "Verified grade fixture\n");
+  git("add", "README.md");
+  const treeSha = git("write-tree").toString().trim();
+  const patch = git("diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "--full-index", baseSha);
+  const deadline = Date.now() + 10_000;
+  const claim = {
+    kind: "eval_grade", run_id: "usage-delivery", repo: { clone_url: fixture.originPath }, claim_generation: 1,
+    secrets: { forge_pat: "", anthropic_oauth_token: "fixture-credential" },
+    eval_grade: { harness: "claude", mode: "single", wall_deadline_at: new Date(deadline).toISOString() },
+  } as EvalGradeClaim;
+  const events: unknown[] = [];
+  let resultPosts = 0;
+  const [outcome] = await Promise.allSettled([runEvalGrade(claim, {
+    client: {
+      fetchEvalGradeInput: async () => decodeEvalGradeInput({ base_sha: baseSha, tree_sha: treeSha, patch: patch.toString("base64"), prompt: "Frozen fixture" }),
+      postEvalGradeResult: async () => { resultPosts++; },
+    },
+    claude: { runGrade: async (_claim, _prompt, _checkout, _home, _signal, postUsage, confirmCleanup) => {
+      await postUsage({ event: "init" });
+      try {
+        await postUsage({ event: "result", modelUsage: { sonnet: { costUSD: 2 } } });
+        return '{}';
+      } catch (error) {
+        // The real checker can retain its earlier failure when final reporting also fails.
+        throw earlierFailure ? new Error("earlier checker failure") : error;
+      } finally {
+        confirmCleanup();
+      }
+    } },
+    codex: { runGrade: async () => assert.fail("unexpected Codex dispatch") },
+    git: cache, homeRoot: directory, signal: new AbortController().signal, deadline, log: nullLogger(),
+    postUsage: async frame => {
+      events.push(frame.event);
+      if (frame.event === "result") throw new Error("fixture usage POST failed");
+    },
+  })]);
+  assert.deepEqual(events, ["init", "result"]);
+  assert.equal(resultPosts, 0, "a rejected terminal usage frame must leave the grade unsettled");
+  assert.equal(outcome.status, "rejected");
+  if (outcome.status === "rejected") assert.match(String(outcome.reason), /eval single usage delivery failed/);
+  assert.deepEqual(await fs.readdir(directory), []);
+});
+
 test("a grader workspace stays protected when native checker cleanup is unconfirmed", async t => {
   t.after(resetResidueQuarantineForTests);
   const { fixture, git, cache, baseSha, directory } = await setup(t);

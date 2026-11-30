@@ -25,8 +25,8 @@ export function isLiveEvalGradeWorkspace(directory: string): boolean {
   return liveGradeWorkspaces.has(path.resolve(directory));
 }
 
-class PairwiseUsageDeliveryError extends Error {
-  constructor() { super("eval pairwise usage delivery failed"); }
+class EvalGradeUsageDeliveryError extends Error {
+  constructor(mode: "single" | "pairwise") { super(`eval ${mode} usage delivery failed`); }
 }
 
 type GradeFailure = "artifact_mismatch" | "reviewer_unavailable";
@@ -106,6 +106,7 @@ async function runSingleGrade(claim: EvalGradeClaim, options: EvalGradeOptions, 
   directory: string, repoUrl: string, generation: number, deadline: number, signal: AbortSignal): Promise<void> {
   const { run_id: id, secrets } = claim;
   let safeToRemove = true;
+  let usageFailure: EvalGradeUsageDeliveryError | undefined;
   let result: string;
   try {
     const checkout = await reconstructEvalGradeTree(options.git, { ...input, repoUrl,
@@ -120,7 +121,15 @@ async function runSingleGrade(claim: EvalGradeClaim, options: EvalGradeOptions, 
     assertResidueQuarantineOpen("provider_turn");
     safeToRemove = false;
     let observedModel: string | undefined;
-    result = await checker.runGrade(claim, input.prompt, checkout, home, signal, options.postUsage,
+    const postUsage = async (frame: Record<string, unknown>): Promise<void> => {
+      try {
+        await options.postUsage(frame);
+      } catch {
+        usageFailure ??= new EvalGradeUsageDeliveryError("single");
+        throw usageFailure;
+      }
+    };
+    result = await checker.runGrade(claim, input.prompt, checkout, home, signal, postUsage,
       () => { safeToRemove = true; }, model => {
         if (/^[a-zA-Z0-9._:/@-]{1,256}$/.test(model) && !["opus", "sonnet", "haiku", "fable", "inherit"].includes(model)) {
           observedModel = model;
@@ -142,6 +151,9 @@ async function runSingleGrade(claim: EvalGradeClaim, options: EvalGradeOptions, 
   } finally {
     if (safeToRemove) await removeGradeWorkspace(directory);
   }
+  // The checker can prefer an earlier model error over its final usage error.
+  // Leave settlement to expiry reconciliation if any usage write failed.
+  if (usageFailure) throw usageFailure;
   await options.client.postEvalGradeResult(id, generation, result, signal);
 }
 
@@ -163,7 +175,7 @@ async function runPairwiseGrade(claim: EvalGradeClaim, options: EvalGradeOptions
     result = await compareVerifiedPair(claim, options, input.prompt, generation, deadline, signal);
   } catch (error) {
     signal.throwIfAborted();
-    if (error instanceof RunResidueBlockedError || error instanceof PairwiseUsageDeliveryError) throw error;
+    if (error instanceof RunResidueBlockedError || error instanceof EvalGradeUsageDeliveryError) throw error;
     result = error instanceof EvalGradeArtifactMismatch ? unknown("artifact_mismatch", "pairwise")
       : error instanceof InvalidEvalGradeResult ? "{}" : unknown("reviewer_unavailable", "pairwise");
   } finally {
@@ -234,7 +246,7 @@ async function compareVerifiedPair(claim: EvalGradeClaim, options: EvalGradeOpti
     } catch {
       // Keep result settlement behind the usage fence. The API can still reconcile
       // the claim and retain any already accepted usage when it expires.
-      throw new PairwiseUsageDeliveryError();
+      throw new EvalGradeUsageDeliveryError("pairwise");
     }
   }
   if ("error" in outcome) throw outcome.error;
