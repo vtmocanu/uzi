@@ -39,6 +39,7 @@ func TestModelProviderGrantsDownGuardsLiveDB(t *testing.T) {
 		sGrant    = "refusing to roll back 00561: recipient grant(s) exist"
 		sAllUsers = "refusing to roll back 00561: all-users organization definition(s) exist"
 		sValidate = "refusing to roll back 00562: all-users organization definition(s) exist"
+		sValGrant = "refusing to roll back 00562: recipient grant(s) exist"
 	)
 	cases := []struct {
 		name, migrate string
@@ -58,6 +59,11 @@ func TestModelProviderGrantsDownGuardsLiveDB(t *testing.T) {
 			def := grantsInsertOperatorDef(ctx, t, pool, "a561")
 			mustExec(ctx, t, pool, `UPDATE model_providers SET operator_all_users = true WHERE id = $1`, def)
 		}, sValidate},
+		{"00562 with a named grant only", grantsValidateMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
+			def := grantsInsertOperatorDef(ctx, t, pool, "g561")
+			user, _ := newProductUser(ctx, t, pool)
+			mustExec(ctx, t, pool, `INSERT INTO model_provider_grants (provider_id, user_id) VALUES ($1, $2)`, def, user)
+		}, sValGrant},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -138,7 +144,7 @@ func TestModelProviderGrantsMigrationShapeLiveDB(t *testing.T) {
 		locks []string
 	}{
 		{grantsMigration, []string{"model_providers", "users", "model_provider_grants"}},
-		{grantsValidateMigration, []string{"model_providers"}},
+		{grantsValidateMigration, []string{"model_providers", "users", "model_provider_grants"}},
 	} {
 		m := operatorMigration(t, c.name)
 		path := fmt.Sprintf("migrations/%05d_%s.sql", m.version, c.name)

@@ -140,6 +140,10 @@ type claimTestHooks struct {
 	afterRunEnvLock func(ctx context.Context, run store.Run)
 	// afterChatAssembly runs after a successful assembleChatClaim, before finishChatClaim.
 	afterChatAssembly func(ctx context.Context, run store.Run)
+	// beforeFinishCommit runs inside finishRunClaimTx after the settlement's write (or, on a delivery, the
+	// last read and write) and before its commit; a returned error aborts the transaction, the seam that
+	// proves a failure there leaves only the step-1 claimed row.
+	beforeFinishCommit func(ctx context.Context) error
 	// beforeClaimParkCommit runs after the claim-time forge park's writes, before its commit (issue #4689).
 	beforeClaimParkCommit func(context.Context) error
 	// commitAckLost makes the claim-time forge park return an error AFTER a successful commit,
@@ -150,6 +154,14 @@ type claimTestHooks struct {
 	// sideRowWrite runs between the claim-time forge park's run update and its side-row update, on the
 	// same transaction.
 	sideRowWrite func(ctx context.Context, q *store.Queries) error
+}
+
+// beforeFinishCommit runs the test-only claimHooks.beforeFinishCommit seam (nil in production).
+func (s *Service) beforeFinishCommit(ctx context.Context) error {
+	if h := s.claimHooks; h != nil && h.beforeFinishCommit != nil {
+		return h.beforeFinishCommit(ctx)
+	}
+	return nil
 }
 
 // This matches the kind and capability half of ClaimRun's hold CTE, using the boolean passed
@@ -809,6 +821,9 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 					return nil, "", &codexBaselineRolledBack{cause: err, epoch: epoch, hash: hash}
 				}
 			}
+			if err := s.beforeFinishCommit(ctx); err != nil {
+				return nil, "", err
+			}
 			if err := q.Commit(ctx); err != nil {
 				return nil, "", err
 			}
@@ -981,6 +996,9 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		err = errClaimRecoveryStale
 	}
 	if err != nil {
+		return nil, "", err
+	}
+	if err := s.beforeFinishCommit(ctx); err != nil {
 		return nil, "", err
 	}
 	if err := q.Commit(ctx); err != nil {
