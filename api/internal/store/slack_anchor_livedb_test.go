@@ -850,7 +850,8 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 		swMsg(fx, gateRev, 1, "plan", `{}`)
 		swRunSet(fx, gateRev, "gate_revision = 3")
 		swSet(fx, gateRev, "gate_ts = 'g', gate_generation = 1, gate_revision = 2")
-		// Not missing: the card carries the generation and revision; a legacy NULL revision never counts.
+		// Not missing: the card carries the generation and revision. A stored NULL revision reads as 0
+		// (gateLegacyRev below is selected: a swapped or legacy anchor still owes the run's gate).
 		gateCurrent := quiet("awaiting_approval")
 		swMsg(fx, gateCurrent, 1, "plan", `{}`)
 		swRunSet(fx, gateCurrent, "gate_revision = 3")
@@ -889,11 +890,11 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 
 		got := swClaim(fx)
 		for name, id := range map[string]uuid.UUID{"plan newer than a NULL generation": gateNew, "plan newer than generation 1": gateNext,
-			"revision advanced": gateRev, "new question": qNew, "first question": qFirst,
+			"revision advanced": gateRev, "legacy NULL revision reads as 0": gateLegacyRev, "new question": qNew, "first question": qFirst,
 			"close pending (final card)": closePending, "final card behind in seq and status with an open gate": finalDrifted, "open gate on a final card": openGate, "open gate while running": openGateLive} {
 			t.Run(name, func(t *testing.T) { swWant(t, got, id, false, true, false) })
 		}
-		for name, id := range map[string]uuid.UUID{"gate current": gateCurrent, "legacy NULL revision": gateLegacyRev,
+		for name, id := range map[string]uuid.UUID{"gate current": gateCurrent,
 			"no plan message": noPlan, "question current": qCurrent, "no question message": qNone} {
 			swNot(t, got, name, id)
 		}
@@ -1177,4 +1178,62 @@ func TestClaimSlackCardSweepPlanLiveDB(t *testing.T) {
 			})
 		}
 	}
+}
+
+// PRD #4845 / #4847 recovery arms of the card sweep's needs_thread term: a stored NULL revision reads
+// as 0, a decided revision suppresses the approval arm, and a stale claim is thread work.
+func TestClaimSlackCardSweepGateRecoveryLiveDB(t *testing.T) {
+	fx := swFixture(t)
+	quiet := func(status string) uuid.UUID {
+		id := swRun(fx, status, "issue")
+		swQuiet(fx, id)
+		return id
+	}
+	// The columns a held claim carries together (slack_run_messages_gate_submitting_claim_check).
+	const held = "gate_claim_kind = 'approve', gate_claim_prior_state = 'open', gate_claim_id = gen_random_uuid()"
+	plan := func(id uuid.UUID, runRev int) {
+		swMsg(fx, id, 1, "plan", `{}`)
+		swRunSet(fx, id, "gate_revision = $2", runRev)
+	}
+
+	// (j) A stored NULL revision with the run at revision 1 and the SAME generation is selected.
+	nullRev := quiet("awaiting_approval")
+	plan(nullRev, 1)
+	swSet(fx, nullRev, "gate_ts = 'g', gate_generation = 1")
+	// (k) A swapped anchor (no gate card, NULL generation) whose revision is already decided is not.
+	decided := quiet("awaiting_approval")
+	plan(decided, 1)
+	swSet(fx, decided, "gate_decided_revision = 1")
+	// ... but a higher run revision than the decided one is selected again.
+	decidedLower := quiet("awaiting_approval")
+	plan(decidedLower, 2)
+	swSet(fx, decidedLower, "gate_decided_revision = 1")
+	// A swapped anchor with nothing decided and no gate card is selected (crash after the swap).
+	swapped := quiet("awaiting_approval")
+	plan(swapped, 1)
+	// A swapped anchor with no question card at awaiting_input is selected.
+	swappedQ := quiet("awaiting_input")
+	swMsg(fx, swappedQ, 1, "question", `{"question_id":"q1"}`)
+	// (l) A stale submitting claim is selected, a young one is not.
+	staleClaim := quiet("awaiting_approval")
+	swSet(fx, staleClaim, "gate_ts = 'g', gate_state = 'submitting', "+held+", gate_claimed_at = now() - interval '31 seconds'")
+	youngClaim := quiet("awaiting_approval")
+	swSet(fx, youngClaim, "gate_ts = 'g', gate_state = 'submitting', "+held+", gate_claimed_at = now() - interval '5 seconds'")
+	// An invalidated anchor is selected whatever else holds.
+	invalidated := quiet("awaiting_approval")
+	swSet(fx, invalidated, "delivery_invalidated_at = now()")
+	// A never-carded terminal anchor with a stale claim stays untouched.
+	terminal := swRun(fx, "failed", "issue")
+	swSet(fx, terminal, "gate_ts = 'g', gate_state = 'submitting', "+held+", gate_claimed_at = now() - interval '1 hour'")
+
+	got := swClaim(fx)
+	swWant(t, got, nullRev, false, true, false)
+	swWant(t, got, decidedLower, false, true, false)
+	swWant(t, got, swapped, false, true, false)
+	swWant(t, got, swappedQ, false, true, false)
+	swWant(t, got, staleClaim, false, true, false)
+	swWant(t, got, invalidated, true, false, true)
+	swNot(t, got, "a decided revision on a swapped anchor", decided)
+	swNot(t, got, "a young claim", youngClaim)
+	swNot(t, got, "a never-carded terminal anchor with a stale claim", terminal)
 }

@@ -212,6 +212,7 @@ func (d *gateDecider) decide(ctx context.Context, dec gateDecision) gateResult {
 	cctx, ccancel := writeContext(ctx)
 	_, won, err := d.claimer.ClaimGate(cctx, GateClaimRequest{
 		RunID: anchor.RunID, GateTS: anchor.GateTs.String, GateRevision: rev,
+		ChannelID: anchor.ChannelID, RootTS: anchor.RootTs,
 		Kind: dec.Kind, Allowed: dec.Allowed, ClaimID: claimID,
 	})
 	ccancel()
@@ -251,6 +252,10 @@ func (d *gateDecider) decide(ctx context.Context, dec gateDecision) gateResult {
 	// Nothing was written: release the claim.
 	wrote := d.restore(ctx, anchor.RunID, claimID)
 	switch {
+	case errors.Is(err, ErrGateDeliveryInvalidated):
+		// The card's delivery was invalidated under the claim (PRD #4845): nothing was written and
+		// the claim is restored above, so the decision can be made on the replacement card.
+		return gateResult{gateRefused, gatePlanReplacedText}
 	case errors.Is(err, ErrReviseCapReached):
 		if wrote {
 			d.editCard(ctx, anchor, gateCapCardText)
@@ -305,10 +310,18 @@ func (d *gateDecider) loserText(ctx context.Context, runID uuid.UUID, gateTS str
 	}
 	decided := anchor.GateDecidedRevision.Valid && anchor.GateDecidedRevision.Int64 >= rev
 	switch {
+	case anchor.DeliveryInvalidatedAt.Valid:
+		return gatePlanReplacedText
 	case anchor.GateTs.Valid && (anchor.GateTs.String != gateTS || anchorRevision(anchor) != rev):
 		return gatePlanReplacedText
 	case anchor.GateTs.Valid && anchor.GateState.String == gateStateSubmitting:
 		return gateSendingText
+	case anchor.GateTs.Valid && anchor.GateClosePending:
+		return gateNoLongerOpenText
+	case anchor.GateTs.Valid && anchor.GateState.String == gateStateRejectPending:
+		return gateRejectReplyText
+	case anchor.GateTs.Valid && anchor.GateState.String == gateStateRevisePending:
+		return gateReviseReplyText
 	case decided:
 		return gateDecidedText
 	}

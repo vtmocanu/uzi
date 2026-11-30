@@ -41,6 +41,8 @@ func (f *gateFix) gcClaim(run uuid.UUID, ts string, rev int64, kind string, allo
 	claim := uuid.New()
 	if _, err := f.q.ClaimSlackRunGate(f.ctx, store.ClaimSlackRunGateParams{
 		Kind: kind, ClaimID: claim, RunID: run, GateTs: ts, GateRevision: rev, Allowed: allowed,
+		// The coordinates gcAnchor seeds: the claim is fenced to the caller's anchor (PRD #4845).
+		ChannelID: "D-" + run.String(), RootTs: "root-" + run.String(),
 	}); err != nil {
 		f.t.Fatalf("claim: %v", err)
 	}
@@ -56,7 +58,8 @@ func (f *gateFix) gcSubmit(run uuid.UUID, kind string, claim uuid.UUID, ts strin
 	}
 	// The coordinates gcAnchor seeds, so a deleted anchor is still addressed.
 	return f.svc.SubmitInputWithOptions(f.ctx, f.userID, run, kind, "because", sel, SubmitInputOptions{
-		ExpectedGateRevision: &rev, Precondition: SlackGatePrecondition("D-"+run.String(), "root-"+run.String(), ts, rev, claim), ClientRef: claim,
+		ExpectedGateRevision: &rev, Precondition: SlackGatePrecondition("D-"+run.String(), "root-"+run.String(), ts, rev, claim),
+		PostWrite: SlackGatePostWrite(claim), ClientRef: claim,
 	})
 }
 

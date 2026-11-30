@@ -2041,6 +2041,7 @@ func (g gateSubmitter) ClaimGate(ctx context.Context, req slacksvc.GateClaimRequ
 	msg, err := g.q.ClaimSlackRunGate(ctx, store.ClaimSlackRunGateParams{
 		Kind: req.Kind, ClaimID: req.ClaimID, RunID: req.RunID, GateTs: req.GateTS,
 		GateRevision: req.GateRevision, Allowed: req.Allowed,
+		ChannelID: req.ChannelID, RootTs: req.RootTS,
 	})
 	return msg, wroteRow(err), claimWriteErr(err)
 }
@@ -2060,6 +2061,7 @@ func submitClaimedGate(ctx context.Context, req slacksvc.GateSubmitRequest, subm
 	opts := workersvc.SubmitInputOptions{
 		ExpectedGateRevision: req.ExpectedGateRevision,
 		Precondition:         workersvc.SlackGatePrecondition(req.ChannelID, req.RootTS, req.GateTS, req.GateRevision, req.ClaimID),
+		PostWrite:            workersvc.SlackGatePostWrite(req.ClaimID),
 		ClientRef:            req.ClaimID,
 	}
 	var (
@@ -2153,6 +2155,8 @@ func translateClaimedGateErr(err error) error {
 		return notWritten(slacksvc.ErrGateRevisionMismatch)
 	case errors.Is(err, workersvc.ErrGateClaimLost):
 		return notWritten(slacksvc.ErrGateClaimLost)
+	case errors.Is(err, workersvc.ErrGateDeliveryInvalidated):
+		return notWritten(slacksvc.ErrGateDeliveryInvalidated)
 	case errors.Is(err, workersvc.ErrPlanRevisionPending):
 		return notWritten(slacksvc.ErrPlanRevisionPending)
 	case errors.Is(err, workersvc.ErrReviseCapReached):

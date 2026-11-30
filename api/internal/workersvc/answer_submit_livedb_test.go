@@ -190,7 +190,8 @@ func TestAnswerSubmitInputWritesNoReceiptLiveDB(t *testing.T) {
 // anchor seeds the run's slack_run_messages row with the given question coordinates.
 func (a *answerFix) anchor(t *testing.T, channel, root, questionTS, questionID string) {
 	t.Helper()
-	if _, err := a.q.InsertSlackRunAnchor(a.ctx, store.InsertSlackRunAnchorParams{RunID: a.run, ChannelID: channel, RootTs: root}); err != nil {
+	// InsertSlackRunAnchor is insert-only: a second call for the run (a re-card) returns no row.
+	if _, err := a.q.InsertSlackRunAnchor(a.ctx, store.InsertSlackRunAnchorParams{RunID: a.run, ChannelID: channel, RootTs: root}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatal(err)
 	}
 	a.exec(`UPDATE slack_run_messages SET question_ts = $2, question_id = $3 WHERE run_id = $1`, a.run, questionTS, questionID)

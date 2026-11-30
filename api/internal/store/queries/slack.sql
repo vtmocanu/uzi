@@ -447,7 +447,12 @@ RETURNING *;
 -- channel/root and render metadata, and resets everything bound to the old message: the gate
 -- (ts, state, generation, revision, close-pending, claim columns), the question anchor and the card check time,
 -- and clears the invalidation. Keeps what describes the RUN rather than the message:
--- milestones_notified_completed, limit_paused_at, park_kind and status_ts.
+-- milestones_notified_completed, limit_paused_at, park_kind and status_ts, and gate_decided_revision
+-- (a decision already recorded for a gate revision must survive the move, so the replacement
+-- anchor never re-opens it). answer_submission_receipts is a separate table keyed by run and
+-- question and is never touched. gate_state is reset whatever it held (open, the legacy
+-- revise_pending and reject_pending); a held claim ('submitting') REFUSES the swap (no row): the
+-- caller reconciles the claim first so a committed verdict is settled, not discarded.
 UPDATE slack_run_messages
 SET channel_id = @new_channel_id, root_ts = @new_root_ts,
     card_fingerprint = sqlc.narg('card_fingerprint'), card_seq = sqlc.narg('card_seq'),
@@ -459,6 +464,7 @@ SET channel_id = @new_channel_id, root_ts = @new_root_ts,
     delivery_invalidated_at = NULL, updated_at = now()
 WHERE run_id = @run_id AND channel_id = @old_channel_id AND root_ts = @old_root_ts
   AND delivery_invalidated_at IS NOT NULL
+  AND gate_state IS DISTINCT FROM 'submitting'
 RETURNING *;
 
 -- name: RecordSlackCardRender :one
@@ -549,9 +555,12 @@ LIMIT 200;
 --                 run-message seq above it, the rendered `status|health` differs from the run's,
 --                 or the card was last checked over 10 minutes ago (or never). Also true when invalidated.
 --   needs_thread  thread work for the drain whatever the card state: a plan newer than the gate
---                 card's generation or a higher gate revision (handleGate's own test), a newer
---                 question than the anchor's, a pending gate close, or a gate card left open after
---                 the run left awaiting_approval.
+--                 card's generation or a higher gate revision (handleGate's own test; a NULL stored
+--                 revision reads as 0, so a swapped or legacy anchor with no gate card is selected),
+--                 unless that revision is already decided (gate_decided_revision), a newer
+--                 question than the anchor's, a pending gate close, a gate claim older than 30
+--                 seconds (a crashed writer's claim, for the reconciler), or a gate card left open
+--                 after the run left awaiting_approval.
 --   status_changed the rendered `status|health` differs from the run's (as opposed to telemetry-only
 --                 drift: a newer last_seq or the 10-minute re-check), so the caller marks at status
 --                 priority only for a real change.
@@ -584,10 +593,12 @@ WITH picked AS MATERIALIZED (
                          OR m2.card_checked_at IS NULL
                          OR m2.card_checked_at < now() - interval '10 minutes'))) AS needs_card,
                (m2.gate_close_pending
+                OR (m2.gate_state = 'submitting' AND m2.gate_claimed_at < now() - interval '30 seconds')
                 OR (m2.gate_ts IS NOT NULL AND m2.gate_ts <> '' AND r.status <> 'awaiting_approval')
                 OR (r.status = 'awaiting_approval' AND COALESCE(pc.n, 0) >= 1
                     AND (pc.n > COALESCE(m2.gate_generation, 0)
-                         OR (COALESCE(m2.gate_revision, 0) > 0 AND r.gate_revision > m2.gate_revision)))
+                         OR r.gate_revision > COALESCE(m2.gate_revision, 0))
+                    AND (m2.gate_decided_revision IS NULL OR r.gate_revision > m2.gate_decided_revision))
                 OR (r.status = 'awaiting_input' AND COALESCE(lq.id, '') <> ''
                     AND lq.id IS DISTINCT FROM m2.question_id)) AS needs_thread,
                (m2.card_rendered_status IS DISTINCT FROM (r.status || '|' || r.health)) AS status_changed
@@ -626,10 +637,18 @@ RETURNING m.run_id, p.status, COALESCE(p.invalidated, false)::boolean AS invalid
 -- revision (or a lower one) is already recorded (gate_decided_revision). It records what was
 -- claimed, the state to restore, when, and the fresh @claim_id the winner passes to the service
 -- write as the verdict input's client_ref. No row returned = the claim was lost or refused.
+--
+-- FENCED (PRD #4845): bound to the caller's anchor (@channel_id + @root_ts), refused on an
+-- invalidated delivery and refused while a gate close is pending (a close and a claim exclude each
+-- other: SetSlackGateClosePendingIf refuses a held claim, and a claim refuses a pending close), so
+-- a decision can never be claimed on a card whose delivery is gone or whose gate is closing.
 UPDATE slack_run_messages
 SET gate_state = 'submitting', gate_claim_prior_state = gate_state, gate_claim_kind = @kind::text,
     gate_claim_id = @claim_id::uuid, gate_claimed_at = now(), updated_at = now()
-WHERE run_id = @run_id::uuid AND gate_ts = @gate_ts::text
+WHERE run_id = @run_id::uuid
+  AND channel_id = @channel_id::text AND root_ts = @root_ts::text
+  AND delivery_invalidated_at IS NULL AND NOT gate_close_pending
+  AND gate_ts = @gate_ts::text
   AND COALESCE(gate_revision, 0) = @gate_revision::bigint
   AND gate_state = ANY(@allowed::text[])
   AND (gate_decided_revision IS NULL OR COALESCE(gate_revision, 0) > gate_decided_revision)
@@ -642,7 +661,7 @@ RETURNING *;
 -- 0 rows (pgx.ErrNoRows) means the claim is no longer held and the caller must not edit Slack.
 UPDATE slack_run_messages
 SET gate_decided_revision = COALESCE(gate_revision, 0),
-    gate_ts = NULL, gate_state = NULL,
+    gate_ts = NULL, gate_state = NULL, gate_close_pending = false,
     gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
     updated_at = now()
 WHERE run_id = @run_id::uuid AND gate_state = 'submitting' AND gate_claim_id = @claim_id::uuid
@@ -661,12 +680,55 @@ RETURNING *;
 -- name: ClearSlackRunGateClaim :one
 -- The gate moved on under the claim (the run left awaiting_approval, or a newer revision exists):
 -- clear gate_ts and gate_state and the claim columns WITHOUT recording a decided revision, since
--- no decision of this claim is known to have landed. Fenced on the claim id.
+-- no decision of this claim is known to have landed. Fenced on the claim id only; also resets
+-- gate_close_pending so no stale close flag outlives the cleared gate.
 UPDATE slack_run_messages
-SET gate_ts = NULL, gate_state = NULL,
+SET gate_ts = NULL, gate_state = NULL, gate_close_pending = false,
     gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
     updated_at = now()
 WHERE run_id = @run_id::uuid AND gate_state = 'submitting' AND gate_claim_id = @claim_id::uuid
+RETURNING *;
+
+-- name: RecordSlackGateDecidedRevision :execrows
+-- PRD #4845: stamp the decided revision from INSIDE the claimed verdict's own transaction (a
+-- post-write hook the claimed path alone passes), so a committed verdict can never exist without
+-- its decided revision, whichever of the writer, the reconciler or a crash gets there first. Fenced
+-- on the held claim; the caller requires exactly one row and rolls back otherwise.
+UPDATE slack_run_messages
+SET gate_decided_revision = COALESCE(gate_revision, 0), updated_at = now()
+WHERE run_id = @run_id AND gate_state = 'submitting' AND gate_claim_id = @claim_id::uuid;
+
+-- name: ClearSlackGateClosePendingIf :one
+-- Clear ONLY the gate_close_pending flag of the gate a close was marked for (PRD #4845), bound to
+-- the same closed gate as SetSlackGateClosePendingIf (gate_ts + gate_generation, NULL-safe), the
+-- caller's anchor and a live delivery, and only while the flag is set. Never touches
+-- gate_decided_revision, gate_ts or the claim columns. No row = the gate moved on or the flag is
+-- already clear.
+UPDATE slack_run_messages
+SET gate_close_pending = false, updated_at = now()
+WHERE run_id = @run_id
+  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
+  AND gate_close_pending
+  AND gate_ts = @expected_gate_ts
+  AND gate_generation IS NOT DISTINCT FROM sqlc.narg('expected_gate_generation')::int
+RETURNING *;
+
+-- name: ResetSlackGateForRepost :one
+-- A pending-close gate card that can no longer be edited back to open (PRD #4845): clear the gate
+-- so the notifier posts a fresh one. Resets gate_ts, gate_state, gate_close_pending,
+-- gate_generation, gate_revision and the claim columns; never touches gate_decided_revision, so a
+-- decided gate is not re-posted. Bound to the closed gate (gate_ts + gate_generation, NULL-safe),
+-- the caller's anchor and a live delivery, and only while the close is pending.
+UPDATE slack_run_messages
+SET gate_ts = NULL, gate_state = NULL, gate_close_pending = false,
+    gate_generation = NULL, gate_revision = NULL,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = @run_id
+  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
+  AND gate_close_pending
+  AND gate_ts = @expected_gate_ts
+  AND gate_generation IS NOT DISTINCT FROM sqlc.narg('expected_gate_generation')::int
 RETURNING *;
 
 -- name: SetSlackRunGateGenUnclaimed :one

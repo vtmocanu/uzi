@@ -91,6 +91,12 @@ func (c *fakeClaimer) ClaimGate(_ context.Context, req GateClaimRequest) (store.
 		allowed = allowed || s == a.GateState.String
 	}
 	rev := anchorRevision(a)
+	// The same fences as store.ClaimSlackRunGate (PRD #4845): the caller's anchor coordinates, a
+	// live delivery and no pending gate close.
+	if (req.ChannelID != "" && (a.ChannelID != req.ChannelID || a.RootTs != req.RootTS)) ||
+		a.DeliveryInvalidatedAt.Valid || a.GateClosePending {
+		return store.SlackRunMessage{}, false, nil
+	}
 	if !a.GateTs.Valid || a.GateTs.String != req.GateTS || rev != req.GateRevision || !a.GateState.Valid || !allowed ||
 		(a.GateDecidedRevision.Valid && rev <= a.GateDecidedRevision.Int64) {
 		return store.SlackRunMessage{}, false, nil
@@ -123,16 +129,23 @@ func (c *fakeClaimer) submit(req GateSubmitRequest) error {
 	if !c.holds(req.ClaimID) {
 		return fmt.Errorf("%w: %w", ErrGateNotWritten, ErrGateClaimLost)
 	}
+	// SlackGatePrecondition: a held claim on an invalidated delivery writes nothing.
+	if c.anchor.DeliveryInvalidatedAt.Valid {
+		return fmt.Errorf("%w: %w", ErrGateNotWritten, ErrGateDeliveryInvalidated)
+	}
 	if c.serverRevision > 0 && req.ExpectedGateRevision != nil && *req.ExpectedGateRevision != c.serverRevision {
 		return errors.Join(ErrGateNotWritten, ErrGateRevisionMismatch)
 	}
 	if c.submitErr != nil {
 		if c.landedAfterErr {
 			c.landed[req.ClaimID] = inputKindOf(req.Kind)
+			c.anchor.GateDecidedRevision = pgtype.Int8{Int64: anchorRevision(c.anchor), Valid: true}
 		}
 		return c.submitErr
 	}
 	c.landed[req.ClaimID] = inputKindOf(req.Kind)
+	// SlackGatePostWrite: the decided revision is recorded in the verdict's own transaction.
+	c.anchor.GateDecidedRevision = pgtype.Int8{Int64: anchorRevision(c.anchor), Valid: true}
 	return nil
 }
 
@@ -147,6 +160,7 @@ func (c *fakeClaimer) SettleGateClaim(_ context.Context, _, claimID uuid.UUID) (
 	}
 	c.anchor.GateDecidedRevision = pgtype.Int8{Int64: anchorRevision(c.anchor), Valid: true}
 	c.anchor.GateTs, c.anchor.GateState = pgtype.Text{}, pgtype.Text{}
+	c.anchor.GateClosePending = false
 	c.clearClaim()
 	c.settled++
 	return c.anchor, true, nil
@@ -174,6 +188,7 @@ func (c *fakeClaimer) ClearGateClaim(_ context.Context, _, claimID uuid.UUID) (s
 		return store.SlackRunMessage{}, false, nil
 	}
 	c.anchor.GateTs, c.anchor.GateState = pgtype.Text{}, pgtype.Text{}
+	c.anchor.GateClosePending = false
 	c.clearClaim()
 	c.cleared++
 	return c.anchor, true, nil

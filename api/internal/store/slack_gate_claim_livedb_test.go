@@ -20,6 +20,8 @@ func sgcClaim(fx *wpFixture, id uuid.UUID, ts string, rev int64, kind string, al
 	claim := uuid.New()
 	m, err := fx.q.ClaimSlackRunGate(fx.ctx, store.ClaimSlackRunGateParams{
 		Kind: kind, ClaimID: claim, RunID: id, GateTs: ts, GateRevision: rev, Allowed: allowed,
+		// The coordinates sgrAnchor seeds: the claim is fenced to the caller's anchor (PRD #4845).
+		ChannelID: "D1", RootTs: "root-" + id.String(),
 	})
 	return m, claim, err
 }
