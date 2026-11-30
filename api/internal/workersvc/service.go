@@ -5071,6 +5071,13 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		}
 		return run, true, nil
 	}
+	if owned.Kind == runkind.EvalHoldout {
+		switch req.State {
+		case "credential_switch", "credential_switch_failed", stateCredentialSwitchHeld,
+			stateCredentialSwitchHoldSettled, stateCredentialSwitchUncertain:
+			return owned, false, ErrInvalidState
+		}
+	}
 	// PRD #1247 M5 (D3/D4/D14): the held-state credential-switch RELEASE report. It is NOT a
 	// generic mutation — a redelivered same-generation release after the release already
 	// applied (a lost ack) must converge to idempotent success, not a stale rejection — so it

@@ -339,7 +339,7 @@ func codexSwitchLaneEligible(r store.Run) bool {
 		return false
 	}
 	switch r.Kind {
-	case "chat", "judge", "job", "cross_check", runkind.EvalTrial:
+	case "chat", "judge", "job", "cross_check", runkind.EvalTrial, runkind.EvalHoldout:
 		return false
 	}
 	return true
