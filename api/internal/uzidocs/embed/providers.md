@@ -585,7 +585,7 @@ after a retire. Bodies with unknown fields are refused.
   409 `provider_key_managed_by_organization` ("Your organization manages this provider's key"), before
   any key is read; an ungranted or revoked user gets the unknown-id 404.
 - **After a revoke.** The user's selection stays set, so new runs are refused with
-  `provider_source_unusable` and the detail `not_granted`; nothing falls back to a vendor token. Settings
+  `provider_source_unusable` (the effective-settings preview adds the detail `not_granted`); nothing falls back to a vendor token. Settings
   then shows "Your selected provider is no longer available." with a top-level **Stop using** (the same text for a
   deleted provider, so it discloses no name or URL), and `uzi provider use --none --engine claude`
   clears it too. The owner's runs show the provider's name only while the owner is currently
