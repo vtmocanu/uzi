@@ -64,6 +64,11 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 
 	policyPath := "/api/evals/publication/" + repo.String()
 	policyBody := `{"revision":0,"draft_pr_enabled":false}`
+	adminRead := cliMintToken(t, pool, owner, "admin_ro")
+	assertStatus(t, bearerReq(router, http.MethodGet, policyPath, adminRead), http.StatusOK)
+	for _, body := range []string{policyBody, "malformed policy"} {
+		assertStatus(t, bearerReqBody(router, http.MethodPut, policyPath, adminRead, body), http.StatusForbidden)
+	}
 	for _, tc := range []struct {
 		method, path, body string
 	}{

@@ -292,6 +292,10 @@ func (h *Handler) getEvalPublicationPolicy(w http.ResponseWriter, r *http.Reques
 }
 
 func (h *Handler) configureEvalPublicationPolicy(w http.ResponseWriter, r *http.Request) {
+	if credential, ok := mw.CLICredentialFromContext(r.Context()); ok && credential.Scope != clitoken.ScopeUser {
+		httpx.Error(w, http.StatusForbidden, "eval publication policy requires a user-scoped CLI token")
+		return
+	}
 	repo, ok := httpx.PathUUID(w, r, "repo", "repository")
 	if !ok {
 		return
