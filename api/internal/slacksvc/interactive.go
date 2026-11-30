@@ -774,8 +774,8 @@ func handleViewSubmission(ctx context.Context, ack acker, d *interactiveDeps, re
 	}
 	wrapped := wrapSubmission(item, once)
 	laneItem := func() {
-		// Registered before anything runs, so it runs last: after the ACK went out (the handler's
-		// own send, or wrapSubmission's) and also when the handler panicked and runLaneItem recovers.
+		// Registered before anything runs, so it runs last: after the ACK attempt (the handler's
+		// own send, or wrapSubmission's; a failed ACK write still gets its notice, the verdict landed) and also when the handler panicked and runLaneItem recovers.
 		defer func() {
 			if ar, ok := d.views.(AfterResponder); ok {
 				actx, cancel := writeContext(ctx)

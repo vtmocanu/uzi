@@ -151,9 +151,10 @@ func editVerified(ctx context.Context, v *DeliveryVerifier, anchors gateAnchorRe
 // it reports false when the job was dropped (the queue is full).
 type NoticeOffer func(job func(ctx context.Context)) bool
 
-// noticeSlot sends one notice exactly once, whichever of two things happens last: the card edit
-// the notice stands in for did not deliver (resolve(false)), and the ACK the person is waiting on
-// went out (afterResponse). A notice posted before the ACK of a modal submission would be an
+// noticeSlot offers one notice to the worker at most once, whichever of two things happens last:
+// the card edit the notice stands in for did not deliver (resolve(false)), and the ACK attempt the
+// person is waiting on is over (afterResponse). The attempt counts even when the ACK write failed:
+// the verdict has landed, so its notice is still owed. A notice posted before the ACK of a modal submission would be an
 // ephemeral shown over a modal that is still open and about to close, so it waits for the ACK.
 // Button presses and thread replies have no ACK to wait for and start with ackDone set.
 type noticeSlot struct {

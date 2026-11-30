@@ -166,7 +166,9 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   its thread; the old message stops being edited, and pressing a button on it
   is refused with a short notice. Gate and question edits follow the same
   rules: each one re-reads your current linked DM first, so once a relink is
-  seen they stop editing the old message. Card edits share one budget of 40 `chat.update`
+  seen they stop editing the old message. The one exception: an edit that
+  already passed its final check before the relink was swapped in may still
+  land on the old message. Card edits share one budget of 40 `chat.update`
   calls per minute across all runs: gate, question and terminal changes go
   first, telemetry refreshes last, and a Slack 429 pauses edits until its
   `Retry-After` and then writes each card's latest state once.

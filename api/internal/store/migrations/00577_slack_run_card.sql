@@ -26,8 +26,9 @@ ALTER TABLE slack_run_messages
 
 -- The card reconcile sweep's work set (ClaimSlackCardSweep): the anchors that can need work while
 -- their run is terminal. Partial, so it holds only the open work, not every settled anchor. A
--- plain (not CONCURRENTLY) build: the table holds one row per anchored run and the lock_timeout
--- above bounds the wait for the lock.
+-- plain (not CONCURRENTLY) build: the index starts with no qualifying entries, but the build
+-- still scans the existing table while the lock is held; the table holds one row per anchored run
+-- and the lock_timeout above bounds the wait for the lock.
 CREATE INDEX slack_run_messages_sweep_work_idx ON slack_run_messages (run_id)
     WHERE delivery_invalidated_at IS NOT NULL
        OR (card_fingerprint IS NOT NULL

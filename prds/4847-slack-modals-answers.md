@@ -175,7 +175,7 @@ The shared files are the same as #4845 lists. Each PRD ships one additive migrat
 
 Both PRDs share one branch, so the couplings above are implemented there, not deferred:
 
-- Question and gate edits go through the verified DM with a fresh anchor re-read per operation, at decision priority. A direct reply falls back to an ephemeral message. A modal verdict or answer gets a verified async notice, sent by a bounded notice worker exactly once after the modal ACK.
+- Question and gate edits go through the verified DM with a fresh anchor re-read per operation, at decision priority. A direct reply falls back to an ephemeral message. A modal verdict or answer gets a verified async notice: at most one queue offer to a bounded notice worker after the ACK attempt; delivery is best-effort (dropped and logged when the notice worker is full).
 - Claims, gate and answer preconditions are fenced against invalidated delivery.
 - A held claim is reconciled before an anchor swap, and the swap refuses a live claim.
 - The decided revision is recorded inside the claimed verdict's transaction and survives a swap.
