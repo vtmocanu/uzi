@@ -636,6 +636,28 @@ key a run is refused, never sent on the vendor credential.
 Design record, lock orders and migration failure model:
 [adr/4324-admin-shared-providers.md](adr/4324-admin-shared-providers.md).
 
+**Organization-funded keys (PRD #4540).** A shared **Claude** definition may instead be
+`credential_mode = 'operator_key'`: one key, sealed with `UZI_SECRET_KEY` and bound to the provider id
+by AAD, in `model_provider_operator_keys` (custody; no reveal route). Who may use it is explicit and
+default-deny: `model_providers.operator_all_users` plus named rows in `model_provider_grants`
+(admin API `/api/admin/providers/{id}/grants`, `/all-users`, `/revoke-recipients`). Recipient readers
+(`ListVisibleProviders`, `GetVisibleProviderForUse`, the select lock, `ListRunProviderNames` and the
+Claude part of source select) admit an operator definition only for a granted user, so an ungranted
+caller gets the unknown-id 404; the key and user Test routes answer a granted caller 409
+`provider_key_managed_by_organization`. A run freezes `model_provider_key_mode = 'operator_key'`
+with the custody row id and `key_rev`; the claim paths dispatch on the frozen mode before any lookup, so
+a personal-key and an organization-key binding never read each other's table, and nothing falls back to a
+vendor credential. Identity (revision and custody row, by identity) and authority (the grant) are read
+separately: the claim decides before the open (zero opens on a denial) and again after it, before
+delivery, under the definition row `FOR SHARE NOWAIT` with plain grant and custody reads. The grant read
+is **one statement** (`GetOperatorBindingGrant`; a missing grant is `provider_not_granted`). Revocation is therefore at the **next claim**; a delivered claim keeps its
+authority. Those transactions begin READ COMMITTED explicitly, because a named-grant revoke locks the
+definition row without updating it. Refusal is `provider_not_granted`; the selection-based paths
+(preview, create, freeze) report it as `provider_source_unusable` with detail `not_granted`. Lock orders,
+migrations and the M2 rollback: [adr/4324-admin-shared-providers.md](adr/4324-admin-shared-providers.md);
+rationale: [PRD #4540](prds/4540-organization-funded-provider-keys.md); user and incident docs:
+[docs/providers.md](docs/providers.md#organization-key).
+
 ## Claude rate-limit visibility (PRD #53)
 
 A background engine (`api/internal/usagepoller`, the same `Boot()` immediate
@@ -1461,6 +1483,17 @@ chain in the diagram above, with no intervening `running`.
   issue run as `limit_wait` instead (1, 5, 15 minutes, then the owner). See
   [adr/4320-custom-model-providers.md](adr/4320-custom-model-providers.md). Active on workers that
   advertise `claude_provider_v1`; an older worker leaves a provider run queued.
+
+- **claimed → paused (`provider_not_granted`)** (PRD #4540 M2): a run bound to an
+  organization-funded key whose owner is no longer granted it is refused at its next claim (an issue,
+  task or chat run parks; a judge or job fails with the typed reason, and never parks). Unlike
+  `provider_destination_not_allowed` it is not auto-promoted (it is outside the promoter's
+  worklist), and unlike `provider_binding_stale` an owner **Resume** is admitted: the next claim decides
+  again and re-parks, opening nothing, while the grant is missing. When the promoter sees a
+  destination hold whose owner lost the grant it rewrites it to `provider_not_granted`, fenced on run, user
+  and claim generation, so a later re-grant does not continue the run without that Resume. Inherited
+  successors (MR rework, chat continuation, task review and then-fix) refuse with 409 `provider_not_granted`
+  before the run exists. Reason order: stale, then not granted, then destination.
 
 - **running → recovery_wait → queued** (issue #1197): an SDK turn
   that comes back **positively empty** (zero reported turns, no model activity,

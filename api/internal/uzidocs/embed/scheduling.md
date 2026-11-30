@@ -866,7 +866,9 @@ exceed `max_issues` once backfill walks past a skip), which ones
   disabled pin; on the other reasons a one-time schedule is consumed like
   any benign skip.
   `provider_source_unusable`: the provider is retired, its URL is off the
-  operator allowlist, or its key is missing or disabled.
+  operator allowlist, or its key is missing or disabled; for an organization-funded
+  provider you selected and are no longer granted, it carries the detail `not_granted`
+  and holds a one-time schedule like the other causes, until an admin restores access.
   `provider_lane_unsupported`: cross-check, isolated and site-list job runs do not
   support a provider yet (the run judge does, for Claude since PRD #4322 M1a and for
   Codex since #4574 M1; an ordinary job does since M1b). `provider_model_unmapped`: a model the run would use
@@ -875,7 +877,8 @@ exceed `max_issues` once backfill walks past a skip), which ones
   provider key was rotated, disabled or deleted since the source run.
   `provider_destination_not_allowed`: an inherited provider URL is no longer
   allowlisted. `provider_not_granted`: an inherited organization-funded provider
-  is no longer granted to you. `credential_override_provider_source`: a stored credential
+  is no longer granted to you (no current fire path inherits a binding, so this is a
+  defensive skip that consumes a one-time schedule and does not hold it). `credential_override_provider_source`: a stored credential
   override cannot be used while your Claude source is a provider.
 - `config_not_supported` — a removal-enabled schedule's effective target,
   timing or selector no longer supports removal (for example, a catalog
