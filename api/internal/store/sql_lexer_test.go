@@ -32,10 +32,12 @@ import (
 //     the current statement so far (sqlDollarIsBody), so comments between keywords are ignored:
 //   - Body: the top-level AS clause of CREATE [OR REPLACE] FUNCTION|PROCEDURE, or the span after a
 //     DO / DO LANGUAGE <name> that starts the statement (a LANGUAGE clause after the span is
-//     allowed). Inside a body a plpgsql statement also starts directly after BEGIN, THEN, ELSE or
-//     LOOP. A body is lexed on its own, recursively, with its own statement start; its opening and
-//     closing tags are blanked to spaces in both outputs.
-//   - Literal: any other span, including one that closes inside the part a caller skipped
+//     allowed). A statement also starts directly after a depth-0 BEGIN ATOMIC (the SQL-standard
+//     routine body, entered without dollar quotes), and inside a dollar body a plpgsql statement
+//     also starts directly after BEGIN, THEN, ELSE or LOOP. A body is lexed on its own,
+//     recursively, with its own statement start; its opening and closing tags are blanked to
+//     spaces in both outputs.
+//   - Literal: any other span, including one that opens inside the part a caller skipped
 //     (lexSQLFrom). norm keeps its bytes, tags included; mask turns its contents into 'x' and its
 //     tags into spaces ("$" is an identifier byte, so a kept tag would glue $$a$$DELETE into one
 //     word). A literal makes no statement boundary, no comment and no error.
@@ -53,7 +55,8 @@ import (
 // reached through any other prefix shape, which is a literal; a depth-0 token spelled BEGIN, THEN,
 // ELSE or LOOP inside a body always counts as a statement start (an over-scan, fail-safe); a quote
 // or dollar opener in a sqlc annotation tail, which is lexed as SQL and can move the statement
-// start; COPY run_usage FROM; U&"..." / U&'...' escapes; function bodies defined at or below
+// start or open a literal that hides the next line; a line starting "-- name:" inside a multiline
+// dollar literal in a sqlc query file, which sqlcStatements splits there on the raw text; COPY run_usage FROM; U&"..." / U&'...' escapes; function bodies defined at or below
 // migration 00549, which the migration scan skips; TRUNCATE ... CASCADE, which empties run_usage
 // through its foreign key (migration 00062) without naming it; and a function or DO body given as
 // a single-quoted string (AS 'DELETE FROM run_usage'), which is lexed as a string.
@@ -188,8 +191,8 @@ func sqlPrefixTokens(p string) []sqlTok {
 }
 
 // sqlDollarIsBody reports whether a dollar span whose statement prefix (from the mask) is prefix
-// is a routine or DO body. A keyword leads when it is the first token of the prefix or, inside a
-// body (inBody), directly follows a depth-0 BEGIN, THEN, ELSE or LOOP, where a plpgsql statement
+// is a routine or DO body. A keyword leads when it is the first token of the prefix, directly
+// follows a depth-0 BEGIN ATOMIC, or, inside a body (inBody), directly follows a depth-0 BEGIN, THEN, ELSE or LOOP, where a plpgsql statement
 // starts. Body: the prefix ends with a leading DO or DO LANGUAGE <name>, or it ends with a depth-0
 // AS and holds a leading CREATE [OR REPLACE] FUNCTION|PROCEDURE at depth 0.
 func sqlDollarIsBody(prefix string, inBody bool) bool {
@@ -200,6 +203,11 @@ func sqlDollarIsBody(prefix string, inBody bool) bool {
 	}
 	lead := func(k int) bool {
 		if k == 0 {
+			return true
+		}
+		// BEGIN ATOMIC opens a SQL-standard routine body without dollar quotes, so its first
+		// statement leads at the outer level too.
+		if word(k-1, "ATOMIC") && word(k-2, "BEGIN") {
 			return true
 		}
 		return inBody && (word(k-1, "BEGIN") || word(k-1, "THEN") || word(k-1, "ELSE") || word(k-1, "LOOP"))
@@ -448,6 +456,8 @@ func TestLexSQLDollarClassification(t *testing.T) {
 		"DO $$ BEGIN LOOP DO $d$/*$d$; END LOOP; END $$",
 		// The body's statement start is relative to the body, not inherited from the outer text.
 		"SELECT 1; DO $$ BEGIN DO $inner$/*$inner$; END $$",
+		// A SQL-standard routine body: its first statement leads after BEGIN ATOMIC.
+		"CREATE PROCEDURE p() LANGUAGE SQL BEGIN ATOMIC DO $$/*$$; END",
 	}
 	for _, in := range bodies {
 		if _, _, err := lexSQL(in); err == nil {
@@ -464,6 +474,7 @@ func TestLexSQLDollarClassification(t *testing.T) {
 		"SELECT create function AS $$/*$$;",
 		"SELECT begin create function AS $$/*$$;",
 		"SELECT 1 FROM t loop DO $$/*$$;",
+		"SELECT atomic DO $$/*$$;",
 		"SELECT execute $q$/*$q$;",
 		"DO $$ BEGIN PERFORM create function AS $q$/*$q$; END $$;",
 		"DO $$ BEGIN EXECUTE $q$/*$q$ || '*/ SELECT 1'; END $$;",
@@ -474,7 +485,7 @@ func TestLexSQLDollarClassification(t *testing.T) {
 			t.Errorf("lexSQL(%q): unexpected error %v for a dollar literal", in, err)
 		}
 	}
-	// lexSQLFrom: a span closing before the statement start is a literal; one after it leads.
+	// lexSQLFrom: a span opening before the statement start is a literal; one after it leads.
 	if _, _, err := lexSQLFrom(" X :exec $$/*$$\nSELECT 1;", 16); err != nil {
 		t.Errorf("lexSQLFrom: span before the statement start: unexpected error %v", err)
 	}

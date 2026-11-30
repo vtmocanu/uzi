@@ -37,10 +37,13 @@ import (
 // Recorded limits (not detected): the "reads lk" rules match `FROM lk` textually, so
 // `FROM lk.lk` or `FROM lk(...)` would still pass them (it needs a schema or function named lk);
 // dynamic SQL built and run through EXECUTE format(...), including a dollar-quoted literal run by
-// EXECUTE inside a body (EXECUTE $q$...$q$, q := $q$...$q$; EXECUTE q), which the migration and
-// query scans read as text (the Go-literal scan still reads it); a DO or routine body reached
-// through a prefix other than a leading DO / CREATE ... AS, which is read as a literal; a quote or
-// dollar opener in a sqlc annotation tail; a line starting "-- name:" inside a multiline dollar
+// EXECUTE inside a body (EXECUTE $q$...$q$, EXECUTE format($q$...$q$, x), q := $q$...$q$;
+// EXECUTE q), which the migration and query scans read as text (the Go-literal scan still reads
+// it); a DO or routine body reached through a prefix other than a leading DO / CREATE ... AS (a
+// statement leads at the start, after BEGIN ATOMIC, and inside a dollar body after BEGIN, THEN,
+// ELSE or LOOP), which is read as a literal; a depth-0 token spelled BEGIN, THEN, ELSE or LOOP
+// inside a dollar body always counts as a statement start (an over-scan, fail-safe); a quote or
+// dollar opener in a sqlc annotation tail, which can open a literal hiding the next line; a line starting "-- name:" inside a multiline dollar
 // literal in a query file, which splits the query there; COPY
 // run_usage FROM; U&"..." identifiers; functions defined at or below migration 00549; the scope of
 // UPDATE, INSERT and MERGE (checked for the lock only); TRUNCATE ... CASCADE on a table that
@@ -804,6 +807,34 @@ func TestRunUsageWritesResumeAfterDiscard(t *testing.T) {
 		if len(got) != 1 || got[0].start != want || got[0].kind != "DELETE" {
 			t.Errorf("%q: writers %+v, want exactly one DELETE at offset %d", s, got, want)
 		}
+		// The guarded form of the same statement is clean because its one writer is guarded, not
+		// because the writer went unseen.
+		if !strings.HasPrefix(s, "WITH c AS (SELECT 'DELETE") {
+			continue
+		}
+		guarded := "WITH lk AS (SELECT fn_run_usage_fold_lock($1) AS ok), c AS (SELECT 'DELETE FROM \"' AS s) DELETE FROM run_usage WHERE run_id = $1 AND EXISTS (SELECT 1 FROM lk)"
+		gn, gm, err := lexSQL(guarded)
+		if err != nil {
+			t.Fatalf("%q: lexer error %v", guarded, err)
+		}
+		gwant := strings.Index(guarded, ") DELETE") + 2
+		if got := runUsageWrites(gn+" ", gm+" "); len(got) != 1 || got[0].start != gwant || got[0].kind != "DELETE" {
+			t.Errorf("%q: writers %+v, want exactly one DELETE at offset %d", guarded, got, gwant)
+		}
+		if bad, err := unguardedRunUsageWrite(guarded); err != nil || bad {
+			t.Errorf("%q: unguardedRunUsageWrite = %v, %v; want false, nil", guarded, bad, err)
+		}
+	}
+	// A keyword glued to a preceding word byte is not a writer (the loop's slice start never makes a
+	// false word boundary).
+	for _, s := range []string{"WITH c AS (SELECT 'x') SELECT 1 FROM xDELETE FROM run_usage;", "WITH c AS (SELECT 'DELETE FROM \"') SELECT 1 FROM xDELETE FROM run_usage;"} {
+		norm, mask, err := lexSQL(s)
+		if err != nil {
+			t.Fatalf("%q: lexer error %v", s, err)
+		}
+		if got := runUsageWrites(norm+" ", mask+" "); len(got) != 0 {
+			t.Errorf("%q: writers %+v, want none", s, got)
+		}
 	}
 }
 
@@ -905,6 +936,8 @@ func TestMigrationViolations(t *testing.T) {
 		"DO $$ BEGIN IF x THEN NULL; ELSE DO $d$ BEGIN DELETE FROM run_usage; END $d$; END IF; END $$;",
 		"DO $$ BEGIN LOOP DO $d$ BEGIN DELETE FROM run_usage; END $d$; END LOOP; END $$;",
 		"SELECT 1; DO $$ BEGIN DO $inner$ DELETE FROM run_usage; $inner$; END $$;",
+		// A DO first in a SQL-standard (BEGIN ATOMIC) routine body is still a body.
+		"CREATE PROCEDURE p() LANGUAGE SQL BEGIN ATOMIC DO $$ BEGIN DELETE FROM run_usage; END; $$; END;",
 		// A discarded match inside a string or literal does not swallow the real writer.
 		"WITH c AS (SELECT 'DELETE FROM \"') DELETE FROM run_usage AS \".run_usage \";",
 		"WITH c AS (SELECT $$DELETE FROM \"$$) DELETE FROM run_usage AS \".run_usage \";",
