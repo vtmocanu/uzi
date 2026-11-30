@@ -1038,6 +1038,7 @@ func (n *Notifier) cardEditFailed(err error, prio Priority) cardResult {
 // reply dropped because no anchor existed yet is an accepted edge, PRD #4845 O6).
 func (n *Notifier) afterRootMoved(rc store.GetSlackRunContextRow) {
 	n.enqueueReconcile(rc.ID)
+	n.releaseNudge(rc.ID)
 }
 
 // cardThreadWork enqueues a threadReconcile event when the run's thread has work the card pass

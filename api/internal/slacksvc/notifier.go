@@ -232,6 +232,10 @@ type Notifier struct {
 	// reconcileQueued holds the runs with a threadReconcile event already queued, so a burst of
 	// writer passes enqueues one.
 	reconcileQueued sync.Map
+	// pendingNudges holds, per run, the health nudge a relink kept from posting (card mode: the
+	// drain may not replace the root); the card writer's root move re-drives it (see releaseNudge).
+	nudgeMu       sync.Mutex
+	pendingNudges map[uuid.UUID]healthEvent
 
 	// claimer reconciles a stuck Slack gate claim before the notifier re-cards or closes the
 	// gate (PRD #4847). Nil (tests, or a deployment that never wires it) skips reconciliation.
@@ -338,6 +342,9 @@ type healthEvent struct {
 	health string
 	reason string
 	nudge  bool
+	// replay marks a nudge re-driven after a relink replaced the root: it is posted only while its
+	// health episode is still current.
+	replay bool
 }
 
 // NewNotifier builds a Notifier. baseURL supplies the public base URL for deep

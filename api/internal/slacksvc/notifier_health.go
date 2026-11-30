@@ -36,6 +36,9 @@ func (n *Notifier) handleHealth(ctx context.Context, ev healthEvent) {
 	if isCrossCheckChild(rc) {
 		return
 	}
+	if ev.replay && (isTerminalStatus(rc.Status) || rc.Health != ev.health) {
+		return // the episode the nudge was for is over: it is not posted late
+	}
 	if isTerminalStatus(rc.Status) {
 		defer n.forgetRoot(rc.ID)
 	}
@@ -94,14 +97,19 @@ func (n *Notifier) handleHealth(ctx context.Context, ev healthEvent) {
 	// A replacement root resets the gate, so the nudge is composed again against the new
 	// anchor; one retry is the bound.
 	for attempt := 0; attempt < maxAnchorPasses; attempt++ {
+		sent := false
 		threadTS := anchor.RootTs
 		if ev.health == healthApprovalIdle && anchor.GateTs.Valid && anchor.GateTs.String != "" {
 			threadTS = anchor.GateTs.String
 		}
 		st, perr := n.sendAnchored(ctx, rc, &anchor, rootRender, func(ch string) error {
+			sent = true
 			_, e := n.poster.PostBlocks(ctx, ch, threadTS, hfallback, hblocks)
 			return e
 		})
+		if st == stepStop && !sent {
+			n.keepNudgeForRelink(ctx, ev, rc, anchor)
+		}
 		if st == stepMoved {
 			if anchor, st = n.redriveDecisions(ctx, rc, anchor, rootRender, base); st == stepStop {
 				return
@@ -112,6 +120,51 @@ func (n *Notifier) handleHealth(ctx context.Context, ev healthEvent) {
 			n.logf("post health nudge", perr)
 		}
 		return
+	}
+}
+
+// keepNudgeForRelink keeps a nudge that nothing was sent for because the owner's verified DM is no
+// longer the anchor's. With the card on the drain never replaces a root, so the card writer's
+// replacement hands the nudge back through releaseNudge. Any other reason for the stop (an
+// undeliverable owner, an unproven DM) keeps nothing: that nudge is dropped as before.
+func (n *Notifier) keepNudgeForRelink(ctx context.Context, ev healthEvent, rc store.GetSlackRunContextRow, anchor store.SlackRunMessage) {
+	if !n.cardActive() || !ev.nudge {
+		return
+	}
+	channel, _, verdict := n.verifier.VerifiedDM(ctx, rc.UserID)
+	if verdict != VerdictMatch || n.verifier.Check(channel, anchor) != VerdictMismatch {
+		return
+	}
+	const maxPendingNudges = 1024
+	n.nudgeMu.Lock()
+	defer n.nudgeMu.Unlock()
+	if n.pendingNudges == nil {
+		n.pendingNudges = make(map[uuid.UUID]healthEvent)
+	}
+	if _, ok := n.pendingNudges[ev.runID]; !ok && len(n.pendingNudges) >= maxPendingNudges {
+		for id := range n.pendingNudges { // one eviction per write; it only loses a nudge
+			delete(n.pendingNudges, id)
+			break
+		}
+	}
+	n.pendingNudges[ev.runID] = ev
+}
+
+// releaseNudge re-drives the nudge kept for the run, once, after its root was created or replaced.
+// The queue is non-blocking: a full one drops the nudge (logged), never the card writer.
+func (n *Notifier) releaseNudge(runID uuid.UUID) {
+	n.nudgeMu.Lock()
+	ev, ok := n.pendingNudges[runID]
+	delete(n.pendingNudges, runID)
+	n.nudgeMu.Unlock()
+	if !ok {
+		return
+	}
+	ev.replay = true
+	select {
+	case n.healthCh <- ev:
+	default:
+		n.logger.Warn("slack notifier: queue full, dropping a health nudge held for a relink", "run", runID.String())
 	}
 }
 
