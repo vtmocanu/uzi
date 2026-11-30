@@ -20,6 +20,93 @@ const localImage = z.object({
   Config: z.object({ Volumes: z.record(z.string(), z.unknown()).nullish() }),
 });
 const imageSummary = localImage.pick({ Id: true, RepoDigests: true });
+const containerId = z.string().regex(/^[0-9a-f]{64}$/);
+const emptyList = z.tuple([]).nullish();
+const emptyMap = z.object({}).strict().nullish();
+const defaultMode = z.literal("").optional();
+
+function checkCreatedContainer(
+  reply: unknown, id: string, { name, config }: Parameters<HoldoutDockerClient["create"]>[0],
+): void {
+  const stage = config.HostConfig.Mounts[0];
+  const launcher = config.Entrypoint[0];
+  // Inspect reports the resolved bind in Mounts and its recursive policy in
+  // HostConfig.Mounts. Legacy tmpfs options are reported in HostConfig.Tmpfs.
+  z.object({
+    Id: z.literal(id),
+    Name: z.literal("/" + name),
+    Image: z.literal(config.Image),
+    Path: z.literal(launcher),
+    Args: emptyList,
+    State: z.object({ Status: z.literal("created") }),
+    Config: z.object({
+      Image: z.literal(config.Image),
+      User: z.literal(config.User),
+      Entrypoint: z.tuple([z.literal(launcher)]),
+      Cmd: emptyList,
+      WorkingDir: z.literal(config.WorkingDir),
+      Env: z.tuple([z.literal(config.Env[0])]),
+      Volumes: emptyMap,
+      Healthcheck: z.object({ Test: z.tuple([z.literal("NONE")]) }),
+      AttachStdin: z.literal(true),
+      AttachStdout: z.literal(true),
+      AttachStderr: z.literal(true),
+      OpenStdin: z.literal(true),
+      StdinOnce: z.literal(true),
+      Tty: z.literal(false),
+    }),
+    HostConfig: z.object({
+      Mounts: z.tuple([z.object({
+        Type: z.literal("bind"),
+        Source: z.literal(stage.Source),
+        Target: z.literal(stage.Target),
+        ReadOnly: z.literal(true),
+        BindOptions: z.object({
+          Propagation: z.literal("rprivate"),
+          ReadOnlyForceRecursive: z.literal(true),
+          NonRecursive: z.literal(false).optional(),
+          ReadOnlyNonRecursive: z.literal(false).optional(),
+        }),
+      })]),
+      Tmpfs: z.object({ "/scratch": z.literal(config.HostConfig.Tmpfs["/scratch"]) }).strict(),
+      NetworkMode: z.literal("none"),
+      PidMode: z.literal(""),
+      IpcMode: z.literal("none"),
+      UTSMode: defaultMode,
+      UsernsMode: defaultMode,
+      Privileged: z.literal(false),
+      ReadonlyRootfs: z.literal(true),
+      Init: z.literal(false),
+      AutoRemove: z.literal(false),
+      SecurityOpt: z.tuple([z.literal("no-new-privileges")]),
+      CapDrop: z.tuple([z.literal("ALL")]),
+      CapAdd: emptyList,
+      LogConfig: z.object({ Type: z.literal("none"), Config: emptyMap }),
+      Binds: emptyList,
+      VolumesFrom: emptyList,
+      Devices: emptyList,
+      DeviceRequests: emptyList,
+      DeviceCgroupRules: emptyList,
+      GroupAdd: emptyList,
+      Links: emptyList,
+      ExtraHosts: emptyList,
+      Sysctls: emptyMap,
+      Annotations: emptyMap,
+      PublishAllPorts: z.literal(false).optional(),
+      PortBindings: emptyMap,
+      RestartPolicy: z.object({ Name: z.enum(["", "no"]), MaximumRetryCount: z.literal(0) }),
+      Runtime: z.literal("runc"),
+    }),
+    Mounts: z.tuple([z.object({
+      Type: z.literal("bind"),
+      Source: z.literal(stage.Source),
+      Destination: z.literal(stage.Target),
+      RW: z.literal(false),
+      Propagation: z.literal("rprivate"),
+    })]),
+  }).parse(reply);
+}
+
 
 async function readJson(response: AsyncIterable<Buffer>): Promise<unknown> {
   const chunks: Buffer[] = [];
@@ -166,13 +253,18 @@ export function createHoldoutDockerClient(options: {
       const info = z.object({ SecurityOptions: z.array(z.string()) }).parse(
         await call("GET", "/info", signal, 200),
       );
+      if (!info.SecurityOptions.includes("name=rootless")) {
+        throw new Error("Docker daemon does not advertise rootless operation");
+      }
       if (spec.seccomp !== "docker-default" || !info.SecurityOptions.includes("name=seccomp,profile=builtin")) {
         throw new Error("Docker built-in seccomp profile is unavailable");
       }
-      const created = z.object({ Id: z.string(), Warnings: z.array(z.string()).nullish() }).parse(
+      const created = z.object({ Id: containerId, Warnings: z.array(z.string()).nullish() }).parse(
         await call("POST", `/containers/create?name=${encodeURIComponent(spec.name)}`, signal, 201, spec.config),
       );
       if (created.Warnings?.length) throw new Error("Docker reported create warnings");
+      checkCreatedContainer(await call("GET", "/containers/" + created.Id + "/json", signal, 200), created.Id, spec);
+      signal.throwIfAborted();
       return { id: created.Id };
     },
 

@@ -81,7 +81,10 @@ export interface HoldoutDockerClient {
    * its repository digest in the local inventory rather than treating it as an image ID.
    */
   inspectLocalImage(reference: string, signal: AbortSignal): Promise<LocalImage | null>;
-  /** Create only. Use the exact reserved name, including on ambiguous replies. */
+  /**
+   * Create under the reserved name and verify the effective sandbox on that
+   * container before returning its ID. The caller owns cleanup on any failure.
+   */
   create(request: HoldoutCreateRequest, signal: AbortSignal): Promise<{ readonly id: string }>;
   /**
    * Start this container and return only the trusted launcher's typed evidence.

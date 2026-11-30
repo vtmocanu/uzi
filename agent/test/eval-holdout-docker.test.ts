@@ -6,6 +6,7 @@ import { relative, resolve } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { createHoldoutDockerClient } from "../src/eval-holdout-docker.js";
+import type { HoldoutDockerClient } from "../src/eval-holdout-runner.js";
 import { createHoldoutRunner } from "../src/eval-holdout-runner.js";
 
 const digest = `sha256:${"a".repeat(64)}`;
@@ -31,9 +32,37 @@ function packet(value: string | Buffer, stream = 1) {
   return Buffer.concat([header, body]);
 }
 
+function createdEvidence(name: string, { HostConfig, ...Config }: Parameters<HoldoutDockerClient["create"]>[0]["config"]) {
+  return {
+    Id: containerId,
+    Name: "/" + name,
+    Image: Config.Image,
+    Path: Config.Entrypoint[0],
+    Args: [],
+    State: { Status: "created" },
+    Config: { ...Config, Cmd: null, Volumes: null },
+    HostConfig: {
+      ...HostConfig,
+      RestartPolicy: { Name: "no", MaximumRetryCount: 0 },
+      Runtime: "runc",
+    },
+    Mounts: [{
+      Type: "bind",
+      Source: HostConfig.Mounts[0].Source,
+      Destination: "/stage",
+      RW: false,
+      Propagation: "rprivate",
+    }],
+  };
+}
+
 async function endpoint(t: TestContext, options: {
   readonly output?: Buffer;
-  readonly exit?: number;
+  readonly waitExit?: number;
+  readonly rootless?: boolean;
+  readonly effective?: (evidence: ReturnType<typeof createdEvidence>) => unknown;
+  readonly inspectStatus?: number;
+  readonly onStdinEOF?: () => void;
   readonly oom?: boolean;
   readonly attachStatus?: number;
   readonly duplicateImage?: boolean;
@@ -43,7 +72,9 @@ async function endpoint(t: TestContext, options: {
 } = {}) {
   const events: string[] = [];
   const sockets = new Set<Socket>();
-  let createSpec: unknown;
+  let createSpec: Parameters<HoldoutDockerClient["create"]>[0]["config"] | undefined;
+  let name: string | undefined;
+  let started = false;
   let input: Buffer | undefined;
   let exit: (() => void) | undefined;
   const exited = new Promise<void>((done) => { exit = done; });
@@ -62,22 +93,34 @@ async function endpoint(t: TestContext, options: {
       json(options.missingImage ? 404 : 200, image);
     } else if (req.method === "GET" && path === "/info") {
       events.push("info");
-      json(200, { SecurityOptions: [options.seccomp ?? "name=seccomp,profile=builtin"] });
+      json(200, {
+        SecurityOptions: [
+          options.seccomp ?? "name=seccomp,profile=builtin",
+          ...(options.rootless === false ? [] : ["name=rootless"]),
+        ],
+      });
     } else if (req.method === "POST" && path?.startsWith("/containers/create?name=uzi-holdout-")) {
       events.push("create");
+      name = new URLSearchParams(path.split("?")[1]).get("name") ?? undefined;
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk);
       createSpec = JSON.parse(Buffer.concat(chunks).toString());
       json(201, { Id: containerId, Warnings: [] });
     } else if (req.method === "POST" && path === `${container}/start`) {
       events.push("start");
+      started = true;
       res.writeHead(204).end();
     } else if (req.method === "POST" && path === `${container}/wait?condition=not-running`) {
       await exited;
-      json(200, { StatusCode: options.exit ?? 0 });
+      events.push("wait reply");
+      json(200, { StatusCode: options.waitExit ?? 0 });
+    } else if (req.method === "GET" && path === `${container}/json` && !started && createSpec && name) {
+      events.push("inspect created");
+      const evidence = createdEvidence(name, createSpec);
+      json(options.inspectStatus ?? 200, options.effective ? options.effective(evidence) : evidence);
     } else if (req.method === "GET" && path === `${container}/json`) {
       events.push("inspect exit");
-      json(200, { State: { Status: "exited", ExitCode: options.exit ?? 0, OOMKilled: options.oom ?? false, Error: "" } });
+      json(200, { State: { Status: "exited", ExitCode: 0, OOMKilled: options.oom ?? false, Error: "" } });
     } else {
       events.push(`unexpected ${req.method} ${req.url}`);
       json(500, {});
@@ -100,6 +143,7 @@ async function endpoint(t: TestContext, options: {
     socket.once("end", () => {
       input = Buffer.concat(chunks);
       events.push("stdin EOF");
+      options.onStdinEOF?.();
       if (options.keepAttachOpen) {
         if (options.output) socket.write(options.output);
         return;
@@ -140,7 +184,7 @@ async function endpoint(t: TestContext, options: {
       return true;
     },
   });
-  return { docker, events, get input() { return input; }, get createSpec() { return createSpec; } };
+  return { docker, events, get input() { return input; }, get createSpec() { return createSpec; }, get name() { return name; } };
 }
 
 const attach = `attach POST /v1.47${container}/attach?stream=1&stdin=1&stdout=1&stderr=1&logs=0`;
@@ -158,8 +202,8 @@ test("passes reserved create policy and receives attached evidence before accept
   assert.equal(result.cleanup?.kind, "reconcile_container");
   assert.deepEqual(fake.input, payload);
   assert.deepEqual(fake.events, [
-    "inventory", "inspect image", "reserve", "info", "create", attach, "start", "stdin EOF",
-    "evidence", "tmpfs teardown", "exit", "inspect exit",
+    "inventory", "inspect image", "reserve", "info", "create", "inspect created", attach, "start", "stdin EOF",
+    "evidence", "tmpfs teardown", "exit", "wait reply", "inspect exit",
   ]);
   assert.deepEqual(fake.createSpec, {
     Image: imageId,
@@ -205,7 +249,6 @@ const refused = [
   ["truncated packet", { output: packet(good).subarray(0, -1) }],
   ["truncated header", { output: Buffer.concat([packet(good), Buffer.from([1, 0])]) }],
   ["stderr after valid frame", { output: Buffer.concat([packet(good), packet("noise", 2)]) }],
-  ["abnormal exit", { exit: 137 }],
   ["OOM state with exit zero", { oom: true }],
 ] as const;
 
@@ -218,6 +261,15 @@ for (const [name, options] of refused) {
   });
 }
 
+test("rejects a failed wait even when exit inspection would succeed", timeout, async (t) => {
+  const { docker, events } = await endpoint(t, { waitExit: 137 });
+  assert.deepEqual(await docker.startAndWait(containerId, payload, AbortSignal.timeout(3_000)), {
+    kind: "setup_failed",
+  });
+  assert.ok(events.includes("wait reply"));
+  assert.ok(!events.includes("inspect exit"));
+});
+
 test("attach refusal preserves the private cleanup name without starting", timeout, async (t) => {
   const { docker, events } = await endpoint(t, { attachStatus: 500 });
   const result = await createHoldoutRunner(docker)(base);
@@ -227,8 +279,9 @@ test("attach refusal preserves the private cleanup name without starting", timeo
 });
 
 test("abort while awaiting evidence preserves private cleanup", timeout, async (t) => {
-  const { docker, events } = await endpoint(t, { keepAttachOpen: true });
-  const result = await createHoldoutRunner(docker)({ ...base, signal: AbortSignal.timeout(500) });
+  const abort = new AbortController();
+  const { docker, events } = await endpoint(t, { keepAttachOpen: true, onStdinEOF: () => abort.abort() });
+  const result = await createHoldoutRunner(docker)({ ...base, signal: abort.signal });
   assert.equal(result.verdict, "base_setup_failed");
   assert.equal(result.cleanup?.kind, "reconcile_container");
   assert.ok(events.includes("stdin EOF"));
@@ -253,6 +306,72 @@ test("a daemon without built-in seccomp cannot create", timeout, async (t) => {
   const result = await createHoldoutRunner(docker)(base);
   assert.equal(result.verdict, "base_setup_failed");
   assert.deepEqual(events, ["inventory", "inspect image", "reserve", "info"]);
+});
+
+test("a rootful daemon advertising built-in seccomp cannot create", timeout, async (t) => {
+  const { docker, events } = await endpoint(t, { rootless: false });
+  const result = await createHoldoutRunner(docker)(base);
+  assert.equal(result.verdict, "base_setup_failed");
+  assert.deepEqual(events, ["inventory", "inspect image", "reserve", "info"]);
+});
+
+const mismatches: Record<string, (evidence: ReturnType<typeof createdEvidence>) => unknown> = {
+  "container identity": (e) => ({ ...e, Id: "d".repeat(64) }),
+  "container name": (e) => ({ ...e, Name: "/other" }),
+  "image identity": (e) => ({ ...e, Image: digest }),
+  "running state": (e) => ({ ...e, State: { Status: "running" } }),
+  "user": (e) => ({ ...e, Config: { ...e.Config, User: "0:0" } }),
+  "entrypoint": (e) => ({ ...e, Config: { ...e.Config, Entrypoint: ["/bin/sh"] } }),
+  "launcher args": (e) => ({ ...e, Args: ["extra"] }),
+  "injected environment": (e) => ({ ...e, Config: { ...e.Config, Env: [...e.Config.Env, "CREDENTIAL=fixture"] } }),
+  "image-declared volume": (e) => ({ ...e, Config: { ...e.Config, Volumes: { "/extra": {} } } }),
+  "PID namespace": (e) => ({ ...e, HostConfig: { ...e.HostConfig, PidMode: "host" } }),
+  "network": (e) => ({ ...e, HostConfig: { ...e.HostConfig, NetworkMode: "bridge" } }),
+  "IPC namespace": (e) => ({ ...e, HostConfig: { ...e.HostConfig, IpcMode: "host" } }),
+  "privilege": (e) => ({ ...e, HostConfig: { ...e.HostConfig, Privileged: true } }),
+  "capability drops": (e) => ({ ...e, HostConfig: { ...e.HostConfig, CapDrop: [] } }),
+  "added capability": (e) => ({ ...e, HostConfig: { ...e.HostConfig, CapAdd: ["SYS_ADMIN"] } }),
+  "seccomp override": (e) => ({
+    ...e, HostConfig: { ...e.HostConfig, SecurityOpt: ["no-new-privileges", "seccomp=unconfined"] },
+  }),
+  "writable root": (e) => ({ ...e, HostConfig: { ...e.HostConfig, ReadonlyRootfs: false } }),
+  "persistent logs": (e) => ({ ...e, HostConfig: { ...e.HostConfig, LogConfig: { Type: "json-file" } } }),
+  "writable stage": (e) => ({ ...e, Mounts: [{ ...e.Mounts[0], RW: true }] }),
+  "unexpected stage source": (e) => ({ ...e, Mounts: [{ ...e.Mounts[0], Source: "/other" }] }),
+  "missing recursive read-only evidence": (e) => ({
+    ...e,
+    HostConfig: {
+      ...e.HostConfig, Mounts: [{ ...e.HostConfig.Mounts[0], BindOptions: { Propagation: "rprivate" } }],
+    },
+  }),
+  "unbounded scratch": (e) => ({ ...e, HostConfig: { ...e.HostConfig, Tmpfs: { "/scratch": "rw" } } }),
+  "extra mount": (e) => ({ ...e, Mounts: [...e.Mounts, { Type: "volume", Destination: "/extra" }] }),
+  "unexpected bind": (e) => ({ ...e, HostConfig: { ...e.HostConfig, Binds: ["/host:/extra"] } }),
+  "passed-through device": (e) => ({ ...e, HostConfig: { ...e.HostConfig, Devices: [{}] } }),
+  "device request": (e) => ({ ...e, HostConfig: { ...e.HostConfig, DeviceRequests: [{}] } }),
+  "missing evidence": () => ({}),
+};
+
+for (const [reason, effective] of Object.entries(mismatches)) {
+  test(`rejects ${reason} in pre-start inspection and preserves cleanup`, timeout, async (t) => {
+    const fake = await endpoint(t, { effective });
+    const result = await createHoldoutRunner(fake.docker)(base);
+    assert.ok(fake.name);
+    assert.deepEqual(result, {
+      verdict: "base_setup_failed", cleanup: { kind: "reconcile_container", name: fake.name },
+    });
+    assert.deepEqual(fake.events, ["inventory", "inspect image", "reserve", "info", "create", "inspect created"]);
+  });
+}
+
+test("a failed pre-start inspect preserves cleanup without attaching", timeout, async (t) => {
+  const fake = await endpoint(t, { inspectStatus: 404 });
+  const result = await createHoldoutRunner(fake.docker)(base);
+  assert.ok(fake.name);
+  assert.deepEqual(result, {
+    verdict: "base_setup_failed", cleanup: { kind: "reconcile_container", name: fake.name },
+  });
+  assert.deepEqual(fake.events, ["inventory", "inspect image", "reserve", "info", "create", "inspect created"]);
 });
 
 test("rejects an oversized packet from its header before EOF or exit", timeout, async (t) => {
