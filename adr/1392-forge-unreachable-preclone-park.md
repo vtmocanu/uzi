@@ -349,8 +349,9 @@ carries this; this amendment does.
 
 At finalize the three direct publication remote operations (floor-refresh
 `ls-remote`, fetch and push) classify an error as a forge auth rejection only
-when all of these hold: git printed exactly `fatal: could not read Username for
-'<origin>': terminal prompts disabled`; git exited naturally with code 128 (no
+when all of these hold: git printed exactly one stderr line that is exactly
+`fatal: could not read Username for '<origin>': terminal prompts disabled`
+(other stderr lines are allowed); git exited naturally with code 128 (no
 signal, no kill, no timeout); and that origin equals the operation's single
 effective remote (`git remote get-url origin`; for push exactly one
 `get-url --push --all` URL), which also equals the credential scope
@@ -384,7 +385,8 @@ refuses:
 
 - a late same-generation `failed` report that carries no stamped stop kind,
   including the `branch_moved` supersede;
-- readoption of that generation, in both readopt statements;
+- readoption of that generation, in both readopt statements (these act on the
+  queued row after Resume);
 - a same-generation `awaiting_input`, `awaiting_followup`, `awaiting_approval`
   or `completed` report onto the queued row after Resume, until the next claim.
 
@@ -403,11 +405,15 @@ cannot be reconstructed after the column and CHECK value are dropped.
 Resume queues one publication-only episode with the current PAT and no model
 work. Two outcomes:
 
-1. **Token fixed:** the episode publishes.
-2. **Token still rejected at claim:** the claim's REST guard read fails, and the
-   claim ends `guardrail_blocked` through the existing claim-recovery path. Only
-   the fresh, undelivered claim hold is released; the original custody survives.
-   If REST passes but git still rejects, the run holds again.
+1. **Token fixed:** Resume queues one publication-only episode with the current
+   PAT (no model work).
+2. **Token still rejected:** Resume still queues the run; the next claim's REST
+   token check fails and the run ends `failed` with fail origin
+   `guardrail_blocked` through the existing claim-recovery path. Only the fresh,
+   undelivered claim hold is released; the original custody hold and the work
+   survive for recovery. If REST passes but git still rejects, the run holds
+   again. (The amendment's "no longer ends failed" is about the finalize-time
+   rejection, not this claim-time one.)
 
 ### Liveness wait
 
@@ -424,8 +430,9 @@ generation G. Snapshot dedupe is not relaxed.
 ### Mixed-version residual and rollback floor
 
 An older-image API replica lacks every new conjunct (`SetRunFailed`, both
-readopts and the four report writers). It can readopt G or accept a
-same-generation report after Resume, and it answers the new reason with 400,
+readopts and the four report writers). It can accept a late unstamped
+`failed` report onto the held `recovery_wait` row before Resume, and can readopt G
+or accept a same-generation report after Resume. It also answers the new reason with 400,
 which the worker retains. The floor for rollback is the conjunct already in
 v0.86.1's `PromoteRecoveryWaitRunNow`: `recovery_wait_cause IS DISTINCT FROM
 'forge_unreachable' OR recovery_retry_not_before IS NOT NULL`, which keeps a

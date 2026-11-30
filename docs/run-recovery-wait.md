@@ -988,8 +988,8 @@ Otherwise the run is custodian-only, and the server sweep holds it with
 Auth is still permanent: it is never retried automatically. At finalize, the
 three direct publication remote operations (floor-refresh `ls-remote`, fetch and
 push) count an error as a forge auth rejection only when all of these hold: git
-printed exactly `fatal: could not read Username for '<origin>': terminal prompts
-disabled`; git exited naturally with code 128 (no signal, kill or timeout); and
+printed exactly one stderr line that is exactly `fatal: could not read Username
+for '<origin>': terminal prompts disabled` (other stderr lines are allowed); git exited naturally with code 128 (no signal, kill or timeout); and
 that origin equals the operation's single effective remote (for push, exactly
 one `get-url --push --all` URL), which is also the credential scope.
 
@@ -1007,19 +1007,23 @@ credentials. Check or update the token in Settings → Forge, then Resume."
 
 The hold is released only by its owner. A token update (`uzi run set-token`,
 which is refused with 409 while the hold is in place) leaves it until Resume.
-While the run is held or after Resume and before the next claim, the API refuses
-a late same-generation `failed` report without a stamped stop kind,
-readoption of that generation, and same-generation `awaiting_input`,
-`awaiting_followup`, `awaiting_approval` or `completed` reports.
+While the run is held, and after Resume until the next claim, the API refuses a
+late same-generation `failed` report without a stamped stop kind. After Resume,
+while the row is queued and before the next claim, it also refuses readoption of
+that generation and same-generation `awaiting_input`, `awaiting_followup`,
+`awaiting_approval` or `completed` reports; those refusals do not apply to the
+held `recovery_wait` row.
 
 After you fix the token, **Resume** has two outcomes:
 
-1. The run queues one publication-only episode with the current token and does
-   no model work.
-2. If the forge's REST API still rejects the token at claim, the claim ends
-   `guardrail_blocked` through the existing claim-recovery path. Only the fresh,
-   undelivered claim hold is released and the original custody survives. If REST
-   accepts the token but git still rejects it, the run holds again.
+1. Token fixed: Resume queues one publication-only episode with the current token
+   and does no model work.
+2. Token still rejected: Resume still queues the run, but the next claim's REST
+   token check fails and the run ends `failed` with fail origin
+   `guardrail_blocked`, through the existing claim-recovery path. Only the fresh,
+   undelivered claim hold is released; the original custody hold, and the work,
+   survive for recovery. If REST accepts the token but git still rejects it, the
+   run holds again.
 
 **Liveness wait.** After Resume the run stays queued and unclaimable while a
 fresh worker heartbeat still lists it at the held claim generation. It proceeds
@@ -1030,7 +1034,9 @@ persisted-list blocker: a claimant's current request snapshot must also omit the
 held generation. Snapshot dedupe is not relaxed.
 
 **Mixed-version fleets.** An older API replica lacks these guards. It can
-readopt the held generation or accept a same-generation report after Resume, and
+accept a late unstamped `failed` report onto the held `recovery_wait` row before
+Resume, and can readopt the held generation or accept a same-generation report
+after Resume. It also
 it answers the new hold reason with 400, which the worker retains. The only
 protection that carries back to v0.86.1 is its `set-token` promote, which leaves
 a `forge_unreachable` run with a NULL retry time in place. Resolve held runs
