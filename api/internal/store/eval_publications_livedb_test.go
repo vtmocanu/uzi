@@ -101,6 +101,24 @@ func confirmPublicationEval(t *testing.T, fx *rollAffinityFixture, eval store.Ev
 	}
 }
 
+func TestEvalPublicationDisablePreservesUnconfirmedConsentLiveDB(t *testing.T) {
+	fx := publicationFixture(t, "https://github.com/example/project")
+	eval, _ := draftPublicationEval(t, fx, 2, 0)
+	mustExec(fx.ctx, t, fx.pool, `UPDATE repos SET enabled=false WHERE id=$1`, fx.repoID)
+	mustExec(fx.ctx, t, fx.pool, `UPDATE repos SET enabled=true WHERE id=$1`, fx.repoID)
+	confirmPublicationEval(t, fx, eval)
+	params := store.GetEvalPublicationSettingsParams{EvalID: eval.ID, OwnerUserID: fx.userID}
+	settings, err := fx.q.GetEvalPublicationSettings(fx.ctx, params)
+	if err != nil || settings.CancelledAt.Valid {
+		t.Fatalf("unconfirmed settings were revoked by disable: %+v, %v", settings, err)
+	}
+	mustExec(fx.ctx, t, fx.pool, `UPDATE repos SET enabled=false WHERE id=$1`, fx.repoID)
+	settings, err = fx.q.GetEvalPublicationSettings(fx.ctx, params)
+	if err != nil || !settings.CancelledAt.Valid {
+		t.Fatalf("confirmed settings retained authority after disable: %+v, %v", settings, err)
+	}
+}
+
 func TestEvalPublicationReadinessAndCustodyLiveDB(t *testing.T) {
 	_, dsn := standIsolatedDB(t, "publication_custody_")
 	t.Setenv("UZI_TEST_DATABASE_URL", dsn)

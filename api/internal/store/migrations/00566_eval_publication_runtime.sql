@@ -16,7 +16,8 @@ CREATE FUNCTION fn_revoke_disabled_repo_eval_publications() RETURNS trigger LANG
 BEGIN
     UPDATE eval_publication_settings s SET cancelled_at = clock_timestamp()
     FROM evals e
-    WHERE s.eval_id = e.id AND e.repo_id = NEW.id AND s.cancelled_at IS NULL;
+    WHERE s.eval_id = e.id AND e.repo_id = NEW.id AND e.confirmed_at IS NOT NULL
+      AND s.cancelled_at IS NULL;
     UPDATE eval_publications
     SET authority_revoked_at = clock_timestamp(), generation = generation + 1,
         next_attempt_at = clock_timestamp()
