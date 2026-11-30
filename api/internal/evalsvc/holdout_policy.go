@@ -41,13 +41,19 @@ func SetHoldoutImage(ctx context.Context, db DB, actor uuid.UUID, digest string,
 		_, err = tx.Exec(ctx, `INSERT INTO eval_holdout_images(digest,added_by) VALUES ($1,$2)
 			ON CONFLICT (digest) DO NOTHING`, digest, actor)
 	} else {
-		if _, err := tx.Exec(ctx, `DELETE FROM eval_holdout_images WHERE digest=$1`, digest); err != nil {
+		deleted, err := tx.Exec(ctx, `DELETE FROM eval_holdout_images WHERE digest=$1`, digest)
+		if err != nil {
 			return err
+		}
+		if deleted.RowsAffected() == 0 {
+			return tx.Commit(ctx)
 		}
 		if err := advanceHoldoutPolicyGeneration(ctx, tx, digest); err != nil {
 			return err
 		}
-		err = revokeHoldoutAttempts(ctx, tx, nil, &digest)
+		if err := revokeHoldoutAttempts(ctx, tx, nil, &digest); err != nil {
+			return err
+		}
 	}
 	if err != nil {
 		return err

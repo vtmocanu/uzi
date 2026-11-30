@@ -129,22 +129,24 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	}
 
 	verify()
-	before := attemptGenerations()
-	expect(cookieReq(t, router, http.MethodDelete, images+"/"+digest, adminJWT, ""), http.StatusNoContent, "")
-	expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"verification":"revoked"`)
-	expect(bearerReq(router, http.MethodPost, path+"/verify", ownerToken), http.StatusConflict, "holdout_image_not_allowed")
-	expect(cookieReq(t, router, http.MethodPut, images+"/"+digest, adminJWT, ""), http.StatusNoContent, "")
-	verify()
-	afterImage := attemptGenerations()
-	if want := (policyGenerations{before.instance, before.image + 1}); afterImage != want {
-		t.Fatalf("after image re-add, got generations %+v, want %+v", afterImage, want)
-	}
-	enable("false")
-	expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"verification":"revoked"`)
-	enable("true")
-	verify()
-	if got, want := attemptGenerations(), (policyGenerations{afterImage.instance + 1, afterImage.image}); got != want {
-		t.Fatalf("after re-enable, got generations %+v, want %+v", got, want)
+	for range 2 {
+		before := attemptGenerations()
+		expect(cookieReq(t, router, http.MethodDelete, images+"/"+digest, adminJWT, ""), http.StatusNoContent, "")
+		expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"verification":"revoked"`)
+		expect(bearerReq(router, http.MethodPost, path+"/verify", ownerToken), http.StatusConflict, "holdout_image_not_allowed")
+		expect(cookieReq(t, router, http.MethodPut, images+"/"+digest, adminJWT, ""), http.StatusNoContent, "")
+		verify()
+		afterImage := attemptGenerations()
+		if want := (policyGenerations{before.instance, before.image + 1}); afterImage != want {
+			t.Fatalf("after image re-add, got generations %+v, want %+v", afterImage, want)
+		}
+		enable("false")
+		expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"verification":"revoked"`)
+		enable("true")
+		verify()
+		if got, want := attemptGenerations(), (policyGenerations{afterImage.instance + 1, afterImage.image}); got != want {
+			t.Fatalf("after re-enable, got generations %+v, want %+v", got, want)
+		}
 	}
 
 	enable("false")
