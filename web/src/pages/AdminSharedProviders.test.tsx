@@ -852,7 +852,18 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
     await renderPage([operator({ named_grant_count: 1 })]);
     fireEvent.click(await recipients().findByRole("button", { name: "Remove Ana Pop from org-gateway" }));
     await waitFor(() => expect(mockApi.adminDeleteProviderGrant).toHaveBeenCalledWith("o1", "u-ana"));
-    expect(await screen.findByText(/Ana Pop no longer has access to org-gateway/)).toBeTruthy();
+    expect(await screen.findByText(/Removed Ana Pop's named grant on org-gateway\. Their runs stop receiving the key at the next claim/)).toBeTruthy();
+  });
+
+  it("does not claim access ended when a named grant is removed while all users is on", async () => {
+    mockApi.adminListProviderGrants.mockResolvedValue(grantsPage(["u-ana"], { operator_all_users: true }));
+    mockApi.adminDeleteProviderGrant.mockResolvedValue(null);
+    await renderPage([operator({ operator_all_users: true, named_grant_count: 1 })]);
+    fireEvent.click(await recipients().findByRole("button", { name: "Remove Ana Pop from org-gateway" }));
+    await waitFor(() => expect(mockApi.adminDeleteProviderGrant).toHaveBeenCalledWith("o1", "u-ana"));
+    const notice = await screen.findByText(/Removed Ana Pop's named grant on org-gateway/);
+    expect(notice.textContent).toMatch(/still has access because org-gateway is shared with all users/);
+    expect(notice.textContent).not.toMatch(/no longer has access|stop receiving/);
   });
 
   it("turns all users on and off through the all-users PUT, with the effect stated", async () => {

@@ -595,7 +595,7 @@ function OperatorKeyPanel({
               <p className="max-w-xs text-xs text-faint" data-testid={`disable-effect-${p.id}`}>
                 {key.enabled
                   ? "Stops everyone at the next claim: no recipient's run receives the key. Copies recipients already obtained are not revoked; rotate the key at the gateway for that."
-                  : "Makes the key usable again: recipients' runs receive it from their next claim."}
+                  : "New runs can bind the key again. Runs bound before the disable do not resume on it; they refuse as stale."}
               </p>
             </div>
           )}
@@ -845,7 +845,11 @@ function RecipientsPanel({
                     aria-label={`Remove ${label.name} from ${name}`}
                     onClick={() => void run(async () => {
                       await api.adminDeleteProviderGrant(p.id, id);
-                      await onDone(`${label.name} no longer has access to ${name}. Their runs stop receiving the key at the next claim.`);
+                      await onDone(
+                        allUsers
+                          ? `Removed ${label.name}'s named grant on ${name}. ${label.name} still has access because ${name} is shared with all users.`
+                          : `Removed ${label.name}'s named grant on ${name}. Their runs stop receiving the key at the next claim.`,
+                      );
                     }, "Failed to remove the recipient")}
                   >
                     Remove
