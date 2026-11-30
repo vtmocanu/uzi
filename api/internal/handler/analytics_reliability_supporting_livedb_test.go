@@ -8,8 +8,8 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/runkind"
 )
 
-// Issue #4898: a minimal seam smoke test of supporting_failures through the real router and a
-// real database. The full matrix lives in the LiveDB suite that follows it.
+// Issue #4898: LiveDB tests of supporting_failures through the real router and a real database,
+// starting with a minimal seam smoke test.
 
 // A failed chat run (repo-less) and a failed issue run for one owner: the response reports the
 // chat failure in supporting_failures, and every delivery figure still counts only the issue run.

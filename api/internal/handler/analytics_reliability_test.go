@@ -34,7 +34,7 @@ type recordedStatement struct {
 	args []any
 }
 
-// recordingTx records every Query and QueryRow and fails each one except two, so a request stops
+// recordingTx records every Query and QueryRow and fails each one except the answered ones below, so a request stops
 // at its first unanswered statement. Exec (SET LOCAL) succeeds and is not recorded. The answered
 // statements are AnalyticsUserExists (true) and the supporting-failures pair, which yields one
 // all-zero row per element of its kinds argument (issue #4898), so a request that must read only
@@ -132,7 +132,7 @@ func (r *zeroSupportingRows) Scan(dest ...any) error {
 	runID, ok5 := dest[5].(*uuid.UUID)
 	origin, ok6 := dest[6].(*string)
 	failedUser, ok7 := dest[7].(*uuid.UUID)
-	if !(ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7) {
+	if !ok0 || !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 {
 		return errors.New("recording tx: supporting failures row destination types changed")
 	}
 	*kind, *finished, *failed, *found = r.kinds[r.i-1], 0, 0, false
@@ -218,6 +218,12 @@ func TestAnalyticsReliabilitySupportingOnlyRunsOnlySupportingStatement(t *testin
 				t.Run(r.name+" "+kind+" "+window, func(t *testing.T) {
 					tx := &recordingTx{}
 					h := newReliabilityUnitHandler(t, tx)
+					fixedNow := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+					h.now = func() time.Time { return fixedNow }
+					wantBounds, err := analytics.ComputeBounds(fixedNow, time.UTC, analytics.Window(window), nil)
+					if err != nil {
+						t.Fatal(err)
+					}
 					rec := httptest.NewRecorder()
 					caller := store.User{ID: uuid.New(), IsAdmin: rt.admin}
 					target := rt.path + "?kind=" + kind + "&window=" + window
@@ -256,8 +262,11 @@ func TestAnalyticsReliabilitySupportingOnlyRunsOnlySupportingStatement(t *testin
 					if !ok || from.Valid != (window != "all") {
 						t.Fatalf("window_from argument = %#v for window %s, want NULL exactly for all", args[len(args)-2], window)
 					}
-					if now, ok := args[len(args)-1].(pgtype.Timestamptz); !ok || !now.Valid {
-						t.Fatalf("now argument = %#v, want a timestamp", args[len(args)-1])
+					if from.Valid && !from.Time.Equal(wantBounds.From) {
+						t.Fatalf("window_from argument = %s for window %s, want the calendar's From %s", from.Time, window, wantBounds.From)
+					}
+					if now, ok := args[len(args)-1].(pgtype.Timestamptz); !ok || !now.Valid || !now.Time.Equal(wantBounds.Now) {
+						t.Fatalf("now argument = %#v, want the calendar's now %s", args[len(args)-1], wantBounds.Now)
 					}
 					if r.user != "" {
 						if n := len(tx.statements()) - len(dataStmts); n != 1 {

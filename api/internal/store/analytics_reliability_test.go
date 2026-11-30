@@ -206,6 +206,8 @@ func TestAnalyticsSupportingFailuresStatementsDoNotDrift(t *testing.T) {
 			"ORDER BY r.kind, COALESCE(r.finished_at, r.status_since) DESC, r.id DESC",
 			"DISTINCT ON (r.kind)",
 			"ORDER BY s.ord",
+			"win AS MATERIALIZED (",
+			"latest AS MATERIALIZED (",
 		} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s supporting-failures statement lacks %q", name, want)

@@ -413,7 +413,7 @@ type AnalyticsReliabilitySupportingKindDTO struct {
 }
 
 // AnalyticsReliabilitySupportingFailuresDTO lists the supporting kinds the request's kind
-// filter selects (judge, cross_check, chat, eval_trial, eval_grade), in a fixed order. Kinds is
+// filter selects, in the fixed order cross_check, judge, chat, eval_trial, eval_grade. Kinds is
 // empty, never null, when the filter selects none.
 type AnalyticsReliabilitySupportingFailuresDTO struct {
 	Kinds []AnalyticsReliabilitySupportingKindDTO `json:"kinds"`

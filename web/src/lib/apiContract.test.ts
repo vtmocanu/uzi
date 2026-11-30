@@ -2940,8 +2940,8 @@ describe("analytics reliability contract (issue #4685)", () => {
     _supporting, _supportingKind, _supportingLatest,
   ];
 
-  // The supporting kind is exactly the five run kinds the server emits (judge, cross_check, chat,
-  // eval_trial, eval_grade): the union neither lacks one nor carries an extra member.
+  // The supporting kind is exactly the five run kinds the server emits (wire order cross_check, judge,
+  // chat, eval_trial, eval_grade): the union neither lacks one nor carries an extra member.
   type FiveKinds = "cross_check" | "judge" | "chat" | "eval_trial" | "eval_grade";
   const _kindsCovered: [FiveKinds] extends [AnalyticsSupportingRunKind] ? true : never = true;
   const _kindsExact: [AnalyticsSupportingRunKind] extends [FiveKinds] ? true : never = true;
