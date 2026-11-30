@@ -160,7 +160,10 @@ func (h *Handler) holdoutWorkerResult(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var result evalsvc.HoldoutVerificationResult
+	var result struct {
+		evalsvc.HoldoutVerificationResult
+		ElapsedMS *int32 `json:"elapsed_ms"`
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	if err := httpx.DecodeJSONStrict(r, &result); err != nil {
 		var tooLarge *http.MaxBytesError
@@ -171,7 +174,12 @@ func (h *Handler) holdoutWorkerResult(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if err := h.evalSvc.FinishHoldoutVerification(r.Context(), id, result); err != nil {
+	if result.ElapsedMS == nil {
+		httpx.Error(w, http.StatusBadRequest, "holdout result requires elapsed time")
+		return
+	}
+	result.HoldoutVerificationResult.ElapsedMS = *result.ElapsedMS
+	if err := h.evalSvc.FinishHoldoutVerification(r.Context(), id, result.HoldoutVerificationResult); err != nil {
 		writeHoldoutWorkerError(w, err)
 		return
 	}

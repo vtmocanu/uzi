@@ -65,10 +65,12 @@ func TestEvalHoldoutSetRejectsOversizedFile(t *testing.T) {
 	}
 }
 
+const evalHoldoutAttempt = "7be64e6e-6bb2-40de-950e-0af57065f512"
+
 func TestEvalHoldoutVerify(t *testing.T) {
 	const path = "/api/evals/" + evalTestID + "/holdout"
-	const response = `{"verification":"pending","version":2,"revision":3,"files":[{"content":"private test source"}]}`
-	const result = `{"verification":"red","version":2,"revision":3}`
+	const response = `{"attempt_id":"` + evalHoldoutAttempt + `","verification":"pending","version":2,"revision":3,"files":[{"content":"private test source"}]}`
+	const result = `{"attempt_id":"` + evalHoldoutAttempt + `","verification":"red","version":2,"revision":3}`
 	for _, mode := range []string{"POST metadata", "empty response"} {
 		t.Run(mode, func(t *testing.T) {
 			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
@@ -81,7 +83,7 @@ func TestEvalHoldoutVerify(t *testing.T) {
 					if mode == "POST metadata" {
 						_, _ = io.WriteString(w, response)
 					}
-				case r.Method == http.MethodGet && r.URL.Path == path:
+				case r.Method == http.MethodGet && r.URL.Path == path && r.URL.Query().Get("attempt") == evalHoldoutAttempt:
 					_, _ = io.WriteString(w, result)
 				default:
 					t.Errorf("unexpected verification request: %s %s", r.Method, r.URL.Path)
@@ -105,13 +107,14 @@ func TestEvalHoldoutVerify(t *testing.T) {
 
 func TestEvalHoldoutVerifyRejectsStaleOrRevokedResult(t *testing.T) {
 	for _, result := range []string{
-		`{"verification":"revoked","version":2,"revision":3}`,
-		`{"verification":"red","version":3,"revision":4}`,
+		`{"attempt_id":"` + evalHoldoutAttempt + `","verification":"revoked","version":2,"revision":3}`,
+		`{"attempt_id":"` + evalHoldoutAttempt + `","verification":"red","version":3,"revision":4}`,
+		`{"attempt_id":"11111111-2222-4333-8444-555555555555","verification":"red","version":2,"revision":3}`,
 	} {
 		code, _, _ := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost {
 				w.WriteHeader(http.StatusAccepted)
-				_, _ = io.WriteString(w, `{"verification":"pending","version":2,"revision":3}`)
+				_, _ = io.WriteString(w, `{"attempt_id":"`+evalHoldoutAttempt+`","verification":"pending","version":2,"revision":3}`)
 				return
 			}
 			_, _ = io.WriteString(w, result)

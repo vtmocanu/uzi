@@ -59,15 +59,23 @@ func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("owner upload status %d", rec.Code)
 	}
-	rec = bearerReq(router, http.MethodPost, ownerPath+"/verify", ownerToken)
+	cli := startHoldoutCLIRouteHarness(t, router, ownerPath, ownerToken, id)
+	if cli == nil {
+		rec = bearerReq(router, http.MethodPost, ownerPath+"/verify", ownerToken)
+	} else {
+		rec = cli.obtainQueue(t)
+	}
 	var queued evalsvc.HoldoutMetadata
 	if err := json.Unmarshal(rec.Body.Bytes(), &queued); rec.Code != http.StatusAccepted || err != nil ||
-		queued.Revision != 2 || queued.Version != 1 || queued.Verification != "pending" {
+		queued.Revision != 2 || queued.Version != 1 || queued.Verification != "pending" || queued.AttemptID == nil {
 		t.Fatalf("owner verification failed to queue with pinned coordinates, status %d", rec.Code)
 	}
 	var attempt uuid.UUID
 	if err := pool.QueryRow(ctx, `SELECT id FROM eval_holdout_attempts WHERE eval_id=$1`, id).Scan(&attempt); err != nil {
 		t.Fatal(err)
+	}
+	if attempt != *queued.AttemptID {
+		t.Fatal("queue response did not pin the committed attempt")
 	}
 	controlPath := "/api/controller/holdouts/" + attempt.String()
 	control := func(endpoint string, body any, result any, want int) {
@@ -172,31 +180,39 @@ func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
 	call(http.MethodPost, "/claim", holdoutToken, "successor-pod", "", "", placement.RunID, placement.WorkerID, http.StatusUnauthorized)
 	call(http.MethodPost, "/claim", holdoutToken, uid, "", "", uuid.New(), placement.WorkerID, http.StatusUnauthorized)
 	call(http.MethodPost, "/claim", holdoutToken, uid, "", "", placement.RunID, uuid.New(), http.StatusUnauthorized)
-	rec = call(http.MethodPost, "/claim", holdoutToken, uid, "", "", placement.RunID, placement.WorkerID, http.StatusOK)
-	var claimed struct {
-		evalsvc.HoldoutClaim
-		Source holdoutFetchSource `json:"source"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &claimed); err != nil || claimed.ClaimGeneration != 1 ||
-		claimed.RunID != placement.RunID || claimed.BaseSHA != strings.Repeat("2", 40) ||
-		claimed.Source.RepoURL != "https://forge.e2e/g/r.git" || !strings.HasPrefix(claimed.Source.Authorization, "Basic ") {
-		t.Fatal("claim omitted its pinned coordinates")
-	}
+	if cli != nil {
+		cli.runWorker(t, attempt, placement.RunID, placement.WorkerID, digest, holdoutToken, uid)
+	} else {
+		rec = call(http.MethodPost, "/claim", holdoutToken, uid, "", "", placement.RunID, placement.WorkerID, http.StatusOK)
+		var claimed struct {
+			evalsvc.HoldoutClaim
+			Source holdoutFetchSource `json:"source"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &claimed); err != nil || claimed.ClaimGeneration != 1 ||
+			claimed.RunID != placement.RunID || claimed.BaseSHA != strings.Repeat("2", 40) ||
+			claimed.Source.RepoURL != "https://forge.e2e/g/r.git" || !strings.HasPrefix(claimed.Source.Authorization, "Basic ") {
+			t.Fatal("claim omitted its pinned coordinates")
+		}
 
-	call(http.MethodGet, "/bundle", composeToken, uid, "1", "", placement.RunID, placement.WorkerID, http.StatusUnauthorized)
-	call(http.MethodGet, "/bundle", holdoutToken, uid, "2", "", placement.RunID, placement.WorkerID, http.StatusConflict)
-	rec = call(http.MethodGet, "/bundle", holdoutToken, uid, "1", "", placement.RunID, placement.WorkerID, http.StatusOK)
-	if rec.Header().Get("Cache-Control") != "no-store" || rec.Body.String() != manifest {
-		t.Fatal("bundle response did not preserve validated bytes with no-store")
+		call(http.MethodGet, "/bundle", composeToken, uid, "1", "", placement.RunID, placement.WorkerID, http.StatusUnauthorized)
+		call(http.MethodGet, "/bundle", holdoutToken, uid, "2", "", placement.RunID, placement.WorkerID, http.StatusConflict)
+		rec = call(http.MethodGet, "/bundle", holdoutToken, uid, "1", "", placement.RunID, placement.WorkerID, http.StatusOK)
+		if rec.Header().Get("Cache-Control") != "no-store" || rec.Body.String() != manifest {
+			t.Fatal("bundle response did not preserve validated bytes with no-store")
+		}
+		call(http.MethodGet, "/bundle", holdoutToken, uid, "1", "", placement.RunID, placement.WorkerID, http.StatusConflict)
+		call(http.MethodPost, "/launch", holdoutToken, uid, "1", "", placement.RunID, placement.WorkerID, http.StatusNoContent)
+		call(http.MethodPost, "/launch", holdoutToken, uid, "1", "", placement.RunID, placement.WorkerID, http.StatusConflict)
+		call(http.MethodPost, "/result", holdoutToken, uid, "1", strings.Repeat(" ", 4097),
+			placement.RunID, placement.WorkerID, http.StatusRequestEntityTooLarge)
+		call(http.MethodPost, "/result", holdoutToken, uid, "1", `{"verdict":"red","elapsed_ms":23}`,
+			placement.RunID, placement.WorkerID, http.StatusBadRequest)
+		call(http.MethodPost, "/result", holdoutToken, uid, "1", `{"verdict":"red","evidence":{"build_succeeded":true,"exit_code":7,"declared_case":"failed"}}`,
+			placement.RunID, placement.WorkerID, http.StatusBadRequest)
+		result := `{"verdict":"red","elapsed_ms":23,"evidence":{"build_succeeded":true,"exit_code":7,"declared_case":"failed"}}`
+		call(http.MethodPost, "/result", holdoutToken, uid, "1", result, placement.RunID, placement.WorkerID, http.StatusNoContent)
+		call(http.MethodPost, "/result", holdoutToken, uid, "1", result, placement.RunID, placement.WorkerID, http.StatusConflict)
 	}
-	call(http.MethodGet, "/bundle", holdoutToken, uid, "1", "", placement.RunID, placement.WorkerID, http.StatusConflict)
-	call(http.MethodPost, "/launch", holdoutToken, uid, "1", "", placement.RunID, placement.WorkerID, http.StatusNoContent)
-	call(http.MethodPost, "/launch", holdoutToken, uid, "1", "", placement.RunID, placement.WorkerID, http.StatusConflict)
-	call(http.MethodPost, "/result", holdoutToken, uid, "1", strings.Repeat(" ", 4097),
-		placement.RunID, placement.WorkerID, http.StatusRequestEntityTooLarge)
-	result := `{"verdict":"red","elapsed_ms":23}`
-	call(http.MethodPost, "/result", holdoutToken, uid, "1", result, placement.RunID, placement.WorkerID, http.StatusNoContent)
-	call(http.MethodPost, "/result", holdoutToken, uid, "1", result, placement.RunID, placement.WorkerID, http.StatusConflict)
 
 	transition("stop", nil, &provision, http.StatusOK)
 	transition("process_stopped", map[string]any{"pod_uid": uid, "node_name": node}, &provision, http.StatusOK)
@@ -208,10 +224,22 @@ func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
 	transition("cleanup", map[string]any{"cleanup": cleanup}, &provision, http.StatusOK)
 	call(http.MethodGet, "/bundle", holdoutToken, uid, "1", "", placement.RunID, placement.WorkerID, http.StatusUnauthorized)
 
-	rec = bearerReq(router, http.MethodGet, ownerPath, ownerToken)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"verification":"red"`) ||
-		!strings.Contains(rec.Body.String(), `"elapsed_ms":23`) || strings.Contains(rec.Body.String(), "Fixture.Red") ||
-		strings.Contains(rec.Body.String(), "private") || strings.Contains(rec.Body.String(), "holdout_test.go") {
+	rec = bearerReq(router, http.MethodPost, ownerPath+"/verify", ownerToken)
+	var later evalsvc.HoldoutMetadata
+	if err := json.Unmarshal(rec.Body.Bytes(), &later); rec.Code != http.StatusAccepted || err != nil ||
+		later.AttemptID == nil || *later.AttemptID == attempt || later.Version != queued.Version || later.Revision != queued.Revision {
+		t.Fatal("retry did not queue independent work for the same attachment")
+	}
+
+	rec = bearerReq(router, http.MethodGet, ownerPath+"?attempt="+attempt.String(), ownerToken)
+	var receipt evalsvc.HoldoutMetadata
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &receipt) != nil ||
+		receipt.Verification != "red" || receipt.ElapsedMS == nil || (cli == nil && *receipt.ElapsedMS != 23) ||
+		strings.Contains(rec.Body.String(), "Fixture.Red") || strings.Contains(rec.Body.String(), "private") ||
+		strings.Contains(rec.Body.String(), "holdout_test.go") {
 		t.Fatal("owner verification metadata was incomplete or exposed manifest data")
+	}
+	if cli != nil {
+		cli.wantReceipt(t, attempt)
 	}
 }

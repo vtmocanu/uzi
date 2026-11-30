@@ -1,0 +1,131 @@
+package handler
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type holdoutCLIRouteHarness struct {
+	url    string
+	queued <-chan *httptest.ResponseRecorder
+	done   <-chan holdoutCLIOutput
+}
+
+type holdoutCLIOutput struct {
+	stdout []byte
+	err    error
+}
+
+// The default LiveDB fixture exercises all routes in process. The opt-in
+// executable proof drives the same mounted routes with the compiled CLI and
+// the real one-shot worker using fake acquisition, staging and Docker.
+func startHoldoutCLIRouteHarness(t *testing.T, router http.Handler, ownerPath, token string, evalID uuid.UUID) *holdoutCLIRouteHarness {
+	t.Helper()
+	binary := os.Getenv("UZI_HOLDOUT_E2E_CLI")
+	if binary == "" {
+		return nil
+	}
+	if !filepath.IsAbs(binary) {
+		t.Fatal("UZI_HOLDOUT_E2E_CLI must name an absolute executable path")
+	}
+	queued := make(chan *httptest.ResponseRecorder, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != ownerPath+"/verify" {
+			router.ServeHTTP(w, r)
+			return
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, r)
+		for header, values := range rec.Header() {
+			for _, value := range values {
+				w.Header().Add(header, value)
+			}
+		}
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+		select {
+		case queued <- rec:
+		default:
+		}
+	}))
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	t.Cleanup(cancel)
+	done := make(chan holdoutCLIOutput, 1)
+	cmd := exec.CommandContext(ctx, binary, "eval", "holdout", "verify", evalID.String(), "--json") //nolint:gosec // Explicit test-built executable and fixed synthetic command.
+	cmd.Env = []string{"UZI_URL=" + server.URL, "UZI_TOKEN=" + token, "XDG_CONFIG_HOME=" + t.TempDir()}
+	go func() {
+		out, err := cmd.Output()
+		done <- holdoutCLIOutput{stdout: out, err: err}
+	}()
+	return &holdoutCLIRouteHarness{url: server.URL, queued: queued, done: done}
+}
+
+func (h *holdoutCLIRouteHarness) obtainQueue(t *testing.T) *httptest.ResponseRecorder {
+	t.Helper()
+	select {
+	case rec := <-h.queued:
+		return rec
+	case <-h.done:
+		t.Fatal("compiled CLI exited before queuing verification")
+	case <-time.After(20 * time.Second):
+		t.Fatal("compiled CLI did not queue verification in time")
+	}
+	return nil
+}
+
+func (h *holdoutCLIRouteHarness) runWorker(t *testing.T, attempt, run, worker uuid.UUID, image, token, podUID string) {
+	t.Helper()
+	agentDir, err := filepath.Abs("../../../agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(t.TempDir(), "synthetic-join")
+	if err := os.WriteFile(tokenFile, []byte(token), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "node", "--import", "tsx", "test/fixtures/holdout-route-driver.ts", //nolint:gosec // Fixed fixture and server-generated synthetic coordinates.
+		attempt.String(), run.String(), worker.String(), image)
+	cmd.Dir = agentDir
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"UZI_API_URL=" + h.url,
+		"UZI_POD_UID=" + podUID,
+		"UZI_WORKER_TOKEN_FILE=" + tokenFile,
+		"DOCKER_HOST=unix:///run/dind/docker.sock",
+	}
+	if err := cmd.Run(); err != nil {
+		t.Fatal("fake-backed one-shot worker did not report success")
+	}
+}
+
+func (h *holdoutCLIRouteHarness) wantReceipt(t *testing.T, expected uuid.UUID) {
+	t.Helper()
+	select {
+	case done := <-h.done:
+		var got struct {
+			AttemptID    uuid.UUID `json:"attempt_id"`
+			Verification string    `json:"verification"`
+			ElapsedMS    *int32    `json:"elapsed_ms"`
+		}
+		if done.err != nil || json.Unmarshal(done.stdout, &got) != nil ||
+			got.AttemptID != expected || got.Verification != "red" || got.ElapsedMS == nil ||
+			bytes.Contains(done.stdout, []byte("private <fixture>")) || bytes.Contains(done.stdout, []byte("Fixture.Red")) {
+			t.Fatal("compiled CLI did not return the pinned, sanitized red receipt")
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("compiled CLI did not receive the terminal holdout receipt")
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 
 	"github.com/vtmocanu/uzi/api/internal/evalholdout"
@@ -57,28 +58,31 @@ func verifyEvalHoldout(cmd *cobra.Command, env Env, gf *globalFlags, path string
 	if err != nil {
 		return err
 	}
-	// The API can accept the verification request with an empty response.
-	// Print only the public holdout metadata fields.
+	// Follow the exact attempt returned by the committed queue operation.
 	var out struct {
-		Version      int32  `json:"version"`
-		Revision     int32  `json:"revision"`
-		BundleDigest string `json:"bundle_digest"`
-		ImageDigest  string `json:"image_digest"`
-		BaseSHA      string `json:"base_sha"`
-		Verification string `json:"verification"`
-		Reason       string `json:"reason,omitempty"`
+		AttemptID    uuid.UUID `json:"attempt_id"`
+		Version      int32     `json:"version"`
+		Revision     int32     `json:"revision"`
+		BundleDigest string    `json:"bundle_digest"`
+		ImageDigest  string    `json:"image_digest"`
+		BaseSHA      string    `json:"base_sha"`
+		Verification string    `json:"verification"`
+		Reason       string    `json:"reason,omitempty"`
+		ElapsedMS    *int32    `json:"elapsed_ms,omitempty"`
 	}
-	if len(bytes.TrimSpace(body)) == 0 || json.Unmarshal(body, &out) != nil || out.Version < 1 || out.Revision < 1 {
+	if len(bytes.TrimSpace(body)) == 0 || json.Unmarshal(body, &out) != nil || out.Version < 1 || out.Revision < 1 || out.AttemptID == uuid.Nil {
 		return uzicli.Exitf(uzicli.ExitGeneric, "missing holdout verification coordinates")
 	}
-	version, revision := out.Version, out.Revision
+	attempt, version, revision := out.AttemptID, out.Version, out.Revision
+	pollPath := path + "?attempt=" + attempt.String()
 	for out.Verification == "pending" || out.Verification == "active" {
-		body, err = evalHTTP(ctx, env, gf, http.MethodGet, path, nil, false, true)
+		body, err = evalHTTP(ctx, env, gf, http.MethodGet, pollPath, nil, false, true)
 		if err != nil {
 			return err
 		}
-		out.Verification, out.Reason, out.Version, out.Revision = "", "", 0, 0
-		if json.Unmarshal(body, &out) != nil || out.Version != version || out.Revision != revision {
+		out.AttemptID, out.Version, out.Revision = uuid.Nil, 0, 0
+		out.Verification, out.Reason, out.ElapsedMS = "", "", nil
+		if json.Unmarshal(body, &out) != nil || out.AttemptID != attempt || out.Version != version || out.Revision != revision {
 			return uzicli.Exitf(uzicli.ExitGeneric, "holdout changed during verification")
 		}
 		if out.Verification == "pending" || out.Verification == "active" {
@@ -94,8 +98,11 @@ func verifyEvalHoldout(cmd *cobra.Command, env Env, gf *globalFlags, path string
 	switch out.Verification {
 	case "red", "green":
 	case "ungradable":
-		if out.Reason == "base_setup_failed" {
+		switch out.Reason {
+		case "base_setup_failed":
 			return uzicli.Exitf(uzicli.ExitGeneric, "base_setup_failed: choose an approved image with the base's offline prerequisites")
+		case "inconsistent_result":
+			return uzicli.Exitf(uzicli.ExitGeneric, "inconsistent_result: the declared case and test exit status disagree")
 		}
 		return uzicli.Exitf(uzicli.ExitGeneric, "holdout verification was ungradable")
 	default:

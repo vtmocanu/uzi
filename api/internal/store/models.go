@@ -566,6 +566,7 @@ type EvalHoldoutAttempt struct {
 	ProfileVerifiedAt   pgtype.Timestamptz `json:"profile_verified_at"`
 	BundleReleasedAt    pgtype.Timestamptz `json:"bundle_released_at"`
 	LaunchReservedAt    pgtype.Timestamptz `json:"launch_reserved_at"`
+	BundleValidatedAt   pgtype.Timestamptz `json:"bundle_validated_at"`
 }
 
 type EvalHoldoutImage struct {

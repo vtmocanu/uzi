@@ -141,7 +141,9 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 		}
 		return claim
 	}
-	red := HoldoutVerificationResult{Verdict: "red", ElapsedMS: 123}
+	nonzero := int32(7)
+	red := HoldoutVerificationResult{Verdict: "red", ElapsedMS: 123,
+		Evidence: &HoldoutVerificationEvidence{BuildSucceeded: true, ExitCode: &nonzero, DeclaredCase: "failed"}}
 
 	t.Run("paused fresh claim and exact one-shot custody", func(t *testing.T) {
 		ctx := t.Context()
@@ -204,6 +206,10 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 		wantError(t, svc.FinishHoldoutVerification(ctx, stale, red), ErrStateConflict)
 		wantError(t, svc.FinishHoldoutVerification(ctx, id, HoldoutVerificationResult{Verdict: "pass"}), ErrInvalidRequest)
 		wantError(t, svc.FinishHoldoutVerification(ctx, id, HoldoutVerificationResult{Verdict: "green", ElapsedMS: 180001}), ErrInvalidRequest)
+		// Execution can outlast the preparation attestation, but the
+		// independently persisted result deadline must still be current.
+		exec(t, `UPDATE eval_holdout_attempts SET created_at=clock_timestamp()-interval '250 seconds',
+			profile_verified_at=clock_timestamp()-interval '200 seconds' WHERE id=$1`, id.AttemptID)
 		wantError(t, svc.FinishHoldoutVerification(ctx, id, red), nil)
 		wantError(t, svc.FinishHoldoutVerification(ctx, id, red), ErrStateConflict)
 		got, err := svc.GetHoldout(ctx, owner, evalID)
@@ -265,6 +271,7 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 		}
 		wantReleaseError(t, id, wrongBox, ErrHoldoutUnavailable)
 		wantReleaseError(t, id, box, ErrStateConflict)
+		wantError(t, svc.ReserveHoldoutLaunch(ctx, id), ErrStateConflict)
 		failure := HoldoutVerificationResult{Verdict: "ungradable", Reason: "base_setup_failed", ElapsedMS: 5}
 		wantError(t, svc.FinishHoldoutVerification(ctx, id, failure), nil)
 		got, err := svc.GetHoldout(ctx, owner, evalID)

@@ -44,7 +44,16 @@ func (h *Handler) getEvalHoldout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, _ := mw.UserFromContext(r.Context())
-	out, err := h.evalSvc.GetHoldout(r.Context(), user.ID, id)
+	attempt := uuid.Nil
+	if raw := r.URL.Query().Get("attempt"); raw != "" {
+		var err error
+		attempt, err = uuid.Parse(raw)
+		if err != nil || attempt == uuid.Nil || attempt.String() != raw {
+			httpx.Error(w, http.StatusBadRequest, "invalid holdout attempt identity")
+			return
+		}
+	}
+	out, err := h.evalSvc.GetHoldoutAttempt(r.Context(), user.ID, id, attempt)
 	if err != nil {
 		writeHoldoutError(w, err)
 		return
@@ -113,6 +122,8 @@ func writeHoldoutError(w http.ResponseWriter, err error) {
 		httpx.ErrorReason(w, http.StatusServiceUnavailable, "holdout verification is unavailable", err.Error())
 	case errors.Is(err, evalsvc.ErrHoldoutImageDenied), errors.Is(err, evalsvc.ErrHoldoutTeardown):
 		httpx.ErrorReason(w, http.StatusConflict, "holdout policy prevents this operation", err.Error())
+	case errors.Is(err, evalsvc.ErrHoldoutReupload):
+		httpx.ErrorReason(w, http.StatusConflict, "upload the holdout manifest again", err.Error())
 	case errors.Is(err, evalsvc.ErrHoldoutPlacementBusy):
 		httpx.ErrorReason(w, http.StatusConflict, "holdout placement is busy", err.Error())
 	case errors.Is(err, evalsvc.ErrHoldoutIntakePaused):

@@ -49,9 +49,16 @@ type HoldoutClaim struct {
 // HoldoutVerificationResult is the closed verification summary accepted from
 // the dedicated result route.
 type HoldoutVerificationResult struct {
-	Verdict   string `json:"verdict"`
-	Reason    string `json:"reason,omitempty"`
-	ElapsedMS int32  `json:"elapsed_ms"`
+	Verdict   string                       `json:"verdict"`
+	Reason    string                       `json:"reason,omitempty"`
+	ElapsedMS int32                        `json:"elapsed_ms"`
+	Evidence  *HoldoutVerificationEvidence `json:"evidence,omitempty"`
+}
+
+type HoldoutVerificationEvidence struct {
+	BuildSucceeded bool   `json:"build_succeeded"`
+	ExitCode       *int32 `json:"exit_code"`
+	DeclaredCase   string `json:"declared_case"`
 }
 
 func (s *Service) ClaimHoldout(ctx context.Context, id HoldoutCustodyIdentity) (HoldoutClaim, error) {
@@ -70,7 +77,7 @@ func (s *Service) ClaimHoldout(ctx context.Context, id HoldoutCustodyIdentity) (
 	}
 	err = tx.QueryRow(ctx, `UPDATE eval_holdout_attempts a
 		SET state='active', claim_generation=1
-		WHERE id=$1 AND state='pending' AND claim_generation IS NULL`+holdoutCustodyTimeFence+
+		WHERE id=$1 AND state='pending' AND claim_generation IS NULL`+holdoutAdmissionTimeFence+
 		` RETURNING claim_generation`, id.AttemptID).Scan(&claim.ClaimGeneration)
 	if err != nil {
 		return HoldoutClaim{}, holdoutCustodyMutationError(err)
@@ -81,8 +88,9 @@ func (s *Service) ClaimHoldout(ctx context.Context, id HoldoutCustodyIdentity) (
 	return claim, nil
 }
 
-// ReleaseHoldoutBundle spends the one-shot release before decrypting. A lost
-// response or decryption failure leaves the release spent.
+// ReleaseHoldoutBundle records the one-shot spend and validates the bundle
+// under the same authority lock. A lost response or validation failure leaves
+// the spend committed. Only validated bytes make a launch eligible.
 func (s *Service) ReleaseHoldoutBundle(ctx context.Context, id HoldoutCustodyIdentity, box *secretbox.Box) ([]byte, error) {
 	if box == nil {
 		return nil, ErrHoldoutUnavailable
@@ -102,23 +110,28 @@ func (s *Service) ReleaseHoldoutBundle(ctx context.Context, id HoldoutCustodyIde
 		FROM eval_holdouts h
 		WHERE id=$1 AND bundle_released_at IS NULL
 		  AND h.eval_id=$2 AND h.version=$3 AND octet_length(h.ciphertext) <= $4`+
-		holdoutCustodyTimeFence+` RETURNING h.ciphertext`,
+		holdoutAdmissionTimeFence+` RETURNING h.ciphertext`,
 		id.AttemptID, claim.EvalID, claim.Version, holdoutMaxCiphertextBytes).Scan(&ciphertext)
 	if err != nil {
 		return nil, holdoutCustodyMutationError(err)
 	}
+	aad := []byte(fmt.Sprintf("eval_holdout|%s|%s|%d|%s", claim.OwnerID, claim.EvalID, claim.Version, claim.BundleDigest))
+	plain, openErr := box.OpenWithAAD(ciphertext, aad)
+	manifest, parseErr := evalholdout.Parse(bytes.NewReader(plain))
+	valid := openErr == nil && parseErr == nil && manifest.ImageDigest == claim.ImageDigest &&
+		fmt.Sprintf("%x", sha256.Sum256(plain)) == claim.BundleDigest
+	if valid {
+		tag, err := tx.Exec(ctx, `UPDATE eval_holdout_attempts a SET bundle_validated_at=clock_timestamp()
+			WHERE id=$1 AND bundle_validated_at IS NULL`+holdoutAdmissionTimeFence, id.AttemptID)
+		if err != nil {
+			return nil, err
+		}
+		valid = tag.RowsAffected() == 1
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-
-	aad := []byte(fmt.Sprintf("eval_holdout|%s|%s|%d|%s", claim.OwnerID, claim.EvalID, claim.Version, claim.BundleDigest))
-	plain, err := box.OpenWithAAD(ciphertext, aad)
-	if err != nil {
-		return nil, ErrHoldoutUnavailable
-	}
-	manifest, err := evalholdout.Parse(bytes.NewReader(plain))
-	if err != nil || manifest.ImageDigest != claim.ImageDigest ||
-		fmt.Sprintf("%x", sha256.Sum256(plain)) != claim.BundleDigest {
+	if !valid {
 		return nil, ErrHoldoutUnavailable
 	}
 	return plain, nil
@@ -137,9 +150,10 @@ func (s *Service) ReserveHoldoutLaunch(ctx context.Context, id HoldoutCustodyIde
 		return err
 	}
 	var reserved bool
-	err = tx.QueryRow(ctx, `UPDATE eval_holdout_attempts a SET launch_reserved_at=clock_timestamp()
-		WHERE id=$1 AND bundle_released_at IS NOT NULL AND launch_reserved_at IS NULL`+
-		holdoutCustodyTimeFence+` RETURNING true`, id.AttemptID).Scan(&reserved)
+	err = tx.QueryRow(ctx, `UPDATE eval_holdout_attempts a SET launch_reserved_at=clock_timestamp(),
+		    deadline_at=clock_timestamp()+interval '185 seconds'
+		WHERE id=$1 AND bundle_validated_at IS NOT NULL AND launch_reserved_at IS NULL`+
+		holdoutAdmissionTimeFence+` RETURNING true`, id.AttemptID).Scan(&reserved)
 	if err != nil {
 		return holdoutCustodyMutationError(err)
 	}
@@ -161,11 +175,11 @@ func (s *Service) FinishHoldoutVerification(ctx context.Context, id HoldoutCusto
 	if _, err := s.lockHoldoutCustody(ctx, tx, id, false); err != nil {
 		return err
 	}
-	earlySetupFailure := result.Reason == "base_setup_failed" || result.Reason == "setup_failed"
+	earlySetupFailure := result.Evidence == nil && result.Verdict == "ungradable"
 	var finished uuid.UUID
 	err = tx.QueryRow(ctx, `WITH finished AS (
 		UPDATE eval_holdout_attempts a SET state='finished'
-		WHERE id=$1 AND (launch_reserved_at IS NOT NULL OR $5::boolean)`+holdoutCustodyTimeFence+`
+		WHERE id=$1 AND (launch_reserved_at IS NOT NULL OR $5::boolean)`+holdoutResultTimeFence+`
 		RETURNING id
 	)
 	INSERT INTO eval_holdout_results (attempt_id,verdict,reason,elapsed_ms)
@@ -181,21 +195,45 @@ func (r HoldoutVerificationResult) valid() bool {
 	if r.ElapsedMS < 0 || r.ElapsedMS > holdoutVerificationMaxElapsedMS {
 		return false
 	}
-	switch r.Verdict {
-	case "red", "green":
-		return r.Reason == ""
-	case "ungradable":
+	if r.Evidence == nil {
+		if r.Verdict != "ungradable" {
+			return false
+		}
 		switch r.Reason {
-		case "base_setup_failed", "setup_failed", "inconsistent_result", "timeout", "oom", "overlay_conflict", "dependency_unavailable":
+		case "base_setup_failed", "setup_failed", "timeout", "oom", "overlay_conflict", "dependency_unavailable":
 			return true
+		default:
+			return false
 		}
 	}
-	return false
+
+	e := r.Evidence
+	if !e.BuildSucceeded || e.ExitCode == nil || *e.ExitCode < 0 || *e.ExitCode > 255 {
+		return false
+	}
+	switch e.DeclaredCase {
+	case "passed":
+		if *e.ExitCode == 0 {
+			return r.Verdict == "green" && r.Reason == ""
+		}
+	case "failed":
+		if *e.ExitCode != 0 {
+			return r.Verdict == "red" && r.Reason == ""
+		}
+	case "invalid":
+		return r.Verdict == "ungradable" && r.Reason == "base_setup_failed"
+	default:
+		return false
+	}
+	return r.Verdict == "ungradable" && r.Reason == "inconsistent_result"
 }
 
-// Evaluate wall-clock freshness at the mutation, after all admission locks.
-const holdoutCustodyTimeFence = `
-		AND a.deadline_at > clock_timestamp()
+// The launch stores a new one-shot result window so a valid 180-second
+// execution can finish and report even after preparation evidence ages out.
+const holdoutResultTimeFence = `
+		AND a.deadline_at > clock_timestamp()`
+
+const holdoutAdmissionTimeFence = holdoutResultTimeFence + `
 		AND a.profile_verified_at BETWEEN a.created_at AND clock_timestamp()
 		AND a.profile_verified_at > clock_timestamp()-interval '180 seconds'`
 

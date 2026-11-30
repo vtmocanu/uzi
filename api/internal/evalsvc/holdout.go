@@ -26,36 +26,45 @@ var (
 	ErrHoldoutUnavailable = errors.New("holdout_verifier_unavailable")
 	ErrHoldoutConfirm     = errors.New("holdout_admission_unavailable")
 	ErrHoldoutTeardown    = errors.New("holdout_teardown_pending")
+	ErrHoldoutReupload    = errors.New("holdout_reupload_required")
 	holdoutImagePattern   = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
 
 type HoldoutMetadata struct {
-	Version      int32  `json:"version"`
-	Revision     int32  `json:"revision"`
-	BundleDigest string `json:"bundle_digest"`
-	ImageDigest  string `json:"image_digest"`
-	BaseSHA      string `json:"base_sha"`
-	Verification string `json:"verification"`
-	Reason       string `json:"reason,omitempty"`
-	ElapsedMS    *int32 `json:"elapsed_ms,omitempty"`
+	AttemptID    *uuid.UUID `json:"attempt_id,omitempty"`
+	Version      int32      `json:"version"`
+	Revision     int32      `json:"revision"`
+	BundleDigest string     `json:"bundle_digest"`
+	ImageDigest  string     `json:"image_digest"`
+	BaseSHA      string     `json:"base_sha"`
+	Verification string     `json:"verification"`
+	Reason       string     `json:"reason,omitempty"`
+	ElapsedMS    *int32     `json:"elapsed_ms,omitempty"`
 }
 
 func (s *Service) GetHoldout(ctx context.Context, owner, id uuid.UUID) (HoldoutMetadata, error) {
+	return s.GetHoldoutAttempt(ctx, owner, id, uuid.Nil)
+}
+
+func (s *Service) GetHoldoutAttempt(ctx context.Context, owner, id, attempt uuid.UUID) (HoldoutMetadata, error) {
 	var out HoldoutMetadata
-	err := s.db.QueryRow(ctx, `SELECT h.version, e.revision, h.bundle_digest, h.image_digest, h.base_sha,
+	err := s.db.QueryRow(ctx, `SELECT latest.id, h.version, e.revision, h.bundle_digest, h.image_digest, h.base_sha,
 		COALESCE(latest.verification, 'unverified'), COALESCE(latest.reason, ''), latest.elapsed_ms
 		FROM evals e JOIN eval_holdouts h ON h.eval_id=e.id
 		LEFT JOIN LATERAL (
-			SELECT CASE WHEN a.state IN ('pending','active') AND a.deadline_at <= statement_timestamp()
+			SELECT a.id, CASE WHEN a.state IN ('pending','active') AND a.deadline_at <= statement_timestamp()
 			            THEN 'expired' ELSE COALESCE(r.verdict,a.state) END AS verification,
 			       r.reason, r.elapsed_ms
 			FROM eval_holdout_attempts a LEFT JOIN eval_holdout_results r
 			  ON r.attempt_id=a.id AND a.state='finished'
 			WHERE a.eval_id=h.eval_id AND a.version=h.version
+			  AND ($3='00000000-0000-0000-0000-000000000000'::uuid OR a.id=$3)
 			ORDER BY a.created_at DESC,a.id DESC LIMIT 1
 		) latest ON true
-		WHERE e.id=$1 AND e.owner_user_id=$2 ORDER BY h.version DESC LIMIT 1`, id, owner).
-		Scan(&out.Version, &out.Revision, &out.BundleDigest, &out.ImageDigest, &out.BaseSHA, &out.Verification, &out.Reason, &out.ElapsedMS)
+		WHERE e.id=$1 AND e.owner_user_id=$2
+		  AND ($3='00000000-0000-0000-0000-000000000000'::uuid OR latest.id IS NOT NULL)
+		ORDER BY h.version DESC LIMIT 1`, id, owner, attempt).
+		Scan(&out.AttemptID, &out.Version, &out.Revision, &out.BundleDigest, &out.ImageDigest, &out.BaseSHA, &out.Verification, &out.Reason, &out.ElapsedMS)
 	return out, mapNotFound(err)
 }
 
@@ -176,20 +185,24 @@ func (s *Service) RequestHoldoutVerification(ctx context.Context, owner, id uuid
 		return HoldoutMetadata{}, err
 	}
 	out := HoldoutMetadata{Revision: row.Revision}
-	err = tx.QueryRow(ctx, `SELECT version,image_digest,bundle_digest,base_sha FROM (
+	var encryptedSize int
+	err = tx.QueryRow(ctx, `SELECT version,image_digest,bundle_digest,base_sha,octet_length(ciphertext) FROM (
 		SELECT version,image_digest,bundle_digest,base_sha,ciphertext FROM eval_holdouts
 		WHERE eval_id=$1 ORDER BY version DESC LIMIT 1
 	) latest WHERE ciphertext IS NOT NULL`, id).
-		Scan(&out.Version, &out.ImageDigest, &out.BundleDigest, &out.BaseSHA)
+		Scan(&out.Version, &out.ImageDigest, &out.BundleDigest, &out.BaseSHA, &encryptedSize)
 	if err != nil {
 		return HoldoutMetadata{}, mapNotFound(err)
+	}
+	if encryptedSize > holdoutMaxCiphertextBytes {
+		return HoldoutMetadata{}, ErrHoldoutReupload
 	}
 	if err := checkHoldoutImage(ctx, tx, out.ImageDigest); err != nil {
 		return HoldoutMetadata{}, err
 	}
-	err = tx.QueryRow(ctx, `SELECT state FROM eval_holdout_attempts
+	err = tx.QueryRow(ctx, `SELECT id,state FROM eval_holdout_attempts
 		WHERE eval_id=$1 AND version=$2 AND state IN ('pending','active')
-		  AND deadline_at > clock_timestamp()`, id, out.Version).Scan(&out.Verification)
+		  AND deadline_at > clock_timestamp()`, id, out.Version).Scan(&out.AttemptID, &out.Verification)
 	if err == nil {
 		return out, tx.Commit(ctx)
 	}
@@ -210,10 +223,11 @@ func (s *Service) RequestHoldoutVerification(ctx context.Context, owner, id uuid
 		}
 		return HoldoutMetadata{}, ErrHoldoutTeardown
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO eval_holdout_attempts (eval_id,version,state,deadline_at,instance_generation,image_generation)
+	if err := tx.QueryRow(ctx, `INSERT INTO eval_holdout_attempts (eval_id,version,state,deadline_at,instance_generation,image_generation)
 		VALUES ($1,$2,'pending',clock_timestamp()+interval '300 seconds',
 		        COALESCE((SELECT generation FROM eval_holdout_policy_generations WHERE policy_key=''),0),
-		        COALESCE((SELECT generation FROM eval_holdout_policy_generations WHERE policy_key=$3),0))`, id, out.Version, out.ImageDigest); err != nil {
+		        COALESCE((SELECT generation FROM eval_holdout_policy_generations WHERE policy_key=$3),0))
+		RETURNING id`, id, out.Version, out.ImageDigest).Scan(&out.AttemptID); err != nil {
 		return HoldoutMetadata{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
