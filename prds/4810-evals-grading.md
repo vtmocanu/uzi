@@ -75,4 +75,5 @@ Acceptance: example 3.
 - **Unknown is allowed and never counted as fail.** A forced guess on a truncated or unreadable diff is worse than a gap.
 - **Same-model reviewers are flagged, not refused.** The owner may deliberately grade with the strongest model even when it is a candidate; the flag keeps the bias visible.
 - **Pairwise evidence is ordinal and order-specific.** The report preserves each X/Y answer and combines the two only after mapping them to candidate labels. Each order uses the same frozen rubric and independently verifies both trees before model dispatch.
+- **Pairwise Codex advice retains two native capabilities.** The owner accepts read-only UTC and catalog-dependent native async messaging for the pinned Codex advice transport used by `runReadOnlyModelPass`. The advice harness drops async delivery from its output. Native messages cannot invoke the uzi question callback or trigger workflow transitions. The pass grants no repository or worker tool authority. [ADR-1106](../adr/1106-codex-harness.md)
 - **Disagreement is shown, not averaged.** Two reviewers agreeing is consistency, not correctness.
